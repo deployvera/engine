@@ -1,4 +1,4 @@
-//! Gerçek Docker'a karşı uçtan uca deneme. `DOCKER_TESTS=1` yoksa atlanır (CI'da açık).
+//! End-to-end test against a real Docker daemon. Skipped unless `DOCKER_TESTS=1` (CI sets it).
 
 use agent::{docker, state::Containers};
 use std::process::Command;
@@ -9,11 +9,11 @@ const IMAGE: &str = "alpine:3.20";
 #[tokio::test]
 async fn reports_the_lifecycle_of_a_real_container() {
     if std::env::var_os("DOCKER_TESTS").is_none() {
-        eprintln!("DOCKER_TESTS tanımlı değil, atlandı");
+        eprintln!("DOCKER_TESTS not set, skipped");
         return;
     }
     let pulled = Command::new("docker").args(["pull", "-q", IMAGE]).status().unwrap();
-    assert!(pulled.success(), "imaj çekilemedi");
+    assert!(pulled.success(), "could not pull the image");
 
     let client = bollard::Docker::connect_with_local_defaults().unwrap();
     let mut containers = Containers::default();
@@ -39,8 +39,8 @@ async fn reports_the_lifecycle_of_a_real_container() {
     let mut seen = Vec::new();
     loop {
         tokio::select! {
-            result = &mut follow => panic!("olay akışı erken bitti: {result:?}"),
-            _ = &mut deadline => panic!("60 sn içinde destroy gelmedi; görülen: {seen:?}"),
+            result = &mut follow => panic!("event stream ended early: {result:?}"),
+            _ = &mut deadline => panic!("no destroy event within 60 s; seen: {seen:?}"),
             Some(change) = receiver.recv() => {
                 if change.name != name {
                     continue;
@@ -57,7 +57,7 @@ async fn reports_the_lifecycle_of_a_real_container() {
     assert_eq!(run.join().unwrap().code(), Some(3));
     let actions: Vec<_> = seen.iter().map(|change| change.action.as_str()).collect();
     for expected in ["create", "start", "die", "destroy"] {
-        assert!(actions.contains(&expected), "{expected} yok: {actions:?}");
+        assert!(actions.contains(&expected), "missing {expected}: {actions:?}");
     }
     let died = seen.iter().find(|change| change.action == "die").unwrap();
     assert_eq!((died.state.as_str(), died.exit_code), ("exited", Some(3)));

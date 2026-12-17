@@ -1,4 +1,4 @@
-//! Docker ile konuşan tek yer: anlık liste ve olay akışı.
+//! The only place that talks to Docker: the snapshot list and the event stream.
 
 use crate::state::{Change, Containers, Event, Snapshot, WATCHED_ACTIONS, health_from_status};
 use bollard::Docker;
@@ -14,9 +14,9 @@ pub fn unix_now() -> i64 {
     i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
 }
 
-/// Bütün konteynerlerin anlık listesi. Docker 29 + containerd snapshotter'da süzgeçsiz liste
-/// konteyner başına imaj çözer (131 konteynerde 11–22 sn), bu yüzden yalnız açılışta ve
-/// akış koptuğunda çağrılır; arada durum olaylardan izlenir.
+/// Snapshot of all containers. With Docker 29 and the containerd snapshotter an unfiltered list
+/// resolves the image of every container (11-22 s for 131 containers), so it is called only at
+/// start and when the stream drops; in between, state follows the events.
 pub async fn snapshot(docker: &Docker) -> Result<Vec<Snapshot>, Error> {
     let options = ListContainersOptionsBuilder::default().all(true).build();
     let containers = docker.list_containers(Some(options)).await?;
@@ -34,8 +34,8 @@ fn to_snapshot(container: ContainerSummary) -> Option<Snapshot> {
     })
 }
 
-/// Konteyner olaylarını `since` (unix sn) anından itibaren dinler, durumu günceller ve her
-/// değişikliği `emit`e verir. Akış kapanınca ya da hata verince döner.
+/// Follows container events from `since` (unix seconds), updates the state and hands every
+/// change to `emit`. Returns when the stream closes or fails.
 pub async fn follow(
     docker: &Docker,
     containers: &mut Containers,

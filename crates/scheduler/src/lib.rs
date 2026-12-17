@@ -1,8 +1,8 @@
-//! Yerleştirme ve zamanlayıcı. Bugün yalnız yerleştirme kuralı var: host-api `pickServer()` ile
-//! aynısı (en çok boş RAM, eşitlikte en az uygulama, tam eşitlikte listedeki ilk sunucu),
-//! artı boşaltılan (drain) sunucuya hiç yerleştirme yapılmaması. Ayrıntı: `docs/mimari.md` §3.5.
+//! Placement and scheduling. For now only the placement rule: most free RAM, fewest apps on a
+//! tie, first in list order on a full tie; draining nodes never receive new workloads.
+//! Details: `docs/tr/mimari.md` section 3.5.
 
-/// Yerleştirme adayı bir sunucu.
+/// A candidate node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
     pub id: String,
@@ -11,7 +11,7 @@ pub struct Node {
     pub draining: bool,
 }
 
-/// Yeni bir hizmet için sunucu seçer; uygun sunucu yoksa `None`.
+/// Picks a node for a new service, or `None` when no node is eligible.
 pub fn pick_node(nodes: &[Node]) -> Option<&Node> {
     let candidates = nodes.iter().filter(|node| !node.draining);
     candidates.reduce(|best, node| if is_better(node, best) { node } else { best })

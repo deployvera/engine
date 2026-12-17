@@ -1,11 +1,11 @@
-//! Konteyner durumu. Bir anlık liste ile başlar, sonra yalnız Docker olaylarıyla güncellenir:
-//! Docker'a tekrar sorulmaz. Bu modül Docker'a bağlı değildir; `docker` modülü çevirir.
+//! Container state. It starts from one snapshot and is then updated from Docker events only:
+//! Docker is never polled again. This module does not depend on Docker; `docker` translates.
 
 use serde::Serialize;
 use std::collections::HashMap;
 
-/// Durumu değiştiren Docker eylemleri. Docker'ın olay süzgecine de bu liste verilir: sağlık
-/// kontrolü başına üç `exec_*` olayı (sunucuda dakikada ~600) ajana hiç gelmez.
+/// Docker actions that change state. The same list is the daemon-side event filter, so the
+/// `exec_*` events of health checks (hundreds per minute on a busy host) never reach the agent.
 pub const WATCHED_ACTIONS: &[&str] = &[
     "create",
     "start",
@@ -20,17 +20,17 @@ pub const WATCHED_ACTIONS: &[&str] = &[
     "destroy",
 ];
 
-/// Ajanın stdout'a JSON satırı olarak yazdığı kayıt.
+/// A state change, printed as one JSON line and written to the database.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Change {
-    /// Unix saniye: olayın zamanı, anlık listede listenin alındığı an.
+    /// Unix seconds: the event time; for a snapshot, the moment the list was taken.
     pub time: i64,
     pub id: String,
     pub name: String,
     pub image: String,
-    /// Docker eylemi; anlık listede `snapshot`, listede artık olmayan konteynerde `vanished`.
+    /// Docker action; `snapshot` for the initial list, `vanished` for a container gone from a new list.
     pub action: String,
-    /// Eylemden sonraki durum: created, running, paused, exited, removed (anlık listede Docker'ınki).
+    /// State after the action: created, running, paused, exited, removed (Docker's own for snapshots).
     pub state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i64>,
@@ -38,7 +38,7 @@ pub struct Change {
     pub health: Option<String>,
 }
 
-/// Docker'dan bağımsız konteyner olayı.
+/// A container event, independent of Docker's types.
 #[derive(Debug, Clone, Default)]
 pub struct Event {
     pub time: i64,
@@ -47,7 +47,7 @@ pub struct Event {
     pub attributes: HashMap<String, String>,
 }
 
-/// Anlık listedeki bir konteyner.
+/// A container from the snapshot list.
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     pub id: String,
@@ -66,13 +66,18 @@ struct Container {
     health: Option<String>,
 }
 
-/// Sunucudaki konteynerlerin bilinen son durumu.
+/// Last known state of the containers on this node.
 #[derive(Debug, Default)]
 pub struct Containers {
     by_id: HashMap<String, Container>,
 }
 
 impl Containers {
+    /// Ids of all known containers.
+    pub fn ids(&self) -> Vec<String> {
+        self.by_id.keys().cloned().collect()
+    }
+
     pub fn len(&self) -> usize {
         self.by_id.len()
     }
@@ -81,8 +86,9 @@ impl Containers {
         self.by_id.is_empty()
     }
 
-    /// Durumu anlık listeyle değiştirir (açılışta ve olay akışı her koptuğunda: koptuğu sürede
-    /// kaçan olaylar Docker'da kalmayabilir). Listede olmayan bilinen konteynerler `vanished` olur.
+    /// Replaces the state with a fresh snapshot (at start and whenever the event stream drops:
+    /// events missed meanwhile may no longer be in Docker's buffer). Known containers absent
+    /// from the list become `vanished`.
     pub fn replace(&mut self, time: i64, snapshot: Vec<Snapshot>) -> Vec<Change> {
         let mut previous = std::mem::take(&mut self.by_id);
         let mut changes = Vec::with_capacity(snapshot.len());
@@ -105,9 +111,9 @@ impl Containers {
         changes
     }
 
-    /// Bir olayı uygular. İzlenmeyen eylemlerde `None` döner.
+    /// Applies one event. Returns `None` for actions that are not tracked.
     pub fn apply(&mut self, event: &Event) -> Option<Change> {
-        // "health_status: healthy" gibi eylemler iki parçalıdır.
+        // Actions such as "health_status: healthy" have two parts.
         let (verb, detail) = match event.action.split_once(':') {
             Some((verb, detail)) => (verb, Some(detail.trim())),
             None => (event.action.as_str(), None),
@@ -138,7 +144,7 @@ impl Containers {
             "rename" => container.name = attribute("name").unwrap_or_default(),
             "health_status" => container.health = detail.map(str::to_owned),
             "destroy" => container.state = "removed".into(),
-            _ => {} // oom: durum değişmez, olay yine de bildirilir
+            _ => {} // oom: the state does not change, the event is still reported
         }
         let reported = change(event.time, &event.id, verb, container);
         if verb == "destroy" {
@@ -148,7 +154,7 @@ impl Containers {
     }
 }
 
-/// Docker'ın liste durum metninden sağlık bilgisi: "Up 3 hours (healthy)", "(health: starting)".
+/// Health from Docker's list status text: "Up 3 hours (healthy)", "(health: starting)".
 pub fn health_from_status(status: &str) -> Option<String> {
     let inner = status.rsplit_once('(')?.1.strip_suffix(')')?;
     let health = inner.strip_prefix("health: ").unwrap_or(inner);
@@ -211,7 +217,7 @@ mod tests {
 
         let died = containers.apply(&event("die", &[("exitCode", "137")])).unwrap();
         assert_eq!((died.state.as_str(), died.exit_code), ("exited", Some(137)));
-        assert_eq!(died.name, "web", "ad ilk olaydan hatırlanır");
+        assert_eq!(died.name, "web", "the name is remembered from the first event");
 
         let destroyed = containers.apply(&event("destroy", &[])).unwrap();
         assert_eq!(destroyed.state, "removed");
@@ -246,7 +252,7 @@ mod tests {
         assert!(containers.apply(&event("exec_start: sh -c true", &[])).is_none());
         assert!(containers.apply(&event("exec_die", &[])).is_none());
         assert!(containers.apply(&event("attach", &[])).is_none());
-        assert!(containers.is_empty(), "gürültü yeni kayıt açmaz");
+        assert!(containers.is_empty(), "noise does not create records");
     }
 
     #[test]

@@ -1,8 +1,8 @@
-# DeployVera motoru: mimari (Aşama 1 taslağı, 2026-12-17)
+# Platform motoru: mimari (2026-12-18; kararlar §9'da)
 
 Bu belge Coolify'ın yerini alacak platform motorunun hedef mimarisini, hazır seçeneklerle
 karşılaştırmasını ve Coolify'dan parça parça geçiş planını anlatır. **Üretime hiçbir şey
-kurulmadı.** §7'deki kararlar kurucuya aittir; belgede önerilen seçenek işaretlidir.
+kurulmadı.** §7'deki kararlar 2026-12-17'de kabul edildi ve §9'da kayıtlı.
 
 Dayandığı belgeler: host-api `docs/ops/MULTI_SERVER.md` (yerleşim birimi = hizmet, `pickServer()`,
 `<hex>.edge.apps` CNAME hedefi, taşıma planı, ikinci sunucu eşikleri) ve 2026-12-16 sunucu yükü
@@ -168,11 +168,11 @@ sertifika deposunu paylaşır. Pingora'ya geçiş, ölçülmüş bir darboğaz o
 biçimi proxy'den bağımsız tutulduğu için geçiş yalnız edge crate'ini değiştirir.
 
 **Sabit IP ve yedeklilik:** İki küçük edge sunucusu + sağlayıcının taşınabilir (failover) IP'si
-(ya da aynı L2 ağında VRRP/keepalived). Sağlayıcı'ın bunu destekleyip desteklemediği bilinmiyor:
+(ya da aynı L2 ağında VRRP/keepalived). Barındırma sağlayıcısının bunu destekleyip desteklemediği bilinmiyor; sağlayıcıya özgü kısım bir eklenti arkasındadır (`docs/providers.md`):
 **sorulmalı** (§8). Destek yoksa ara çözüm: edge ilk aşamada ikinci sunucuda çalışır, sabit IP o
 sunucunundur ve yedekliliği DNS'teki ikinci A kaydı sağlar.
 
-Bugünkü IP (203.0.113.10) 1. sunucuya bağlı ve müşterilerin kök alan (apex) A kayıtları ona
+Bugünkü genel IP 1. sunucuya bağlı ve müşterilerin kök alan (apex) A kayıtları ona
 işaret ediyor. Bu IP sağlayıcı tarafından edge'e taşınabiliyorsa kimse bir şey yapmaz; taşınamıyorsa
 1. sunucu, kök alan kayıtları güncellenene kadar 443'ü SNI ile edge'e aktaran küçük bir L4 aktarıcı
 olarak kalır (MULTI_SERVER.md §3'teki "seçici aktarma"nın tersi).
@@ -193,16 +193,18 @@ bağlanır (`10.x.y.z:3xxxx`), edge doğrudan oraya yönlendirir. Arada düğüm
 - Tek süreç; ileride ikinci bir yedek kopya Postgres danışma kilidiyle (advisory lock) lider seçer.
   Denetleyici dururken çalışan uygulamalar ve edge'in son tablosu etkilenmez; yalnız dağıtım durur.
 
-### 3.6 Kontrol katmanı: host-api ile nasıl birleşir
+### 3.6 Kontrol katmanı: host-api ile nasıl birleşir (şema sözleşmesi)
 
-| | A: Hepsi host-api'de (Node) | B: Ayrı Rust servis, kendi DB'si ve API'si | **C: Ortak Postgres, ayrı Rust denetleyici (öneri)** |
+| | A: Hepsi host-api'de (Node) | B: Ayrı Rust servis, kendi DB'si ve API'si | **C: Belgelenmiş Postgres şema sözleşmesi, ayrı Rust denetleyici (karar)** |
 |---|---|---|---|
 | Nasıl | Uzlaştırma, ajan bağlantıları host-api içinde | host-api, bugün Coolify'ı çağırdığı gibi motor API'sini çağırır | host-api `engine` şemasına istenen durumu kendi işleminde yazar + `NOTIFY`; Rust denetleyici uzlaştırır, gözleneni yazar |
 | Doğruluk kaynağı | Tek | **İki** (iş durumu host-api'de, çalışma durumu motorda) | Tek DB, tablo başına tek yazan |
 | Artı | Yeni dağıtım birimi yok | Temiz ürün sınırı | İş kuralı Node'da kalır; uzun ömürlü döngüler Rust'ta; API sözleşmesi yerine şema sözleşmesi |
 | Eksi | host-api her dağıtımda yeniden başlar, döngü kesilir; host-api'yi bugün Coolify dağıtıyor (yerine geçeceği şeye bağımlı) | host-api ↔ Coolify arasında bugün yaşanan durum kayması sorununun aynısı | Şema iki depoda ortak; göçler (migration) host-api'de kalmalı |
 
-**Öneri C.** host-api "ne olmalı"yı (plan, kota, imaj özeti, alan adları) faturalama ile aynı işlemde
+**Karar C (2026-12-18'de açık kaynak yönüne göre güncellendi).** Ortak Postgres host-api'ye bağlı bir ayrıntı değil, **belgelenmiş ve sürümlü bir şema sözleşmesidir** (`docs/schema.md`, `crates/contract`): istenen durum (`nodes`, `workloads`) bir istemci tarafından yazılır, gözlenen durum (`instances`) ajanlar ve denetleyici tarafından. Böylece motor host-api olmadan tek başına çalışır; host-api yalnız bir istemcidir. Aşağıdaki anlatımda "host-api" bu istemciyi simgeler.
+
+host-api "ne olmalı"yı (plan, kota, imaj özeti, alan adları) faturalama ile aynı işlemde
 yazar; motor "olmasını sağlar". Tablo sahipliği:
 
 | Tablo | Yazan | Okuyan |
@@ -389,10 +391,29 @@ kendi başına geri alınabilir; hiçbir aşama bir sonrakine bağlanmadan bıra
 
 ## 8. Bilinmeyenler ve sağlayıcıya sorulacaklar
 
-- Sağlayıcı: taşınabilir (failover) IP var mı; 203.0.113.10 başka bir sunucuya taşınabilir mi;
+- Barındırma sağlayıcısı: taşınabilir (failover) IP var mı; bugünkü genel IP başka bir sunucuya taşınabilir mi;
   sunucular arası özel ağ (VLAN) ve hızı; aynı veri merkezinde küçük sunucu fiyatı.
 - DNS: bugünkü sağlayıcının API'si yok. Sabit IP'li edge ile joker `*.apps` tek IP'yi gösterdiği için
   uygulama başına kayıt gerekmez; yine de kök alan geçişinde API'li bir DNS işi kolaylaştırır.
 - Derleme sunucusuyla 60 sn hedefi: A2'de ölçülecek.
 - Kubelet ve containerd'nin 110+ konteynerli düğümdeki gerçek maliyeti: k3s yeniden gündeme gelirse
   ayrı bir makinede ölçülmeli.
+
+## 9. Kararlar (ADR)
+
+Her karar kurucu tarafından 2026-12-17'de onaylandı; yeni yönler 2026-12-18'de eklendi.
+
+| # | Karar | Gerekçe (kısa) |
+|---|---|---|
+| 1 | **Kontrol katmanı: ortak Postgres, ayrı Rust denetleyici.** Postgres, host-api'ye bağlı değil, belgelenmiş sürümlü bir **şema sözleşmesi** (`docs/schema.md`). host-api yalnız bir istemcidir | Tek doğruluk kaynağı; iş kuralı Node'da kalır; uzun ömürlü döngüler Rust'ta; motor tek başına çalışır |
+| 2 | **Altta k3s yok**, Docker üzerinde ince motor. 8+ sunucuda yeniden değerlendirilir | 110 pod sınırı, host araçlarının yeniden yazımı, kubelet yeniden listeleme döngüsü (§5) |
+| 3 | **Edge: Caddy + Rust eşitleyici** | On-demand TLS, edge'ler arası sertifika paylaşımı, `file_server`; az emek |
+| 4 | **İki küçük edge sunucusu + taşınabilir IP** | Sabit IP ve edge yedekliliği; sağlayıcı desteği bir eklenti arkasında |
+| 5 | **Kayıt deposu: Zot** | Apache-2.0, OCI yerlisi, yerleşik GC |
+| 6 | **Sunucular arası ağ: varsayılan WireGuard**; sağlayıcı VLAN'ı varsa eklenti olarak | Sağlayıcıdan bağımsız varsayılan |
+| 7 | **Drain: tek kopya, sırayla kesintisiz taşıma**; ikinci kopya ileride ücretli seçenek | RAM'i ikiye katlamadan kesintisiz bakım |
+| 8 | **Açık kaynak olmaya hazır yazılır**: kodda sır, alan adı, IP, müşteri bilgisi yok (hepsi yapılandırma/ortam değişkeninden; örnek değerler yalnız `examples/` altında ve belge-örnek adreslerle); kod, yorum ve README İngilizce; Türkçe belgeler `docs/tr/` | Sonradan temizlemek yerine baştan doğru |
+| 9 | **Lisans henüz seçilmedi** (README: `license: TBD`; AGPL-3.0 ya da Apache-2.0). Bağımlılık lisansları CI'da `cargo deny` ile denetlenir; GPL/AGPL ile uyumsuzlar reddedilir | Seçim sonra yapılabilsin diye bağımlılıklar baştan izinli listede |
+| 10 | **Sağlayıcıya özgü şeyler** (taşınabilir IP, VLAN, DNS API'si) eklenti arayüzü arkasında; çekirdek bunlara bağımlı değil (`docs/providers.md`) | Başka kullanıcılar kendi sağlayıcısını yazabilsin |
+
+Bilinen kısayol: Postgres bağlantısı şimdilik TLS'siz (özel ağ / WireGuard üzerinde kullanılmalı); TLS desteği Aşama 3'te.

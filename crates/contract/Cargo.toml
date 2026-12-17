@@ -1,0 +1,13 @@
+[package]
+name = "contract"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "engine-migrate"
+path = "src/bin/migrate.rs"
+
+[dependencies]
+tokio.workspace = true
+tokio-postgres.workspace = true

@@ -1,0 +1,176 @@
+//! Translates the routing table into Caddy's JSON configuration and loads it.
+
+use serde_json::{Value, json};
+
+/// One domain name and the upstreams ("address:port") that serve it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Route {
+    pub host: String,
+    pub upstreams: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// Caddy listen addresses, e.g. `[":80", ":443"]`.
+    pub listen: Vec<String>,
+    /// Let Caddy obtain and renew certificates for the route hosts.
+    pub automatic_https: bool,
+}
+
+/// Hosts are plain DNS names, optionally with a leading `*.` wildcard label.
+fn host_is_valid(host: &str) -> bool {
+    let name = host.strip_prefix("*.").unwrap_or(host);
+    !name.is_empty()
+        && host.len() <= 253
+        && !name.starts_with(['.', '-'])
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+}
+
+fn upstream_is_valid(upstream: &str) -> bool {
+    let Some((address, port)) = upstream.rsplit_once(':') else { return false };
+    !address.is_empty()
+        && !address.contains(|c: char| c.is_whitespace() || c == '/')
+        && port.parse::<u16>().is_ok_and(|port| port != 0)
+}
+
+pub fn is_valid(route: &Route) -> bool {
+    host_is_valid(&route.host)
+        && !route.upstreams.is_empty()
+        && route.upstreams.iter().all(|upstream| upstream_is_valid(upstream))
+}
+
+/// Builds the Caddy configuration. Returns it with the hosts of the routes that were skipped
+/// because they are invalid or duplicated. Output is deterministic (sorted by host).
+pub fn render(routes: &[Route], options: &Options) -> (Value, Vec<String>) {
+    let mut skipped = Vec::new();
+    let mut valid: Vec<&Route> = Vec::new();
+    for route in routes {
+        if is_valid(route) && !valid.iter().any(|kept| kept.host == route.host) {
+            valid.push(route);
+        } else {
+            skipped.push(route.host.clone());
+        }
+    }
+    valid.sort_by(|a, b| a.host.cmp(&b.host));
+
+    let routes: Vec<Value> = valid
+        .iter()
+        .map(|route| {
+            let upstreams: Vec<Value> =
+                route.upstreams.iter().map(|dial| json!({ "dial": dial })).collect();
+            json!({
+                "match": [{ "host": [route.host] }],
+                "handle": [{
+                    "handler": "reverse_proxy",
+                    "upstreams": upstreams,
+                    "load_balancing": {
+                        "selection_policy": { "policy": "round_robin" },
+                        "try_duration": "3s"
+                    },
+                    "health_checks": { "passive": { "fail_duration": "30s", "max_fails": 3 } }
+                }],
+                "terminal": true
+            })
+        })
+        .collect();
+
+    let document = json!({
+        "apps": { "http": { "servers": { "engine": {
+            "listen": options.listen,
+            "routes": routes,
+            "automatic_https": { "disable": !options.automatic_https }
+        }}}}
+    });
+    (document, skipped)
+}
+
+/// Loads a configuration through Caddy's admin API (`POST /load`).
+pub async fn apply(
+    http: &reqwest::Client,
+    admin_url: &str,
+    document: &Value,
+) -> Result<(), String> {
+    let url = format!("{}/load", admin_url.trim_end_matches('/'));
+    let response = http.post(url).json(document).send().await.map_err(|e| e.to_string())?;
+    if response.status().is_success() {
+        return Ok(());
+    }
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    Err(format!("caddy rejected the configuration ({status}): {body}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route(host: &str, upstreams: &[&str]) -> Route {
+        Route { host: host.into(), upstreams: upstreams.iter().map(|u| u.to_string()).collect() }
+    }
+
+    fn options() -> Options {
+        Options { listen: vec![":8080".into()], automatic_https: false }
+    }
+
+    #[test]
+    fn renders_sorted_reverse_proxy_routes() {
+        let routes = [route("b.example.com", &["10.0.0.2:3000"]), route("a.example.com", &["10.0.0.1:80", "10.0.0.3:80"])];
+        let (document, skipped) = render(&routes, &options());
+        assert!(skipped.is_empty());
+
+        let server = &document["apps"]["http"]["servers"]["engine"];
+        assert_eq!(server["listen"], json!([":8080"]));
+        assert_eq!(server["automatic_https"], json!({ "disable": true }));
+        let rendered = server["routes"].as_array().unwrap();
+        assert_eq!(rendered[0]["match"][0]["host"], json!(["a.example.com"]));
+        assert_eq!(
+            rendered[0]["handle"][0]["upstreams"],
+            json!([{ "dial": "10.0.0.1:80" }, { "dial": "10.0.0.3:80" }])
+        );
+        assert_eq!(rendered[1]["match"][0]["host"], json!(["b.example.com"]));
+    }
+
+    #[test]
+    fn rendering_is_independent_of_input_order() {
+        let a = route("a.example.com", &["10.0.0.1:80"]);
+        let b = route("b.example.com", &["10.0.0.2:80"]);
+        let first = render(&[a.clone(), b.clone()], &options()).0;
+        let second = render(&[b, a], &options()).0;
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn skips_invalid_and_duplicate_routes() {
+        let routes = [
+            route("ok.example.com", &["10.0.0.1:80"]),
+            route("ok.example.com", &["10.0.0.9:80"]),
+            route("bad host", &["10.0.0.1:80"]),
+            route("noport.example.com", &["10.0.0.1"]),
+            route("zero.example.com", &["10.0.0.1:0"]),
+            route("empty.example.com", &[]),
+            route("slash.example.com", &["10.0.0.1/x:80"]),
+        ];
+        let (document, skipped) = render(&routes, &options());
+        let rendered = document["apps"]["http"]["servers"]["engine"]["routes"].as_array().unwrap();
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(rendered[0]["handle"][0]["upstreams"], json!([{ "dial": "10.0.0.1:80" }]));
+        assert_eq!(skipped.len(), 6);
+    }
+
+    #[test]
+    fn accepts_wildcards_and_ipv6_upstreams() {
+        assert!(is_valid(&route("*.apps.example.com", &["[fd00::1]:8080"])));
+        assert!(!is_valid(&route("*.", &["10.0.0.1:80"])));
+        assert!(!is_valid(&route("-x.example.com", &["10.0.0.1:80"])));
+    }
+
+    #[test]
+    fn automatic_https_follows_the_option() {
+        let on = Options { listen: vec![":80".into(), ":443".into()], automatic_https: true };
+        let (document, _) = render(&[], &on);
+        assert_eq!(
+            document["apps"]["http"]["servers"]["engine"]["automatic_https"],
+            json!({ "disable": false })
+        );
+    }
+}

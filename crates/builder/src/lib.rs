@@ -1,4 +1,4 @@
-//! Derleyici: ayrı derleme sunucusunda BuildKit (+ Railpack ön ucu) ile iki aşamalı ince imaj
-//! üretir ve kayıt deposuna gönderir. Üretim sunucusunda derleme yapılmaz.
+//! Builder: runs BuildKit (with the Railpack frontend) on a dedicated build host to produce
+//! small multi-stage images and push them to the registry. Nothing is built on a production node.
 //!
-//! Henüz kod yok: akış `docs/mimari.md` §3.2'de.
+//! No code yet: the flow is described in `docs/tr/mimari.md` section 3.2.
