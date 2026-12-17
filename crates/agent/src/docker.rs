@@ -43,10 +43,8 @@ pub async fn follow(
     mut emit: impl FnMut(Change),
 ) -> Result<(), Error> {
     let filters = HashMap::from([("type", vec!["container"]), ("event", WATCHED_ACTIONS.to_vec())]);
-    let options = EventsOptionsBuilder::default()
-        .since(&since.to_string())
-        .filters(&filters)
-        .build();
+    let options =
+        EventsOptionsBuilder::default().since(&since.to_string()).filters(&filters).build();
     let mut events = docker.events(Some(options));
     while let Some(message) = events.next().await {
         if let Some(change) = to_event(message?).and_then(|event| containers.apply(&event)) {

@@ -266,7 +266,10 @@ mod tests {
     #[test]
     fn reads_health_from_list_status() {
         assert_eq!(health_from_status("Up 3 hours (healthy)").as_deref(), Some("healthy"));
-        assert_eq!(health_from_status("Up 2 seconds (health: starting)").as_deref(), Some("starting"));
+        assert_eq!(
+            health_from_status("Up 2 seconds (health: starting)").as_deref(),
+            Some("starting")
+        );
         assert_eq!(health_from_status("Up 1 minute (unhealthy)").as_deref(), Some("unhealthy"));
         assert_eq!(health_from_status("Exited (0) 5 minutes ago"), None);
         assert_eq!(health_from_status("Up 3 hours"), None);
