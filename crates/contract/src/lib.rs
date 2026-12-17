@@ -44,8 +44,9 @@ pub async fn migrate(client: &mut Client) -> Result<i32, Error> {
     let row = transaction
         .query_one("SELECT COALESCE(max(version), 0) FROM engine.schema_version", &[])
         .await?;
-    let mut version: i32 = row.get(0);
-    for (next, sql) in MIGRATIONS.iter().filter(|(next, _)| *next > version) {
+    let recorded: i32 = row.get(0);
+    let mut version = recorded;
+    for (next, sql) in MIGRATIONS.iter().filter(|(next, _)| *next > recorded) {
         transaction.batch_execute(sql).await?;
         transaction
             .execute("INSERT INTO engine.schema_version (version) VALUES ($1)", &[next])
@@ -64,7 +65,9 @@ pub async fn check(client: &Client) -> Result<(), String> {
         .map_err(|error| format!("engine schema not found (run engine-migrate): {error}"))?;
     let found: i32 = row.get(0);
     if found < SCHEMA_VERSION {
-        return Err(format!("schema version {found} is older than required {SCHEMA_VERSION}; run engine-migrate"));
+        return Err(format!(
+            "schema version {found} is older than required {SCHEMA_VERSION}; run engine-migrate"
+        ));
     }
     Ok(())
 }

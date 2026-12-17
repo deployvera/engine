@@ -114,7 +114,10 @@ mod tests {
 
     #[test]
     fn renders_sorted_reverse_proxy_routes() {
-        let routes = [route("b.example.com", &["10.0.0.2:3000"]), route("a.example.com", &["10.0.0.1:80", "10.0.0.3:80"])];
+        let routes = [
+            route("b.example.com", &["10.0.0.2:3000"]),
+            route("a.example.com", &["10.0.0.1:80", "10.0.0.3:80"]),
+        ];
         let (document, skipped) = render(&routes, &options());
         assert!(skipped.is_empty());
 

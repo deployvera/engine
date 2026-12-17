@@ -33,7 +33,9 @@ async fn spawn_upstream() -> u16 {
 async fn served(http: &reqwest::Client, host: &str) -> bool {
     let request = http.get(format!("http://127.0.0.1:{LISTEN_PORT}/")).header("Host", host);
     match request.send().await {
-        Ok(response) => response.status().is_success() && response.text().await.is_ok_and(|b| b == BODY),
+        Ok(response) => {
+            response.status().is_success() && response.text().await.is_ok_and(|b| b == BODY)
+        }
         Err(_) => false,
     }
 }
@@ -50,10 +52,9 @@ async fn wait_until_served(http: &reqwest::Client, host: &str) {
 
 #[tokio::test]
 async fn serves_routes_written_to_postgres_and_follows_notifications() {
-    let (Ok(url), Ok(admin)) = (
-        std::env::var("ENGINE_TEST_DATABASE_URL"),
-        std::env::var("ENGINE_TEST_CADDY_ADMIN_URL"),
-    ) else {
+    let (Ok(url), Ok(admin)) =
+        (std::env::var("ENGINE_TEST_DATABASE_URL"), std::env::var("ENGINE_TEST_CADDY_ADMIN_URL"))
+    else {
         eprintln!("database or caddy admin URL not set, skipped");
         return;
     };

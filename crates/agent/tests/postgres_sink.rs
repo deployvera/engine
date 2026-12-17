@@ -58,7 +58,10 @@ async fn mirrors_changes_and_prunes_stale_containers() {
     sender.send(Message::Change(change("a", "exited", Some(3)))).unwrap();
     wait_for(&client, &node, &[("a", "exited"), ("b", "running")]).await;
     let code: Option<i64> = client
-        .query_one("SELECT exit_code FROM engine.instances WHERE node_id = $1 AND id = 'a'", &[&node])
+        .query_one(
+            "SELECT exit_code FROM engine.instances WHERE node_id = $1 AND id = 'a'",
+            &[&node],
+        )
         .await
         .unwrap()
         .get(0);

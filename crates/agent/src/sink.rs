@@ -10,7 +10,8 @@ const RETRY_DELAY: Duration = Duration::from_secs(2);
 /// Messages kept while the database is unreachable; the oldest are dropped beyond this.
 const MAX_PENDING: usize = 10_000;
 
-const UPSERT: &str = "INSERT INTO engine.instances (node_id, id, name, image, state, exit_code, health)
+const UPSERT: &str =
+    "INSERT INTO engine.instances (node_id, id, name, image, state, exit_code, health)
      VALUES ($1, $2, $3, $4, $5, $6, $7)
      ON CONFLICT (node_id, id) DO UPDATE SET name = $3, image = $4, state = $5,
          exit_code = $6, health = $7, updated_at = now()";

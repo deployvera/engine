@@ -42,18 +42,9 @@ jobs:
           docker run -d --name caddy --network host caddy:2
           for _ in $(seq 1 30); do curl -sf http://127.0.0.1:2019/config/ >/dev/null && exit 0; sleep 1; done
           docker logs caddy; exit 1
-      - name: TEMP format and diff
-        run: cargo fmt --all && git diff > fmt.patch
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: tmp-outputs
-          path: |
-            fmt.patch
-            Cargo.lock
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
 
   deny:
     runs-on: ubuntu-latest
