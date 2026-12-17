@@ -1,6 +1,6 @@
 # Engine
 
-[![Deployed on DeployVera](https://raw.githubusercontent.com/deployvera/.github/main/badges/deployed-on-deployvera.svg)](https://deployvera.com)
+[![Deployed on DeployVera](https://raw.githubusercontent.com/deployvera/.github/main/badges/deployed-on-deployvera.svg)](https://deployvera.com/?utm_source=github&utm_medium=badge&utm_campaign=deployed-on&utm_content=deployvera-engine)
 
 A small platform engine for running customer apps on a handful of servers: a per-node agent,
 an edge router, a builder and a scheduler, glued together by a documented Postgres schema.
