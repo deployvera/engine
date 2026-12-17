@@ -156,8 +156,8 @@ durumdan üretir (ajanın "hazır" dediği örnekler), istenen durumdan değil (
 | Lisans | Apache-2.0 | Apache-2.0 | MIT |
 | Ne | Hazır sunucu, Go | Proxy **kütüphanesi**, Rust | Hazır sunucu, Go; bugün Coolify'ın önünde |
 | Yapılandırma | Admin API (JSON) ile canlı itme; sorgulama yok | Kendi kodumuz, tablo bellekte | Dosya sağlayıcı (fsnotify) ya da HTTP sağlayıcı (sorgulama) |
-| Müşteri alan adı sertifikası | **On-demand TLS** + `ask` uç noktası: alan adı izinliyse ilk istekte sertifika | ACME'yi kendimiz yazarız | Alan adı yapılandırmada olmalı; sorun değil |
-| İki edge arasında sertifika paylaşımı | Var: ortak depolama ile küme (kilitli ACME) | Kendimiz | Açık kaynak sürümde yok (HA ACME ücretli sürümde) |
+| Müşteri alan adı sertifikası | **On-demand TLS** + izin uç noktası (`on_demand.permission`; eski `ask` alanı kullanımdan kalkıyor): alan adı izinliyse ilk istekte sertifika | ACME'yi kendimiz yazarız | Alan adı yapılandırmada olmalı; sorun değil |
+| İki edge arasında sertifika paylaşımı | Var, ama çekirdekte yalnız `file_system` deposu: iki edge ortak bir dosya sistemini paylaşır; Redis/S3/SQL arka uçları üçüncü taraf eklentidir (`xcaddy` ile özel derleme; bakım durumu doğrulanmadı) | Kendimiz | Açık kaynak sürümde yok (HA ACME ücretli sürümde) |
 | Statik sunma | `file_server`, iyi | Kendimiz | Yok (ayrı sunucu gerekir) |
 | Emek | Az: ince bir `edge-sync` yeterli | Çok: TLS, ACME, HTTP/2-3, log, sınırlama | Az; ama HA sertifika ve statik eksik |
 | Başarım | Bu ölçekte fazlasıyla yeterli | En yüksek | Yeterli |
@@ -417,3 +417,8 @@ Her karar kurucu tarafından 2026-12-17'de onaylandı; yeni yönler 2026-12-18'd
 | 10 | **Sağlayıcıya özgü şeyler** (taşınabilir IP, VLAN, DNS API'si) eklenti arayüzü arkasında; çekirdek bunlara bağımlı değil (`docs/providers.md`) | Başka kullanıcılar kendi sağlayıcısını yazabilsin |
 
 Bilinen kısayol: Postgres bağlantısı şimdilik TLS'siz (özel ağ / WireGuard üzerinde kullanılmalı); TLS desteği Aşama 3'te.
+
+Not (2026-12-18, `docs/prior-art.md` bulgusu): ADR 3'teki "iki edge arasında sertifika paylaşımı açık kaynakta var" ifadesi
+yalnız paylaşımlı dosya sistemi için doğrudur. Her yapılandırma değişikliği Caddy'de tüm yapılandırmayı yeniden hazırlar; bu
+yüzden edge `NOTIFY` yığınlarını tek bir tam `POST /load` olarak göndermeye devam eder ve gerçek rota sayısıyla yeniden
+yükleme süresi Aşama 3'te ölçülür.

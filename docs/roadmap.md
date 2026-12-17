@@ -1,0 +1,18 @@
+# Roadmap
+
+Updated 2026-12-18 with the findings of [prior-art.md](prior-art.md). Nothing here is deployed to
+production; the order is chosen so every phase can run next to Coolify without touching it.
+
+| Phase | Content | Takes from prior art | Status |
+|---|---|---|---|
+| 1 | Repository, architecture document, workspace, agent that follows Docker events | bollard | done |
+| 2 | Schema contract, agent writes `engine.instances`, edge turns `engine.routes` into Caddy config on `NOTIFY`, AGPL licence, cargo-deny, gitleaks | Caddy admin API | done |
+| 3 | **Controller**: level-triggered reconcile loop, work queue with dedup and backoff, `generation` / `observed_generation`, placement with drain, finalizers. **Agent commands**: run, stop, health-gated swap (target state machine ported from kamal-proxy), resource limits, per-node intent log. **Edge hardening**: routes derived from *ready* instances only, on-demand TLS permission endpoint, shared certificate storage, debounced reload benchmark. Postgres connections over TLS | kamal-proxy `target.go` and friends (MIT), Kubernetes patterns, Coolify wait budget, Fly leases, Caddy docs | next |
+| 4 | **Builder** on a dedicated host: Railpack prepare plus BuildKit frontend into a registry (Zot), per-server concurrency, replace-if-queued, releases that store image digest plus spec snapshot, rollback from a release | Railpack docs, Dokploy `rollbacks.ts` and queue (ideas) | planned |
+| 5 | **Static sites** served from the edge disk, **backups** (restart-safe volume backup, S3 targets, schedules), log streaming and archive | Dokploy backup wrapper (idea), bollard logs | planned |
+| 6 | **Management API** (`api` crate) and contract v2 tables (`releases`, `events`, `audit_log`, `secrets`, `volumes`, `domains`, `backups`, `tokens`); operator console built on it | [management-api.md](management-api.md), Coolify screens as the bar | planned |
+| 7 | **Live moves** between nodes (new copy, health, flip route, stop old) and database moves through replication; then Coolify migration: observer on the first server, second server as the first engine node, workloads moved one by one, first server drained last | [tr/mimari.md](tr/mimari.md) sections 4 and 6 | planned |
+
+Open measurements before phase 3 closes: Caddy reload time with a realistic route count, build
+time with the dedicated build host against the 60-second target, and the real cost of the agent
+next to dockerd on a node with about a hundred containers.

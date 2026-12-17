@@ -1,0 +1,35 @@
+Engine
+Copyright (C) The Engine contributors
+Licensed under the GNU Affero General Public License, version 3 only (see LICENSE).
+
+THIRD-PARTY CODE
+================
+
+As of 2026-12-18 no third-party source code has been copied or adapted into this repository.
+Dependencies fetched through Cargo are not listed here; their licences are checked in CI with
+cargo-deny (see deny.toml).
+
+Rules (see docs/prior-art.md and CONTRIBUTING.md):
+
+  * Only code under MIT, Apache-2.0, BSD or ISC licences may be copied or adapted.
+  * Code under BSL, SSPL, source-available or proprietary licences is never copied.
+  * Every copied or adapted file carries a header comment:
+        // Adapted from <project> <path> (<licence>)
+    and gets an entry below.
+
+Entry format (copy this block for each piece of code):
+
+  ---
+  Component:   <our file or module>
+  Source:      <project>, <upstream file path>, <upstream URL and commit or tag>
+  Licence:     <SPDX identifier>
+  Copyright:   <copyright line exactly as in the upstream licence file>
+  Changes:     <what was changed, in one line>
+  Upstream NOTICE text (Apache-2.0 only, if the project has a NOTICE file):
+               <verbatim>
+  ---
+
+ENTRIES
+=======
+
+(none yet)

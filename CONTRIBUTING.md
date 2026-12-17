@@ -35,3 +35,13 @@ Dependencies must have a license allowed by `deny.toml`. Adding a dependency nee
 
 Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:` ...). Say what was wrong or missing and
 why this approach was chosen, not only what changed.
+
+## Third-party code
+
+Before copying or adapting anything from another project, read [docs/prior-art.md](docs/prior-art.md).
+
+- Allowed sources: MIT, Apache-2.0, BSD, ISC. Never: BSL, SSPL, source-available or proprietary
+  code (for example any `proprietary` directory of Dokploy, or anything from Nomad). MPL-2.0 only as an unmodified dependency.
+- Put `// Adapted from <project> <path> (<licence>)` at the top of every such file and add an
+  entry to [NOTICE](NOTICE) with source, licence and the upstream copyright line.
+- Prefer a dependency over copied code, and an idea over either.
