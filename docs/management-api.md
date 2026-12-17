@@ -1,0 +1,110 @@
+# Management API and operator console (design)
+
+Status: design only, no code. The engine's only interface today is the Postgres schema
+([schema.md](schema.md)). Operators who like to open a panel and change settings by hand (the
+Coolify experience), and organizations that self-host the engine, need a friendlier surface. This
+document defines the HTTP API such a surface is built on and lists the screens. The UI itself is
+out of scope here; any console is just a client of this API, exactly like a CLI or a script.
+
+## What the Coolify UI does well (the bar to meet)
+
+Read from Coolify's per-application screens (see [prior-art.md](prior-art.md)). The operator
+console should cover at least these, each backed by an endpoint below:
+
+| Coolify screen | Our endpoint or field |
+|---|---|
+| General: build strategy (Railpack, Dockerfile, static, image), install/build/start commands, base and publish directory, pre and post deploy commands, port, domains | `PATCH /v1/workloads/{id}` (`spec.build`, `spec.commands`, `port`), `PUT .../domains` |
+| Environment variables, build-time variables, bulk edit | `PUT .../env` (secret values write-only) |
+| Health check: type, path, expected status, interval, timeout, retries, start period | `spec.health` |
+| Resource limits: CPU limit, CPU shares, memory limit, reservation, swap | `spec.limits` |
+| Persistent storage and volume backups | `PUT .../volumes`, `.../backups`, `.../backup-schedule` |
+| Server and destination selection | `node_id` in the workload (placement) and `POST .../move` |
+| Deployments list with logs, redeploy, rollback, cancel | `GET .../releases`, `POST .../deploy`, `.../rollback`, `.../cancel` |
+| Restart, stop, start | lifecycle endpoints |
+| Live logs, terminal | `GET .../logs` (SSE), `GET .../exec` (WebSocket) |
+| Rolling-update drain seconds, stop grace period, max restart count | `spec.rollout`, `spec.restart` |
+| Scheduled tasks, webhooks, preview deployments, tags | later (contract v3): not needed for the first console |
+| Notifications, teams, cloud-provider tokens, GitHub/GitLab apps | out of scope for the engine; the control panel on top owns them |
+
+Deliberately different from Coolify: the screen shows **observed** state next to the desired
+state (`generation` against `observed_generation`), instead of one status column that is a cache
+of Docker output.
+
+## Principles
+
+- **One thin service, no second source of truth.** A new `api` crate (HTTP, JSON) writes the
+  *desired* tables, reads the *observed* ones and streams events. It holds no state of its own
+  beyond what the schema holds, so the schema stays the contract and the API can be replaced.
+- **Declarative.** `PUT/PATCH` change desired state and return at once; the controller does the
+  work. Every workload exposes `generation` (desired) and `observed_generation` (what the agents
+  last reconciled), so a client can show "applying..." and wait for convergence.
+- **No polling for clients either.** Logs, events and workload status are Server-Sent Events;
+  a UI subscribes instead of refreshing.
+- **Boring HTTP.** `/v1` prefix, cursor pagination, `Idempotency-Key` on every `POST`,
+  `If-Match: <generation>` for optimistic concurrency on `PUT/PATCH`, errors as
+  `application/problem+json` (RFC 9457). An OpenAPI document is generated from the code.
+- **Secrets are write-only.** Env values marked secret are never returned; reads show `"set": true`.
+- **Least privilege.** Bearer tokens carry scopes (`read`, `deploy`, `admin`) and may be limited
+  to a set of workloads. Every mutation lands in the audit log with the token's name.
+
+## Endpoints
+
+| Area | Method and path | Purpose |
+|---|---|---|
+| Nodes | `GET /v1/nodes`, `GET /v1/nodes/{id}` | Fleet list; capacity, free RAM, load, instance count, agent heartbeat |
+| | `POST /v1/nodes`, `PATCH /v1/nodes/{id}` | Register, label, change address |
+| | `POST /v1/nodes/{id}/drain`, `POST /v1/nodes/{id}/undrain` | Maintenance: stop placing, move workloads away; progress via SSE |
+| Workloads | `GET/POST /v1/workloads`, `GET/PATCH/DELETE /v1/workloads/{id}` | Apps and databases: image or source, replicas, port, hosts, placement, limits, health check, restart policy |
+| | `POST /v1/workloads/{id}/deploy` | New release from an image digest or a source ref (build first) |
+| | `POST /v1/workloads/{id}/restart`, `/stop`, `/start` | Lifecycle |
+| | `POST /v1/workloads/{id}/rollback` | Back to a previous release (`release_id`); image is already on the node when still retained |
+| | `POST /v1/workloads/{id}/move` | Live move to another node (`node_id`); health-gated switch, old copy stopped afterwards |
+| | `GET /v1/workloads/{id}/instances` | Containers per node with state, exit code, health |
+| Observability | `GET /v1/workloads/{id}/logs?follow=1&since=&tail=` | Log stream (SSE), merged across instances |
+| | `GET /v1/workloads/{id}/events` | Deploys, restarts, OOM kills, health changes (SSE or paged) |
+| | `GET /v1/workloads/{id}/metrics` | CPU, memory, restarts over a window |
+| | `GET /v1/events` | Fleet-wide event stream for a dashboard |
+| Configuration | `GET/PUT /v1/workloads/{id}/env` | Environment variables; secret values write-only |
+| | `GET/PUT /v1/workloads/{id}/domains` | Hostnames and TLS mode; the controller derives `engine.routes` |
+| | `GET/PUT /v1/workloads/{id}/volumes` | Persistent volumes and size limits |
+| Releases | `GET /v1/workloads/{id}/releases`, `GET /v1/releases/{id}` | History: image digest, commit, who, when, result |
+| | `GET /v1/releases/{id}/build-log`, `POST /v1/releases/{id}/cancel` | Build output (SSE), cancel a running build |
+| Data | `GET/POST /v1/workloads/{id}/backups`, `POST .../backups/{id}/restore` | Volume and database backups, restore |
+| | `GET/PUT /v1/workloads/{id}/backup-schedule` | Cron-style schedule and retention |
+| | `GET/POST /v1/backup-targets` | S3-compatible destinations |
+| | `POST /v1/workloads/{id}/promote` | Database replica promotion (used by moves) |
+| Access | `GET/POST/DELETE /v1/tokens` | API tokens with scopes |
+| | `GET /v1/audit` | Who changed what and when |
+| Terminal | `GET /v1/workloads/{id}/exec` (WebSocket) | Shell in an instance; admin scope only, always audited |
+| Meta | `GET /v1/info`, `GET /v1/openapi.json` | Versions, capabilities, schema version |
+
+Webhooks for Git pushes are a separate, minimal endpoint (`POST /v1/hooks/{workload}/{secret}`)
+that only creates a release; it has no read access.
+
+## Screens (operator console)
+
+| Screen | Content | Backed by |
+|---|---|---|
+| Fleet | Nodes with capacity bars, heartbeat, draining badge; drain/undrain | `nodes`, node events |
+| Workloads | Searchable list: status, node, image, last release | `workloads`, `instances` |
+| Workload / Overview | Status, instances, quick actions (deploy, restart, stop, rollback) | workload, instances |
+| Workload / Releases | History with build logs, rollback button | releases |
+| Workload / Settings | Source, build options, port, replicas, placement (node pick), restart policy | `PATCH workload` |
+| Workload / Environment | Variables, secret toggles, bulk edit | `env` |
+| Workload / Domains | Hostnames, certificate status | `domains` |
+| Workload / Resources | CPU and memory limits, disk quota, health check | workload spec |
+| Workload / Storage and backups | Volumes, schedules, backup list, restore | volumes, backups |
+| Workload / Logs | Live and historical logs, filter by instance | SSE |
+| Workload / Events | Restarts, OOM kills, health flaps | SSE |
+| Workload / Terminal | Shell (admin) | exec |
+| Databases | Workloads of kind `database`: engine, size, replicas, promote, backups | same API |
+| Backups | Targets, schedules across all workloads, last result | backup endpoints |
+| Access | Tokens, audit log | tokens, audit |
+| System | Registry, build host, edge status, provider plugins, schema version | `info` |
+
+## Schema additions this needs (contract v2, additive)
+
+`releases`, `events`, `audit_log`, `secrets` (encrypted values; the schema stores references only
+today), `volumes`, `domains`, `backup_targets`, `backups`, `tokens`. Each is a new numbered SQL
+file, written by the API or the controller as documented in [schema.md](schema.md); none changes an
+existing table.
