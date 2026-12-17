@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Database sink: mirrors container state into `engine.instances` (see docs/schema.md).
 
 use crate::state::Change;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The Postgres schema contract between the engine's components and its clients.
 //!
 //! The tables are documented in `docs/schema.md`. This crate ships the numbered SQL files,

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! `engine-agent`: prints container state changes as JSON lines on stdout (errors on stderr).
 //!
 //! Configuration (environment):

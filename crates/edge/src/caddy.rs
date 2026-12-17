@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Translates the routing table into Caddy's JSON configuration and loads it.
 
 use serde_json::{Value, json};

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! End-to-end test against a real Docker daemon. Skipped unless `DOCKER_TESTS=1` (CI sets it).
 
 use agent::{docker, state::Containers};

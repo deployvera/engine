@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! `engine-edge`: keeps Caddy's configuration in line with the `engine.routes` table.
 //!
 //! Configuration (environment):

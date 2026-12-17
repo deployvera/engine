@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! `engine-migrate`: applies the schema contract to the database in `ENGINE_DATABASE_URL`.
 
 #[tokio::main(flavor = "current_thread")]

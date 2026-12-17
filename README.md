@@ -4,7 +4,8 @@ A small platform engine for running customer apps on a handful of servers: a per
 an edge router, a builder and a scheduler, glued together by a documented Postgres schema.
 It is being built to replace Coolify at DeployVera, and is written so it can be open-sourced.
 
-- **License:** TBD (AGPL-3.0 or Apache-2.0, not decided yet).
+- **License:** [AGPL-3.0-only](LICENSE). Anyone who runs a modified engine as a network service must offer
+  their users the source of those modifications.
 - **Status:** early. Nothing here is deployed to production.
 - **Docs:** [schema contract](docs/schema.md) · [provider plugins](docs/providers.md) ·
   [architecture (Turkish, full)](docs/tr/mimari.md) · [contributing](CONTRIBUTING.md) ·

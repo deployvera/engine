@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The only place that talks to Docker: the snapshot list and the event stream.
 
 use crate::state::{Change, Containers, Event, Snapshot, WATCHED_ACTIONS, health_from_status};

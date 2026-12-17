@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Edge: keeps a Caddy server in line with the routing table in `engine.routes`.
 //!
 //! The table is read once, then re-read whenever Postgres sends `NOTIFY engine_routes`

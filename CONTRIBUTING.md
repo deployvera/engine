@@ -1,8 +1,11 @@
 # Contributing
 
-Thanks for helping. The project is early and its license is not chosen yet, so for now we
-accept contributions only from people we know; open an issue first to discuss anything larger
-than a small fix.
+Thanks for helping. The project is early; open an issue first to discuss anything larger than a
+small fix.
+
+The engine is licensed AGPL-3.0-only. By contributing you agree that your contribution is
+licensed under the same terms. Every source file starts with
+`// SPDX-License-Identifier: AGPL-3.0-only` (`-- ...` in SQL); new files need it too.
 
 ## Ground rules
 

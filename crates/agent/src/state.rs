@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Container state. It starts from one snapshot and is then updated from Docker events only:
 //! Docker is never polled again. This module does not depend on Docker; `docker` translates.
 

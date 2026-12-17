@@ -413,7 +413,7 @@ Her karar kurucu tarafından 2026-12-17'de onaylandı; yeni yönler 2026-12-18'd
 | 6 | **Sunucular arası ağ: varsayılan WireGuard**; sağlayıcı VLAN'ı varsa eklenti olarak | Sağlayıcıdan bağımsız varsayılan |
 | 7 | **Drain: tek kopya, sırayla kesintisiz taşıma**; ikinci kopya ileride ücretli seçenek | RAM'i ikiye katlamadan kesintisiz bakım |
 | 8 | **Açık kaynak olmaya hazır yazılır**: kodda sır, alan adı, IP, müşteri bilgisi yok (hepsi yapılandırma/ortam değişkeninden; örnek değerler yalnız `examples/` altında ve belge-örnek adreslerle); kod, yorum ve README İngilizce; Türkçe belgeler `docs/tr/` | Sonradan temizlemek yerine baştan doğru |
-| 9 | **Lisans henüz seçilmedi** (README: `license: TBD`; AGPL-3.0 ya da Apache-2.0). Bağımlılık lisansları CI'da `cargo deny` ile denetlenir; GPL/AGPL ile uyumsuzlar reddedilir | Seçim sonra yapılabilsin diye bağımlılıklar baştan izinli listede |
+| 9 | **Lisans: AGPL-3.0-only** (2026-12-18). Bağımlılık lisansları CI'da `cargo deny` ile denetlenir; AGPL ile uyumsuzlar reddedilir | Motoru alıp kapalı bir bulut hizmeti olarak sunanlar değişikliklerini paylaşmak zorunda kalır; Apache-2.0 buna izin vermezdi |
 | 10 | **Sağlayıcıya özgü şeyler** (taşınabilir IP, VLAN, DNS API'si) eklenti arayüzü arkasında; çekirdek bunlara bağımlı değil (`docs/providers.md`) | Başka kullanıcılar kendi sağlayıcısını yazabilsin |
 
 Bilinen kısayol: Postgres bağlantısı şimdilik TLS'siz (özel ağ / WireGuard üzerinde kullanılmalı); TLS desteği Aşama 3'te.
