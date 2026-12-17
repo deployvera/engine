@@ -1,5 +1,7 @@
 # Engine
 
+[![Deployed on DeployVera](https://raw.githubusercontent.com/deployvera/.github/main/badges/deployed-on-deployvera.svg)](https://deployvera.com)
+
 A small platform engine for running customer apps on a handful of servers: a per-node agent,
 an edge router, a builder and a scheduler, glued together by a documented Postgres schema.
 It is being built to replace Coolify at DeployVera, and is written so it can be open-sourced.
