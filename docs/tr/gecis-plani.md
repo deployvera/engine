@@ -9,7 +9,7 @@ dokunulmaz.
    `engine`) tutulur; varsayılanı çevirmek yalnız sonradan açılan projeleri etkiler. Kapı açılmadan
    önce: kapsamlı jetonlar ve denetim kaydı, Postgres TLS, derleme zamanı değişkenleri, isteğe
    bağlı TLS sertifikası, yedek ve geri yükleme provası, kaynak sınırları, panel entegrasyonu, iki
-   haftalık iç pilot. Motor önce üretim sunucusunda değil, ayrı bir sunucuda çalışır.
+   haftalık iç pilot. Karar, 2026-12-20: motor şimdilik aynı sunucuda çalışır; ayrı sunucu (derleme için ya da tümü için) ileride gelebilir. Bu yüzden motor cgroup sınırları ve düşük öncelikle çalışır, derlemeler kendi kaynak sınırlı BuildKit'inde koşar, komşu uygulamalar etkilenmez ([operations.md](../operations.md)). Taşınan eski loglar 30 gün sıcak (sorgulanabilir) tutulur, sonra sıkıştırılmış (zstd) kalıcı soğuk arşive gider; arşiv site dışı yedek hedefinde durur ve istek üzerine geri getirilir.
 2. **Geri dönüş.** Varsayılanı `coolify`'a geri çevirmek yeni projeleri durdurur; tek bir projeyi
    geri almak için aynı git kaynağıyla Coolify'da yeniden kurulur, alan adı (düşük TTL) geri
    çevrilir. Veritabanları ve kalıcı disk gerektiren her şey motorda yedek ve disk gelene kadar
@@ -33,5 +33,4 @@ dokunulmaz.
    ve yedek, 3e ölçüm düzeneği ve güvenlik incelemesi, 3f api entegrasyonu, 3g pilot, 3h envanter,
    3i içe aktarma.
 
-Kurucuya açık sorular: motor hangi sunucuda çalışacak, ayrı derleme sunucusu baştan istenir mi,
-içe aktarılan logların saklama süresi ne olsun.
+Kurucunun cevapları (2026-12-20): aynı sunucu; şimdilik ayrı derleme sunucusu yok ama derleyici tek çağrının arkasında, sonradan taşınabilir; taşınan loglar 30 gün sıcak, sonra kalıcı soğuk arşiv. Açık kalan: arşivin dosya düzeni ve geri getirme komutu (3i'de belirlenecek).

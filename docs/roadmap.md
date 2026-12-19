@@ -22,6 +22,10 @@ next to dockerd on a node with about a hundred containers.
 
 ## Resource budget
 
+The engine runs on the same server as the existing platform for now (decision 2026-12-20), so these
+numbers are hard requirements and the engine runs under cgroup limits at low priority
+([operations.md](operations.md)).
+
 The founder's rule for the engine: **minimum storage, minimum memory, nothing running that does
 not need to**. It ranks above feature breadth: a feature that breaks the budget waits.
 

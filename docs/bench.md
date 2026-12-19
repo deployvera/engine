@@ -45,6 +45,7 @@ repeat the run.
 | Added per app, memory | memory of the app's container plus every extra process or container the platform starts for it, minus the app's own | per sample |
 | Added per app, disk | image, build cache, logs and database rows attributable to the app after ten builds and a day of requests | per sample |
 | Engine daemons alone | resident set of controller, API and edge, each and in total | engine only (budget line) |
+| Neighbour impact | p50 and p99 latency and error rate of applications run by the existing platform on the same server, during an engine build, during a deploy swap, and with the engine idle ([operations.md](operations.md)) | once per sample |
 
 Platform idle memory is reported twice: with Postgres, Caddy and the Docker daemon counted and
 without, because the engine's budget excludes them but the comparison with Coolify must not.

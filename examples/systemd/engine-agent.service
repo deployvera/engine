@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Example unit; not tested in CI (no systemd there). Check the paths and the limits on your host.
+[Unit]
+Description=Docker event sink of the engine
+After=network-online.target docker.service postgresql.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/engine-agent
+EnvironmentFile=/etc/engine/engine.env
+Restart=on-failure
+RestartSec=2
+# A hard ceiling and a CPU/IO weight below the default (100): on a server shared with other
+# workloads the engine gives way first. The idle memory budget is far below the ceiling.
+MemoryHigh=48M
+MemoryMax=48M
+CPUWeight=50
+IOWeight=100
+TasksMax=256
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

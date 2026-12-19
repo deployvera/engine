@@ -61,6 +61,12 @@ jobs:
           docker run -d --name caddy --network host caddy:2
           for _ in $(seq 1 30); do curl -sf http://127.0.0.1:2019/config/ >/dev/null && exit 0; sleep 1; done
           docker logs caddy; exit 1
+      - name: Create a resource-limited BuildKit builder
+        run: |
+          docker buildx create --name engine-test --driver docker-container \
+            --driver-opt memory=2g,cpu-shares=128
+          docker buildx inspect --bootstrap engine-test
+          echo "ENGINE_TEST_BUILDER=engine-test" >> "$GITHUB_ENV"
       - name: Install Railpack (pinned, checksum verified)
         run: |
           version=0.46.1

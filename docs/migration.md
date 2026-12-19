@@ -32,15 +32,19 @@ same status, release list and logs, read from whichever backend the project uses
 | **Speed (measurable)** | Against Coolify, on the same sample projects and the same hardware, the engine is not slower in any line of [bench.md](bench.md): first build, cached build, release time, idle memory, idle CPU | 3e |
 | **Resource budget (measurable)** | The idle memory budget in [roadmap.md](roadmap.md) holds in the benchmark; CI fails when it regresses by more than 10% | 3e |
 | **Security review (before the gate opens)** | The review in [security-review.md](security-review.md) is done, every finding is fixed or accepted in writing; `cargo audit` and `cargo deny` run in CI | 3e |
+| Shared server | The engine runs under cgroup limits at low priority, builds in their own limited BuildKit, and neighbouring applications show no noticeable latency change during an engine build or swap ([operations.md](operations.md)) | 3c done, measured in 3e and 3g |
 | Integration | `api` creates, deploys, reads status and logs through the engine API; the panel shows them | 3f (in `api`) |
 | Proof | An internal pilot project runs for two weeks, including a bad release, a rollback, a host reboot and a Docker restart | 3g |
 
 ### Where it runs
 
-Not on the production server at first. A separate host (or a temporary one) runs controller, API,
-edge and Caddy; the production server is untouched until the founder decides otherwise. This
-costs one server and removes any risk to existing customers. *Open question for the founder: which
-host, and is a second one for the build workload wanted from the start?*
+Decision, 2026-12-20: **on the same server for now**, next to the existing platform; a separate
+server, for builds or for the engine as a whole, may come later. Because the engine then shares
+CPU, memory, disk and the Docker daemon with live customers, it runs under cgroup limits at low
+priority, builds run in their own resource-limited BuildKit, and the pilot must show that
+neighbouring applications do not notice it ([operations.md](operations.md)). The builder sits behind
+one call so a separate build host changes no API ([operations.md](operations.md), section 3).
+Until the engine has customers, the pilot uses its own projects and domains only.
 
 ### Rollback plan
 
@@ -110,9 +114,21 @@ never a live Coolify connection, and writes through the engine's store functions
 
 ### Retention
 
-Imported and archived logs get the same retention as engine logs once that exists; until then the
-archive is kept for a period the founder sets, access limited to the operator. Customer-visible
-history never includes another customer's data (import is per application, owner kept).
+Decision, 2026-12-20: imported logs follow the engine's normal log retention in two stages.
+
+- **Hot, 30 days.** After import a project's logs sit in the engine's own storage, queryable through
+  the same API as engine logs, for 30 days (the same period as normal backup retention).
+- **Cold, forever.** After 30 days the logs leave the hot store and are kept permanently as
+  compressed archive files (zstd, one file per application and month, with a small index), stored
+  in the off-site backup target. They are not queryable in place; an operator retrieves one on
+  demand and the engine can load it back into the hot store for a while.
+- Access to the archive is limited to the operator. Customer-visible history never includes another
+  customer's data (import is per application, owner kept).
+- Size: the hot part is bounded by 30 days of imported logs; the cold part grows without bound by
+  design, so it lives on cheap off-site storage, not on the server. The per-release log cap and the
+  container log cap already limit what is imported ([roadmap.md](roadmap.md)).
+
+Open for `engine-import` (3i), not decided yet: the exact archive layout and the retrieval command.
 
 ## 3. Order of work
 

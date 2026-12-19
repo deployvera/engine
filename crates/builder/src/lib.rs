@@ -51,6 +51,11 @@ pub struct Tools {
     pub railpack_bin: String,
     pub railpack_frontend: String,
     pub timeout: Duration,
+    /// Name of the `docker buildx` builder to build on. Unset uses Docker's own BuildKit. A
+    /// builder of the `docker-container` driver runs BuildKit in its own container, which can be
+    /// given CPU and memory limits and a low CPU weight, so builds cannot starve running apps
+    /// ([docs/operations.md](../../docs/operations.md)). The seam to a separate build host.
+    pub builder: Option<String>,
     /// Accept `file://` repositories; for tests and local trials only.
     pub allow_local_sources: bool,
 }
@@ -61,6 +66,7 @@ impl Default for Tools {
             railpack_bin: "railpack".into(),
             railpack_frontend: DEFAULT_RAILPACK_FRONTEND.into(),
             timeout: Duration::from_secs(20 * 60),
+            builder: None,
             allow_local_sources: false,
         }
     }
@@ -71,8 +77,11 @@ impl Default for Tools {
 pub async fn prune_cache(limit_mb: u64, tools: &Tools) -> Result<(), String> {
     let (log, _unused) = tokio::sync::mpsc::unbounded_channel();
     let mut docker = Command::new("docker");
-    docker.args(["builder", "prune", "--force", "--keep-storage", &format!("{limit_mb}MB")]);
-    run(docker, "docker builder prune", &log, tools.timeout).await
+    docker.args(["buildx", "prune", "--force", "--keep-storage", &format!("{limit_mb}MB")]);
+    if let Some(builder) = &tools.builder {
+        docker.args(["--builder", builder]);
+    }
+    run(docker, "docker buildx prune", &log, tools.timeout).await
 }
 
 /// A Dockerfile (or Containerfile) in the source selects the Dockerfile strategy.
@@ -335,16 +344,17 @@ pub async fn build(request: &Build<'_>, tools: &Tools, log: &Log) -> Result<Stra
     match strategy {
         Strategy::Dockerfile => {
             let mut docker = Command::new("docker");
-            docker
-                .args(["build", "--progress=plain", "-t", request.tag])
-                .env("DOCKER_BUILDKIT", "1");
+            docker.args(["buildx", "build", "--progress=plain", "--load", "-t", request.tag]);
+            if let Some(builder) = &tools.builder {
+                docker.args(["--builder", builder]);
+            }
             for (key, value) in request.secrets {
                 let carrier = secret_env_name(key);
                 docker.arg("--secret").arg(format!("id={key},env={carrier}")).env(carrier, value);
             }
             docker.arg(context);
             let masks = masks_for(request.secrets);
-            run_masked(docker, "docker build", log, tools.timeout, &masks).await?;
+            run_masked(docker, "docker buildx build", log, tools.timeout, &masks).await?;
         }
         Strategy::Railpack => railpack_build(request, context, tools, log).await?,
     }
@@ -388,8 +398,13 @@ async fn railpack_build(
         .unwrap_or_default();
 
     let mut buildx = Command::new("docker");
+    if let Some(builder) = &tools.builder {
+        buildx.args(["buildx", "--builder", builder]);
+    } else {
+        buildx.arg("buildx");
+    }
     buildx
-        .args(["buildx", "build", "--progress=plain", "--load", "-t", request.tag, "-f", plan_arg])
+        .args(["build", "--progress=plain", "--load", "-t", request.tag, "-f", plan_arg])
         .arg("--build-arg")
         .arg(format!("BUILDKIT_SYNTAX={}", tools.railpack_frontend));
     for id in

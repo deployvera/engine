@@ -121,7 +121,7 @@ async fn a_failing_dockerfile_build_reports_an_error() {
         secrets: &[],
     };
     let error = build(&request, &Tools::default(), &log).await.unwrap_err();
-    assert!(error.contains("docker build failed"), "{error}");
+    assert!(error.contains("docker buildx build failed"), "{error}");
 }
 
 #[tokio::test]
@@ -230,5 +230,51 @@ async fn a_railpack_build_step_sees_the_build_variables() {
         secrets: &secrets,
     };
     build(&with, &Tools::default(), &log).await.unwrap();
+    remove_image(tag);
+}
+
+#[tokio::test]
+async fn a_build_on_a_resource_limited_builder_loads_the_image_and_keeps_secrets_out_of_the_log() {
+    let (Ok(name), true) = (std::env::var("ENGINE_TEST_BUILDER"), enabled("DOCKER_TESTS")) else {
+        eprintln!("ENGINE_TEST_BUILDER not set, skipped");
+        return;
+    };
+    // The builder was created with `--driver-opt memory=2g,cpu-shares=128`: BuildKit runs in a
+    // container that Docker confines with those cgroup settings.
+    let container = format!("buildx_buildkit_{name}0");
+    let limits = Command::new("docker")
+        .args(["inspect", "-f", "{{.HostConfig.Memory}} {{.HostConfig.CpuShares}}", &container])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&limits.stdout).trim(), "2147483648 128");
+
+    let dockerfile = "FROM busybox\n\
+        RUN --mount=type=secret,id=SECRET_TOKEN sh -c 'grep -q build-value-456 /run/secrets/SECRET_TOKEN && echo secret-received && echo leak-check:$(cat /run/secrets/SECRET_TOKEN)'\n";
+    let repo = repository(&[("Dockerfile", dockerfile)]);
+    let source = tempfile::tempdir().unwrap();
+    fetch(repo.path(), None, source.path()).await.unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let tag = "engine-test/limited-builder:1";
+    let secrets = vec![("SECRET_TOKEN".to_owned(), "s3cr3t-build-value-456".to_owned())];
+    let (log, mut lines) = unbounded_channel();
+    let tools = Tools { builder: Some(name), ..Tools::default() };
+    let request = Build {
+        context: source.path(),
+        tag,
+        strategy: None,
+        scratch: scratch.path(),
+        secrets: &secrets,
+    };
+    build(&request, &tools, &log).await.unwrap();
+    drop(log);
+    let mut output = String::new();
+    while let Some(line) = lines.recv().await {
+        output.push_str(&line);
+        output.push('\n');
+    }
+    assert!(output.contains("secret-received") && output.contains("leak-check:***"), "{output}");
+    assert!(!output.contains("s3cr3t-build-value-456"));
+    let inspect = Command::new("docker").args(["image", "inspect", tag]).output().unwrap();
+    assert!(inspect.status.success(), "the image was not loaded into Docker");
     remove_image(tag);
 }
