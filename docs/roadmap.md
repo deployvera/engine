@@ -47,9 +47,14 @@ Not counted in the 30 MB, but reported next to it so the comparison is honest: P
 the Docker daemon. If a smaller edge or an embedded store would change the total materially, that is
 an architecture question for the founder, not a quiet substitution.
 
-### Gaps today (found while writing this section)
+### Gaps today
 
-The engine does not yet meet the storage half of the budget: superseded images and the build cache
-are never removed, container logs use Docker's default (unlimited `json-file`), the audit log has no
-retention, and old release logs are never trimmed. These are the first items of slice 3c. The memory
-numbers have never been measured.
+Done in slice 3c (2026-12-20): container logs are capped (three files of 10 MB), images of old
+releases and unused layers are removed (newest three releases per workload are kept), the Docker
+build cache is capped (5 GB by default), old release logs are emptied (newest 50 per workload are
+kept), audit entries expire (a year), every container has a default memory and process limit, and
+build tools no longer inherit the controller's environment.
+
+Still open: the audit and release tables themselves are not partitioned or vacuumed beyond
+Postgres's own autovacuum; the memory numbers above have never been measured (slice 3e); idle
+apps are not paused yet; volumes (and with them a disk quota) do not exist yet.

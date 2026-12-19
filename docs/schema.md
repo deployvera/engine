@@ -50,6 +50,23 @@ container never becomes healthy the release is `failed` and the old one keeps se
 whose replicas and routes the controller has applied. Container-level changes (environment, port,
 limits) take effect at the next deploy or restart.
 
+## Isolation and retention (controller behaviour, no schema change)
+
+Every container the controller starts gets the same hardening: all capabilities dropped except
+`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETUID`, `SETGID`, `KILL` and `NET_BIND_SERVICE`;
+`no-new-privileges`; Docker's default seccomp profile; not privileged; a process limit (512) and a
+memory limit (512 MiB unless `spec.limits.memory_mb` says otherwise; no swap); logs kept by Docker's
+`local` driver at three files of 10 MB at most; and the shared `engine` bridge network, on which
+containers cannot talk to each other (the edge reaches them through a port published on loopback).
+Two optional `spec` fields tighten it further: `read_only` (read-only root file system with a 64 MB
+in-memory `/tmp`) and `user` (numeric `uid` or `uid:gid`; unset keeps the image's user).
+
+Cleanup, run after deploys and builds and at most hourly: images of releases older than the newest
+three per workload (and not live) are removed together with unused layers, the Docker build cache is
+kept under 5 GB, a release's log is emptied once 50 newer releases exist (the release row stays),
+audit entries older than a year are deleted. Defaults and the variables that change them:
+[examples/engine.env.example](../examples/engine.env.example).
+
 ## Writing a client
 
 Insert or update the desired tables in your own transaction; bump `workloads.generation` when

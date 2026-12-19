@@ -68,9 +68,14 @@ pub async fn run<R: Runtime>(config: &Config, runtime: &R) -> Result<(), String>
     let mut busy: HashSet<String> = HashSet::new();
     let mut cooling: HashMap<String, Instant> = HashMap::new();
     eprintln!("controller running");
+    let mut next_housekeeping = Instant::now();
 
     // LISTEN is active before the first read, so no change can fall between the two.
     loop {
+        if Instant::now() >= next_housekeeping {
+            work::housekeeping(&ctx).await;
+            next_housekeeping = Instant::now() + config.policy.housekeeping;
+        }
         let snapshot = work::snapshot(&client, runtime).await?;
         cooling.retain(|_, until| *until > Instant::now());
         let skip: HashSet<String> = busy.iter().chain(cooling.keys()).cloned().collect();

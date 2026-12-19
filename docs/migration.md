@@ -25,8 +25,8 @@ same status, release list and logs, read from whichever backend the project uses
 | Security | Scoped API tokens (a deploy-only token for `api`), audit log of every write | 3b, done |
 | Security | Postgres connections over TLS; API behind the edge or a private network | 3b, done |
 | Builds | Build-time environment variables and secrets (many apps need them to build) | 3b, done |
-| Isolation | One customer's container cannot reach another's container, network or disk; containers run with dropped privileges and enforced limits | 3c |
-| Resources | Log, image and build-cache storage bounded by default; per-app overhead the engine adds is zero processes and a known disk footprint ([bench.md](bench.md), budget in [roadmap.md](roadmap.md)) | 3c |
+| Isolation | One customer's container cannot reach another's container, network or disk; containers run with dropped privileges and enforced limits | 3c, done (re-verified in 3e) |
+| Resources | Log, image and build-cache storage bounded by default; per-app overhead the engine adds is zero processes and a known disk footprint ([bench.md](bench.md), budget in [roadmap.md](roadmap.md)) | 3c, done except the measurement (3e) |
 | Edge | TLS certificates on demand with the permission endpoint ("is this a registered domain"), reload time measured with a realistic route count | 3d |
 | Operations | Engine Postgres backed up and a restore rehearsed; controller, API and edge restart cleanly; a status check that says "engine healthy" | 3d |
 | **Speed (measurable)** | Against Coolify, on the same sample projects and the same hardware, the engine is not slower in any line of [bench.md](bench.md): first build, cached build, release time, idle memory, idle CPU | 3e |
@@ -119,7 +119,7 @@ history never includes another customer's data (import is per application, owner
 | Slice | Content |
 |---|---|
 | 3b | Scoped tokens and audit log; Postgres TLS; build-time variables and secrets. **Done** |
-| 3c | Isolation and resource hardening: a network per workload, container hardening, log, image and build-cache caps and GC, a scrubbed environment for build tools, the idle-app option designed |
+| 3c | Isolation and resource hardening: an isolated shared network, container hardening, log, image and build-cache caps and GC, a scrubbed environment for build tools. **Done**; the idle-app option is still only a design |
 | 3d | On-demand TLS permission endpoint, reload benchmark, engine backups and restore, health summary |
 | 3e | Benchmark harness (idle memory in CI, comparison with Coolify on a scratch machine, [bench.md](bench.md)) and the security review ([security-review.md](security-review.md)); `cargo audit` in CI |
 | 3f | `api` integration with the `runtime` flag (coordinated release with the panel) |
