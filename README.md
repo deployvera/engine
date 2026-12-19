@@ -73,6 +73,10 @@ curl -s -H "$T" localhost:8080/v1/workloads/hello/releases/1          # status a
 curl -s -H "$T" -X POST localhost:8080/v1/workloads/hello/rollback    # back to the previous release
 ```
 
+`ENGINE_API_TOKEN` is the bootstrap administrator. For anything that automates calls, create a
+scoped token (`POST /v1/tokens`, scopes `read`, `deploy`, `write`, `admin`) and keep the bootstrap
+value offline; every write lands in `GET /v1/audit`.
+
 A repository with a `Dockerfile` is built with Docker, anything else with Railpack. A deploy starts
 the new container beside the old one, waits for `GET /` (configurable) to answer, then moves the
 route; if it never answers, the old container keeps serving and the release is `failed` with the

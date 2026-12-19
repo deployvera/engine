@@ -4,7 +4,7 @@ Bu belge Coolify'ın yerini alacak platform motorunun hedef mimarisini, hazır s
 karşılaştırmasını ve Coolify'dan parça parça geçiş planını anlatır. **Üretime hiçbir şey
 kurulmadı.** §7'deki kararlar 2026-12-17'de kabul edildi ve §9'da kayıtlı.
 
-Dayandığı belgeler: host-api `docs/ops/MULTI_SERVER.md` (yerleşim birimi = hizmet, `pickServer()`,
+Dayandığı belgeler: api `docs/ops/MULTI_SERVER.md` (yerleşim birimi = hizmet, `pickServer()`,
 `<hex>.edge.apps` CNAME hedefi, taşıma planı, ikinci sunucu eşikleri) ve 2026-12-16 sunucu yükü
 ölçümleri.
 
@@ -17,7 +17,7 @@ Dayandığı belgeler: host-api `docs/ops/MULTI_SERVER.md` (yerleşim birimi = h
 - **İlke:** Hiçbir bileşen Docker'ı ya da başka bir bileşeni döngüyle sorgulamaz. Durum bir kez
   okunur, sonra olaylarla (Docker events, Postgres `LISTEN/NOTIFY`, akış bağlantıları) güncellenir.
 - **Şekil:** Sunucu başına Rust ajanı + ayrı derleme sunucusu ve kayıt deposu + sabit IP'li edge +
-  tek bir denetleyici (zamanlayıcı). İş kuralları (fiyat, kota, plan) host-api'de kalır.
+  tek bir denetleyici (zamanlayıcı). İş kuralları (fiyat, kota, plan) api'de kalır.
 - **Hazır mı, kendimiz mi:** Önerim Docker üzerinde **ince, kendi motorumuz**; k3s ciddi bir
   alternatif ve §5'te dürüstçe tartılıyor. Nomad lisans yüzünden elendi.
 - **Geçiş:** Coolify kapatılmadan, yan yana. Önce gözlemci ajan, sonra derleme, sonra ikinci
@@ -47,7 +47,7 @@ flowchart LR
   user((Ziyaretçi)) -->|80/443, sabit IP| edge
 
   subgraph kontrol[Kontrol katmanı]
-    api[host-api<br/>Node: fiyat, kota, plan,<br/>istenen durum]
+    api[api<br/>Node: fiyat, kota, plan,<br/>istenen durum]
     pg[(PostgreSQL<br/>engine şeması)]
     ctl[denetleyici<br/>Rust: scheduler crate<br/>uzlaştırma, yerleştirme]
     api -->|istenen durum + NOTIFY| pg
@@ -120,7 +120,7 @@ Docker'a göre. containerd'ye geçiş, ajan ölçümleri gerekirse sonra değerl
 ### 3.2 Derleyici (ayrı derleme sunucusu)
 
 - BuildKit (`buildkitd`, rootless) + Railpack ön ucu; Dockerfile'lı projeler doğrudan BuildKit.
-  Nixpacks yeni projelerde zaten bırakıldı (host-api #14, varsayılan Railpack).
+  Nixpacks yeni projelerde zaten bırakıldı (api #14, varsayılan Railpack).
 - **İki aşamalı ince imaj:** derleme aşaması (araç zinciri, bağımlılık önbelleği) ve çalışma aşaması
   (yalnız çalışma zamanı + çıktı). Çalışma tabanı birkaç sabit imajdır (node, python, distroless);
   düğümlerde önbellekte durduğu için her dağıtımda yalnız uygulama katmanı çekilir.
@@ -185,7 +185,7 @@ bağlanır (`10.x.y.z:3xxxx`), edge doğrudan oraya yönlendirir. Arada düğüm
 - Kural bugünkü `pickServer()` ile aynı: en çok boş RAM, eşitlikte en az uygulama; artı
   **boşaltılan (draining) sunucuya yerleştirme yok** (`crates/scheduler`, testli).
 - Birim hizmettir; hizmetin ilk iş yükü sunucuyu seçer, gerisi izler.
-- Uzlaştırma döngüsü: istenen durum (host-api yazar) ile gözlenen durum (ajanlar bildirir) arasındaki
+- Uzlaştırma döngüsü: istenen durum (api yazar) ile gözlenen durum (ajanlar bildirir) arasındaki
   fark → komut. Döngü saatle değil olayla tetiklenir (`NOTIFY`, ajan olayı); ek olarak dakikada bir
   ucuz bir tam karşılaştırma yalnız bellekteki iki tabloyu karşılaştırır, Docker'a dokunmaz.
 - Sunucu arızası: ajan akışı 30 sn sessiz kalırsa sunucu "erişilemez" olur; durumsuz iş yükleri
@@ -193,33 +193,33 @@ bağlanır (`10.x.y.z:3xxxx`), edge doğrudan oraya yönlendirir. Arada düğüm
 - Tek süreç; ileride ikinci bir yedek kopya Postgres danışma kilidiyle (advisory lock) lider seçer.
   Denetleyici dururken çalışan uygulamalar ve edge'in son tablosu etkilenmez; yalnız dağıtım durur.
 
-### 3.6 Kontrol katmanı: host-api ile nasıl birleşir (şema sözleşmesi)
+### 3.6 Kontrol katmanı: api ile nasıl birleşir (şema sözleşmesi)
 
-| | A: Hepsi host-api'de (Node) | B: Ayrı Rust servis, kendi DB'si ve API'si | **C: Belgelenmiş Postgres şema sözleşmesi, ayrı Rust denetleyici (karar)** |
+| | A: Hepsi api'de (Node) | B: Ayrı Rust servis, kendi DB'si ve API'si | **C: Belgelenmiş Postgres şema sözleşmesi, ayrı Rust denetleyici (karar)** |
 |---|---|---|---|
-| Nasıl | Uzlaştırma, ajan bağlantıları host-api içinde | host-api, bugün Coolify'ı çağırdığı gibi motor API'sini çağırır | host-api `engine` şemasına istenen durumu kendi işleminde yazar + `NOTIFY`; Rust denetleyici uzlaştırır, gözleneni yazar |
-| Doğruluk kaynağı | Tek | **İki** (iş durumu host-api'de, çalışma durumu motorda) | Tek DB, tablo başına tek yazan |
+| Nasıl | Uzlaştırma, ajan bağlantıları api içinde | api, bugün Coolify'ı çağırdığı gibi motor API'sini çağırır | api `engine` şemasına istenen durumu kendi işleminde yazar + `NOTIFY`; Rust denetleyici uzlaştırır, gözleneni yazar |
+| Doğruluk kaynağı | Tek | **İki** (iş durumu api'de, çalışma durumu motorda) | Tek DB, tablo başına tek yazan |
 | Artı | Yeni dağıtım birimi yok | Temiz ürün sınırı | İş kuralı Node'da kalır; uzun ömürlü döngüler Rust'ta; API sözleşmesi yerine şema sözleşmesi |
-| Eksi | host-api her dağıtımda yeniden başlar, döngü kesilir; host-api'yi bugün Coolify dağıtıyor (yerine geçeceği şeye bağımlı) | host-api ↔ Coolify arasında bugün yaşanan durum kayması sorununun aynısı | Şema iki depoda ortak; göçler (migration) host-api'de kalmalı |
+| Eksi | api her dağıtımda yeniden başlar, döngü kesilir; api'yi bugün Coolify dağıtıyor (yerine geçeceği şeye bağımlı) | api ↔ Coolify arasında bugün yaşanan durum kayması sorununun aynısı | Şema iki depoda ortak; göçler (migration) api'de kalmalı |
 
-**Karar C (2026-12-18'de açık kaynak yönüne göre güncellendi).** Ortak Postgres host-api'ye bağlı bir ayrıntı değil, **belgelenmiş ve sürümlü bir şema sözleşmesidir** (`docs/schema.md`, `crates/contract`): istenen durum (`nodes`, `workloads`) bir istemci tarafından yazılır, gözlenen durum (`instances`) ajanlar ve denetleyici tarafından. Böylece motor host-api olmadan tek başına çalışır; host-api yalnız bir istemcidir. Aşağıdaki anlatımda "host-api" bu istemciyi simgeler.
+**Karar C (2026-12-18'de açık kaynak yönüne göre güncellendi).** Ortak Postgres api'ye bağlı bir ayrıntı değil, **belgelenmiş ve sürümlü bir şema sözleşmesidir** (`docs/schema.md`, `crates/contract`): istenen durum (`nodes`, `workloads`) bir istemci tarafından yazılır, gözlenen durum (`instances`) ajanlar ve denetleyici tarafından. Böylece motor api olmadan tek başına çalışır; api yalnız bir istemcidir. Aşağıdaki anlatımda "api" bu istemciyi simgeler.
 
-host-api "ne olmalı"yı (plan, kota, imaj özeti, alan adları) faturalama ile aynı işlemde
+api "ne olmalı"yı (plan, kota, imaj özeti, alan adları) faturalama ile aynı işlemde
 yazar; motor "olmasını sağlar". Tablo sahipliği:
 
 | Tablo | Yazan | Okuyan |
 |---|---|---|
-| `engine.nodes` (sunucu, kapasite, draining) | operatör / host-api | denetleyici |
-| `engine.workloads` (istenen: imaj, kaynak, env başvurusu, sağlık, kopya, sunucu) | host-api | denetleyici |
-| `engine.instances` (gözlenen: hangi sunucuda, durum, hazır mı) | denetleyici | host-api, panel |
-| `engine.routes` (alan adı → hazır örnekler) | denetleyici | edge-sync, host-api |
+| `engine.nodes` (sunucu, kapasite, draining) | operatör / api | denetleyici |
+| `engine.workloads` (istenen: imaj, kaynak, env başvurusu, sağlık, kopya, sunucu) | api | denetleyici |
+| `engine.instances` (gözlenen: hangi sunucuda, durum, hazır mı) | denetleyici | api, panel |
+| `engine.routes` (alan adı → hazır örnekler) | denetleyici | edge-sync, api |
 
-Gizli değerler (env) tabloda düz durmaz; host-api'nin mevcut şifreli saklama düzeni kullanılır,
+Gizli değerler (env) tabloda düz durmaz; api'nin mevcut şifreli saklama düzeni kullanılır,
 ajan çalıştırma anında denetleyiciden alır.
 
 Not (rust-anything): Referans gösterilen yaklaşım, mevcut bir uygulamayı parça parça Rust'a
 taşıyıp her adımda eskisiyle karşılaştırmak. Motor sıfırdan yazıldığı için gerekmiyor; ileride
-host-api'nin kendisi Rust'a taşınmak istenirse C'deki şema sınırı bunu parça parça yapmaya uygun.
+api'nin kendisi Rust'a taşınmak istenirse C'deki şema sınırı bunu parça parça yapmaya uygun.
 
 ### 3.7 Statik siteler (konteynersiz)
 
@@ -248,7 +248,7 @@ sequenceDiagram
 
 ```mermaid
 sequenceDiagram
-  participant H as host-api
+  participant H as api
   participant C as Denetleyici
   participant B as Derleyici
   participant R as Kayıt deposu
@@ -357,7 +357,7 @@ katmanı zorunluluğu ya da drain/geçiş kodunda tekrarlayan hatalar olursa k3s
 ```mermaid
 flowchart TB
   a0[A0 · Bu aşama<br/>depo, belge, iskelet<br/>üretime kurulum yok]
-  a1[A1 · Gözlemci ajan<br/>1. sunucuda salt okunur<br/>Docker olayları → host-api]
+  a1[A1 · Gözlemci ajan<br/>1. sunucuda salt okunur<br/>Docker olayları → api]
   a2[A2 · Derleme sunucusu + kayıt deposu<br/>60 sn hedefi ölçülür]
   a3[A3 · 2. sunucu motorun ilk düğümü<br/>Coolify'a eklenmez; edge + statik siteler]
   a4[A4 · Hizmetler tek tek taşınır<br/>iç hizmetler → yeni müşteriler → mevcutlar]
@@ -367,9 +367,9 @@ flowchart TB
 
 | Aşama | Ne yapılır | Coolify ile yan yana | Geri dönüş | Kaba süre |
 |---|---|---|---|---|
-| A1 | Ajan 1. sunucuda yalnız dinler, olayları host-api'ye yazar. Bizim izleyicilerin tam liste çağrıları bunu okumaya geçer | Coolify hiç etkilenmez | `systemctl stop` | 1 hafta |
+| A1 | Ajan 1. sunucuda yalnız dinler, olayları api'ye yazar. Bizim izleyicilerin tam liste çağrıları bunu okumaya geçer | Coolify hiç etkilenmez | `systemctl stop` | 1 hafta |
 | A2 | Ayrı derleme sunucusu: BuildKit + Railpack + Zot. İç bir projeyle derle, push, ölç | Coolify kendi uygulamalarını derlemeye devam eder | Sunucuyu kapat | 2–3 hafta |
-| A3 | 2. sunucu motor düğümü (Coolify'a **eklenmez**). Denetleyici + `engine` şeması. host-api'de iş yükü başına `runtime = coolify \| engine` ve sürücü arayüzü. Edge (Caddy) kurulur; statik siteler ilk taşınanlar | Giriş hâlâ 1. sunucunun Traefik'i: motor alan adları dosya sağlayıcıyla SNI passthrough ile edge'e aktarılır (MULTI_SERVER.md §3'teki aktarma rotası) | Rotayı sil, `runtime = coolify` | 3–4 hafta |
+| A3 | 2. sunucu motor düğümü (Coolify'a **eklenmez**). Denetleyici + `engine` şeması. api'de iş yükü başına `runtime = coolify \| engine` ve sürücü arayüzü. Edge (Caddy) kurulur; statik siteler ilk taşınanlar | Giriş hâlâ 1. sunucunun Traefik'i: motor alan adları dosya sağlayıcıyla SNI passthrough ile edge'e aktarılır (MULTI_SERVER.md §3'teki aktarma rotası) | Rotayı sil, `runtime = coolify` | 3–4 hafta |
 | A4 | Taşıma aracı: Coolify uygulamasını aynı commit'ten motorda derle → hedefte aç → sağlık → rota → Coolify'dakini durdur (24 sa tut). DB'ler §4.4 | Her hizmet tek başına; ikisi de aynı anda çalışır durumda | Rotayı geri çevir, Coolify uygulamasını başlat | 2–3 hafta + taşıma takvimi |
 | A5 | Edge sabit IP'yi devralır; 1. sunucu boşaltılır, motor düğümü olarak kurulur. Coolify ve Traefik kapanır | Sona erer | 1. sunucu boşaltılana kadar Coolify durur ama silinmez | 1–2 hafta |
 
@@ -381,7 +381,7 @@ kendi başına geri alınabilir; hiçbir aşama bir sonrakine bağlanmadan bıra
 
 | # | Karar | Seçenekler | Öneri |
 |---|---|---|---|
-| 1 | Kontrol katmanının dili ve sınırı | A: hepsi host-api'de (Node) · B: ayrı Rust servis + kendi DB · C: ortak Postgres, ayrı Rust denetleyici | **C** (§3.6) |
+| 1 | Kontrol katmanının dili ve sınırı | A: hepsi api'de (Node) · B: ayrı Rust servis + kendi DB · C: ortak Postgres, ayrı Rust denetleyici | **C** (§3.6) |
 | 2 | Altta k3s | Hayır, Docker üzerinde ince motor · Evet, k3s + kendi denetleyicimiz | **Hayır, şimdilik**; 8+ sunucuda yeniden bak (§5) |
 | 3 | Edge yazılımı | Caddy · Pingora · Traefik | **Caddy + Rust edge-sync** (§3.4) |
 | 4 | Edge yeri ve sabit IP | 2 küçük edge + taşınabilir IP · Edge 2. sunucuda başlar · Cloudflare (şimdilik değil) | **2 küçük edge + taşınabilir IP**, sağlayıcı destekliyorsa |
@@ -405,7 +405,7 @@ Her karar kurucu tarafından 2026-12-17'de onaylandı; yeni yönler 2026-12-18'd
 
 | # | Karar | Gerekçe (kısa) |
 |---|---|---|
-| 1 | **Kontrol katmanı: ortak Postgres, ayrı Rust denetleyici.** Postgres, host-api'ye bağlı değil, belgelenmiş sürümlü bir **şema sözleşmesi** (`docs/schema.md`). host-api yalnız bir istemcidir | Tek doğruluk kaynağı; iş kuralı Node'da kalır; uzun ömürlü döngüler Rust'ta; motor tek başına çalışır |
+| 1 | **Kontrol katmanı: ortak Postgres, ayrı Rust denetleyici.** Postgres, api'ye bağlı değil, belgelenmiş sürümlü bir **şema sözleşmesi** (`docs/schema.md`). api yalnız bir istemcidir | Tek doğruluk kaynağı; iş kuralı Node'da kalır; uzun ömürlü döngüler Rust'ta; motor tek başına çalışır |
 | 2 | **Altta k3s yok**, Docker üzerinde ince motor. 8+ sunucuda yeniden değerlendirilir | 110 pod sınırı, host araçlarının yeniden yazımı, kubelet yeniden listeleme döngüsü (§5) |
 | 3 | **Edge: Caddy + Rust eşitleyici** | On-demand TLS, edge'ler arası sertifika paylaşımı, `file_server`; az emek |
 | 4 | **İki küçük edge sunucusu + taşınabilir IP** | Sabit IP ve edge yedekliliği; sağlayıcı desteği bir eklenti arkasında |

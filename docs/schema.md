@@ -18,6 +18,8 @@ version are additive (new tables, new nullable or defaulted columns).
 | `engine.instances` | Observed: containers per node (state, exit code, health) | agent | client, scheduler |
 | `engine.routes` | Routing: host to ready upstreams (`address:port`); `workload_id` is set on routes the controller wrote | controller, or a client for static setups | edge |
 | `engine.releases` | One row per deploy attempt: status, image, log, error (contract 2) | client (queues), controller (progress) | client |
+| `engine.api_tokens` | Management API tokens: SHA-256 of the token, scopes, usage, revocation (contract 3) | API | API |
+| `engine.audit_log` | One row per state-changing or refused API call; no request bodies (contract 3) | API | API |
 | `engine.workload_env` | Environment variables of a workload (contract 2) | client | controller |
 
 One writer per table keeps reasoning simple. `instances` has no foreign key to `nodes` on

@@ -51,7 +51,7 @@ of Docker output.
 
 `engine-api` serves a subset of the endpoints below; everything else in this document is still a
 design. Configuration is environment only: `ENGINE_DATABASE_URL`, `ENGINE_API_TOKEN` (at least 16
-characters), `ENGINE_API_LISTEN` (default `127.0.0.1:8080`; no TLS of its own, so keep it on a
+characters; the bootstrap administrator, see below), `ENGINE_API_LISTEN` (default `127.0.0.1:8080`; no TLS of its own, so keep it on a
 private network or behind the edge).
 
 | Call | Behaviour |
@@ -66,10 +66,26 @@ private network or behind the edge).
 | `GET/PUT .../env` | `GET` returns names only. `PUT` replaces all variables; they reach the container at the next deploy or restart. Values are stored in clear text in Postgres (see [schema.md](schema.md)). |
 | `GET .../logs?tail=&follow=` | Container output as text, or server-sent events with `follow=true`. |
 
+| `GET/POST /v1/tokens`, `DELETE /v1/tokens/{id}` | Admin. `POST {"name", "scopes"}` returns the token **once** (`enk_` plus 64 hex characters; only its SHA-256 is stored). `GET` lists names, scopes, creator, last use and revocation, never the token. `DELETE` revokes at once; the row stays so the audit log stays attributable. |
+| `GET /v1/audit?workload=&limit=` | Admin. Newest first: time, actor, method, path, status, workload. |
+
+**Scopes.** `read` (every `GET` except tokens and audit), `deploy` (deploy, restart, rollback,
+stop, start), `write` (create, change, delete workloads; replace environment variables), `admin`
+(tokens, audit, and everything else). They are independent except that `admin` includes all; a
+token for the panel's API would carry `read`, `deploy` and `write`, not `admin`. The token in
+`ENGINE_API_TOKEN` is the bootstrap administrator (actor `bootstrap`): use it to create the first
+scoped tokens, then keep it as a break-glass key.
+
+**Audit.** Every state-changing call and every refused one (403) is recorded with who, what path
+and the status. Request bodies are never stored, so environment values cannot end up there; failed
+authentication is not stored (it would let anyone fill the table), only printed. If the audit row
+cannot be written the call still completes and the failure is printed. There is no retention job
+yet; the table grows by one small row per write.
+
 Errors are `application/problem+json`. Status is read as `generation` against
 `observed_generation` plus the latest release; the API never talks to the controller.
 
-Not implemented yet: scoped tokens, `Idempotency-Key`, `If-Match`, pagination cursors, events,
+Not implemented yet: token expiry, `Idempotency-Key`, `If-Match`, pagination cursors, events,
 metrics, domains and volumes as separate resources, move, backups, exec, OpenAPI document.
 
 ## Endpoints
