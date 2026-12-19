@@ -1,2 +1,140 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Placeholder: filled in by the next slice of the roadmap (see docs/roadmap.md).
+//! Controller: makes the node match the desired state in Postgres.
+//!
+//! It reads the desired tables and the containers once, then acts when Postgres says
+//! `NOTIFY engine_work` (a workload changed or a release was queued) or when a job finishes,
+//! plus a slow resync as a safety net. There is no per-container polling. Each pass compares
+//! wanted and existing state ([`plan`]) and runs the jobs that follow ([`work`]): build and deploy
+//! queued releases with a health-gated swap ([`swap`]), converge replicas and routes, and remove
+//! containers whose workload is gone.
+//!
+//! One controller runs per database (a session advisory lock enforces it). It runs on one thread:
+//! jobs are futures polled together, not threads.
+
+pub mod config;
+pub mod plan;
+pub mod runtime;
+pub mod swap;
+pub mod work;
+
+use config::Config;
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
+use plan::Action;
+use runtime::Runtime;
+use std::collections::{HashMap, HashSet};
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
+use std::time::Duration;
+use tokio::sync::{Semaphore, mpsc::unbounded_channel};
+use tokio::time::{Instant, sleep};
+use tokio_postgres::{AsyncMessage, NoTls};
+use work::Ctx;
+
+/// Arbitrary constant: only one controller may hold it.
+const LOCK_KEY: i64 = 0x656e_6769_6e63;
+
+/// A converge pass that changes nothing (a host owned by someone else, say) would be planned again
+/// the moment it ends; this keeps such a workload from spinning the loop.
+const CONVERGE_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// The workload a job worked on, and whether it was a converge pass.
+type Job<'a> = Pin<Box<dyn Future<Output = (String, bool)> + 'a>>;
+
+/// Runs until the database connection ends or a fatal problem occurs (the caller restarts it).
+pub async fn run<R: Runtime>(config: &Config, runtime: &R) -> Result<(), String> {
+    let (client, mut connection) = tokio_postgres::connect(&config.database_url, NoTls)
+        .await
+        .map_err(|error| error.to_string())?;
+    let (notify, mut notified) = unbounded_channel::<()>();
+    tokio::spawn(async move {
+        while let Some(message) = poll_fn(|cx| connection.poll_message(cx)).await {
+            match message {
+                Ok(AsyncMessage::Notification(_)) => {
+                    let _ = notify.send(());
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("database connection failed: {error}");
+                    break;
+                }
+            }
+        }
+    });
+    contract::check(&client).await?;
+    let locked: bool = client
+        .query_one("SELECT pg_try_advisory_lock($1)", &[&LOCK_KEY])
+        .await
+        .map_err(|error| error.to_string())?
+        .get(0);
+    if !locked {
+        return Err("another controller is already running against this database".into());
+    }
+    client
+        .batch_execute(&format!("LISTEN {}", contract::WORK_CHANNEL))
+        .await
+        .map_err(|error| error.to_string())?;
+    work::clean_work_dir(config).await?;
+    let interrupted = work::fail_interrupted(&client).await?;
+    if interrupted > 0 {
+        eprintln!("marked {interrupted} interrupted release(s) as failed");
+    }
+
+    let builds = Semaphore::new(config.build_concurrency);
+    let ctx = Ctx { client: &client, runtime, config, builds: &builds };
+    let mut in_flight: FuturesUnordered<Job<'_>> = FuturesUnordered::new();
+    let mut busy: HashSet<String> = HashSet::new();
+    let mut cooling: HashMap<String, Instant> = HashMap::new();
+    eprintln!("controller running");
+
+    // LISTEN is active before the first read, so no change can fall between the two.
+    loop {
+        let snapshot = work::snapshot(&client, runtime).await?;
+        cooling.retain(|_, until| *until > Instant::now());
+        let skip: HashSet<String> = busy.iter().chain(cooling.keys()).cloned().collect();
+        let actions = plan::plan(
+            &snapshot.views,
+            &snapshot.pending,
+            &snapshot.instances,
+            &snapshot.routes,
+            &skip,
+        );
+        for action in actions {
+            match action {
+                Action::RemoveOrphan(container) => work::remove_orphan(runtime, &container).await,
+                Action::Release(id) => {
+                    busy.insert(id.clone());
+                    let ctx = &ctx;
+                    in_flight.push(Box::pin(async move {
+                        work::release_job(ctx, &id).await;
+                        (id, false)
+                    }));
+                }
+                Action::Converge(id) => {
+                    busy.insert(id.clone());
+                    let ctx = &ctx;
+                    in_flight.push(Box::pin(async move {
+                        work::converge_job(ctx, &id).await;
+                        (id, true)
+                    }));
+                }
+            }
+        }
+
+        tokio::select! {
+            woken = notified.recv() => {
+                if woken.is_none() {
+                    return Err("database connection closed".into());
+                }
+                while notified.try_recv().is_ok() {} // coalesce bursts into one pass
+            }
+            Some((id, converged)) = in_flight.next(), if !in_flight.is_empty() => {
+                busy.remove(&id);
+                if converged {
+                    cooling.insert(id, Instant::now() + CONVERGE_COOLDOWN);
+                }
+            }
+            () = sleep(config.resync) => {}
+        }
+    }
+}
