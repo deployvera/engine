@@ -141,6 +141,58 @@ pub fn valid_host(host: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
 }
 
+/// Where an environment variable applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EnvScope {
+    /// In the running container.
+    #[default]
+    Runtime,
+    /// Only while building, as a BuildKit secret.
+    Build,
+    Both,
+}
+
+impl EnvScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EnvScope::Runtime => "runtime",
+            EnvScope::Build => "build",
+            EnvScope::Both => "both",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        [EnvScope::Runtime, EnvScope::Build, EnvScope::Both]
+            .into_iter()
+            .find(|scope| scope.as_str() == name)
+    }
+
+    pub fn at_build(self) -> bool {
+        self != EnvScope::Runtime
+    }
+}
+
+/// One variable as written by a client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvVar {
+    pub key: String,
+    pub value: String,
+    pub scope: EnvScope,
+}
+
+/// A variable that is also given to the build tools must not be able to change how they run.
+const BUILD_RESERVED: [&str; 9] =
+    ["PATH", "HOME", "USER", "SHELL", "TMPDIR", "PWD", "LD_PRELOAD", "LD_LIBRARY_PATH", "IFS"];
+const BUILD_RESERVED_PREFIXES: [&str; 5] = ["DOCKER_", "BUILDKIT_", "BUILDX_", "ENGINE_", "GIT_"];
+
+/// Names allowed for variables with a `build` or `both` scope.
+pub fn valid_build_key(key: &str) -> bool {
+    valid_env_key(key)
+        && !BUILD_RESERVED.contains(&key)
+        && !BUILD_RESERVED_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
+}
+
 /// Environment variable names; `PORT` is reserved because the engine sets it.
 pub fn valid_env_key(key: &str) -> bool {
     let mut chars = key.chars();
@@ -195,5 +247,25 @@ mod tests {
         assert!(valid_host("app.example.com") && valid_host("*.example.com"));
         assert!(!valid_host("a b.example.com") && !valid_host(""));
         assert!(valid_env_key("DATABASE_URL") && !valid_env_key("PORT") && !valid_env_key("1A"));
+    }
+
+    #[test]
+    fn build_variables_cannot_reshape_the_build_tools() {
+        assert!(valid_build_key("NPM_TOKEN") && valid_build_key("RAILPACK_NODE_VERSION"));
+        for bad in [
+            "PATH",
+            "HOME",
+            "DOCKER_HOST",
+            "BUILDKIT_PROGRESS",
+            "ENGINE_API_TOKEN",
+            "GIT_SSH",
+            "PORT",
+        ] {
+            assert!(!valid_build_key(bad), "{bad}");
+        }
+        assert!(valid_env_key("PATH"), "a runtime variable may be named PATH");
+        assert_eq!(EnvScope::parse("both"), Some(EnvScope::Both));
+        assert_eq!(EnvScope::parse("secret"), None);
+        assert!(EnvScope::Build.at_build() && !EnvScope::Runtime.at_build());
     }
 }

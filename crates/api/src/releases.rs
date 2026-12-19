@@ -6,7 +6,7 @@ use crate::error::ApiError;
 use crate::workloads::load;
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use contract::model::{Release, valid_env_key};
+use contract::model::{EnvScope, EnvVar, Release, valid_build_key, valid_env_key};
 use contract::store;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -44,24 +44,46 @@ pub async fn show(
         .ok_or_else(|| ApiError::not_found(format!("no release {release} of {id:?}")))
 }
 
+/// A plain string is a runtime variable; the object form sets the scope.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum EnvValue {
+    Plain(String),
+    Scoped(ScopedValue),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopedValue {
+    value: String,
+    #[serde(default)]
+    scope: EnvScope,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnvBody {
-    vars: BTreeMap<String, String>,
+    vars: BTreeMap<String, EnvValue>,
 }
 
-/// The names only: values are write-only.
+/// Names and scopes only: values are write-only.
 pub async fn env_keys(
     State(app): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let client = app.pool.get().await?;
     load(&client, &id).await?;
-    let keys = store::env_keys(&client, &id).await?;
-    Ok(Json(serde_json::json!({ "keys": keys })))
+    let entries = store::env_entries(&client, &id).await?;
+    let keys: Vec<&String> = entries.iter().map(|(key, _)| key).collect();
+    let vars: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|(key, scope)| serde_json::json!({ "key": key, "scope": scope.as_str() }))
+        .collect();
+    Ok(Json(serde_json::json!({ "keys": keys, "vars": vars })))
 }
 
-/// Replaces all variables. They reach the container at the next deploy or restart.
+/// Replaces all variables. Runtime ones reach the container at the next deploy or restart,
+/// build ones at the next build.
 pub async fn env_replace(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -70,18 +92,36 @@ pub async fn env_replace(
     if body.vars.len() > MAX_ENV_VARS {
         return Err(ApiError::bad_request(format!("at most {MAX_ENV_VARS} variables")));
     }
-    if let Some(bad) = body.vars.keys().find(|key| !valid_env_key(key)) {
-        return Err(ApiError::bad_request(format!(
-            "{bad:?} is not a valid variable name (PORT is set by the engine)"
-        )));
-    }
-    if body.vars.values().any(|value| value.len() > MAX_ENV_VALUE) {
-        return Err(ApiError::bad_request(format!("values may be at most {MAX_ENV_VALUE} bytes")));
+    let mut vars = Vec::with_capacity(body.vars.len());
+    for (key, value) in body.vars {
+        if !valid_env_key(&key) {
+            return Err(ApiError::bad_request(format!(
+                "{key:?} is not a valid variable name (PORT is set by the engine)"
+            )));
+        }
+        let (value, scope) = match value {
+            EnvValue::Plain(value) => (value, EnvScope::Runtime),
+            EnvValue::Scoped(ScopedValue { value, scope }) => (value, scope),
+        };
+        if scope.at_build() && !valid_build_key(&key) {
+            return Err(ApiError::bad_request(format!(
+                "{key:?} cannot be a build variable: it would change how the build tools run \
+                 (PATH, HOME, DOCKER_*, BUILDKIT_*, ENGINE_*, GIT_* and similar are reserved)"
+            )));
+        }
+        if value.len() > MAX_ENV_VALUE {
+            return Err(ApiError::bad_request(format!(
+                "values may be at most {MAX_ENV_VALUE} bytes"
+            )));
+        }
+        vars.push(EnvVar { key, value, scope });
     }
     let mut client = app.pool.get().await?;
     load(&client, &id).await?;
-    let pairs: Vec<(String, String)> = body.vars.into_iter().collect();
-    store::replace_env(&mut client, &id, &pairs).await?;
-    let keys: Vec<&String> = pairs.iter().map(|(key, _)| key).collect();
-    Ok(Json(serde_json::json!({ "keys": keys, "applies": "at the next deploy or restart" })))
+    store::replace_env(&mut client, &id, &vars).await?;
+    let keys: Vec<&String> = vars.iter().map(|var| &var.key).collect();
+    Ok(Json(serde_json::json!({
+        "keys": keys,
+        "applies": "runtime variables at the next deploy or restart, build variables at the next build",
+    })))
 }

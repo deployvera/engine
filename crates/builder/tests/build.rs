@@ -86,7 +86,13 @@ async fn builds_a_dockerfile_into_a_local_image() {
     let scratch = tempfile::tempdir().unwrap();
     let tag = "engine-test/dockerfile-build:1";
     let (log, mut lines) = unbounded_channel();
-    let request = Build { context: source.path(), tag, strategy: None, scratch: scratch.path() };
+    let request = Build {
+        context: source.path(),
+        tag,
+        strategy: None,
+        scratch: scratch.path(),
+        secrets: &[],
+    };
     let used = build(&request, &Tools::default(), &log).await.unwrap();
     assert_eq!(used, Strategy::Dockerfile);
 
@@ -112,6 +118,7 @@ async fn a_failing_dockerfile_build_reports_an_error() {
         tag: "engine-test/failing-build:1",
         strategy: None,
         scratch: scratch.path(),
+        secrets: &[],
     };
     let error = build(&request, &Tools::default(), &log).await.unwrap_err();
     assert!(error.contains("docker build failed"), "{error}");
@@ -132,11 +139,96 @@ async fn builds_a_node_app_without_a_dockerfile_through_railpack() {
     let scratch = tempfile::tempdir().unwrap();
     let tag = "engine-test/railpack-build:1";
     let (log, _lines) = unbounded_channel();
-    let request = Build { context: source.path(), tag, strategy: None, scratch: scratch.path() };
+    let request = Build {
+        context: source.path(),
+        tag,
+        strategy: None,
+        scratch: scratch.path(),
+        secrets: &[],
+    };
     let used = build(&request, &Tools::default(), &log).await.unwrap();
     assert_eq!(used, Strategy::Railpack);
 
     let inspect = Command::new("docker").args(["image", "inspect", tag]).output().unwrap();
     assert!(inspect.status.success());
+    remove_image(tag);
+}
+
+#[tokio::test]
+async fn a_dockerfile_build_receives_secrets_and_the_log_never_shows_them() {
+    if !enabled("DOCKER_TESTS") {
+        return;
+    }
+    let value = "s3cr3t-build-value-123";
+    let dockerfile = "FROM busybox\n\
+        RUN --mount=type=secret,id=SECRET_TOKEN sh -c 'grep -q build-value-123 /run/secrets/SECRET_TOKEN && echo secret-received && echo leak-check:$(cat /run/secrets/SECRET_TOKEN)'\n";
+    let repo = repository(&[("Dockerfile", dockerfile)]);
+    let source = tempfile::tempdir().unwrap();
+    fetch(repo.path(), None, source.path()).await.unwrap();
+
+    let scratch = tempfile::tempdir().unwrap();
+    let tag = "engine-test/secret-build:1";
+    let secrets = vec![("SECRET_TOKEN".to_owned(), value.to_owned())];
+    let (log, mut lines) = unbounded_channel();
+    let request = Build {
+        context: source.path(),
+        tag,
+        strategy: None,
+        scratch: scratch.path(),
+        secrets: &secrets,
+    };
+    build(&request, &Tools::default(), &log).await.unwrap();
+    drop(log);
+    let mut output = String::new();
+    while let Some(line) = lines.recv().await {
+        output.push_str(&line);
+        output.push('\n');
+    }
+    assert!(output.contains("secret-received"), "{output}");
+    assert!(output.contains("leak-check:***"), "{output}");
+    assert!(!output.contains(value), "the secret value reached the log");
+
+    // The value is not in the image either: a secret mount leaves no layer content behind.
+    let history = Command::new("docker").args(["history", "--no-trunc", tag]).output().unwrap();
+    assert!(!String::from_utf8_lossy(&history.stdout).contains(value));
+    remove_image(tag);
+}
+
+#[tokio::test]
+async fn a_railpack_build_step_sees_the_build_variables() {
+    if !enabled("RAILPACK_TESTS") {
+        return;
+    }
+    // `npm run build` runs during the build and fails unless the variable reached it.
+    let package = "{\"name\":\"app\",\"version\":\"1.0.0\",\"scripts\":{\"build\":\"node -e \\\"process.exit(process.env.BUILD_FLAG === 'on-s3cr3t' ? 0 : 1)\\\"\",\"start\":\"node server.js\"}}\n";
+    let server = "require('http').createServer((_, res) => res.end('ok')).listen(process.env.PORT || 3000);\n";
+    let repo = repository(&[("package.json", package), ("server.js", server)]);
+    let source = tempfile::tempdir().unwrap();
+    fetch(repo.path(), None, source.path()).await.unwrap();
+    let tag = "engine-test/railpack-secret:1";
+
+    // Without the variable the build step fails...
+    let scratch = tempfile::tempdir().unwrap();
+    let (log, _lines) = unbounded_channel();
+    let without = Build {
+        context: source.path(),
+        tag,
+        strategy: None,
+        scratch: scratch.path(),
+        secrets: &[],
+    };
+    assert!(build(&without, &Tools::default(), &log).await.is_err());
+
+    // ...with it, the build passes.
+    let secrets = vec![("BUILD_FLAG".to_owned(), "on-s3cr3t".to_owned())];
+    let scratch = tempfile::tempdir().unwrap();
+    let with = Build {
+        context: source.path(),
+        tag,
+        strategy: None,
+        scratch: scratch.path(),
+        secrets: &secrets,
+    };
+    build(&with, &Tools::default(), &log).await.unwrap();
     remove_image(tag);
 }

@@ -113,27 +113,84 @@ fn looks_like_commit(git_ref: &str) -> bool {
     (7..=40).contains(&git_ref.len()) && git_ref.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-async fn pump(reader: impl AsyncRead + Unpin, log: Log) {
+/// Replaces every secret value (and each line of a multi-line one) in a log line.
+fn mask(mut line: String, masks: &[String]) -> String {
+    for secret in masks {
+        if line.contains(secret.as_str()) {
+            line = line.replace(secret.as_str(), "***");
+        }
+    }
+    line
+}
+
+async fn pump(reader: impl AsyncRead + Unpin, log: Log, masks: Vec<String>) {
     let mut lines = BufReader::new(reader).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        let _ = log.send(line);
+        let _ = log.send(mask(line, &masks));
     }
 }
 
+/// Strings to hide from build output: each secret value and each of its lines, longest first.
+/// Values shorter than four characters are not masked (they would hide ordinary text).
+fn masks_for(secrets: &[(String, String)]) -> Vec<String> {
+    let mut masks: Vec<String> = Vec::new();
+    for (_, value) in secrets {
+        for part in std::iter::once(value.as_str()).chain(value.lines()) {
+            let part = part.trim();
+            if part.len() >= 4 && !masks.iter().any(|known| known == part) {
+                masks.push(part.to_owned());
+            }
+        }
+    }
+    masks.sort_by_key(|part| std::cmp::Reverse(part.len()));
+    masks
+}
+
+/// Hash of all secret names and values: changing a value changes the build cache key (Railpack's
+/// `secrets-hash`), so a stale layer that used the old value is not reused.
+fn secrets_hash(secrets: &[(String, String)]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut sorted: Vec<&(String, String)> = secrets.iter().collect();
+    sorted.sort();
+    let mut hasher = Sha256::new();
+    for (key, value) in sorted {
+        hasher.update(key.as_bytes());
+        hasher.update(b"=");
+        hasher.update(value.as_bytes());
+        hasher.update(b"\n");
+    }
+    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Process variable that carries a secret to `docker build`: prefixed so a build variable can
+/// never shadow `PATH`, `DOCKER_HOST` or the like for the Docker client itself.
+fn secret_env_name(key: &str) -> String {
+    format!("ENGINE_BUILD_SECRET_{key}")
+}
+
 /// Runs a program to completion, streaming its output to `log`.
-async fn run(
+async fn run(command: Command, program: &str, log: &Log, timeout: Duration) -> Result<(), String> {
+    run_masked(command, program, log, timeout, &[]).await
+}
+
+/// Like [`run`], with secret values replaced by `***` in the output.
+async fn run_masked(
     mut command: Command,
     program: &str,
     log: &Log,
     timeout: Duration,
+    masks: &[String],
 ) -> Result<(), String> {
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let mut child = command.spawn().map_err(|error| format!("cannot start {program}: {error}"))?;
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let stderr = child.stderr.take().ok_or("no stderr")?;
     let finished = tokio::time::timeout(timeout, async {
-        let (_, _, status) =
-            tokio::join!(pump(stdout, log.clone()), pump(stderr, log.clone()), child.wait());
+        let (_, _, status) = tokio::join!(
+            pump(stdout, log.clone(), masks.to_vec()),
+            pump(stderr, log.clone(), masks.to_vec()),
+            child.wait()
+        );
         status
     })
     .await;
@@ -205,6 +262,11 @@ pub struct Build<'a> {
     pub strategy: Option<Strategy>,
     /// Scratch directory outside the context, for Railpack's plan files.
     pub scratch: &'a Path,
+    /// Variables available only while building, as BuildKit secrets: a Dockerfile reads one with
+    /// `RUN --mount=type=secret,id=NAME`, Railpack exposes them to its build steps. They are never
+    /// build arguments or image environment, never appear on a command line, and are masked in the
+    /// build output.
+    pub secrets: &'a [(String, String)],
 }
 
 /// Builds the image and returns the strategy that was used.
@@ -216,9 +278,15 @@ pub async fn build(request: &Build<'_>, tools: &Tools, log: &Log) -> Result<Stra
         Strategy::Dockerfile => {
             let mut docker = Command::new("docker");
             docker
-                .args(["build", "--progress=plain", "-t", request.tag, context])
+                .args(["build", "--progress=plain", "-t", request.tag])
                 .env("DOCKER_BUILDKIT", "1");
-            run(docker, "docker build", log, tools.timeout).await?;
+            for (key, value) in request.secrets {
+                let carrier = secret_env_name(key);
+                docker.arg("--secret").arg(format!("id={key},env={carrier}")).env(carrier, value);
+            }
+            docker.arg(context);
+            let masks = masks_for(request.secrets);
+            run_masked(docker, "docker build", log, tools.timeout, &masks).await?;
         }
         Strategy::Railpack => railpack_build(request, context, tools, log).await?,
     }
@@ -239,10 +307,16 @@ async fn railpack_build(
     );
     let mut prepare = Command::new(&tools.railpack_bin);
     prepare.args(["prepare", context, "--plan-out", plan_arg, "--info-out", info_arg]);
-    run(prepare, "railpack prepare", log, tools.timeout).await?;
+    // `--env NAME` without a value makes Railpack read the value from its process environment, so
+    // no secret appears on a command line; every such name becomes a secret of the plan.
+    for (key, value) in request.secrets {
+        prepare.arg("--env").arg(key).env(key, value);
+    }
+    let masks = masks_for(request.secrets);
+    run_masked(prepare, "railpack prepare", log, tools.timeout, &masks).await?;
 
-    // The plan names the secrets its steps may mount; build-time secrets are not supported yet,
-    // so each one is mounted empty (Railpack's own integration tests do the same).
+    // The plan names the secrets its steps may mount. Ours get their value; any other name in the
+    // plan (from a Railpack config file, say) is mounted empty, as Railpack's own tests do.
     let secret_file = request.scratch.join("empty-secret");
     tokio::fs::write(&secret_file, b"").await.map_err(|error| error.to_string())?;
     let secret_src = secret_file.to_str().ok_or("scratch path is not valid UTF-8")?.to_owned();
@@ -263,10 +337,21 @@ async fn railpack_build(
     for id in
         secret_ids.iter().filter(|id| id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
     {
-        buildx.arg("--secret").arg(format!("id={id},src={secret_src}"));
+        match request.secrets.iter().find(|(key, _)| key == id) {
+            Some((key, value)) => {
+                let carrier = secret_env_name(key);
+                buildx.arg("--secret").arg(format!("id={id},env={carrier}")).env(carrier, value);
+            }
+            None => {
+                buildx.arg("--secret").arg(format!("id={id},src={secret_src}"));
+            }
+        }
+    }
+    if !request.secrets.is_empty() {
+        buildx.arg("--build-arg").arg(format!("secrets-hash={}", secrets_hash(request.secrets)));
     }
     buildx.arg(context);
-    run(buildx, "docker buildx build", log, tools.timeout).await
+    run_masked(buildx, "docker buildx build", log, tools.timeout, &masks).await
 }
 
 #[cfg(test)]
@@ -300,6 +385,30 @@ mod tests {
         assert!(validate_ref("a..b").is_err());
         assert!(validate_ref("a b").is_err());
         assert!(looks_like_commit("0123abc") && !looks_like_commit("main"));
+    }
+
+    #[test]
+    fn secrets_are_masked_per_value_and_per_line_but_short_ones_are_left_alone() {
+        let secrets = vec![
+            ("TOKEN".to_owned(), "abc123xyz".to_owned()),
+            ("KEY".to_owned(), "line-one-secret\nline-two-secret".to_owned()),
+            ("TINY".to_owned(), "ab".to_owned()),
+        ];
+        let masks = masks_for(&secrets);
+        assert_eq!(mask("token is abc123xyz!".into(), &masks), "token is ***!");
+        assert_eq!(mask("x line-two-secret y".into(), &masks), "x *** y");
+        assert_eq!(mask("ab stays".into(), &masks), "ab stays");
+        assert_eq!(mask("nothing here".into(), &masks), "nothing here");
+    }
+
+    #[test]
+    fn the_secrets_hash_follows_values_not_order() {
+        let a = vec![("A".to_owned(), "1".to_owned()), ("B".to_owned(), "2".to_owned())];
+        let b = vec![("B".to_owned(), "2".to_owned()), ("A".to_owned(), "1".to_owned())];
+        let c = vec![("A".to_owned(), "1".to_owned()), ("B".to_owned(), "3".to_owned())];
+        assert_eq!(secrets_hash(&a), secrets_hash(&b));
+        assert_ne!(secrets_hash(&a), secrets_hash(&c));
+        assert_eq!(secret_env_name("TOKEN"), "ENGINE_BUILD_SECRET_TOKEN");
     }
 
     #[test]
