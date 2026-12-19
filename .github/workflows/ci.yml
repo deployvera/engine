@@ -38,6 +38,24 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Start a TLS Postgres with a throwaway CA (port 5433)
+        run: |
+          d="$RUNNER_TEMP/tls"; mkdir -p "$d"; cd "$d"
+          for name in ca other; do
+            openssl req -x509 -newkey rsa:2048 -nodes -keyout $name.key -out $name.crt -days 2 \
+              -subj "/CN=test-$name" -addext "basicConstraints=critical,CA:TRUE"
+          done
+          openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' > ext.cnf
+          openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 2 -extfile ext.cnf
+          sudo chown 999:999 server.key; sudo chmod 600 server.key
+          docker run -d --name pgtls -p 5433:5432 -e POSTGRES_PASSWORD=postgres -v "$d":/tls:ro \
+            postgres:17 -c ssl=on -c ssl_cert_file=/tls/server.crt -c ssl_key_file=/tls/server.key
+          for i in $(seq 1 30); do docker exec pgtls pg_isready -U postgres && break; sleep 1; done
+          echo "ENGINE_TEST_TLS_DATABASE_URL=postgres://postgres:postgres@localhost:5433/postgres?sslmode=require" >> "$GITHUB_ENV"
+          echo "ENGINE_TEST_TLS_CA_FILE=$d/ca.crt" >> "$GITHUB_ENV"
+          echo "ENGINE_TEST_OTHER_CA_FILE=$d/other.crt" >> "$GITHUB_ENV"
+          echo "ENGINE_DATABASE_CA_FILE=$d/ca.crt" >> "$GITHUB_ENV"
       - name: Start Caddy on the host network
         run: |
           docker run -d --name caddy --network host caddy:2

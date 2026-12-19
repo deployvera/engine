@@ -13,6 +13,8 @@ deadpool-postgres = "0.15"
 futures-util = "0.3"
 getrandom = "0.4"
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -20,6 +22,7 @@ subtle = "2"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time", "net", "io-util", "process", "fs"] }
 tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
+tokio-postgres-rustls = { version = "0.14", features = ["ring"] }
 
 builder = { path = "crates/builder" }
 contract = { path = "crates/contract" }

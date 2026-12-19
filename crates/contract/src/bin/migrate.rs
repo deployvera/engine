@@ -7,9 +7,9 @@ async fn main() {
         eprintln!("ENGINE_DATABASE_URL is not set");
         std::process::exit(2);
     };
-    let result = async {
+    let result: Result<i32, String> = async {
         let mut client = contract::connect(&url).await?;
-        contract::migrate(&mut client).await
+        contract::migrate(&mut client).await.map_err(|error| error.to_string())
     }
     .await;
     match result {

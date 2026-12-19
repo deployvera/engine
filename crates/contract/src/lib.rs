@@ -6,8 +6,11 @@
 
 pub mod model;
 pub mod store;
+mod tls;
 
-use tokio_postgres::{Client, Error, NoTls};
+pub use tls::{TlsSettings, connect, connect_with, listen, tls_connector};
+
+use tokio_postgres::{Client, Error};
 
 /// Schema version this build of the engine expects. Newer schemas are accepted: within one
 /// contract version changes are additive.
@@ -33,18 +36,6 @@ const MIGRATIONS: &[(i32, &str)] = &[
 
 /// Arbitrary constant: serializes concurrent `migrate` calls.
 const LOCK_KEY: i64 = 0x656e_6769_6e65;
-
-/// Connects without TLS and drives the connection in the background.
-// shortcut: no TLS, so run this over a private network (WireGuard); add rustls in phase 3.
-pub async fn connect(url: &str) -> Result<Client, Error> {
-    let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
-    tokio::spawn(async move {
-        if let Err(error) = connection.await {
-            eprintln!("database connection ended: {error}");
-        }
-    });
-    Ok(client)
-}
 
 /// Applies every migration newer than the recorded version. Returns the version afterwards.
 pub async fn migrate(client: &mut Client) -> Result<i32, Error> {
