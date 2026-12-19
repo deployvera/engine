@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Actions on a workload: deploy, restart, stop, start, rollback. Each one only changes the
+//! desired state or queues a release; the controller does the work and records the outcome.
+
+use crate::AppState;
+use crate::error::ApiError;
+use crate::workloads::load;
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use contract::model::{Release, Source, Workload};
+use contract::store::{self, WorkloadPatch};
+use serde::Deserialize;
+use tokio_postgres::Client;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeployBody {
+    /// Branch, tag or commit to build instead of the configured one (git sources).
+    #[serde(rename = "ref")]
+    git_ref: Option<String>,
+    /// Image to deploy instead of the configured one (image sources).
+    image: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RollbackBody {
+    /// A release that has been live before; default: the most recent superseded one.
+    release: Option<i64>,
+}
+
+async fn set_replicas(client: &Client, id: &str, replicas: i32) -> Result<Workload, ApiError> {
+    let patch = WorkloadPatch { replicas: Some(replicas), ..WorkloadPatch::default() };
+    store::update_workload(client, id, &patch)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("no workload {id:?}")))
+}
+
+pub async fn deploy(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<DeployBody>>,
+) -> Result<(StatusCode, Json<Release>), ApiError> {
+    let body = body.map(|Json(body)| body).unwrap_or_default();
+    let client = app.pool.get().await?;
+    let workload = load(&client, &id).await?;
+    let release = match &workload.source {
+        None => return Err(ApiError::conflict("the workload has no source to deploy")),
+        Some(Source::Git { .. }) => {
+            if body.image.is_some() {
+                return Err(ApiError::bad_request("image can only be set for image sources"));
+            }
+            if let Some(git_ref) = &body.git_ref {
+                builder::validate_ref(git_ref).map_err(ApiError::bad_request)?;
+            }
+            store::enqueue_build(&client, &id, body.git_ref.as_deref()).await?
+        }
+        Some(Source::Image { image }) => {
+            if body.git_ref.is_some() {
+                return Err(ApiError::bad_request("ref can only be set for git sources"));
+            }
+            let image = body.image.as_deref().unwrap_or(image);
+            if image.is_empty() || image.len() > 256 || image.contains(char::is_whitespace) {
+                return Err(ApiError::bad_request("image must be a reference without whitespace"));
+            }
+            store::enqueue_image(&client, &id, image, "image").await?
+        }
+    };
+    if workload.replicas == 0 {
+        set_replicas(&client, &id, 1).await?;
+    }
+    Ok((StatusCode::ACCEPTED, Json(release)))
+}
+
+/// Redeploys the live image as a new release: a new container, health-gated, swapped in.
+pub async fn restart(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<Release>), ApiError> {
+    let client = app.pool.get().await?;
+    let workload = load(&client, &id).await?;
+    if workload.image.is_empty() {
+        return Err(ApiError::conflict("the workload has no live release to restart; deploy first"));
+    }
+    let release = store::enqueue_image(&client, &id, &workload.image, "restart").await?;
+    if workload.replicas == 0 {
+        set_replicas(&client, &id, 1).await?;
+    }
+    Ok((StatusCode::ACCEPTED, Json(release)))
+}
+
+pub async fn stop(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Workload>, ApiError> {
+    let client = app.pool.get().await?;
+    Ok(Json(set_replicas(&client, &id, 0).await?))
+}
+
+pub async fn start(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Workload>, ApiError> {
+    let client = app.pool.get().await?;
+    Ok(Json(set_replicas(&client, &id, 1).await?))
+}
+
+/// Deploys the image of an earlier release again.
+pub async fn rollback(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<RollbackBody>>,
+) -> Result<(StatusCode, Json<Release>), ApiError> {
+    let body = body.map(|Json(body)| body).unwrap_or_default();
+    let client = app.pool.get().await?;
+    let workload = load(&client, &id).await?;
+    let target = store::rollback_target(&client, &id, body.release)
+        .await?
+        .ok_or_else(|| ApiError::conflict("there is no earlier release to roll back to"))?;
+    let image = target.image.ok_or_else(|| ApiError::conflict("that release has no image"))?;
+    let origin = format!("rollback to release {}", target.id);
+    let release = store::enqueue_image(&client, &id, &image, &origin).await?;
+    if workload.replicas == 0 {
+        set_replicas(&client, &id, 1).await?;
+    }
+    Ok((StatusCode::ACCEPTED, Json(release)))
+}
