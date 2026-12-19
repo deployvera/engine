@@ -1,0 +1,121 @@
+# Moving to the engine, step by step
+
+Plan, 2026-12-19. Direction from the founder: keep building the engine, move over step by step,
+**new projects start on the engine first**, old projects are looked at afterwards, and the data
+Coolify holds (build and deploy history, application logs) moves with them. Nothing here touches
+the production server: every step below is either engine code, a design, or a read-only look at a
+*restored backup copy*.
+
+## 1. Gate: "new projects start on the engine"
+
+### Mechanism
+
+The panel's API (`host-api`) owns the choice, not the engine. A project gets a `runtime` value,
+`coolify` (default) or `engine`. New projects are created with the value the operator has set as
+default; the operator can also set it per account or per project, which is how the first pilot runs.
+Flipping the default is one setting, and it only affects projects created afterwards. The engine
+is driven through the management API ([management-api.md](management-api.md)); `host-api` stores
+the engine workload id next to the project. The panel needs no second UI at first: it shows the
+same status, release list and logs, read from whichever backend the project uses.
+
+### What must be true before the default flips (checklist)
+
+| Area | Requirement | Engine slice |
+|---|---|---|
+| Security | Scoped API tokens (a deploy-only token for `host-api`), audit log of every write | 3b |
+| Security | Postgres connections over TLS; API behind the edge or a private network | 3b |
+| Builds | Build-time environment variables and secrets (many apps need them to build) | 3b |
+| Edge | TLS certificates on demand with the permission endpoint ("is this a registered domain"), reload time measured with a realistic route count | 3c |
+| Operations | Engine Postgres backed up and a restore rehearsed; controller, API and edge restart cleanly; a status check that says "engine healthy" | 3c |
+| Limits | Per-project memory and CPU limits enforced; disk usage of images and build cache bounded (prune policy) | 3c |
+| Integration | `host-api` creates, deploys, reads status and logs through the engine API; the panel shows them | 3d (in `host-api`) |
+| Proof | An internal pilot project runs for two weeks, including a bad release, a rollback, a host reboot and a Docker restart | 3e |
+
+### Where it runs
+
+Not on the production server at first. A separate host (or a temporary one) runs controller, API,
+edge and Caddy; the production server is untouched until the founder decides otherwise. This
+costs one server and removes any risk to existing customers. *Open question for the founder: which
+host, and is a second one for the build workload wanted from the start?*
+
+### Rollback plan
+
+- **Before the default flips:** nothing to undo; the engine has no customers.
+- **After it flipped, a problem appears:** set the default back to `coolify`. Projects already on the
+  engine keep running there; they are not forced back.
+- **A single project must leave the engine:** its source is still the same git repository, so it is
+  created again in Coolify from that source with the same environment variables (`host-api` keeps
+  the variable values; the engine API never returns them, by design), deployed there, then the
+  domain is pointed back (DNS record with a low TTL set in advance). The engine workload stays
+  stopped for a few days, then is deleted.
+- **The engine host is lost:** workloads are rebuilt from git on a new host from the engine's
+  Postgres backup (desired state) and the releases' images are rebuilt on demand; data volumes do
+  not exist yet, so databases are *not* moved to the engine in this phase.
+- Databases and anything with persistent volumes stay on Coolify until the engine has backups and
+  volumes (roadmap phase 5).
+
+## 2. Moving Coolify history and logs
+
+Goal: when a project moves, its history comes with it, and nothing is lost when Coolify is
+retired. Scope is design only until a backup copy has been measured.
+
+### What exists (to verify, not assume)
+
+From Coolify's public source, to be confirmed against a restored copy:
+
+| Data | Believed to live in | Notes |
+|---|---|---|
+| Deploy history per application | the `application_deployment_queues` table (status, commit, trigger, timestamps, and the deploy log text in a column) | The big one: each build log can be hundreds of KB |
+| Application runtime logs | Docker's own log files on the server (`json-file` driver), not in Coolify's database | Rotated; whatever is older is already gone |
+| Scheduled task and backup execution history | separate tables | Out of scope until backups exist in the engine |
+| Settings, environment variables | application tables (variables encrypted with Coolify's app key) | Variables move through the engine API, decrypted once on the operator's machine |
+
+### Step 1: inventory (read-only, on a copy)
+
+Restore the latest database backup to a throwaway Postgres on the operator's machine. Count rows
+and bytes per table, bytes of the log columns, oldest and newest record, and how many applications
+have history. Record the numbers here. No connection to the production database is made.
+
+### Step 2: decide by size
+
+- Deploy history is cheap to keep **as structure** (one row per deploy: status, commit, times,
+  trigger) and expensive **as logs**. Plan: import structure for everything; import each log capped
+  at the engine's 2 MiB per release, newest releases first; anything beyond the cap, and all
+  history of projects that will not move, is archived as compressed files (one per application) on
+  object storage under the operator's account, not imported.
+- Runtime logs: archive the server's Docker log files for the applications that move, compressed,
+  at the moment of the move; the engine's own log archive (phase 5) takes over afterwards.
+
+### Step 3: import tool
+
+An `engine-import` binary that reads an **export file** (a SQL dump or CSV of the chosen tables),
+never a live Coolify connection, and writes through the engine's store functions:
+
+- Releases get status mapped (`finished` to `superseded` or `live`, `failed`, `cancelled`), a new
+  additive column `releases.origin` (`imported:coolify`) and the original timestamps. They carry no
+  image (the image is gone), so they are history only: not eligible for rollback, shown as such.
+- Idempotent (keyed by the Coolify deployment id kept in `releases.external_id`), resumable, dry
+  run by default.
+- Secret scrub before writing: logs often contain tokens and customer data. A pass with the same
+  rules gitleaks uses, replacing matches with a marker; the scrub count is reported.
+- Per project, at the moment that project moves; there is no big-bang import.
+
+### Retention
+
+Imported and archived logs get the same retention as engine logs once that exists; until then the
+archive is kept for a period the founder sets, access limited to the operator. Customer-visible
+history never includes another customer's data (import is per application, owner kept).
+
+## 3. Order of work
+
+| Slice | Content |
+|---|---|
+| 3b | Scoped tokens and audit log; Postgres TLS; build-time variables and secrets |
+| 3c | On-demand TLS permission endpoint, reload benchmark, engine backups and restore, limits and disk bounds, health summary |
+| 3d | `host-api` integration with the `runtime` flag (coordinated release with the panel) |
+| 3e | Internal pilot, two weeks, the failure drills listed above |
+| 3f | Inventory of Coolify data on a restored backup, numbers recorded in section 2 |
+| 3g | `engine-import` and the first imported project |
+
+Slices 3b to 3c are engine-only and start now. 3d needs a decision in `host-api`; 3f needs a
+backup copy from the operator.
