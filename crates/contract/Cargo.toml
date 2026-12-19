@@ -10,5 +10,7 @@ name = "engine-migrate"
 path = "src/bin/migrate.rs"
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true
