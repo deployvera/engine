@@ -53,16 +53,33 @@ Key decisions (details in the [Turkish architecture doc](docs/tr/mimari.md), sec
 
 ## Try it
 
+One server, one Postgres, Docker with BuildKit, [Railpack](https://railpack.com) on the `PATH`
+(only for apps without a Dockerfile). Replace the connection string with your own.
+
 ```bash
-# schema
-ENGINE_DATABASE_URL=postgres://... cargo run -p contract --bin engine-migrate
+export ENGINE_DATABASE_URL=postgres://engine:secret@localhost/engine
 
-# agent: JSON lines on stdout; set ENGINE_NODE_ID too to mirror into Postgres
-cargo run -p agent --bin engine-agent
+cargo run -p contract --bin engine-migrate                    # schema
+cargo run -p controller --bin engine-controller &             # builds, runs, swaps
+ENGINE_API_TOKEN=change-me-to-something-long cargo run -p api --bin engine-api &
+cargo run -p edge --bin engine-edge &                          # needs a running Caddy admin API
 
-# edge: needs a running Caddy with its admin API
-cargo run -p edge --bin engine-edge
+T="Authorization: Bearer change-me-to-something-long"
+curl -s -H "$T" -H 'Content-Type: application/json' localhost:8080/v1/workloads -d '{
+  "id": "hello", "port": 3000, "hosts": ["hello.example.com"],
+  "source": {"kind": "git", "url": "https://github.com/example/app.git", "ref": "main"}}'
+curl -s -H "$T" -X POST localhost:8080/v1/workloads/hello/deploy      # 202, a release is queued
+curl -s -H "$T" localhost:8080/v1/workloads/hello/releases/1          # status and build log
+curl -s -H "$T" -X POST localhost:8080/v1/workloads/hello/rollback    # back to the previous release
 ```
+
+A repository with a `Dockerfile` is built with Docker, anything else with Railpack. A deploy starts
+the new container beside the old one, waits for `GET /` (configurable) to answer, then moves the
+route; if it never answers, the old container keeps serving and the release is `failed` with the
+container's last log lines. The API only writes desired state to Postgres and reads the result; the
+controller does the work and follows changes through `NOTIFY` instead of polling. The `agent`
+(`cargo run -p agent --bin engine-agent`, with `ENGINE_NODE_ID` to mirror into Postgres) is for
+multi-node setups and is not needed on one server yet.
 
 All configuration comes from environment variables; see [examples/engine.env.example](examples/engine.env.example).
 No domain, address or secret is built into the code.

@@ -19,10 +19,8 @@ use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::time::Duration;
 
-/// Marks containers the engine created; everything else on the host is left alone.
-pub const LABEL_MANAGED: &str = "engine.managed";
-pub const LABEL_WORKLOAD: &str = "engine.workload";
-pub const LABEL_RELEASE: &str = "engine.release";
+// Marks containers the engine created; everything else on the host is left alone.
+pub use contract::{LABEL_MANAGED, LABEL_RELEASE, LABEL_WORKLOAD};
 
 /// Containers publish their port on the loopback address only; the edge runs on the same host.
 const HOST_ADDRESS: &str = "127.0.0.1";

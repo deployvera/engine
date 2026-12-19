@@ -5,7 +5,11 @@ Licensed under the GNU Affero General Public License, version 3 only (see LICENS
 THIRD-PARTY CODE
 ================
 
-As of 2026-12-18 no third-party source code has been copied or adapted into this repository.
+As of 2026-12-19 no third-party source code has been copied or adapted into this repository.
+Ideas that shaped the design were taken from other projects and are credited in
+docs/prior-art.md (kamal-proxy for the health-gated swap, CapRover for replacing queued builds,
+Dokploy and Kamal for rollback as a new release, Railpack's documentation for the build call
+shape); the code was written independently.
 Dependencies fetched through Cargo are not listed here; their licences are checked in CI with
 cargo-deny (see deny.toml).
 

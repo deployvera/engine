@@ -47,6 +47,31 @@ of Docker output.
 - **Least privilege.** Bearer tokens carry scopes (`read`, `deploy`, `admin`) and may be limited
   to a set of workloads. Every mutation lands in the audit log with the token's name.
 
+## Implemented (single-server slice)
+
+`engine-api` serves a subset of the endpoints below; everything else in this document is still a
+design. Configuration is environment only: `ENGINE_DATABASE_URL`, `ENGINE_API_TOKEN` (at least 16
+characters), `ENGINE_API_LISTEN` (default `127.0.0.1:8080`; no TLS of its own, so keep it on a
+private network or behind the edge).
+
+| Call | Behaviour |
+|---|---|
+| `GET /healthz` | No auth. |
+| `GET /v1/info` | API and schema version. |
+| `GET/POST /v1/workloads`, `GET/PATCH/DELETE /v1/workloads/{id}` | Validation: id, port, hosts (lowercased, a host belongs to exactly one workload or route, otherwise 409), replicas 0 or 1, spec, git URL and ref, image reference. `PATCH` replaces `spec` as a whole. |
+| `POST .../deploy` | Optional `{"ref": ...}` (git) or `{"image": ...}` (image sources). Answers 202 with the queued release; a newer queued release cancels older queued ones. |
+| `POST .../restart`, `.../rollback` | A new release of the live image, or of an earlier release (`{"release": id}`, default the last superseded one). They go through the same health-gated swap as a deploy. |
+| `POST .../stop`, `.../start` | Set desired replicas to 0 or 1; the controller removes or recreates the container and the route. |
+| `GET .../releases`, `GET .../releases/{release}` | History; the detail carries the build and deploy log (the deploy part is written when the old container is retired, just after the release turns `live`). |
+| `GET/PUT .../env` | `GET` returns names only. `PUT` replaces all variables; they reach the container at the next deploy or restart. Values are stored in clear text in Postgres (see [schema.md](schema.md)). |
+| `GET .../logs?tail=&follow=` | Container output as text, or server-sent events with `follow=true`. |
+
+Errors are `application/problem+json`. Status is read as `generation` against
+`observed_generation` plus the latest release; the API never talks to the controller.
+
+Not implemented yet: scoped tokens, `Idempotency-Key`, `If-Match`, pagination cursors, events,
+metrics, domains and volumes as separate resources, move, backups, exec, OpenAPI document.
+
 ## Endpoints
 
 | Area | Method and path | Purpose |

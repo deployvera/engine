@@ -96,3 +96,22 @@ These are the problems that motivated the engine:
 Rendered Traefik/Caddy label output, actual S3 upload paths, Caddy reload time at thousands of
 routes, third-party Caddy storage plugin quality, trademark terms of the reviewed projects, and
 how fixed the Bollard issues are in 0.22.
+
+## Implemented so far, and what was taken
+
+Single-server slice, 2026-12-19. Nothing below is copied or adapted source; each line says which
+idea was used.
+
+| Part | Idea from | What we did ourselves |
+|---|---|---|
+| Health-gated swap (`controller/src/swap.rs`) | kamal-proxy: start the new target next to the live one, route only once it answers, keep the old one when it never does, drain afterwards | Own Rust over bollard; probe is a plain HTTP GET (`<500`); also treats a restarted container as unhealthy |
+| Replace queued builds (`work.rs`) | CapRover: a newer queued build replaces older ones | Done in SQL on `releases` (older `queued` rows become `cancelled`) |
+| Rollback and restart as releases (`management API`) | Dokploy rollbacks (image plus snapshot), Kamal (rollback is a normal deploy) | A release row holds the image; rollback and restart enqueue a new `built` release and pass the same swap |
+| Railpack build (`builder`) | Railpack docs and the integration scripts of its own repository (CLI `prepare` flags, `buildx` call with the frontend image) | Own process driver and log capture; frontend version pinned in code and CI |
+| One controller per database | Common Postgres practice (advisory lock) | `pg_try_advisory_lock` at start |
+| Bearer token with constant-time compare | Common practice | `subtle` crate |
+
+The Phase 3 line "port the target state machine" in the table above was narrowed to "use the idea":
+in a single-server setup the engine owns the container directly, so there is no load-balancer
+target to model; the state machine will matter again when the edge or agents balance several
+copies.
