@@ -1,4 +1,47 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Placeholder: filled in by the next slice of the roadmap (see docs/roadmap.md).
+//! `engine-controller`: builds, deploys and keeps running the workloads of the engine schema on
+//! this machine's Docker.
+//!
+//! Configuration (environment):
+//! - `ENGINE_DATABASE_URL` (required): Postgres holding the engine schema.
+//! - `ENGINE_WORK_DIR`: where sources are built (default: a directory under the system temp dir).
+//! - `ENGINE_BUILD_CONCURRENCY`: builds at the same time (default 1).
+//! - `ENGINE_RESYNC_SECONDS`: safety-net re-evaluation interval (default 30).
+//! - `ENGINE_BUILD_TIMEOUT_SECONDS`: limit for one build step (default 1200).
+//! - `ENGINE_RAILPACK_BIN`, `ENGINE_RAILPACK_FRONTEND`: Railpack binary and BuildKit frontend image.
+//! - `ENGINE_ALLOW_LOCAL_SOURCES=true`: accept `file://` repositories (local trials only).
 
-fn main() {}
+use controller::config::Config;
+use controller::runtime::DockerRuntime;
+use std::time::Duration;
+
+const RESTART_DELAY: Duration = Duration::from_secs(2);
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let config = match Config::from_env() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    };
+    let runtime = match DockerRuntime::connect() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("cannot connect to Docker: {error}");
+            std::process::exit(2);
+        }
+    };
+    loop {
+        tokio::select! {
+            result = controller::run(&config, &runtime) => {
+                if let Err(error) = result {
+                    eprintln!("controller stopped: {error}");
+                }
+            }
+            _ = tokio::signal::ctrl_c() => return,
+        }
+        tokio::time::sleep(RESTART_DELAY).await;
+    }
+}

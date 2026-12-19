@@ -1,0 +1,527 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The jobs the planner asks for: building and deploying a release, and converging a workload's
+//! containers and routes. Everything a job decides is recorded in `engine.releases`, so a client
+//! (and the operator) can see why a deploy failed.
+
+use crate::config::Config;
+use crate::plan::{self, RouteView, WorkloadView};
+use crate::runtime::{ContainerSpec, Instance, Runtime};
+use crate::swap::{Plan, retire, start_and_wait};
+use builder::{Build, Log, Strategy};
+use contract::model::{Source, Workload};
+use contract::store;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::time::Duration;
+use tokio::sync::Semaphore;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::time::sleep;
+use tokio_postgres::Client;
+
+const LOG_FLUSH_DELAY: Duration = Duration::from_millis(300);
+/// A build log can be large; keep the first part and say so.
+const MAX_LOG_BYTES: usize = 2 * 1024 * 1024;
+const STOP_GRACE: Duration = Duration::from_secs(10);
+
+/// What a job needs.
+pub struct Ctx<'a, R> {
+    pub client: &'a Client,
+    pub runtime: &'a R,
+    pub config: &'a Config,
+    pub builds: &'a Semaphore,
+}
+
+fn text(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
+
+/// A snapshot of everything the planner compares.
+pub struct Snapshot {
+    pub views: Vec<WorkloadView>,
+    pub pending: HashSet<String>,
+    pub instances: Vec<Instance>,
+    pub routes: Vec<RouteView>,
+}
+
+pub async fn snapshot<R: Runtime>(client: &Client, runtime: &R) -> Result<Snapshot, String> {
+    let workloads = store::list_workloads(client).await.map_err(text)?;
+    let latest: HashMap<String, String> = client
+        .query(
+            "SELECT DISTINCT ON (workload_id) workload_id, status FROM engine.releases
+             ORDER BY workload_id, id DESC",
+            &[],
+        )
+        .await
+        .map_err(text)?
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    let pending = client
+        .query(
+            "SELECT DISTINCT workload_id FROM engine.releases WHERE status IN ('queued', 'built')",
+            &[],
+        )
+        .await
+        .map_err(text)?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let routes = client
+        .query(
+            "SELECT host, workload_id, upstreams FROM engine.routes WHERE workload_id IS NOT NULL",
+            &[],
+        )
+        .await
+        .map_err(text)?
+        .iter()
+        .map(|row| RouteView { host: row.get(0), workload_id: row.get(1), upstreams: row.get(2) })
+        .collect();
+    let views = workloads.iter().map(|w| view(w, latest.get(&w.id).cloned())).collect();
+    Ok(Snapshot { views, pending, instances: runtime.list().await?, routes })
+}
+
+fn view(workload: &Workload, latest_release: Option<String>) -> WorkloadView {
+    WorkloadView {
+        id: workload.id.clone(),
+        replicas: workload.replicas,
+        hosts: workload.hosts.clone(),
+        image: workload.image.clone(),
+        generation: workload.generation,
+        observed_generation: workload.observed_generation,
+        current_release: workload.current_release,
+        latest_release,
+    }
+}
+
+/// Releases that were being worked on when the controller stopped cannot be resumed safely.
+pub async fn fail_interrupted(client: &Client) -> Result<u64, String> {
+    client
+        .execute(
+            "UPDATE engine.releases SET status = 'failed', finished_at = now(),
+                 error = 'interrupted by a controller restart'
+             WHERE status IN ('building', 'deploying')",
+            &[],
+        )
+        .await
+        .map_err(text)
+}
+
+/// Removes build directories a crashed controller left behind.
+pub async fn clean_work_dir(config: &Config) -> Result<(), String> {
+    tokio::fs::create_dir_all(&config.work_dir).await.map_err(text)?;
+    let mut entries = tokio::fs::read_dir(&config.work_dir).await.map_err(text)?;
+    while let Some(entry) = entries.next_entry().await.map_err(text)? {
+        if entry.file_name().to_string_lossy().starts_with("build-") {
+            let _ = tokio::fs::remove_dir_all(entry.path()).await;
+        }
+    }
+    Ok(())
+}
+
+pub async fn remove_orphan<R: Runtime>(runtime: &R, container: &str) {
+    match runtime.stop(container, STOP_GRACE).await {
+        Ok(()) => eprintln!("removed orphan container {container}"),
+        Err(error) => eprintln!("cannot remove orphan container {container}: {error}"),
+    }
+}
+
+// --- releases -------------------------------------------------------------------------------
+
+struct Pending {
+    id: i64,
+    status: String,
+    source_ref: Option<String>,
+    image: Option<String>,
+}
+
+/// Works through the workload's queued and built releases, oldest first. A newer queued release
+/// replaces older queued ones that have not started building.
+pub async fn release_job<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &str) {
+    loop {
+        match next_release(ctx.client, workload_id).await {
+            Ok(Some(pending)) => {
+                if let Err(error) = process(ctx, workload_id, pending).await {
+                    eprintln!("release job for {workload_id} stopped: {error}");
+                    return;
+                }
+            }
+            Ok(None) => return,
+            Err(error) => {
+                eprintln!("cannot read releases of {workload_id}: {error}");
+                return;
+            }
+        }
+    }
+}
+
+async fn next_release(client: &Client, workload_id: &str) -> Result<Option<Pending>, String> {
+    client
+        .execute(
+            "UPDATE engine.releases SET status = 'cancelled', finished_at = now(),
+                 error = 'replaced by a newer queued release'
+             WHERE workload_id = $1 AND status = 'queued'
+               AND id < (SELECT max(id) FROM engine.releases
+                         WHERE workload_id = $1 AND status = 'queued')",
+            &[&workload_id],
+        )
+        .await
+        .map_err(text)?;
+    let row = client
+        .query_opt(
+            "SELECT id, status, source_ref, image FROM engine.releases
+             WHERE workload_id = $1 AND status IN ('queued', 'built') ORDER BY id LIMIT 1",
+            &[&workload_id],
+        )
+        .await
+        .map_err(text)?;
+    Ok(row.map(|row| Pending {
+        id: row.get(0),
+        status: row.get(1),
+        source_ref: row.get(2),
+        image: row.get(3),
+    }))
+}
+
+async fn process<R: Runtime>(
+    ctx: &Ctx<'_, R>,
+    workload_id: &str,
+    mut pending: Pending,
+) -> Result<(), String> {
+    let Some(workload) = store::get_workload(ctx.client, workload_id).await.map_err(text)? else {
+        return Ok(()); // deleted; its releases went with it
+    };
+    if pending.status == "queued" {
+        match build_phase(ctx, &workload, &pending).await? {
+            Some(image) => pending.image = Some(image),
+            None => return Ok(()),
+        }
+    }
+    deploy_phase(ctx, &workload, &pending).await
+}
+
+/// Appends the lines of `rx` to the release's log, a batch at a time.
+async fn flush_log(client: &Client, release_id: i64, mut rx: UnboundedReceiver<String>) {
+    let mut written = 0usize;
+    while let Some(first) = rx.recv().await {
+        let mut batch = first + "\n";
+        sleep(LOG_FLUSH_DELAY).await;
+        while let Ok(line) = rx.try_recv() {
+            batch.push_str(&line);
+            batch.push('\n');
+        }
+        if written >= MAX_LOG_BYTES {
+            continue;
+        }
+        written += batch.len();
+        if written >= MAX_LOG_BYTES {
+            batch.push_str("[log truncated]\n");
+        }
+        let appended = client
+            .execute(
+                "UPDATE engine.releases SET log = log || $2 WHERE id = $1",
+                &[&release_id, &batch],
+            )
+            .await;
+        if let Err(error) = appended {
+            eprintln!("cannot write the log of release {release_id}: {error}");
+        }
+    }
+}
+
+/// Runs `work` with a log sender and stores what it logs in the release while it runs.
+async fn logged<T, F, Fut>(client: &Client, release_id: i64, work: F) -> T
+where
+    F: FnOnce(Log) -> Fut,
+    Fut: Future<Output = T>,
+{
+    let (tx, rx) = unbounded_channel();
+    let (result, ()) = tokio::join!(work(tx), flush_log(client, release_id, rx));
+    result
+}
+
+async fn set_status(client: &Client, release_id: i64, status: &str) -> Result<(), String> {
+    client
+        .execute("UPDATE engine.releases SET status = $2 WHERE id = $1", &[&release_id, &status])
+        .await
+        .map(|_| ())
+        .map_err(text)
+}
+
+/// Records a failure: the release is `failed` with the reason, the previous release keeps serving.
+async fn fail_release(client: &Client, release_id: i64, reason: &str) -> Result<(), String> {
+    eprintln!("release {release_id} failed: {reason}");
+    let line = format!("ERROR: {reason}\n");
+    client
+        .execute(
+            "UPDATE engine.releases SET status = 'failed', error = $2, log = log || $3,
+                 finished_at = now() WHERE id = $1",
+            &[&release_id, &reason, &line],
+        )
+        .await
+        .map(|_| ())
+        .map_err(text)
+}
+
+/// Fetches and builds. `Ok(None)` means the build failed and was recorded; `Err` is a database
+/// problem (the periodic resync retries).
+async fn build_phase<R: Runtime>(
+    ctx: &Ctx<'_, R>,
+    workload: &Workload,
+    pending: &Pending,
+) -> Result<Option<String>, String> {
+    let _permit = ctx.builds.acquire().await.map_err(text)?;
+    set_status(ctx.client, pending.id, "building").await?;
+    let built =
+        logged(
+            ctx.client,
+            pending.id,
+            |log| async move { build(ctx, workload, pending, &log).await },
+        )
+        .await;
+    match built {
+        Ok(image) => {
+            ctx.client
+                .execute(
+                    "UPDATE engine.releases SET status = 'built', image = $2 WHERE id = $1",
+                    &[&pending.id, &image],
+                )
+                .await
+                .map_err(text)?;
+            Ok(Some(image))
+        }
+        Err(reason) => {
+            fail_release(ctx.client, pending.id, &reason).await?;
+            Ok(None)
+        }
+    }
+}
+
+async fn build<R: Runtime>(
+    ctx: &Ctx<'_, R>,
+    workload: &Workload,
+    pending: &Pending,
+    log: &Log,
+) -> Result<String, String> {
+    let Some(Source::Git { url, git_ref }) = &workload.source else {
+        return Err("only workloads with a git source can be built".into());
+    };
+    let dir = tempfile::Builder::new()
+        .prefix("build-")
+        .tempdir_in(&ctx.config.work_dir)
+        .map_err(|error| format!("cannot create a build directory: {error}"))?;
+    let source = dir.path().join("src");
+    let scratch = dir.path().join("scratch");
+    tokio::fs::create_dir_all(&scratch).await.map_err(text)?;
+
+    let requested = pending.source_ref.as_deref().or(git_ref.as_deref());
+    let commit = builder::fetch_git(url, requested, &source, &ctx.config.tools, log).await?;
+    let _ = log.send(format!("commit {commit}"));
+    ctx.client
+        .execute(
+            "UPDATE engine.releases SET source_ref = $2 WHERE id = $1",
+            &[&pending.id, &commit],
+        )
+        .await
+        .map_err(text)?;
+
+    let tag = format!("engine/{}:{}", workload.id, pending.id);
+    let strategy = workload.spec.strategy.as_deref().and_then(Strategy::parse);
+    let request = Build { context: &source, tag: &tag, strategy, scratch: &scratch };
+    builder::build(&request, &ctx.config.tools, log).await?;
+    Ok(tag)
+}
+
+/// Starts the new container, waits for it, moves the route, retires the old containers.
+async fn deploy_phase<R: Runtime>(
+    ctx: &Ctx<'_, R>,
+    workload: &Workload,
+    pending: &Pending,
+) -> Result<(), String> {
+    let Some(image) = pending.image.clone() else {
+        return fail_release(ctx.client, pending.id, "the release has no image").await;
+    };
+    let Some(port) = workload.port.and_then(|port| u16::try_from(port).ok()) else {
+        return fail_release(ctx.client, pending.id, "the workload has no port").await;
+    };
+    set_status(ctx.client, pending.id, "deploying").await?;
+
+    let mut env = store::env_pairs(ctx.client, &workload.id).await.map_err(text)?;
+    env.retain(|(key, _)| key != "PORT");
+    env.push(("PORT".into(), port.to_string()));
+    let limits = &workload.spec.limits;
+    let health = &workload.spec.health;
+    let plan = Plan {
+        spec: ContainerSpec {
+            name: format!("engine-{}-r{}", workload.id, pending.id),
+            image: image.clone(),
+            workload: workload.id.clone(),
+            release: pending.id,
+            container_port: port,
+            env,
+            memory_bytes: limits
+                .memory_mb
+                .and_then(|mb| i64::try_from(mb).ok()?.checked_mul(1 << 20)),
+            nano_cpus: limits.cpus.map(|cpus| (cpus * 1e9) as i64),
+        },
+        health_path: health.path.clone(),
+        timeout: Duration::from_secs(health.timeout_seconds),
+        interval: Duration::from_millis(health.interval_ms),
+    };
+    let drain = Duration::from_secs(workload.spec.drain_seconds);
+
+    let outcome = logged(ctx.client, pending.id, |log| async move {
+        let started = start_and_wait(ctx.runtime, &plan, &log).await?;
+        let upstream = started.upstream().ok_or("the container has no published port")?;
+        if let Err(error) = go_live(ctx.client, &workload.id, pending.id, &image, &upstream).await {
+            let _ = ctx.runtime.stop(&started.id, Duration::ZERO).await;
+            return Err(error);
+        }
+        let _ = log.send("traffic moved to the new container".to_owned());
+        let all = ctx.runtime.list().await.unwrap_or_default();
+        let old: Vec<Instance> = all
+            .into_iter()
+            .filter(|instance| instance.workload == workload.id && instance.release != pending.id)
+            .collect();
+        retire(ctx.runtime, &old, drain, &log).await;
+        Ok::<(), String>(())
+    })
+    .await;
+    match outcome {
+        Ok(()) => Ok(()),
+        Err(reason) => fail_release(ctx.client, pending.id, &reason).await,
+    }
+}
+
+/// Points the workload's routes at the new container and records the release as live. Reads the
+/// workload again: its hosts may have changed while the build ran.
+async fn go_live(
+    client: &Client,
+    workload_id: &str,
+    release_id: i64,
+    image: &str,
+    upstream: &str,
+) -> Result<(), String> {
+    let Some(workload) = store::get_workload(client, workload_id).await.map_err(text)? else {
+        return Err("the workload was deleted during the deploy".into());
+    };
+    sync_routes(client, workload_id, &workload.hosts, &[upstream.to_owned()]).await?;
+    client
+        .execute(
+            "UPDATE engine.releases SET status = 'superseded', finished_at = COALESCE(finished_at, now())
+             WHERE workload_id = $1 AND status = 'live' AND id <> $2",
+            &[&workload_id, &release_id],
+        )
+        .await
+        .map_err(text)?;
+    client
+        .execute(
+            "UPDATE engine.releases SET status = 'live', error = NULL, finished_at = now() WHERE id = $1",
+            &[&release_id],
+        )
+        .await
+        .map_err(text)?;
+    client
+        .execute(
+            "UPDATE engine.workloads SET image = $2, current_release = $3, observed_generation = $4
+             WHERE id = $1",
+            &[&workload_id, &image, &release_id, &workload.generation],
+        )
+        .await
+        .map_err(text)?;
+    Ok(())
+}
+
+// --- routes and convergence ------------------------------------------------------------------
+
+/// Makes the routes this workload owns exactly `hosts` -> `upstreams`. Only rows the workload
+/// owns are changed: a host that belongs to someone else is left alone.
+async fn sync_routes(
+    client: &Client,
+    workload_id: &str,
+    hosts: &[String],
+    upstreams: &[String],
+) -> Result<(), String> {
+    for host in hosts {
+        client
+            .execute(
+                "INSERT INTO engine.routes (host, upstreams, workload_id) VALUES ($1, $2, $3)
+                 ON CONFLICT (host) DO UPDATE
+                    SET upstreams = EXCLUDED.upstreams, updated_at = now()
+                  WHERE engine.routes.workload_id = EXCLUDED.workload_id
+                    AND engine.routes.upstreams IS DISTINCT FROM EXCLUDED.upstreams",
+                &[host, &upstreams, &workload_id],
+            )
+            .await
+            .map_err(text)?;
+    }
+    client
+        .execute(
+            "DELETE FROM engine.routes WHERE workload_id = $1 AND NOT (host = ANY($2))",
+            &[&workload_id, &hosts],
+        )
+        .await
+        .map_err(text)?;
+    Ok(())
+}
+
+/// Brings one workload's containers and routes in line with its desired state.
+pub async fn converge_job<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &str) {
+    if let Err(error) = converge(ctx, workload_id).await {
+        eprintln!("converging {workload_id} failed: {error}");
+    }
+}
+
+async fn converge<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &str) -> Result<(), String> {
+    let client = ctx.client;
+    let Some(workload) = store::get_workload(client, workload_id).await.map_err(text)? else {
+        return Ok(());
+    };
+    let instances: Vec<Instance> = ctx
+        .runtime
+        .list()
+        .await?
+        .into_iter()
+        .filter(|instance| instance.workload == workload.id)
+        .collect();
+    let latest: Option<String> = client
+        .query_opt(
+            "SELECT status FROM engine.releases WHERE workload_id = $1 ORDER BY id DESC LIMIT 1",
+            &[&workload_id],
+        )
+        .await
+        .map_err(text)?
+        .map(|row| row.get(0));
+    let view = view(&workload, latest);
+
+    if workload.replicas <= 0 {
+        for instance in &instances {
+            ctx.runtime.stop(&instance.id, STOP_GRACE).await?;
+        }
+        sync_routes(client, workload_id, &[], &[]).await?;
+    } else {
+        let upstreams = plan::desired_upstreams(&view, &instances);
+        if upstreams.is_empty() {
+            if view.latest_release.as_deref() == Some("live") && !workload.image.is_empty() {
+                eprintln!("{workload_id}: the container is gone, redeploying the live image");
+                store::enqueue_image(client, workload_id, &workload.image, "recovery")
+                    .await
+                    .map_err(text)?;
+                return Ok(()); // the new release is picked up by the next pass
+            }
+        } else {
+            for leftover in plan::leftovers(&view, &instances) {
+                ctx.runtime.stop(&leftover.id, STOP_GRACE).await?;
+            }
+            sync_routes(client, workload_id, &workload.hosts, &upstreams).await?;
+        }
+    }
+    client
+        .execute(
+            "UPDATE engine.workloads SET observed_generation = $2
+             WHERE id = $1 AND observed_generation <> $2",
+            &[&workload_id, &workload.generation],
+        )
+        .await
+        .map_err(text)?;
+    Ok(())
+}
