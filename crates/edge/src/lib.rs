@@ -8,9 +8,7 @@
 pub mod caddy;
 
 use caddy::{Options, Route};
-use std::future::poll_fn;
-use tokio::sync::mpsc::unbounded_channel;
-use tokio_postgres::{AsyncMessage, Client, NoTls};
+use tokio_postgres::Client;
 
 pub struct Config {
     pub database_url: String,
@@ -44,23 +42,7 @@ pub async fn sync_once(
 /// Syncs once, then again after every change notification. Returns when the database
 /// connection ends (the caller reconnects).
 pub async fn run(config: &Config) -> Result<(), String> {
-    let (client, mut connection) =
-        tokio_postgres::connect(&config.database_url, NoTls).await.map_err(|e| e.to_string())?;
-    let (notify, mut notified) = unbounded_channel::<()>();
-    tokio::spawn(async move {
-        while let Some(message) = poll_fn(|cx| connection.poll_message(cx)).await {
-            match message {
-                Ok(AsyncMessage::Notification(_)) => {
-                    let _ = notify.send(());
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    eprintln!("database connection failed: {error}");
-                    break;
-                }
-            }
-        }
-    });
+    let (client, mut notified) = contract::listen(&config.database_url).await?;
     contract::check(&client).await?;
     client
         .batch_execute(&format!("LISTEN {}", contract::ROUTES_CHANNEL))

@@ -67,7 +67,7 @@ pub async fn run(mut receiver: UnboundedReceiver<Message>, url: String, node_id:
 }
 
 async fn connect(url: &str) -> Result<Client, String> {
-    let client = contract::connect(url).await.map_err(|error| error.to_string())?;
+    let client = contract::connect(url).await?;
     contract::check(&client).await?;
     Ok(client)
 }

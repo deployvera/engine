@@ -67,5 +67,10 @@ you change a workload's spec. For a static setup, write `engine.routes` directly
 
 ## Known limits
 
-The Postgres connection is currently plain TCP (no TLS). Run it over a private network or
-WireGuard until TLS support lands.
+Postgres connections use TLS with a verified certificate (rustls). `sslmode=disable` means
+plaintext; anything else means TLS against the system roots, or against `ENGINE_DATABASE_CA_FILE`
+when the server uses a private CA. A database on another host must say `sslmode=require` in the URL,
+or the components refuse to start, unless `ENGINE_DATABASE_ALLOW_PLAINTEXT=true` says the network is
+private. Loopback and Unix sockets may stay plaintext. The check includes the host name, so the
+certificate must name the host you connect to. The same settings apply to the agent, controller,
+edge, API and `engine-migrate`.

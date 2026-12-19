@@ -46,7 +46,12 @@ impl AppState {
             pool: Some(deadpool_postgres::PoolConfig::new(8)),
             ..PoolConfig::default()
         };
-        let pool = config.create_pool(Some(Runtime::Tokio1), NoTls).map_err(|e| e.to_string())?;
+        let pool = match contract::tls_connector(database_url, &contract::TlsSettings::from_env())?
+        {
+            Some(tls) => config.create_pool(Some(Runtime::Tokio1), tls),
+            None => config.create_pool(Some(Runtime::Tokio1), NoTls),
+        }
+        .map_err(|error| error.to_string())?;
         let docker = bollard::Docker::connect_with_local_defaults().map_err(|e| e.to_string())?;
         Ok(Self { pool, docker, token: Arc::from(token), allow_local_sources })
     }

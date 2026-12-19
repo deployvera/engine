@@ -23,12 +23,11 @@ use futures_util::stream::FuturesUnordered;
 use plan::Action;
 use runtime::Runtime;
 use std::collections::{HashMap, HashSet};
-use std::future::{Future, poll_fn};
+use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
-use tokio::sync::{Semaphore, mpsc::unbounded_channel};
+use tokio::sync::Semaphore;
 use tokio::time::{Instant, sleep};
-use tokio_postgres::{AsyncMessage, NoTls};
 use work::Ctx;
 
 /// Arbitrary constant: only one controller may hold it.
@@ -43,24 +42,7 @@ type Job<'a> = Pin<Box<dyn Future<Output = (String, bool)> + 'a>>;
 
 /// Runs until the database connection ends or a fatal problem occurs (the caller restarts it).
 pub async fn run<R: Runtime>(config: &Config, runtime: &R) -> Result<(), String> {
-    let (client, mut connection) = tokio_postgres::connect(&config.database_url, NoTls)
-        .await
-        .map_err(|error| error.to_string())?;
-    let (notify, mut notified) = unbounded_channel::<()>();
-    tokio::spawn(async move {
-        while let Some(message) = poll_fn(|cx| connection.poll_message(cx)).await {
-            match message {
-                Ok(AsyncMessage::Notification(_)) => {
-                    let _ = notify.send(());
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    eprintln!("database connection failed: {error}");
-                    break;
-                }
-            }
-        }
-    });
+    let (client, mut notified) = contract::listen(&config.database_url).await?;
     contract::check(&client).await?;
     let locked: bool = client
         .query_one("SELECT pg_try_advisory_lock($1)", &[&LOCK_KEY])

@@ -57,7 +57,7 @@ One server, one Postgres, Docker with BuildKit, [Railpack](https://railpack.com)
 (only for apps without a Dockerfile). Replace the connection string with your own.
 
 ```bash
-export ENGINE_DATABASE_URL=postgres://engine:secret@localhost/engine
+export ENGINE_DATABASE_URL=postgres://engine:secret@localhost/engine   # remote host: add ?sslmode=require
 
 cargo run -p contract --bin engine-migrate                    # schema
 cargo run -p controller --bin engine-controller &             # builds, runs, swaps
