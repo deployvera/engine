@@ -83,6 +83,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
 
+  audit:
+    # RustSec advisories, including unmaintained and yanked crates (cargo-deny checks the same
+    # database for vulnerabilities; this job is the stricter second opinion).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit --deny warnings
+
   secrets:
     runs-on: ubuntu-latest
     steps:
