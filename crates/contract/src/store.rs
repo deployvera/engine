@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Queries every client of the contract needs: workloads, releases and environment variables.
+//! The controller's own bookkeeping (build state, routes) lives in the controller crate.
+
+use crate::model::{Release, Source, Spec, Workload};
+use std::fmt;
+use tokio_postgres::error::SqlState;
+use tokio_postgres::{Client, Row};
+
+#[derive(Debug)]
+pub enum Error {
+    Db(tokio_postgres::Error),
+    /// A stored document no longer matches its type.
+    Data(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Db(error) => write!(f, "database error: {error}"),
+            Error::Data(message) => write!(f, "invalid stored data: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<tokio_postgres::Error> for Error {
+    fn from(error: tokio_postgres::Error) -> Self {
+        Error::Db(error)
+    }
+}
+
+impl Error {
+    fn has_code(&self, code: &SqlState) -> bool {
+        matches!(self, Error::Db(error) if error.code() == Some(code))
+    }
+
+    pub fn is_unique_violation(&self) -> bool {
+        self.has_code(&SqlState::UNIQUE_VIOLATION)
+    }
+
+    pub fn is_foreign_key_violation(&self) -> bool {
+        self.has_code(&SqlState::FOREIGN_KEY_VIOLATION)
+    }
+}
+
+const WORKLOAD_COLUMNS: &str = "id, image, replicas, node_id, port, hosts, spec, source, \
+                                generation, observed_generation, current_release";
+
+const RELEASE_COLUMNS: &str = "id, workload_id, status, source_ref, image, error, \
+    to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at, \
+    to_char(finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS finished_at";
+
+fn to_workload(row: &Row) -> Result<Workload, Error> {
+    let spec: serde_json::Value = row.get("spec");
+    let source: Option<serde_json::Value> = row.get("source");
+    Ok(Workload {
+        id: row.get("id"),
+        image: row.get("image"),
+        replicas: row.get("replicas"),
+        node_id: row.get("node_id"),
+        port: row.get("port"),
+        hosts: row.get("hosts"),
+        spec: serde_json::from_value::<Spec>(spec)
+            .map_err(|error| Error::Data(format!("workload spec: {error}")))?,
+        source: source
+            .map(serde_json::from_value::<Source>)
+            .transpose()
+            .map_err(|error| Error::Data(format!("workload source: {error}")))?,
+        generation: row.get("generation"),
+        observed_generation: row.get("observed_generation"),
+        current_release: row.get("current_release"),
+    })
+}
+
+fn to_release(row: &Row, log: Option<String>) -> Release {
+    Release {
+        id: row.get("id"),
+        workload_id: row.get("workload_id"),
+        status: row.get("status"),
+        source_ref: row.get("source_ref"),
+        image: row.get("image"),
+        error: row.get("error"),
+        created_at: row.get("created_at"),
+        finished_at: row.get("finished_at"),
+        log,
+    }
+}
+
+fn to_json<T: serde::Serialize>(value: &T) -> Result<serde_json::Value, Error> {
+    serde_json::to_value(value).map_err(|error| Error::Data(error.to_string()))
+}
+
+/// Fields of a new workload.
+#[derive(Debug, Clone)]
+pub struct NewWorkload {
+    pub id: String,
+    pub source: Option<Source>,
+    pub port: Option<i32>,
+    pub hosts: Vec<String>,
+    pub spec: Spec,
+    pub replicas: i32,
+    pub node_id: Option<String>,
+}
+
+/// Fields to change; `None` leaves a field as it is.
+#[derive(Debug, Clone, Default)]
+pub struct WorkloadPatch {
+    pub port: Option<i32>,
+    pub hosts: Option<Vec<String>>,
+    pub spec: Option<Spec>,
+    pub source: Option<Source>,
+    pub replicas: Option<i32>,
+}
+
+pub async fn list_workloads(client: &Client) -> Result<Vec<Workload>, Error> {
+    let sql = format!("SELECT {WORKLOAD_COLUMNS} FROM engine.workloads ORDER BY id");
+    client.query(&sql, &[]).await?.iter().map(to_workload).collect()
+}
+
+pub async fn get_workload(client: &Client, id: &str) -> Result<Option<Workload>, Error> {
+    let sql = format!("SELECT {WORKLOAD_COLUMNS} FROM engine.workloads WHERE id = $1");
+    client.query_opt(&sql, &[&id]).await?.as_ref().map(to_workload).transpose()
+}
+
+pub async fn create_workload(client: &Client, new: &NewWorkload) -> Result<Workload, Error> {
+    let spec = to_json(&new.spec)?;
+    let source = new.source.as_ref().map(to_json).transpose()?;
+    let sql = format!(
+        "INSERT INTO engine.workloads (id, image, replicas, node_id, port, hosts, spec, source)
+         VALUES ($1, '', $2, $3, $4, $5, $6, $7) RETURNING {WORKLOAD_COLUMNS}"
+    );
+    let row = client
+        .query_one(
+            &sql,
+            &[&new.id, &new.replicas, &new.node_id, &new.port, &new.hosts, &spec, &source],
+        )
+        .await?;
+    to_workload(&row)
+}
+
+/// Applies the patch and bumps `generation`. `None` when the workload does not exist.
+pub async fn update_workload(
+    client: &Client,
+    id: &str,
+    patch: &WorkloadPatch,
+) -> Result<Option<Workload>, Error> {
+    let spec = patch.spec.as_ref().map(to_json).transpose()?;
+    let source = patch.source.as_ref().map(to_json).transpose()?;
+    let sql = format!(
+        "UPDATE engine.workloads SET
+             port = COALESCE($2, port), hosts = COALESCE($3, hosts), spec = COALESCE($4, spec),
+             source = COALESCE($5, source), replicas = COALESCE($6, replicas),
+             generation = generation + 1, updated_at = now()
+         WHERE id = $1 RETURNING {WORKLOAD_COLUMNS}"
+    );
+    let row = client
+        .query_opt(&sql, &[&id, &patch.port, &patch.hosts, &spec, &source, &patch.replicas])
+        .await?;
+    row.as_ref().map(to_workload).transpose()
+}
+
+/// Deletes the workload with its releases and variables, and the routes the controller wrote
+/// for it. The controller removes its containers afterwards. Returns whether it existed.
+pub async fn delete_workload(client: &Client, id: &str) -> Result<bool, Error> {
+    client.execute("DELETE FROM engine.routes WHERE workload_id = $1", &[&id]).await?;
+    Ok(client.execute("DELETE FROM engine.workloads WHERE id = $1", &[&id]).await? > 0)
+}
+
+/// Queues a build from the workload's source. `git_ref` overrides the configured ref.
+pub async fn enqueue_build(
+    client: &Client,
+    workload_id: &str,
+    git_ref: Option<&str>,
+) -> Result<Release, Error> {
+    let sql = format!(
+        "INSERT INTO engine.releases (workload_id, status, source_ref)
+         VALUES ($1, 'queued', $2) RETURNING {RELEASE_COLUMNS}"
+    );
+    Ok(to_release(&client.query_one(&sql, &[&workload_id, &git_ref]).await?, None))
+}
+
+/// Queues a release of an image that already exists (an image source, a restart, a rollback).
+/// `origin` is recorded in `source_ref`.
+pub async fn enqueue_image(
+    client: &Client,
+    workload_id: &str,
+    image: &str,
+    origin: &str,
+) -> Result<Release, Error> {
+    let sql = format!(
+        "INSERT INTO engine.releases (workload_id, status, source_ref, image)
+         VALUES ($1, 'built', $2, $3) RETURNING {RELEASE_COLUMNS}"
+    );
+    Ok(to_release(&client.query_one(&sql, &[&workload_id, &origin, &image]).await?, None))
+}
+
+pub async fn list_releases(
+    client: &Client,
+    workload_id: &str,
+    limit: i64,
+) -> Result<Vec<Release>, Error> {
+    let sql = format!(
+        "SELECT {RELEASE_COLUMNS} FROM engine.releases WHERE workload_id = $1
+         ORDER BY id DESC LIMIT $2"
+    );
+    let rows = client.query(&sql, &[&workload_id, &limit]).await?;
+    Ok(rows.iter().map(|row| to_release(row, None)).collect())
+}
+
+/// One release with its log.
+pub async fn get_release(
+    client: &Client,
+    workload_id: &str,
+    release_id: i64,
+) -> Result<Option<Release>, Error> {
+    let sql = format!(
+        "SELECT {RELEASE_COLUMNS}, log FROM engine.releases WHERE workload_id = $1 AND id = $2"
+    );
+    let row = client.query_opt(&sql, &[&workload_id, &release_id]).await?;
+    Ok(row.map(|row| {
+        let log: String = row.get("log");
+        to_release(&row, Some(log))
+    }))
+}
+
+/// The release a rollback would redeploy: `requested` when given (it must have run before),
+/// otherwise the most recent superseded one.
+pub async fn rollback_target(
+    client: &Client,
+    workload_id: &str,
+    requested: Option<i64>,
+) -> Result<Option<Release>, Error> {
+    let sql = format!(
+        "SELECT {RELEASE_COLUMNS} FROM engine.releases
+         WHERE workload_id = $1 AND COALESCE(image, '') <> ''
+           AND (($2::bigint IS NULL AND status = 'superseded')
+             OR ($2::bigint IS NOT NULL AND id = $2 AND status IN ('live', 'superseded')))
+         ORDER BY id DESC LIMIT 1"
+    );
+    let row = client.query_opt(&sql, &[&workload_id, &requested]).await?;
+    Ok(row.map(|row| to_release(&row, None)))
+}
+
+pub async fn env_keys(client: &Client, workload_id: &str) -> Result<Vec<String>, Error> {
+    let rows = client
+        .query(
+            "SELECT key FROM engine.workload_env WHERE workload_id = $1 ORDER BY key",
+            &[&workload_id],
+        )
+        .await?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
+/// Keys and values, for starting containers. Never expose the values through an API.
+pub async fn env_pairs(client: &Client, workload_id: &str) -> Result<Vec<(String, String)>, Error> {
+    let rows = client
+        .query(
+            "SELECT key, value FROM engine.workload_env WHERE workload_id = $1 ORDER BY key",
+            &[&workload_id],
+        )
+        .await?;
+    Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+}
+
+/// Replaces all variables of a workload and bumps its generation.
+pub async fn replace_env(
+    client: &mut Client,
+    workload_id: &str,
+    pairs: &[(String, String)],
+) -> Result<(), Error> {
+    let transaction = client.transaction().await?;
+    transaction
+        .execute("DELETE FROM engine.workload_env WHERE workload_id = $1", &[&workload_id])
+        .await?;
+    for (key, value) in pairs {
+        transaction
+            .execute(
+                "INSERT INTO engine.workload_env (workload_id, key, value) VALUES ($1, $2, $3)",
+                &[&workload_id, key, value],
+            )
+            .await?;
+    }
+    transaction
+        .execute(
+            "UPDATE engine.workloads SET generation = generation + 1, updated_at = now()
+             WHERE id = $1",
+            &[&workload_id],
+        )
+        .await?;
+    transaction.commit().await?;
+    Ok(())
+}

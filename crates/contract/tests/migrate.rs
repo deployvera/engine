@@ -21,5 +21,8 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
         .await
         .unwrap();
     let names: Vec<String> = tables.iter().map(|row| row.get(0)).collect();
-    assert_eq!(names, ["instances", "nodes", "routes", "schema_version", "workloads"]);
+    assert_eq!(
+        names,
+        ["instances", "nodes", "releases", "routes", "schema_version", "workload_env", "workloads"]
+    );
 }
