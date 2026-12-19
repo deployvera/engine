@@ -23,9 +23,19 @@ struct Api {
 
 impl Api {
     async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        self.call_as(TOKEN, method, path, body).await
+    }
+
+    async fn call_as(
+        &self,
+        token: &str,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
         let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
         let mut request =
-            self.http.request(method, format!("{}{path}", self.base)).bearer_auth(TOKEN);
+            self.http.request(method, format!("{}{path}", self.base)).bearer_auth(token);
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -161,4 +171,112 @@ async fn validates_input_queues_releases_and_never_returns_secrets() {
         .await
         .unwrap();
     assert_eq!(leftover.get::<_, i64>(0), 0);
+}
+
+#[tokio::test]
+async fn scoped_tokens_are_enforced_revocable_and_audited() {
+    let Ok(url) = std::env::var("ENGINE_TEST_DATABASE_URL") else {
+        eprintln!("ENGINE_TEST_DATABASE_URL not set, skipped");
+        return;
+    };
+    let mut db = contract::connect(&url).await.unwrap();
+    contract::migrate(&mut db).await.unwrap();
+    let api = Api { base: start(&url).await, http: Client::new() };
+
+    let nonce =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let make = |label: &str, scopes: Value| {
+        let body = json!({"name": format!("{label}-{nonce:x}"), "scopes": scopes});
+        let api = &api;
+        async move {
+            let (status, created) = api.call("POST", "/v1/tokens", Some(body)).await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            assert!(created["token"].as_str().unwrap().starts_with("enk_"));
+            (created["id"].as_i64().unwrap(), created["token"].as_str().unwrap().to_owned())
+        }
+    };
+    let (reader_id, reader) = make("reader", json!(["read"])).await;
+    let (_, deployer) = make("deployer", json!(["read", "deploy"])).await;
+    let (_, writer) = make("writer", json!(["write"])).await;
+
+    // Token creation is validated.
+    for bad in [
+        json!({"name": "x", "scopes": []}),
+        json!({"name": "x", "scopes": ["root"]}),
+        json!({"name": "Bad Name", "scopes": ["read"]}),
+        json!({"name": "bootstrap", "scopes": ["read"]}),
+        json!({"name": format!("reader-{nonce:x}"), "scopes": ["read"]}),
+    ] {
+        let (status, _) = api.call("POST", "/v1/tokens", Some(bad.clone())).await;
+        assert!(status == StatusCode::BAD_REQUEST || status == StatusCode::CONFLICT, "{bad}");
+    }
+
+    // A reader reads and nothing else.
+    let (status, _) = api.call_as(&reader, "GET", "/v1/workloads", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) =
+        api.call_as(&reader, "POST", "/v1/workloads", Some(json!({"id": "never"}))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    for path in ["/v1/tokens", "/v1/audit"] {
+        let (status, _) = api.call_as(&reader, "GET", path, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+
+    // A writer creates but cannot deploy (scopes are independent) and cannot read.
+    let id = format!("s{nonce:x}");
+    let image = json!({"id": id, "source": {"kind": "image", "image": "busybox:1"}, "port": 8080});
+    let (status, created) = api.call_as(&writer, "POST", "/v1/workloads", Some(image)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let secret = json!({"vars": {"API_KEY": "s3cr3t-audit-value"}});
+    let env = format!("/v1/workloads/{id}/env");
+    let (status, _) = api.call_as(&writer, "PUT", &env, Some(secret)).await;
+    assert_eq!(status, StatusCode::OK);
+    let deploy = format!("/v1/workloads/{id}/deploy");
+    let (status, _) = api.call_as(&writer, "POST", &deploy, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = api.call_as(&writer, "GET", &format!("/v1/workloads/{id}"), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // A deployer deploys but cannot change or delete.
+    let (status, _) = api.call_as(&deployer, "POST", &deploy, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let one = format!("/v1/workloads/{id}");
+    let (status, _) = api.call_as(&deployer, "PATCH", &one, Some(json!({"port": 9}))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = api.call_as(&deployer, "DELETE", &one, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // The list shows usage, never secrets.
+    let (_, listed) = api.call("GET", "/v1/tokens", None).await;
+    let mine =
+        listed.as_array().unwrap().iter().find(|token| token["id"] == reader_id).unwrap().clone();
+    assert!(mine["last_used_at"].is_string());
+    assert!(!listed.to_string().contains("enk_") && !listed.to_string().contains("token_hash"));
+
+    // Revoking takes effect at once.
+    let (status, _) = api.call("DELETE", &format!("/v1/tokens/{reader_id}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = api.call_as(&reader, "GET", "/v1/workloads", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = api.call("DELETE", &format!("/v1/tokens/{reader_id}"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The audit log names who did what, records refusals, and holds no request bodies.
+    let (status, audit) = api.call("GET", &format!("/v1/audit?workload={id}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let entries = audit.as_array().unwrap();
+    let has = |actor: &str, method: &str, status: i64| {
+        entries.iter().any(|entry| {
+            entry["actor"] == format!("{actor}-{nonce:x}")
+                && entry["method"] == method
+                && entry["status"] == status
+        })
+    };
+    assert!(has("writer", "PUT", 200), "{audit}");
+    assert!(has("writer", "POST", 403), "{audit}");
+    assert!(has("deployer", "POST", 202), "{audit}");
+    assert!(has("deployer", "DELETE", 403), "{audit}");
+    assert!(!audit.to_string().contains("s3cr3t-audit-value"));
+    let (status, _) = api.call("DELETE", &one, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 }

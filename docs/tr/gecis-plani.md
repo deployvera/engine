@@ -5,7 +5,7 @@ devam, geçiş adım adım; **yeni projeler ilk önce motorda** açılır, eski 
 Coolify'daki derleme/yayın geçmişi ve loglar projeyle birlikte taşınır. Üretim sunucusuna
 dokunulmaz.
 
-1. **Geçiş kapısı.** Panelin API'sinde (`host-api`) proje başına `runtime` değeri (`coolify` ya da
+1. **Geçiş kapısı.** Panelin API'sinde (`api`) proje başına `runtime` değeri (`coolify` ya da
    `engine`) tutulur; varsayılanı çevirmek yalnız sonradan açılan projeleri etkiler. Kapı açılmadan
    önce: kapsamlı jetonlar ve denetim kaydı, Postgres TLS, derleme zamanı değişkenleri, isteğe
    bağlı TLS sertifikası, yedek ve geri yükleme provası, kaynak sınırları, panel entegrasyonu, iki
@@ -19,7 +19,7 @@ dokunulmaz.
    sürüm başına 2 MiB sınırıyla, fazlası ve taşınmayacak projelerin geçmişi sıkıştırılıp arşive.
    `engine-import` canlı Coolify'a bağlanmaz, bir döküm dosyasından okur; her proje kendi taşındığı
    anda, gizli değer taraması yapılarak, tekrar çalıştırılabilir biçimde aktarılır.
-4. **Sıra:** 3b jeton+denetim+TLS+gizli değerler, 3c edge ve yedek, 3d host-api entegrasyonu, 3e
+4. **Sıra:** 3b jeton+denetim+TLS+gizli değerler, 3c edge ve yedek, 3d api entegrasyonu, 3e
    pilot, 3f envanter, 3g içe aktarma.
 
 Kurucuya açık sorular: motor hangi sunucuda çalışacak, ayrı derleme sunucusu baştan istenir mi,

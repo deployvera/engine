@@ -11,7 +11,7 @@ use tokio_postgres::{Client, Error, NoTls};
 
 /// Schema version this build of the engine expects. Newer schemas are accepted: within one
 /// contract version changes are additive.
-pub const SCHEMA_VERSION: i32 = 2;
+pub const SCHEMA_VERSION: i32 = 3;
 
 /// Channel that fires on every change of `engine.routes`.
 pub const ROUTES_CHANNEL: &str = "engine_routes";
@@ -25,8 +25,11 @@ pub const LABEL_RELEASE: &str = "engine.release";
 /// Channel that fires when the controller has new work (workload changes, new releases).
 pub const WORK_CHANNEL: &str = "engine_work";
 
-const MIGRATIONS: &[(i32, &str)] =
-    &[(1, include_str!("../schema/0001_core.sql")), (2, include_str!("../schema/0002_deploy.sql"))];
+const MIGRATIONS: &[(i32, &str)] = &[
+    (1, include_str!("../schema/0001_core.sql")),
+    (2, include_str!("../schema/0002_deploy.sql")),
+    (3, include_str!("../schema/0003_access.sql")),
+];
 
 /// Arbitrary constant: serializes concurrent `migrate` calls.
 const LOCK_KEY: i64 = 0x656e_6769_6e65;

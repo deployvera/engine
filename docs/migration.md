@@ -10,11 +10,11 @@ the production server: every step below is either engine code, a design, or a re
 
 ### Mechanism
 
-The panel's API (`host-api`) owns the choice, not the engine. A project gets a `runtime` value,
+The panel's API (the `deployvera/api` repository, called `api` below; not this repository's `api` crate, which is the engine's management API) owns the choice, not the engine. A project gets a `runtime` value,
 `coolify` (default) or `engine`. New projects are created with the value the operator has set as
 default; the operator can also set it per account or per project, which is how the first pilot runs.
 Flipping the default is one setting, and it only affects projects created afterwards. The engine
-is driven through the management API ([management-api.md](management-api.md)); `host-api` stores
+is driven through the management API ([management-api.md](management-api.md)); `api` stores
 the engine workload id next to the project. The panel needs no second UI at first: it shows the
 same status, release list and logs, read from whichever backend the project uses.
 
@@ -22,13 +22,13 @@ same status, release list and logs, read from whichever backend the project uses
 
 | Area | Requirement | Engine slice |
 |---|---|---|
-| Security | Scoped API tokens (a deploy-only token for `host-api`), audit log of every write | 3b |
+| Security | Scoped API tokens (a deploy-only token for `api`), audit log of every write | 3b |
 | Security | Postgres connections over TLS; API behind the edge or a private network | 3b |
 | Builds | Build-time environment variables and secrets (many apps need them to build) | 3b |
 | Edge | TLS certificates on demand with the permission endpoint ("is this a registered domain"), reload time measured with a realistic route count | 3c |
 | Operations | Engine Postgres backed up and a restore rehearsed; controller, API and edge restart cleanly; a status check that says "engine healthy" | 3c |
 | Limits | Per-project memory and CPU limits enforced; disk usage of images and build cache bounded (prune policy) | 3c |
-| Integration | `host-api` creates, deploys, reads status and logs through the engine API; the panel shows them | 3d (in `host-api`) |
+| Integration | `api` creates, deploys, reads status and logs through the engine API; the panel shows them | 3d (in `api`) |
 | Proof | An internal pilot project runs for two weeks, including a bad release, a rollback, a host reboot and a Docker restart | 3e |
 
 ### Where it runs
@@ -44,7 +44,7 @@ host, and is a second one for the build workload wanted from the start?*
 - **After it flipped, a problem appears:** set the default back to `coolify`. Projects already on the
   engine keep running there; they are not forced back.
 - **A single project must leave the engine:** its source is still the same git repository, so it is
-  created again in Coolify from that source with the same environment variables (`host-api` keeps
+  created again in Coolify from that source with the same environment variables (`api` keeps
   the variable values; the engine API never returns them, by design), deployed there, then the
   domain is pointed back (DNS record with a low TTL set in advance). The engine workload stays
   stopped for a few days, then is deleted.
@@ -112,10 +112,10 @@ history never includes another customer's data (import is per application, owner
 |---|---|
 | 3b | Scoped tokens and audit log; Postgres TLS; build-time variables and secrets |
 | 3c | On-demand TLS permission endpoint, reload benchmark, engine backups and restore, limits and disk bounds, health summary |
-| 3d | `host-api` integration with the `runtime` flag (coordinated release with the panel) |
+| 3d | `api` integration with the `runtime` flag (coordinated release with the panel) |
 | 3e | Internal pilot, two weeks, the failure drills listed above |
 | 3f | Inventory of Coolify data on a restored backup, numbers recorded in section 2 |
 | 3g | `engine-import` and the first imported project |
 
-Slices 3b to 3c are engine-only and start now. 3d needs a decision in `host-api`; 3f needs a
+Slices 3b to 3c are engine-only and start now. 3d needs a decision in `api`; 3f needs a
 backup copy from the operator.
