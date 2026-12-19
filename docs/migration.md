@@ -54,6 +54,11 @@ host, and is a second one for the build workload wanted from the start?*
 - Databases and anything with persistent volumes stay on Coolify until the engine has backups and
   volumes (roadmap phase 5).
 
+**Status, 2026-12-20.** Slice 3b is done: scoped tokens and audit log (contract 3), Postgres over
+TLS with verified certificates, build-time variables and secrets (contract 4). Still open from the
+checklist: on-demand TLS and the reload benchmark, engine backups and a restore rehearsal, limits and
+disk bounds, the `api` integration, the pilot.
+
 ## 2. Moving Coolify history and logs
 
 Goal: when a project moves, its history comes with it, and nothing is lost when Coolify is

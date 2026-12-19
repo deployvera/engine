@@ -326,7 +326,13 @@ async fn build<R: Runtime>(
 
     let tag = format!("engine/{}:{}", workload.id, pending.id);
     let strategy = workload.spec.strategy.as_deref().and_then(Strategy::parse);
-    let request = Build { context: &source, tag: &tag, strategy, scratch: &scratch };
+    let secrets = store::build_pairs(ctx.client, &workload.id).await.map_err(text)?;
+    if !secrets.is_empty() {
+        let names: Vec<&str> = secrets.iter().map(|(key, _)| key.as_str()).collect();
+        let _ = log.send(format!("build variables: {}", names.join(", ")));
+    }
+    let request =
+        Build { context: &source, tag: &tag, strategy, scratch: &scratch, secrets: &secrets };
     builder::build(&request, &ctx.config.tools, log).await?;
     Ok(tag)
 }

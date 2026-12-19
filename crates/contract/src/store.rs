@@ -2,7 +2,7 @@
 //! Queries every client of the contract needs: workloads, releases and environment variables.
 //! The controller's own bookkeeping (build state, routes) lives in the controller crate.
 
-use crate::model::{Release, Source, Spec, Workload};
+use crate::model::{EnvScope, EnvVar, Release, Source, Spec, Workload};
 use std::fmt;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, Row};
@@ -243,42 +243,72 @@ pub async fn rollback_target(
     Ok(row.map(|row| to_release(&row, None)))
 }
 
-pub async fn env_keys(client: &Client, workload_id: &str) -> Result<Vec<String>, Error> {
+/// Names and scopes; never the values.
+pub async fn env_entries(
+    client: &Client,
+    workload_id: &str,
+) -> Result<Vec<(String, EnvScope)>, Error> {
     let rows = client
         .query(
-            "SELECT key FROM engine.workload_env WHERE workload_id = $1 ORDER BY key",
+            "SELECT key, scope FROM engine.workload_env WHERE workload_id = $1 ORDER BY key",
             &[&workload_id],
         )
         .await?;
-    Ok(rows.iter().map(|row| row.get(0)).collect())
+    rows.iter()
+        .map(|row| {
+            let scope: String = row.get(1);
+            let scope = EnvScope::parse(&scope)
+                .ok_or_else(|| Error::Data(format!("unknown environment scope {scope:?}")))?;
+            Ok((row.get(0), scope))
+        })
+        .collect()
 }
 
-/// Keys and values, for starting containers. Never expose the values through an API.
-pub async fn env_pairs(client: &Client, workload_id: &str) -> Result<Vec<(String, String)>, Error> {
+async fn pairs_where(
+    client: &Client,
+    workload_id: &str,
+    scopes: &[&str],
+) -> Result<Vec<(String, String)>, Error> {
+    let scopes: Vec<String> = scopes.iter().map(|scope| (*scope).to_owned()).collect();
     let rows = client
         .query(
-            "SELECT key, value FROM engine.workload_env WHERE workload_id = $1 ORDER BY key",
-            &[&workload_id],
+            "SELECT key, value FROM engine.workload_env
+             WHERE workload_id = $1 AND scope = ANY($2) ORDER BY key",
+            &[&workload_id, &scopes],
         )
         .await?;
     Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+}
+
+/// Keys and values for the running container. Never expose the values through an API.
+pub async fn env_pairs(client: &Client, workload_id: &str) -> Result<Vec<(String, String)>, Error> {
+    pairs_where(client, workload_id, &["runtime", "both"]).await
+}
+
+/// Keys and values for the build (BuildKit secrets). Never expose the values through an API.
+pub async fn build_pairs(
+    client: &Client,
+    workload_id: &str,
+) -> Result<Vec<(String, String)>, Error> {
+    pairs_where(client, workload_id, &["build", "both"]).await
 }
 
 /// Replaces all variables of a workload and bumps its generation.
 pub async fn replace_env(
     client: &mut Client,
     workload_id: &str,
-    pairs: &[(String, String)],
+    vars: &[EnvVar],
 ) -> Result<(), Error> {
     let transaction = client.transaction().await?;
     transaction
         .execute("DELETE FROM engine.workload_env WHERE workload_id = $1", &[&workload_id])
         .await?;
-    for (key, value) in pairs {
+    for var in vars {
         transaction
             .execute(
-                "INSERT INTO engine.workload_env (workload_id, key, value) VALUES ($1, $2, $3)",
-                &[&workload_id, key, value],
+                "INSERT INTO engine.workload_env (workload_id, key, value, scope)
+                 VALUES ($1, $2, $3, $4)",
+                &[&workload_id, &var.key, &var.value, &var.scope.as_str()],
             )
             .await?;
     }

@@ -134,6 +134,48 @@ async fn validates_input_queues_releases_and_never_returns_secrets() {
     assert_eq!(keys["keys"], json!(["API_KEY"]));
     assert!(!keys.to_string().contains("s3cr3t-value"));
 
+    // Variables can apply to the build only; reserved names cannot be build variables.
+    let scoped = json!({"vars": {
+        "API_KEY": "s3cr3t-value",
+        "NPM_TOKEN": {"value": "tok-build-only", "scope": "build"},
+        "SHARED": {"value": "both-places", "scope": "both"},
+        "PLAIN_OBJECT": {"value": "runtime-by-default"},
+    }});
+    let (status, _) = api.call("PUT", &path, Some(scoped)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, keys) = api.call("GET", &path, None).await;
+    assert_eq!(keys["keys"], json!(["API_KEY", "NPM_TOKEN", "PLAIN_OBJECT", "SHARED"]));
+    let scopes: Vec<(&str, &str)> = keys["vars"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|var| (var["key"].as_str().unwrap(), var["scope"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        scopes,
+        [
+            ("API_KEY", "runtime"),
+            ("NPM_TOKEN", "build"),
+            ("PLAIN_OBJECT", "runtime"),
+            ("SHARED", "both")
+        ]
+    );
+    assert!(!keys.to_string().contains("tok-build-only"));
+    for bad in [
+        json!({"vars": {"PATH": {"value": "/x", "scope": "build"}}}),
+        json!({"vars": {"DOCKER_HOST": {"value": "tcp://x", "scope": "both"}}}),
+        json!({"vars": {"X": {"value": "v", "scope": "everywhere"}}}),
+        json!({"vars": {"X": {"value": "v", "extra": 1}}}),
+    ] {
+        let (status, _) = api.call("PUT", &path, Some(bad.clone())).await;
+        assert!(status.is_client_error(), "{bad}");
+    }
+    let (status, _) = api.call("PUT", &path, Some(json!({"vars": {"PATH": "/usr/bin"}}))).await;
+    assert_eq!(status, StatusCode::OK, "a runtime variable may be named PATH");
+    let (status, _) =
+        api.call("PUT", &path, Some(json!({"vars": {"API_KEY": "s3cr3t-value"}}))).await;
+    assert_eq!(status, StatusCode::OK);
+
     // Releases: nothing to restart or roll back yet; a deploy queues an image release.
     let (status, _) = api.call("POST", &format!("/v1/workloads/{id}/restart"), None).await;
     assert_eq!(status, StatusCode::CONFLICT);
