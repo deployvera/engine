@@ -19,8 +19,19 @@ dokunulmaz.
    sürüm başına 2 MiB sınırıyla, fazlası ve taşınmayacak projelerin geçmişi sıkıştırılıp arşive.
    `engine-import` canlı Coolify'a bağlanmaz, bir döküm dosyasından okur; her proje kendi taşındığı
    anda, gizli değer taraması yapılarak, tekrar çalıştırılabilir biçimde aktarılır.
-4. **Sıra:** 3b jeton+denetim+TLS+gizli değerler, 3c edge ve yedek, 3d api entegrasyonu, 3e
-   pilot, 3f envanter, 3g içe aktarma.
+4. **Ölçülebilir kapı şartları.** (a) Hız: aynı örnek projelerle (statik, Node, Python, Dockerfile)
+   Coolify'a karşı ilk derleme, önbellekli derleme, yayın süresi, boştaki bellek ve işlemci
+   ölçülür; motor hiçbir kalemde Coolify'dan yavaş değilse kapı açılır
+   ([bench.md](../bench.md); henüz ölçülmedi). (b) Kaynak bütçesi: motor süreçleri boşta toplam en çok
+   30 MB (hedef, ölçülecek), CI'da %10'dan fazla gerileme derlemeyi düşürür; uygulama başına ek süreç
+   sıfır; log, imaj ve derleme önbelleği varsayılan olarak sınırlı ([roadmap.md](../roadmap.md),
+   "Resource budget"). (c) Güvenlik incelemesi: kiracı yalıtımı, derleme kum havuzu, gizli değerler,
+   jeton kapsamları ([security-review.md](../security-review.md)); `cargo audit` ve `cargo deny` CI'da.
+   Bugün bilinen açıklar: kapsayıcılar ortak ağda, derleme araçları denetleyicinin ortamını
+   devralıyor, eski imajlar ve derleme önbelleği hiç temizlenmiyor.
+5. **Sıra:** 3b jeton+denetim+TLS+gizli değerler (bitti), 3c yalıtım ve kaynak sertleştirme, 3d edge
+   ve yedek, 3e ölçüm düzeneği ve güvenlik incelemesi, 3f api entegrasyonu, 3g pilot, 3h envanter,
+   3i içe aktarma.
 
 Kurucuya açık sorular: motor hangi sunucuda çalışacak, ayrı derleme sunucusu baştan istenir mi,
 içe aktarılan logların saklama süresi ne olsun.

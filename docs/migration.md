@@ -22,14 +22,18 @@ same status, release list and logs, read from whichever backend the project uses
 
 | Area | Requirement | Engine slice |
 |---|---|---|
-| Security | Scoped API tokens (a deploy-only token for `api`), audit log of every write | 3b |
-| Security | Postgres connections over TLS; API behind the edge or a private network | 3b |
-| Builds | Build-time environment variables and secrets (many apps need them to build) | 3b |
-| Edge | TLS certificates on demand with the permission endpoint ("is this a registered domain"), reload time measured with a realistic route count | 3c |
-| Operations | Engine Postgres backed up and a restore rehearsed; controller, API and edge restart cleanly; a status check that says "engine healthy" | 3c |
-| Limits | Per-project memory and CPU limits enforced; disk usage of images and build cache bounded (prune policy) | 3c |
-| Integration | `api` creates, deploys, reads status and logs through the engine API; the panel shows them | 3d (in `api`) |
-| Proof | An internal pilot project runs for two weeks, including a bad release, a rollback, a host reboot and a Docker restart | 3e |
+| Security | Scoped API tokens (a deploy-only token for `api`), audit log of every write | 3b, done |
+| Security | Postgres connections over TLS; API behind the edge or a private network | 3b, done |
+| Builds | Build-time environment variables and secrets (many apps need them to build) | 3b, done |
+| Isolation | One customer's container cannot reach another's container, network or disk; containers run with dropped privileges and enforced limits | 3c |
+| Resources | Log, image and build-cache storage bounded by default; per-app overhead the engine adds is zero processes and a known disk footprint ([bench.md](bench.md), budget in [roadmap.md](roadmap.md)) | 3c |
+| Edge | TLS certificates on demand with the permission endpoint ("is this a registered domain"), reload time measured with a realistic route count | 3d |
+| Operations | Engine Postgres backed up and a restore rehearsed; controller, API and edge restart cleanly; a status check that says "engine healthy" | 3d |
+| **Speed (measurable)** | Against Coolify, on the same sample projects and the same hardware, the engine is not slower in any line of [bench.md](bench.md): first build, cached build, release time, idle memory, idle CPU | 3e |
+| **Resource budget (measurable)** | The idle memory budget in [roadmap.md](roadmap.md) holds in the benchmark; CI fails when it regresses by more than 10% | 3e |
+| **Security review (before the gate opens)** | The review in [security-review.md](security-review.md) is done, every finding is fixed or accepted in writing; `cargo audit` and `cargo deny` run in CI | 3e |
+| Integration | `api` creates, deploys, reads status and logs through the engine API; the panel shows them | 3f (in `api`) |
+| Proof | An internal pilot project runs for two weeks, including a bad release, a rollback, a host reboot and a Docker restart | 3g |
 
 ### Where it runs
 
@@ -55,9 +59,8 @@ host, and is a second one for the build workload wanted from the start?*
   volumes (roadmap phase 5).
 
 **Status, 2026-12-20.** Slice 3b is done: scoped tokens and audit log (contract 3), Postgres over
-TLS with verified certificates, build-time variables and secrets (contract 4). Still open from the
-checklist: on-demand TLS and the reload benchmark, engine backups and a restore rehearsal, limits and
-disk bounds, the `api` integration, the pilot.
+TLS with verified certificates, build-time variables and secrets (contract 4). Everything else in
+the checklist is open; the speed and security lines are gates, not nice-to-haves.
 
 ## 2. Moving Coolify history and logs
 
@@ -115,12 +118,15 @@ history never includes another customer's data (import is per application, owner
 
 | Slice | Content |
 |---|---|
-| 3b | Scoped tokens and audit log; Postgres TLS; build-time variables and secrets |
-| 3c | On-demand TLS permission endpoint, reload benchmark, engine backups and restore, limits and disk bounds, health summary |
-| 3d | `api` integration with the `runtime` flag (coordinated release with the panel) |
-| 3e | Internal pilot, two weeks, the failure drills listed above |
-| 3f | Inventory of Coolify data on a restored backup, numbers recorded in section 2 |
-| 3g | `engine-import` and the first imported project |
+| 3b | Scoped tokens and audit log; Postgres TLS; build-time variables and secrets. **Done** |
+| 3c | Isolation and resource hardening: a network per workload, container hardening, log, image and build-cache caps and GC, a scrubbed environment for build tools, the idle-app option designed |
+| 3d | On-demand TLS permission endpoint, reload benchmark, engine backups and restore, health summary |
+| 3e | Benchmark harness (idle memory in CI, comparison with Coolify on a scratch machine, [bench.md](bench.md)) and the security review ([security-review.md](security-review.md)); `cargo audit` in CI |
+| 3f | `api` integration with the `runtime` flag (coordinated release with the panel) |
+| 3g | Internal pilot, two weeks, the failure drills listed above |
+| 3h | Inventory of Coolify data on a restored backup, numbers recorded in section 2 |
+| 3i | `engine-import` and the first imported project |
 
-Slices 3b to 3c are engine-only and start now. 3d needs a decision in `api`; 3f needs a
-backup copy from the operator.
+Slices 3c to 3e are engine-only and start now. 3f needs a decision in `api`; 3h needs a backup copy
+from the operator; the comparison in 3e needs a scratch machine with Coolify installed, never the
+production server.
