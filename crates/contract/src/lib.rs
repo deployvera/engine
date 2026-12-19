@@ -16,6 +16,12 @@ pub const SCHEMA_VERSION: i32 = 2;
 /// Channel that fires on every change of `engine.routes`.
 pub const ROUTES_CHANNEL: &str = "engine_routes";
 
+/// Docker labels the controller puts on every container it creates; the management API uses them
+/// to find a workload's container.
+pub const LABEL_MANAGED: &str = "engine.managed";
+pub const LABEL_WORKLOAD: &str = "engine.workload";
+pub const LABEL_RELEASE: &str = "engine.release";
+
 /// Channel that fires when the controller has new work (workload changes, new releases).
 pub const WORK_CHANNEL: &str = "engine_work";
 
