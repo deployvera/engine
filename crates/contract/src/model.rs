@@ -52,6 +52,11 @@ pub struct Spec {
     pub drain_seconds: u64,
     /// `dockerfile` or `railpack`; unset picks by looking for a Dockerfile.
     pub strategy: Option<String>,
+    /// Run with a read-only root file system and a small in-memory `/tmp`. Off by default because
+    /// many applications write next to their code.
+    pub read_only: bool,
+    /// User (and group) the container runs as, `uid` or `uid:gid`. Unset keeps the image's user.
+    pub user: Option<String>,
 }
 
 impl Default for Spec {
@@ -61,8 +66,21 @@ impl Default for Spec {
             limits: Limits::default(),
             drain_seconds: 5,
             strategy: None,
+            read_only: false,
+            user: None,
         }
     }
+}
+
+/// `uid` or `uid:gid`, numbers only (names would need the image's passwd file).
+fn valid_user(user: &str) -> bool {
+    let mut parts = user.split(':');
+    let number = |part: Option<&str>| {
+        part.is_some_and(|p| (1..=10).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    number(parts.next())
+        && (parts.clone().next().is_none() || number(parts.next()))
+        && parts.next().is_none()
 }
 
 impl Spec {
@@ -87,6 +105,9 @@ impl Spec {
         }
         if self.strategy.as_deref().is_some_and(|s| s != "dockerfile" && s != "railpack") {
             return Err("strategy must be dockerfile or railpack".into());
+        }
+        if self.user.as_deref().is_some_and(|user| !valid_user(user)) {
+            return Err("user must be a numeric uid or uid:gid".into());
         }
         Ok(())
     }
@@ -247,6 +268,23 @@ mod tests {
         assert!(valid_host("app.example.com") && valid_host("*.example.com"));
         assert!(!valid_host("a b.example.com") && !valid_host(""));
         assert!(valid_env_key("DATABASE_URL") && !valid_env_key("PORT") && !valid_env_key("1A"));
+    }
+
+    #[test]
+    fn the_container_user_is_numeric() {
+        for good in ["1000", "1000:1000", "65534:0"] {
+            assert!(valid_user(good), "{good}");
+        }
+        for bad in ["", "root", "1000:", ":1", "1:2:3", "-1", "12345678901"] {
+            assert!(!valid_user(bad), "{bad}");
+        }
+        let spec = Spec { user: Some("app".into()), ..Spec::default() };
+        assert!(spec.validate().is_err());
+        assert!(
+            Spec { user: Some("1000".into()), read_only: true, ..Spec::default() }
+                .validate()
+                .is_ok()
+        );
     }
 
     #[test]

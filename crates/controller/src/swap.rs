@@ -164,6 +164,8 @@ mod tests {
                 env: vec![],
                 memory_bytes: None,
                 nano_cpus: None,
+                read_only: false,
+                user: None,
             },
             health_path: "/".into(),
             timeout: Duration::from_millis(timeout_ms),

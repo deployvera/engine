@@ -9,10 +9,15 @@
 //! - `ENGINE_RESYNC_SECONDS`: safety-net re-evaluation interval (default 30).
 //! - `ENGINE_BUILD_TIMEOUT_SECONDS`: limit for one build step (default 1200).
 //! - `ENGINE_RAILPACK_BIN`, `ENGINE_RAILPACK_FRONTEND`: Railpack binary and BuildKit frontend image.
+//! - `ENGINE_DEFAULT_MEMORY_MB` (512), `ENGINE_PIDS_LIMIT` (512): limits of a container whose
+//!   workload sets none.
+//! - `ENGINE_KEEP_IMAGES` (3), `ENGINE_KEEP_RELEASE_LOGS` (50), `ENGINE_AUDIT_RETENTION_DAYS`
+//!   (365), `ENGINE_BUILD_CACHE_MB` (5120): what is kept; the rest is removed hourly and after
+//!   deploys and builds.
 //! - `ENGINE_ALLOW_LOCAL_SOURCES=true`: accept `file://` repositories (local trials only).
 
 use controller::config::Config;
-use controller::runtime::DockerRuntime;
+use controller::runtime::{DockerRuntime, Hardening};
 use std::time::Duration;
 
 const RESTART_DELAY: Duration = Duration::from_secs(2);
@@ -26,7 +31,12 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    let runtime = match DockerRuntime::connect() {
+    let hardening = Hardening {
+        default_memory_bytes: i64::try_from(config.policy.default_memory_mb << 20)
+            .unwrap_or(i64::MAX),
+        pids_limit: config.policy.pids_limit,
+    };
+    let runtime = match DockerRuntime::connect_with(hardening) {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("cannot connect to Docker: {error}");

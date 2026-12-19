@@ -333,7 +333,14 @@ async fn build<R: Runtime>(
     }
     let request =
         Build { context: &source, tag: &tag, strategy, scratch: &scratch, secrets: &secrets };
-    builder::build(&request, &ctx.config.tools, log).await?;
+    let built = builder::build(&request, &ctx.config.tools, log).await;
+    // The cache grows with every build, successful or not.
+    if let Err(error) =
+        builder::prune_cache(ctx.config.policy.build_cache_mb, &ctx.config.tools).await
+    {
+        eprintln!("build cache cleanup failed: {error}");
+    }
+    built?;
     Ok(tag)
 }
 
@@ -368,6 +375,8 @@ async fn deploy_phase<R: Runtime>(
                 .memory_mb
                 .and_then(|mb| i64::try_from(mb).ok()?.checked_mul(1 << 20)),
             nano_cpus: limits.cpus.map(|cpus| (cpus * 1e9) as i64),
+            read_only: workload.spec.read_only,
+            user: workload.spec.user.clone(),
         },
         health_path: health.path.clone(),
         timeout: Duration::from_secs(health.timeout_seconds),
@@ -393,8 +402,49 @@ async fn deploy_phase<R: Runtime>(
     })
     .await;
     match outcome {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            prune_images(ctx).await;
+            Ok(())
+        }
         Err(reason) => fail_release(ctx.client, pending.id, &reason).await,
+    }
+}
+
+/// Removes engine images no release needs. Waits while a build is running: its new image may not
+/// be recorded yet.
+async fn prune_images<R: Runtime>(ctx: &Ctx<'_, R>) {
+    let policy = &ctx.config.policy;
+    let keep = match store::builds_running(ctx.client).await {
+        Ok(0) => store::images_to_keep(ctx.client, policy.keep_images).await,
+        Ok(_) => return,
+        Err(error) => Err(error),
+    };
+    match keep {
+        Ok(keep) => match ctx.runtime.prune_images(&keep).await {
+            Ok(0) => {}
+            Ok(removed) => eprintln!("removed {removed} unused image tag(s)"),
+            Err(error) => eprintln!("image cleanup failed: {error}"),
+        },
+        Err(error) => eprintln!("image cleanup skipped: {error}"),
+    }
+}
+
+/// The hourly cleanup: old images, old release logs, old audit entries, the build cache.
+pub async fn housekeeping<R: Runtime>(ctx: &Ctx<'_, R>) {
+    let policy = &ctx.config.policy;
+    prune_images(ctx).await;
+    match store::trim_release_logs(ctx.client, policy.keep_release_logs).await {
+        Ok(0) => {}
+        Ok(count) => eprintln!("emptied the log of {count} old release(s)"),
+        Err(error) => eprintln!("release log cleanup failed: {error}"),
+    }
+    match store::purge_audit(ctx.client, policy.audit_retention_days).await {
+        Ok(0) => {}
+        Ok(count) => eprintln!("deleted {count} old audit entr(ies)"),
+        Err(error) => eprintln!("audit cleanup failed: {error}"),
+    }
+    if let Err(error) = builder::prune_cache(policy.build_cache_mb, &ctx.config.tools).await {
+        eprintln!("build cache cleanup failed: {error}");
     }
 }
 

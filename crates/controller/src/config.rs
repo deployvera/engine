@@ -4,6 +4,37 @@ use builder::{DEFAULT_RAILPACK_FRONTEND, Tools};
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// Resource and retention rules. The defaults keep a single host's disk and memory bounded.
+#[derive(Debug, Clone)]
+pub struct Policy {
+    /// Memory limit of a container whose workload sets none, in MiB.
+    pub default_memory_mb: u64,
+    pub pids_limit: i64,
+    /// Releases per workload whose image is kept (the live one, and what a rollback needs).
+    pub keep_images: i64,
+    /// Releases per workload that keep their build and deploy log.
+    pub keep_release_logs: i64,
+    pub audit_retention_days: i32,
+    /// Build cache kept on the Docker host, in MB.
+    pub build_cache_mb: u64,
+    /// Cleanup of images, logs and audit entries runs at most this often.
+    pub housekeeping: Duration,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            default_memory_mb: 512,
+            pids_limit: 512,
+            keep_images: 3,
+            keep_release_logs: 50,
+            audit_retention_days: 365,
+            build_cache_mb: 5_120,
+            housekeeping: Duration::from_secs(3600),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub database_url: String,
@@ -14,6 +45,7 @@ pub struct Config {
     /// Full re-evaluation interval; `NOTIFY` is lossy, so this is the safety net.
     pub resync: Duration,
     pub tools: Tools,
+    pub policy: Policy,
 }
 
 fn number(name: &str, default: u64) -> Result<u64, String> {
@@ -40,6 +72,18 @@ impl Config {
             allow_local_sources: std::env::var("ENGINE_ALLOW_LOCAL_SOURCES").as_deref()
                 == Ok("true"),
         };
+        let defaults = Policy::default();
+        let policy = Policy {
+            default_memory_mb: number("ENGINE_DEFAULT_MEMORY_MB", defaults.default_memory_mb)?
+                .max(16),
+            pids_limit: i64::try_from(number("ENGINE_PIDS_LIMIT", 512)?.max(16)).unwrap_or(512),
+            keep_images: i64::try_from(number("ENGINE_KEEP_IMAGES", 3)?.max(1)).unwrap_or(3),
+            keep_release_logs: i64::try_from(number("ENGINE_KEEP_RELEASE_LOGS", 50)?).unwrap_or(50),
+            audit_retention_days: i32::try_from(number("ENGINE_AUDIT_RETENTION_DAYS", 365)?.max(1))
+                .unwrap_or(365),
+            build_cache_mb: number("ENGINE_BUILD_CACHE_MB", defaults.build_cache_mb)?,
+            housekeeping: defaults.housekeeping,
+        };
         Ok(Self {
             database_url,
             work_dir,
@@ -47,6 +91,7 @@ impl Config {
                 .unwrap_or(1),
             resync: Duration::from_secs(number("ENGINE_RESYNC_SECONDS", 30)?.max(1)),
             tools,
+            policy,
         })
     }
 }

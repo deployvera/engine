@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! What a managed container is allowed to do (`DOCKER_TESTS` set; CI sets it): dropped
+//! capabilities, no new privileges, the default seccomp filter, memory and process limits, bounded
+//! logs, no traffic between containers, a read-only root, and image cleanup.
+
+use controller::runtime::{ContainerSpec, DockerRuntime, Runtime};
+use std::collections::HashSet;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+const IMAGE: &str = "engine-test/harden:1";
+const DOCKERFILE: &str = "FROM busybox\nRUN mkdir /www && echo hello > /www/index.html\n\
+    CMD [\"sh\", \"-c\", \"exec httpd -f -p $PORT -h /www\"]\n";
+
+fn docker(args: &[&str]) -> (bool, String) {
+    let output = Command::new("docker").args(args).output().unwrap();
+    (output.status.success(), String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn build_image() {
+    let mut child = Command::new("docker")
+        .args(["build", "-q", "-t", IMAGE, "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(DOCKERFILE.as_bytes()).unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+fn spec(name: &str, read_only: bool, user: Option<&str>) -> ContainerSpec {
+    ContainerSpec {
+        name: format!("engine-{name}-r1"),
+        image: IMAGE.into(),
+        workload: name.into(),
+        release: 1,
+        container_port: 8080,
+        env: vec![("PORT".into(), "8080".into())],
+        memory_bytes: None,
+        nano_cpus: None,
+        read_only,
+        user: user.map(str::to_owned),
+    }
+}
+
+fn inspect(id: &str, template: &str) -> String {
+    docker(&["inspect", "-f", template, id]).1
+}
+
+#[tokio::test]
+async fn containers_start_locked_down_and_cannot_reach_each_other() {
+    if std::env::var("DOCKER_TESTS").is_err() {
+        eprintln!("DOCKER_TESTS not set, skipped");
+        return;
+    }
+    build_image();
+    let runtime = DockerRuntime::connect().unwrap();
+    let a = runtime.start(&spec("harden-a", false, None)).await.unwrap();
+    let b = runtime.start(&spec("harden-b", false, None)).await.unwrap();
+    let c = runtime.start(&spec("harden-c", true, Some("1000:1000"))).await.unwrap();
+
+    // Settings as Docker recorded them.
+    assert_eq!(inspect(&a.id, "{{.HostConfig.NetworkMode}}"), "engine");
+    assert_eq!(inspect(&a.id, "{{.HostConfig.Privileged}}"), "false");
+    assert_eq!(inspect(&a.id, "{{.HostConfig.CapDrop}}"), "[ALL]");
+    assert_eq!(inspect(&a.id, "{{.HostConfig.SecurityOpt}}"), "[no-new-privileges]");
+    assert_eq!(inspect(&a.id, "{{.HostConfig.Memory}}"), (512u64 << 20).to_string());
+    assert_eq!(inspect(&a.id, "{{.HostConfig.PidsLimit}}"), "512");
+    assert_eq!(inspect(&a.id, "{{.HostConfig.LogConfig.Type}}"), "local");
+    assert_eq!(inspect(&a.id, "{{.HostConfig.LogConfig.Config}}"), "map[max-file:3 max-size:10m]");
+    assert_eq!(inspect(&a.id, "{{.HostConfig.ReadonlyRootfs}}"), "false");
+    assert_eq!(inspect(&c.id, "{{.HostConfig.ReadonlyRootfs}}"), "true");
+
+    // What the process inside really has: seven capabilities (CHOWN, DAC_OVERRIDE, FOWNER, KILL,
+    // SETGID, SETUID, NET_BIND_SERVICE), no new privileges, Docker's seccomp filter.
+    let (_, status) = docker(&["exec", &a.id, "cat", "/proc/self/status"]);
+    let field = |name: &str| {
+        status.lines().find_map(|line| line.strip_prefix(name)).map(|rest| rest.trim().to_owned())
+    };
+    assert_eq!(field("CapEff:").as_deref(), Some("00000000000004eb"), "{status}");
+    assert_eq!(field("NoNewPrivs:").as_deref(), Some("1"));
+    assert_eq!(field("Seccomp:").as_deref(), Some("2"));
+
+    // The edge's path still works: the published loopback port answers.
+    assert!(runtime.probe(a.host_port.unwrap(), "/").await);
+    // Inside a container, its own port answers (the check that the next one can fail for the
+    // right reason) but a neighbour's does not.
+    let b_ip = inspect(&b.id, "{{(index .NetworkSettings.Networks \"engine\").IPAddress}}");
+    assert!(!b_ip.is_empty());
+    assert!(
+        docker(&[
+            "exec",
+            &a.id,
+            "wget",
+            "-q",
+            "-T",
+            "3",
+            "-O",
+            "/dev/null",
+            "http://127.0.0.1:8080/"
+        ])
+        .0
+    );
+    let reach = format!("http://{b_ip}:8080/");
+    assert!(
+        !docker(&["exec", &a.id, "wget", "-q", "-T", "3", "-O", "/dev/null", &reach]).0,
+        "a container reached a neighbour"
+    );
+
+    // Read-only root with a small /tmp, running as the requested user.
+    assert!(!docker(&["exec", &c.id, "sh", "-c", "touch /x"]).0);
+    assert!(docker(&["exec", &c.id, "sh", "-c", "touch /tmp/x"]).0);
+    assert_eq!(docker(&["exec", &c.id, "id", "-u"]).1, "1000");
+
+    for container in [&a, &b, &c] {
+        runtime.stop(&container.id, std::time::Duration::ZERO).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn image_cleanup_removes_only_unlisted_engine_tags() {
+    if std::env::var("DOCKER_TESTS").is_err() {
+        eprintln!("DOCKER_TESTS not set, skipped");
+        return;
+    }
+    build_image();
+    docker(&["tag", IMAGE, "engine/prune-test:1"]);
+    docker(&["tag", IMAGE, "engine/prune-test:2"]);
+    let runtime = DockerRuntime::connect().unwrap();
+    let keep = HashSet::from(["engine/prune-test:2".to_owned(), IMAGE.to_owned()]);
+    let removed = runtime.prune_images(&keep).await.unwrap();
+    assert!(removed >= 1);
+    assert!(!docker(&["image", "inspect", "engine/prune-test:1"]).0, "the unlisted tag stays");
+    assert!(docker(&["image", "inspect", "engine/prune-test:2"]).0, "the listed tag is gone");
+    docker(&["rmi", "engine/prune-test:2"]);
+}

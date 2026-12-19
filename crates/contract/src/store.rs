@@ -322,3 +322,57 @@ pub async fn replace_env(
     transaction.commit().await?;
     Ok(())
 }
+
+/// Image tags that must survive cleanup: the newest `keep` releases of each workload (so a
+/// rollback still has its image) and every workload's live image.
+pub async fn images_to_keep(
+    client: &Client,
+    keep: i64,
+) -> Result<std::collections::HashSet<String>, Error> {
+    let rows = client
+        .query(
+            "SELECT image FROM (
+                 SELECT image, row_number() OVER (PARTITION BY workload_id ORDER BY id DESC) AS rank
+                 FROM engine.releases WHERE image IS NOT NULL AND image <> ''
+             ) recent WHERE rank <= $1
+             UNION SELECT image FROM engine.workloads WHERE image <> ''",
+            &[&keep],
+        )
+        .await?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
+/// Releases being built right now. An image that was just built may not be recorded yet, so image
+/// cleanup waits while this is not zero.
+pub async fn builds_running(client: &Client) -> Result<i64, Error> {
+    Ok(client
+        .query_one("SELECT count(*) FROM engine.releases WHERE status = 'building'", &[])
+        .await?
+        .get(0))
+}
+
+/// Empties the log of every release but the newest `keep` of each workload (the release rows and
+/// their status stay). Returns the number of logs emptied.
+pub async fn trim_release_logs(client: &Client, keep: i64) -> Result<u64, Error> {
+    Ok(client
+        .execute(
+            "UPDATE engine.releases SET log = '' WHERE log <> '' AND id IN (
+                 SELECT id FROM (
+                     SELECT id, row_number() OVER (PARTITION BY workload_id ORDER BY id DESC) AS rank
+                     FROM engine.releases
+                 ) numbered WHERE rank > $1
+             )",
+            &[&keep],
+        )
+        .await?)
+}
+
+/// Deletes audit entries older than `days`. Returns the number deleted.
+pub async fn purge_audit(client: &Client, days: i32) -> Result<u64, Error> {
+    Ok(client
+        .execute(
+            "DELETE FROM engine.audit_log WHERE at < now() - make_interval(days => $1)",
+            &[&days],
+        )
+        .await?)
+}

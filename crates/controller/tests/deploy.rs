@@ -140,6 +140,8 @@ async fn builds_swaps_survives_a_bad_release_restarts_and_stops() {
         build_concurrency: 1,
         resync: Duration::from_secs(2),
         tools: Tools { allow_local_sources: true, ..Tools::default() },
+
+        policy: controller::config::Policy::default(),
     };
     let controller_runtime = DockerRuntime::connect().unwrap();
     let runtime = DockerRuntime::connect().unwrap();

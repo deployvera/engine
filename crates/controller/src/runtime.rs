@@ -7,16 +7,17 @@
 use bollard::Docker;
 use bollard::errors::Error as DockerError;
 use bollard::models::{
-    ContainerCreateBody, ContainerSummaryStateEnum, HostConfig, PortBinding, RestartPolicy,
-    RestartPolicyNameEnum,
+    ContainerCreateBody, ContainerSummaryStateEnum, HostConfig, HostConfigLogConfig,
+    NetworkCreateRequest, PortBinding, RestartPolicy, RestartPolicyNameEnum,
 };
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectContainerOptions,
-    InspectImageOptions, ListContainersOptionsBuilder, LogsOptionsBuilder,
-    RemoveContainerOptionsBuilder, StartContainerOptions, StopContainerOptionsBuilder,
+    InspectImageOptions, ListContainersOptionsBuilder, ListImagesOptionsBuilder,
+    LogsOptionsBuilder, PruneImagesOptionsBuilder, RemoveContainerOptionsBuilder,
+    RemoveImageOptions, StartContainerOptions, StopContainerOptionsBuilder,
 };
 use futures_util::StreamExt;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 // Marks containers the engine created; everything else on the host is left alone.
@@ -25,6 +26,40 @@ pub use contract::{LABEL_MANAGED, LABEL_RELEASE, LABEL_WORKLOAD};
 /// Containers publish their port on the loopback address only; the edge runs on the same host.
 const HOST_ADDRESS: &str = "127.0.0.1";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The bridge network every managed container joins. Containers on it cannot talk to each other
+/// (`enable_icc=false`) but can reach the internet; the edge reaches them through the published
+/// loopback port. One shared network, not one per workload: Docker's default address pools hold
+/// only a few hundred networks, and every network costs a bridge device and firewall rules.
+pub const NETWORK: &str = "engine";
+
+/// Capabilities a container keeps. Everything else is dropped; images that run as root and
+/// change ownership of their files at start (`chown`, `su`) still work. Notably gone: `NET_RAW`
+/// (packet forging), `MKNOD`, `SETFCAP`, `SETPCAP`, `SYS_CHROOT`, `AUDIT_WRITE`, `FSETID`.
+const KEPT_CAPABILITIES: [&str; 7] =
+    ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID", "KILL", "NET_BIND_SERVICE"];
+
+/// Container logs live on the host's disk: three files of 10 MB at most per container, compressed.
+const LOG_DRIVER: &str = "local";
+const LOG_MAX_SIZE: &str = "10m";
+const LOG_MAX_FILES: &str = "3";
+
+/// Size of the in-memory `/tmp` of a read-only container (it counts against the memory limit).
+const TMPFS_TMP: &str = "rw,nosuid,size=64m";
+
+/// Limits applied to every container; a workload's own limit wins for memory.
+#[derive(Debug, Clone, Copy)]
+pub struct Hardening {
+    /// Memory limit of a container that sets none, in bytes.
+    pub default_memory_bytes: i64,
+    pub pids_limit: i64,
+}
+
+impl Default for Hardening {
+    fn default() -> Self {
+        Self { default_memory_bytes: 512 << 20, pids_limit: 512 }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ContainerSpec {
@@ -36,6 +71,8 @@ pub struct ContainerSpec {
     pub env: Vec<(String, String)>,
     pub memory_bytes: Option<i64>,
     pub nano_cpus: Option<i64>,
+    pub read_only: bool,
+    pub user: Option<String>,
 }
 
 /// A container the engine manages.
@@ -71,11 +108,18 @@ pub trait Runtime {
     async fn probe(&self, port: u16, path: &str) -> bool;
     /// The last lines a container wrote, for failure reports.
     async fn log_tail(&self, id: &str, lines: usize) -> String;
+    /// Removes every engine-built image tag (`engine/...`) that is not in `keep`, and the layers
+    /// nothing uses any more. Returns the number of tags removed. Runtimes without images do
+    /// nothing.
+    async fn prune_images(&self, _keep: &HashSet<String>) -> Result<usize, String> {
+        Ok(0)
+    }
 }
 
 pub struct DockerRuntime {
     docker: Docker,
     http: reqwest::Client,
+    hardening: Hardening,
 }
 
 fn describe(error: DockerError) -> String {
@@ -88,8 +132,31 @@ fn is_not_found(error: &DockerError) -> bool {
 
 impl DockerRuntime {
     pub fn connect() -> Result<Self, String> {
+        Self::connect_with(Hardening::default())
+    }
+
+    pub fn connect_with(hardening: Hardening) -> Result<Self, String> {
         let docker = Docker::connect_with_local_defaults().map_err(describe)?;
-        Ok(Self { docker, http: reqwest::Client::new() })
+        Ok(Self { docker, http: reqwest::Client::new(), hardening })
+    }
+
+    /// Creates the shared network if it is not there yet (a race with another creator is fine).
+    async fn ensure_network(&self) -> Result<(), String> {
+        let request = NetworkCreateRequest {
+            name: NETWORK.into(),
+            driver: Some("bridge".into()),
+            options: Some(HashMap::from([(
+                "com.docker.network.bridge.enable_icc".to_owned(),
+                "false".to_owned(),
+            )])),
+            labels: Some(HashMap::from([(LABEL_MANAGED.to_owned(), "true".to_owned())])),
+            ..Default::default()
+        };
+        match self.docker.create_network(request).await {
+            Ok(_) => Ok(()),
+            Err(DockerError::DockerResponseServerError { status_code: 409, .. }) => Ok(()),
+            Err(error) => Err(format!("creating the {NETWORK} network: {error}")),
+        }
     }
 
     pub fn docker(&self) -> &Docker {
@@ -127,9 +194,11 @@ impl DockerRuntime {
 impl Runtime for DockerRuntime {
     async fn start(&self, spec: &ContainerSpec) -> Result<Instance, String> {
         self.ensure_image(&spec.image).await?;
+        self.ensure_network().await?;
         // A leftover of a crashed earlier attempt of this release would hold the name.
         self.remove(&spec.name).await?;
 
+        let memory = Some(spec.memory_bytes.unwrap_or(self.hardening.default_memory_bytes));
         let key = format!("{}/tcp", spec.container_port);
         let binding =
             PortBinding { host_ip: Some(HOST_ADDRESS.into()), host_port: Some(String::new()) };
@@ -142,6 +211,7 @@ impl Runtime for DockerRuntime {
             image: Some(spec.image.clone()),
             env: Some(spec.env.iter().map(|(key, value)| format!("{key}={value}")).collect()),
             labels: Some(labels),
+            user: spec.user.clone(),
             exposed_ports: Some(vec![key.clone()]),
             host_config: Some(HostConfig {
                 port_bindings: Some(HashMap::from([(key.clone(), Some(vec![binding]))])),
@@ -149,9 +219,27 @@ impl Runtime for DockerRuntime {
                     name: Some(RestartPolicyNameEnum::UNLESS_STOPPED),
                     maximum_retry_count: None,
                 }),
-                memory: spec.memory_bytes,
-                memory_swap: spec.memory_bytes, // equal to memory: no swap
+                memory,
+                memory_swap: memory, // equal to memory: no swap
                 nano_cpus: spec.nano_cpus,
+                pids_limit: Some(self.hardening.pids_limit),
+                network_mode: Some(NETWORK.into()),
+                cap_drop: Some(vec!["ALL".into()]),
+                cap_add: Some(KEPT_CAPABILITIES.iter().map(|name| (*name).to_owned()).collect()),
+                // Docker's default seccomp profile stays on: it is only off with `unconfined`.
+                security_opt: Some(vec!["no-new-privileges".into()]),
+                privileged: Some(false),
+                readonly_rootfs: Some(spec.read_only),
+                tmpfs: spec
+                    .read_only
+                    .then(|| HashMap::from([("/tmp".to_owned(), TMPFS_TMP.to_owned())])),
+                log_config: Some(HostConfigLogConfig {
+                    typ: Some(LOG_DRIVER.into()),
+                    config: Some(HashMap::from([
+                        ("max-size".to_owned(), LOG_MAX_SIZE.to_owned()),
+                        ("max-file".to_owned(), LOG_MAX_FILES.to_owned()),
+                    ])),
+                }),
                 ..Default::default()
             }),
             ..Default::default()
@@ -235,5 +323,25 @@ impl Runtime for DockerRuntime {
             text.push_str(&output.to_string());
         }
         text
+    }
+
+    async fn prune_images(&self, keep: &HashSet<String>) -> Result<usize, String> {
+        let filters = HashMap::from([("reference", vec!["engine/*".to_owned()])]);
+        let options = ListImagesOptionsBuilder::default().filters(&filters).build();
+        let images = self.docker.list_images(Some(options)).await.map_err(describe)?;
+        let mut removed = 0;
+        for tag in images.into_iter().flat_map(|image| image.repo_tags) {
+            // Not forced: an image a container still uses stays.
+            if !keep.contains(&tag)
+                && self.docker.remove_image(&tag, None::<RemoveImageOptions>, None).await.is_ok()
+            {
+                removed += 1;
+            }
+        }
+        // Layers of removed tags and of superseded builds.
+        let filters = HashMap::from([("dangling", vec!["true".to_owned()])]);
+        let options = PruneImagesOptionsBuilder::default().filters(&filters).build();
+        self.docker.prune_images(Some(options)).await.map_err(describe)?;
+        Ok(removed)
     }
 }

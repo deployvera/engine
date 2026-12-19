@@ -128,6 +128,8 @@ async fn deploys_updates_rolls_back_and_cleans_up_through_the_api() {
         build_concurrency: 1,
         resync: Duration::from_secs(2),
         tools: builder::Tools { allow_local_sources: true, ..builder::Tools::default() },
+
+        policy: controller::config::Policy::default(),
     };
     let runtime = controller::runtime::DockerRuntime::connect().unwrap();
 

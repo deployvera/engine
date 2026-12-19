@@ -66,6 +66,15 @@ impl Default for Tools {
     }
 }
 
+/// Keeps the build cache of the Docker host under `limit_mb`, removing the least recently used
+/// records first. Unused records only: a build in progress keeps its own.
+pub async fn prune_cache(limit_mb: u64, tools: &Tools) -> Result<(), String> {
+    let (log, _unused) = tokio::sync::mpsc::unbounded_channel();
+    let mut docker = Command::new("docker");
+    docker.args(["builder", "prune", "--force", "--keep-storage", &format!("{limit_mb}MB")]);
+    run(docker, "docker builder prune", &log, tools.timeout).await
+}
+
 /// A Dockerfile (or Containerfile) in the source selects the Dockerfile strategy.
 pub fn detect(dir: &Path) -> Strategy {
     let has = |name: &str| dir.join(name).is_file();
@@ -173,6 +182,54 @@ async fn run(command: Command, program: &str, log: &Log, timeout: Duration) -> R
     run_masked(command, program, log, timeout, &[]).await
 }
 
+/// The only variables a build tool inherits from the controller. Everything else, above all the
+/// database URL and the API token, stays out of reach of code that runs during a build.
+const INHERITED_ENV: [&str; 17] = [
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "TZ",
+    "XDG_CONFIG_HOME",
+    "DOCKER_HOST",
+    "DOCKER_CONFIG",
+    "DOCKER_CONTEXT",
+    "DOCKER_CERT_PATH",
+    "DOCKER_TLS_VERIFY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+];
+
+/// Clears the environment, then restores the allowed variables and anything set on the command
+/// explicitly (build secrets, `DOCKER_BUILDKIT`, ...). Lowercase proxy names are carried too.
+fn scrub_env(command: &mut Command) {
+    let explicit: Vec<_> = command
+        .as_std()
+        .get_envs()
+        .map(|(key, value)| (key.to_owned(), value.map(ToOwned::to_owned)))
+        .collect();
+    command.env_clear();
+    for name in INHERITED_ENV
+        .iter()
+        .map(|name| name.to_string())
+        .chain(["http_proxy", "https_proxy", "no_proxy"].map(String::from))
+    {
+        if let Some(value) = std::env::var_os(&name) {
+            command.env(name, value);
+        }
+    }
+    for (key, value) in explicit {
+        match value {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
+    }
+}
+
 /// Like [`run`], with secret values replaced by `***` in the output.
 async fn run_masked(
     mut command: Command,
@@ -181,6 +238,7 @@ async fn run_masked(
     timeout: Duration,
     masks: &[String],
 ) -> Result<(), String> {
+    scrub_env(&mut command);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let mut child = command.spawn().map_err(|error| format!("cannot start {program}: {error}"))?;
     let stdout = child.stdout.take().ok_or("no stdout")?;
@@ -399,6 +457,20 @@ mod tests {
         assert_eq!(mask("x line-two-secret y".into(), &masks), "x *** y");
         assert_eq!(mask("ab stays".into(), &masks), "ab stays");
         assert_eq!(mask("nothing here".into(), &masks), "nothing here");
+    }
+
+    #[tokio::test]
+    async fn build_tools_get_a_clean_environment_but_keep_what_is_set_explicitly() {
+        // CARGO_MANIFEST_DIR is in the test process's environment but not in the allow list.
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "echo \"leaked=${CARGO_MANIFEST_DIR:-no} explicit=${EXPLICIT:-no} path=${PATH:+yes}\""])
+            .env("EXPLICIT", "yes");
+        let (log, mut lines) = tokio::sync::mpsc::unbounded_channel();
+        run(command, "sh", &log, Duration::from_secs(10)).await.unwrap();
+        drop(log);
+        assert_eq!(lines.recv().await.unwrap(), "leaked=no explicit=yes path=yes");
     }
 
     #[test]
