@@ -124,3 +124,68 @@ Measured by `crates/edge/tests/reload.rs` in CI; numbers in [bench.md](bench.md)
 the routing table rebuilds and loads the whole Caddy configuration. That is simple and cheap at the
 sizes measured (a reload can drop the odd in-flight request; see bench.md); if a table grows past what the benchmark covers, the answer is incremental updates
 through Caddy's per-route admin paths, not a different design.
+
+## 9. Local gate (replaces CI while GitHub Actions is unavailable)
+
+While Actions cannot run, a pull request is merged only after `scripts/local-gate.sh` has passed on
+its head (or a failure is shown to exist on `main` as well). The script runs the jobs of
+`.github/workflows/ci.yml` in Linux containers on one machine:
+
+```bash
+git fetch origin pull/123/head && git worktree add --detach ../pr-123 FETCH_HEAD   # or any checkout
+scripts/local-gate.sh ../pr-123                            # all steps
+scripts/local-gate.sh ../pr-123 fmt clippy test            # some steps
+GATE_REPEAT=15 GATE_EVENTS=1 scripts/local-gate.sh ../pr-123 sleep   # flaky-test hunt, with docker events
+```
+
+It prints a table (step, PASS/FAIL, seconds, and for `test` the passed/failed/ignored counts summed
+over all test binaries), exits non-zero when a step failed and keeps the full logs in a directory it
+names (`GATE_LOG_DIR`, default `/tmp/gate-logs`).
+
+| Step | CI job and step it stands for |
+|---|---|
+| `fmt`, `clippy`, `test` | `rust`: `cargo fmt --check`, `cargo clippy ... -D warnings`, `cargo test --workspace` (the gate adds `--no-fail-fast`) |
+| `reload`, `sleep`, `backup`, `bench-smoke` | the remaining steps of `rust`: reload benchmark and Caddy memory, scale to zero end to end, backup and restore rehearsal, benchmark harness smoke |
+| `idle-memory` | `idle-memory` |
+| `deny`, `audit` | `deny` (what cargo-deny-action v2.1.5 runs: `cargo-deny --log-level warn --manifest-path ./Cargo.toml --all-features check`, cargo-deny 0.22.2), `audit` (`cargo audit --deny warnings`) |
+| `secrets` | `secrets`: the gitleaks image over the whole history of the checkout's repository |
+| `release` | `release`, only when the tested ref's `ci.yml` has it: static musl build in a `linux/amd64` container, checks, checksums, smoke test |
+
+How it is built: a test image `gate-rust:<toolchain>` (the toolchain of `rust-toolchain.toml`, else
+1.100.1; docker CLI and buildx, Railpack pinned and checksum-verified from the version `ci.yml`
+names, musl-tools) and a Docker daemon of the gate's own, `gate-dind`. Postgres (default
+`postgres:18-trixie`, `GATE_PG_IMAGE` overrides), the TLS Postgres on 5433, Caddy on the host
+network, the resource-limited BuildKit builder `gate-engine-test` and every container the tests
+start run inside that daemon. The test container shares its network namespace, so `127.0.0.1:5432`,
+`:5433`, `:2019` and the published ports of the tests' containers behave as on a CI runner. A
+separate daemon is used because the tests bind `:8080` and remove containers by label, which on the
+machine's own Docker would clash with, and could remove, unrelated containers. Everything the gate
+creates on the machine's Docker is named `gate-*`. Only `gate-dind` is privileged; the machine's
+`docker.sock` is mounted nowhere, the checkout is mounted read-only into the test container only,
+and nothing is written outside the worktree except the log directory. The containers are removed
+at the end of every run, also after a failure or Ctrl-C. The cache volumes (`gate-dind-data`,
+`gate-work`, `gate-target`, `gate-cargo`, `gate-share`) stay, but each run ends by pruning the inner
+build cache and dangling images, removing `gate-dind-data` if it is over 20 GB, wiping the target
+directories in `gate-target` if it is over 15 GB, and printing the size of every volume.
+`cargo-deny` (pinned to the version of the action) and `cargo-audit` are installed once into
+`gate-cargo` (`GATE_REFRESH_TOOLS=1` reinstalls them).
+
+Differences from CI, which matter when reading a result:
+
+- **Architecture.** The machine is probably arm64; CI is x86_64. Only `release` runs `linux/amd64`,
+  emulated and slow.
+- **`idle-memory` is not comparable with `bench/baseline.json`** (an x86_64 baseline). The gate runs
+  it with `ENGINE_IDLE_ENFORCE_BUDGET=0`: the numbers are printed, nothing fails on them. Use it to
+  see that the step still runs, not to judge a regression.
+- **Postgres version.** The gate defaults to the production major (18); a ref whose `ci.yml` still
+  names 17 is tested on 18 unless `GATE_PG_IMAGE` says otherwise.
+- **Shared machine.** Timings and `reload`/`sleep` margins are those of a laptop VM; a timing test
+  that fails once should be repeated (`GATE_REPEAT`) before it is called a defect.
+- **Hand-copied commands.** The step bodies in `scripts/gate/steps.sh` are copied from `ci.yml`;
+  change both when a CI step changes.
+
+Needs: Docker with a Linux VM of about 8 GB, 30+ GB of free disk on the host (`GATE_MIN_FREE_GB`;
+a full host disk stops the Docker VM in the middle of a run, so the gate checks before every step
+and, below the limit, marks the remaining steps SKIP, cleans up and exits non-zero), network access (Docker Hub, GitHub, crates.io, ghcr.io), and a first run of
+tens of minutes; reruns reuse the caches. Dev and test builds run without debug info
+(`CARGO_PROFILE_DEV_DEBUG=0`) to keep the cache small.
