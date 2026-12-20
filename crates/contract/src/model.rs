@@ -165,16 +165,33 @@ pub fn valid_workload_id(id: &str) -> bool {
         && !id.ends_with('-')
 }
 
-/// Plain DNS names, optionally with a leading `*.` wildcard label. A wildcard needs a parent with
-/// a dot (`*.example.com`): `*.com` or `*.localhost` would cover a whole top-level domain.
-/// shortcut: multi-label public suffixes (`*.co.uk`) are not recognised, no suffix list is bundled.
+/// True when `name` is itself a public suffix of the Mozilla Public Suffix List (ICANN and private
+/// sections: `com`, `co.uk`, `github.io`, `vercel.app`), compiled into the binary by the `psl`
+/// crate, so nothing is fetched or kept on the heap. A name under a suffix (`example.co.uk`) is
+/// not one. A TLD the list does not know is no suffix either (the list's implicit `*` rule is
+/// ignored, `is_known`), so `example.test` and `internal.example` stay ordinary names.
+/// Case-insensitive; a trailing dot is not part of the name.
+pub fn is_public_suffix(name: &str) -> bool {
+    use psl::Psl;
+    let name = name.to_ascii_lowercase();
+    psl::List
+        .suffix(name.as_bytes())
+        .is_some_and(|suffix| suffix.is_known() && suffix.as_bytes().len() == name.len())
+}
+
+/// Plain DNS names, optionally with a leading `*.` wildcard label. Neither the name nor the parent
+/// of a wildcard may be a public suffix (`*.com`, `*.co.uk`, `*.github.io` would cover other
+/// people's sites), and a wildcard parent needs a dot (`*.localhost`). No empty labels, so no
+/// trailing dot.
 pub fn valid_host(host: &str) -> bool {
     let name = host.strip_prefix("*.").unwrap_or(host);
     !name.is_empty()
         && host.len() <= 253
-        && !name.starts_with(['.', '-'])
+        && !name.starts_with('-')
+        && name.split('.').all(|label| !label.is_empty())
         && (name.len() == host.len() || name.contains('.'))
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        && !is_public_suffix(name)
 }
 
 /// Repository namespace of the images the builder produces (`engine/<workload>:<release>`).
@@ -304,6 +321,54 @@ mod tests {
         }
         for bad in ["*.com", "*.localhost", "*.", "*", "*.-x.com", "*..com", "*.exa mple.com"] {
             assert!(!valid_host(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn hosts_under_a_public_suffix_are_fine_and_the_suffix_itself_is_not() {
+        for good in [
+            "*.apps.example.com",
+            "*.example.co.uk",
+            "*.example.test",
+            "*.internal.example",
+            "*.Example.COM",
+            "example.co.uk",
+            "foo.github.io",
+            "app.vercel.app",
+            "EXAMPLE.co.uk",
+            "*.example.xn--55qx5d.cn",
+        ] {
+            assert!(valid_host(good), "{good}");
+        }
+        for bad in [
+            "*.com",
+            "*.co.uk",
+            "*.CO.UK",
+            "*.github.io",
+            "*.vercel.app",
+            "*.xn--55qx5d.cn",
+            "co.uk",
+            "Co.Uk",
+            "com",
+            "github.io",
+            "example.com.",
+            "*.example.com.",
+            ".example.com",
+            "a..example.com",
+        ] {
+            assert!(!valid_host(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn public_suffixes_come_from_both_sections_of_the_list() {
+        for suffix in ["com", "co.uk", "github.io", "vercel.app", "CO.UK"] {
+            assert!(is_public_suffix(suffix), "{suffix}");
+        }
+        // Registrable names, unknown TLDs and the empty name are no suffix.
+        for name in ["example.com", "example.co.uk", "example.test", "internal.example", "test", ""]
+        {
+            assert!(!is_public_suffix(name), "{name}");
         }
     }
 

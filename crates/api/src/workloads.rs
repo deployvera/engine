@@ -61,9 +61,16 @@ fn check_replicas(replicas: Option<i32>) -> Result<(), ApiError> {
     }
 }
 
-/// Lowercases and validates host names.
+/// Lowercases, drops one trailing dot (`example.com.` is stored as `example.com`) and validates
+/// host names. Empty inner labels and a bare public suffix stay refused by `valid_host`.
 fn check_hosts(hosts: Vec<String>) -> Result<Vec<String>, ApiError> {
-    let mut hosts: Vec<String> = hosts.into_iter().map(|host| host.to_ascii_lowercase()).collect();
+    let mut hosts: Vec<String> = hosts
+        .into_iter()
+        .map(|host| {
+            let host = host.to_ascii_lowercase();
+            host.strip_suffix('.').map_or(host.clone(), str::to_owned)
+        })
+        .collect();
     if hosts.len() > MAX_HOSTS {
         return Err(ApiError::bad_request(format!("at most {MAX_HOSTS} hosts per workload")));
     }
@@ -279,6 +286,34 @@ mod tests {
             "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         ] {
             assert!(check_image(bad).is_err(), "{bad}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::check_hosts;
+
+    fn hosts(list: &[&str]) -> Result<Vec<String>, String> {
+        check_hosts(list.iter().map(|host| (*host).to_owned()).collect())
+            .map_err(|_| "refused".to_owned())
+    }
+
+    #[test]
+    fn one_trailing_dot_is_dropped_and_names_are_lowercased() {
+        assert_eq!(
+            hosts(&["Example.COM.", "*.Apps.Example.com."]).unwrap(),
+            ["*.apps.example.com", "example.com"]
+        );
+        assert_eq!(hosts(&["example.com", "example.com."]).unwrap(), ["example.com"]);
+    }
+
+    #[test]
+    fn empty_labels_and_public_suffixes_stay_refused() {
+        for bad in
+            ["a..example.com", "example.com..", ".example.com", "co.uk.", "*.co.uk.", "com", "."]
+        {
+            assert!(hosts(&[bad]).is_err(), "{bad}");
         }
     }
 }

@@ -12,6 +12,7 @@ bollard = "0.22"
 deadpool-postgres = "0.15"
 futures-util = "0.3"
 getrandom = "0.4"
+psl = { version = "2.1.282", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 rustls-native-certs = "0.8"
