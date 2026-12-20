@@ -7,6 +7,10 @@
 //! - `ENGINE_API_LISTEN`: listen address (default `127.0.0.1:8080`). The API has no TLS of its
 //!   own: put it behind the edge or keep it on a private network.
 //! - `ENGINE_ALLOW_LOCAL_SOURCES=true`: accept `file://` repositories (local trials only).
+//! - `ENGINE_ADMIN_LISTEN`: socket address of the read-only admin UI, the VPN address only (for
+//!   example `10.0.0.5:8081`). Unset: no admin listener. `0.0.0.0` and `::` are refused.
+//! - `ENGINE_ADMIN_ALLOWED_HOSTS`: extra `Host` values (`name:port`, comma separated) the admin
+//!   UI answers to besides its own address.
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
@@ -23,8 +27,31 @@ async fn serve() -> Result<(), String> {
     let listen = std::env::var("ENGINE_API_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
     let allow_local = std::env::var("ENGINE_ALLOW_LOCAL_SOURCES").as_deref() == Ok("true");
 
+    // Checked before anything is opened, so a bad address stops the daemon at start-up.
+    let admin = match std::env::var("ENGINE_ADMIN_LISTEN") {
+        Ok(listen) => {
+            let hosts = std::env::var("ENGINE_ADMIN_ALLOWED_HOSTS").ok();
+            Some(api::admin::settings(&listen, hosts.as_deref())?)
+        }
+        Err(_) => None,
+    };
+
     let state = api::AppState::new(&database_url, &token, allow_local)?;
     state.check_schema().await?;
+    if let Some(settings) = admin {
+        let address = settings.listen();
+        let listener = tokio::net::TcpListener::bind(address)
+            .await
+            .map_err(|error| format!("cannot listen on {address} (admin UI): {error}"))?;
+        eprintln!("admin UI listening on {address}");
+        let router = api::admin::router(state.clone(), &settings);
+        // The same single-threaded runtime serves it; it ends with the process.
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, router).await {
+                eprintln!("admin UI stopped: {error}");
+            }
+        });
+    }
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
         .map_err(|error| format!("cannot listen on {listen}: {error}"))?;
