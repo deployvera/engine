@@ -25,17 +25,6 @@ pub struct Options {
     pub internal_ca: bool,
 }
 
-/// Hosts are plain DNS names, optionally with a leading `*.` wildcard label whose parent has a
-/// dot (`*.com` would cover a whole top-level domain; the API refuses it too).
-fn host_is_valid(host: &str) -> bool {
-    let name = host.strip_prefix("*.").unwrap_or(host);
-    !name.is_empty()
-        && host.len() <= 253
-        && !name.starts_with(['.', '-'])
-        && (name.len() == host.len() || name.contains('.'))
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
-}
-
 fn upstream_is_valid(upstream: &str) -> bool {
     let Some((address, port)) = upstream.rsplit_once(':') else { return false };
     !address.is_empty()
@@ -44,7 +33,7 @@ fn upstream_is_valid(upstream: &str) -> bool {
 }
 
 pub fn is_valid(route: &Route) -> bool {
-    host_is_valid(&route.host)
+    contract::model::valid_host(&route.host)
         && !route.upstreams.is_empty()
         && route.upstreams.iter().all(|upstream| upstream_is_valid(upstream))
 }
@@ -247,6 +236,9 @@ mod tests {
         assert!(!is_valid(&route("*.", &["10.0.0.1:80"])));
         assert!(!is_valid(&route("-x.example.com", &["10.0.0.1:80"])));
         assert!(!is_valid(&route("*.com", &["10.0.0.1:80"])), "a wildcard over a whole TLD");
+        assert!(!is_valid(&route("*.co.uk", &["10.0.0.1:80"])), "a wildcard over a public suffix");
+        assert!(!is_valid(&route("*.github.io", &["10.0.0.1:80"])));
+        assert!(is_valid(&route("*.example.co.uk", &["10.0.0.1:80"])));
         assert!(is_valid(&route("localhost", &["10.0.0.1:80"])));
     }
 

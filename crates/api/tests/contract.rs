@@ -351,8 +351,9 @@ async fn wildcard_hosts_cannot_take_over_names_of_other_workloads() {
     let create = |id: &str, hosts: Value| json!({"id": id, "source": {"kind": "image", "image": "busybox:1"}, "hosts": hosts});
     let hosts_of = |hosts: Value| json!({ "hosts": hosts });
 
-    // A wildcard over a whole top-level domain is refused.
-    for bad in ["*.com", "*.localhost"] {
+    // A wildcard over a whole top-level domain or any other public suffix is refused, and so is a
+    // public suffix as an exact host.
+    for bad in ["*.com", "*.localhost", "*.co.uk", "*.github.io", "*.vercel.app", "co.uk"] {
         let body = create(&ids[0], json!([bad]));
         let (status, _) = api.call("POST", "/v1/workloads", Some(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
