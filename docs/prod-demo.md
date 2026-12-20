@@ -14,7 +14,7 @@ not notice.
 
 | Question | Proposal | Why |
 |---|---|---|
-| Engine Postgres | **A separate container** (`postgres:18`, the same major as the platform's database, so one major version to track and patch; CI tests 17 today and moves to 18 first, see P2), its own volume, its own role and database, published on loopback only, memory ceiling 256 MiB | The platform's own database is being upgraded and is critical: sharing it couples our upgrades, backups and failures to it. The engine needs LISTEN/NOTIFY and a few connections, nothing the platform database has to carry. Cost: about 50 to 100 MiB resident (to be measured) |
+| Engine Postgres | **A separate container** (`postgres:18-trixie`, pinned by digest at install time, see section 4; the same major as the platform's database, so one major version to track and patch; CI tests 17 today and moves to 18 first, see P2), its own volume, its own role and database, published on loopback only, memory ceiling 256 MiB | The platform's own database is being upgraded and is critical: sharing it couples our upgrades, backups and failures to it. The engine needs LISTEN/NOTIFY and a few connections, nothing the platform database has to carry. Cost: about 50 to 100 MiB resident (to be measured) |
 | Who owns ports 80/443 | **Traefik keeps them.** The engine's Caddy listens on a private address and port only; Traefik forwards the demo hostnames to it | Nothing about public ingress changes; Caddy's own HTTPS is switched off (`ENGINE_EDGE_AUTO_HTTPS=false`), Traefik terminates TLS with the certificates it already issues |
 | Demo hostnames | `demo-<name>.apps.deployvera.com`, one Traefik router per name (or one `HostRegexp` router), no new DNS record if the existing wildcard record covers them (to verify) | A name under the existing wildcard needs no DNS change. A separate customer apex is not bought for now ([customer-domain.md](customer-domain.md) is a future plan) |
 | Admin UI | `ENGINE_ADMIN_LISTEN` on the tailnet address only (for example `10.0.0.5:8081`); no Traefik route, no public route | [admin-ui.md](admin-ui.md); read-only |
@@ -81,6 +81,13 @@ Everything of the engine lives under one name, so that it can be found and remov
   `/etc/engine/engine.env` (mode 600, owner `engine`) holds the configuration, never in a repository.
 - `engine.slice` and `engine.target`: the five daemons' units (from [examples/systemd](../examples/systemd))
   run in the slice with `MemoryMax=768M`, `CPUWeight=50`, `IOWeight=30`, and the target groups them.
+- **Postgres image: `postgres:18-trixie`, pinned by digest.** The volume and data-directory
+  facts below were read in the Debian (`trixie`) variant only; the Alpine variants (`18/alpine*`)
+  were **not** read and are not allowed until someone reads their Dockerfile. At install time,
+  pull the tag, record its digest (`docker image inspect --format '{{index .RepoDigests 0}}'`) in
+  the install notes, and start the container from `postgres:18-trixie@sha256:<digest>`, so a later
+  re-pull cannot change the minor version behind our back; a minor update is a deliberate change of
+  that digest, after a dump.
 - **Postgres 18 volume (verified 2026-12-20, read in `docker-library/postgres`, file
   `18/trixie/Dockerfile`, lines 197 to 200):** "in 18+, PGDATA has changed ... and the VOLUME has
   moved from /var/lib/postgresql/data to /var/lib/postgresql"; the file sets
