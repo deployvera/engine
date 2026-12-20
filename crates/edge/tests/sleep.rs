@@ -8,10 +8,11 @@
 //! see that one). The measured times are printed, every phase with the seconds since the start of
 //! the test; run with `--nocapture` (CI does) and `docs/scale-to-zero.md` records them.
 //!
-//! Caddy keeps idle connections to an upstream for up to two minutes after a request, and the
-//! controller counts every established inbound connection as "somebody is connected". So the
-//! phases are ordered to leave no such connection before a sleep: requests through Caddy to the
-//! app itself come last, and the first wake goes through the waker (whose own client keeps none).
+//! Caddy keeps idle connections to an upstream for 30 seconds after a request (the edge sets
+//! `keep_alive.idle_timeout`), and the controller counts every established inbound connection as
+//! "somebody is connected". So the phases are ordered to leave no such connection before a sleep:
+//! requests through Caddy to the app itself come last, the first wake goes through the waker
+//! (whose own client keeps none), and the final phase measures how long the last one lingers.
 
 use contract::model::{Health, Source, Spec};
 use contract::store::{self, NewWorkload};
@@ -417,6 +418,27 @@ async fn an_idle_app_sleeps_and_a_request_wakes_it() {
                 .execute("DELETE FROM engine.routes WHERE host = $1", &[&reload_host])
                 .await
                 .unwrap();
+
+            // A configuration load closes Caddy's idle upstream connections, so wait for the
+            // removal above to be loaded and only then make the request that is measured.
+            eventually("caddy to load the table without the extra route", 30, || async {
+                let url = format!("{admin}/config/apps/http/servers/engine/routes");
+                let routes = http.get(url).send().await.unwrap().text().await.unwrap();
+                (!routes.contains(&reload_host)).then_some(())
+            })
+            .await;
+            let (status, _) = through_caddy(&http, &host, None).await;
+            assert_eq!(status, 200);
+            // The last request left an idle connection from Caddy to the app, which counts as "somebody
+            // is connected" until Caddy drops it (`keep_alive.idle_timeout`, 30 s; its default of
+            // 2 minutes was the floor of every sleep policy). Measured from the end of that request.
+            let idle = Instant::now();
+            let slept = try_eventually("the app to sleep after its last request", 90, || async {
+                is_asleep(&client, &id).await.then_some(())
+            })
+            .await;
+            println!("slept {:?} after the last request through Caddy", idle.elapsed());
+            assert!(slept.is_some() && idle.elapsed() < Duration::from_secs(60));
 
             // Deleting the workload removes the container, kept or not.
             store::delete_workload(&client, &id).await.unwrap();
