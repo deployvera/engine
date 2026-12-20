@@ -6,7 +6,9 @@
 # Postgres and a running Caddy, creates N image workloads through the API, waits until they are
 # live, lets everything settle, then reads each process's resident set and CPU time from /proc.
 # Fails when the total is more than 10% over bench/baseline.json; warns above the 30 MiB budget
-# and when a single daemon is more than 10% over its baseline.
+# and when a single daemon is more than 10% over its baseline. Afterwards it starts the API once
+# more with the admin UI listener on and a signed-in session, prints `api+admin: <kB>`, records it
+# as rss_kb.api_admin (not part of the total) and only warns above the API baseline +15%.
 #
 # Needs: ENGINE_DATABASE_URL (empty database), Caddy admin API on 127.0.0.1:2019, Docker, curl, jq.
 # Optional: ENGINE_BIN_DIR (target/release), ENGINE_IDLE_WORKLOADS (100),
@@ -69,6 +71,22 @@ jq -n --argjson workloads "$count" --argjson controller "$controller_kb" --argjs
     threads: {controller: $tc, api: $ta, edge: $te},
     cpu_percent_of_one_core: {controller: $cc, api: $ac, edge: $ec}}' | tee "$out"
 
+# The API again with ENGINE_ADMIN_LISTEN set (a second process on other ports, same database), one
+# signed-in session that has loaded the status page and the list of all the workloads. Measured
+# after the numbers above so the extra seconds do not stretch their CPU window.
+admin_listen="127.0.0.1:18081"
+ENGINE_API_LISTEN="127.0.0.1:18082" ENGINE_ADMIN_LISTEN="$admin_listen" \
+  "$bin/engine-api" >"$dir/api-admin.log" 2>&1 & adminpid=$!; pids="$pids $adminpid"
+for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:18082/healthz" >/dev/null && break; sleep 1; done
+jar="$dir/admin.cookies"
+curl -sS --fail-with-body -o /dev/null -c "$jar" --data-urlencode "token=$token" "http://$admin_listen/login"
+curl -sS --fail-with-body -o /dev/null -b "$jar" "http://$admin_listen/"
+curl -sS --fail-with-body -o /dev/null -b "$jar" "http://$admin_listen/workloads"
+sleep 5
+admin_kb=$(rss "$adminpid")
+echo "api+admin: $admin_kb kB"
+jq --argjson v "$admin_kb" '.rss_kb.api_admin = $v' "$out" >"$out.tmp" && mv "$out.tmp" "$out"
+
 status=0
 warn() { echo "WARNING: $1"; }
 fail() { echo "OVER: $1"; status=1; }
@@ -82,6 +100,9 @@ if [ -f "$baseline" ]; then
     if [ "$name" = total ]; then fail "total is $now kB, more than 10% above the baseline $base kB"
     else warn "$name is $now kB, more than 10% above its baseline $base kB"; fi
   done
+  base_api=$(jq -r ".rss_kb.api" "$baseline")
+  [ "$admin_kb" -le "$((base_api + base_api * 15 / 100))" ] \
+    || warn "api+admin is $admin_kb kB, more than 15% above the API baseline $base_api kB"
 else
   echo "no bench/baseline.json yet: the numbers above are the first measurement"
 fi

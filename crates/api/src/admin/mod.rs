@@ -6,18 +6,23 @@
 //! through the public listener. A browser navigation cannot send a bearer header, so a person
 //! signs in once with an API token (any token with the `read` scope), checked by the same code as
 //! every `/v1` call, and gets an in-memory session cookie (`session.rs`). Every request must name
-//! the listener's own address as `Host` and, when it carries one, as `Origin`.
+//! the listener's own address as `Host` and, when it carries one, as `Origin`. Failed logins are
+//! held back per source address and written to the audit log in aggregate (`throttle.rs`), and
+//! every request that changes anything must carry the session's CSRF token (`require_csrf`).
 //! Design: `docs/admin-ui.md`.
 
 mod pages;
 mod session;
+mod throttle;
 
 use crate::AppState;
 use crate::access::{Actor, Scope, identify, record};
-use axum::extract::{DefaultBodyLimit, Form, Path, Request, State};
+use axum::body::Body;
+use axum::extract::connect_info::IntoMakeServiceWithConnectInfo;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, Path, Request, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, COOKIE, HOST, ORIGIN, REFERRER_POLICY, SET_COOKIE,
-    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, COOKIE, HOST, ORIGIN, REFERRER_POLICY, RETRY_AFTER,
+    SET_COOKIE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -28,16 +33,17 @@ use contract::store;
 use serde::Deserialize;
 use session::{SESSION_LIFETIME, Sessions};
 use std::fmt::Display;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
+use throttle::{AuditNote, Refused, Throttle};
 
 const COOKIE_NAME: &str = "engine_admin";
 /// There is no `Secure` flag: the listener speaks plain HTTP inside the VPN tunnel, and browsers
 /// do not store a `Secure` cookie from a plain-HTTP origin.
 const CLEAR_COOKIE: &str = "engine_admin=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0";
-/// Failed logins wait this long before they are answered.
-const FAILED_LOGIN_DELAY: Duration = Duration::from_millis(300);
+/// Forms are tiny; the CSRF layer reads at most this much of a body.
+const FORM_LIMIT: usize = 4096;
 
 const CONTENT_SECURITY: &str =
     "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'";
@@ -92,24 +98,57 @@ struct Admin {
     app: AppState,
     hosts: Arc<[String]>,
     sessions: Arc<Mutex<Sessions>>,
+    throttle: Arc<Mutex<Throttle>>,
+}
+
+/// A std mutex, never held across an await point.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Admin {
-    /// Never held across an await point.
     fn sessions(&self) -> MutexGuard<'_, Sessions> {
-        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.sessions)
+    }
+
+    fn throttle(&self) -> MutexGuard<'_, Throttle> {
+        lock(&self.throttle)
     }
 }
 
-/// The session of the current request, for sign-out.
+/// The signed-in request: who, which session, and that session's CSRF token (a copy; the pages
+/// render it into their forms and `require_csrf` compares submissions with it).
 #[derive(Clone)]
-struct SessionId(String);
+struct Signed {
+    actor: Actor,
+    id: String,
+    csrf: String,
+}
 
-pub fn router(app: AppState, settings: &Settings) -> Router {
+/// One login request in progress; ends (and frees its place in the throttle) when dropped, also
+/// when the client goes away and the handler is cancelled.
+struct Slot {
+    throttle: Arc<Mutex<Throttle>>,
+    source: IpAddr,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        lock(&self.throttle).release(self.source, Instant::now());
+    }
+}
+
+/// The login throttle needs the TCP peer, so the router is returned ready to serve with
+/// connect info: `axum::serve(listener, router(..))`.
+pub fn router(
+    app: AppState,
+    settings: &Settings,
+) -> IntoMakeServiceWithConnectInfo<Router, SocketAddr> {
     let admin = Admin {
         app,
         hosts: settings.hosts.clone().into(),
         sessions: Arc::new(Mutex::new(Sessions::default())),
+        throttle: Arc::new(Mutex::new(Throttle::default())),
     };
     let signed_in = Router::new()
         .route("/", get(index))
@@ -117,6 +156,7 @@ pub fn router(app: AppState, settings: &Settings) -> Router {
         .route("/workloads/{id}", get(workload))
         .route("/workloads/{id}/releases/{release}", get(release))
         .route("/logout", post(logout))
+        .route_layer(middleware::from_fn(require_csrf))
         .route_layer(middleware::from_fn_with_state(admin.clone(), require_session));
     Router::new()
         .route("/login", get(login_form).post(login))
@@ -125,6 +165,7 @@ pub fn router(app: AppState, settings: &Settings) -> Router {
         .layer(DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn_with_state(admin.clone(), guard))
         .with_state(admin)
+        .into_make_service_with_connect_info::<SocketAddr>()
 }
 
 /// `Host` must be one of ours (421 otherwise: DNS rebinding) and an `Origin`, when sent, must be
@@ -182,13 +223,12 @@ fn session_cookie(headers: &HeaderMap) -> Option<String> {
 async fn require_session(State(admin): State<Admin>, mut request: Request, next: Next) -> Response {
     let to_login = || Redirect::to("/login").into_response();
     let Some(id) = session_cookie(request.headers()) else { return to_login() };
-    let token = admin.sessions().token(&id, Instant::now());
-    let Some(token) = token else { return to_login() };
+    let found = admin.sessions().lookup(&id, Instant::now());
+    let Some((token, csrf)) = found else { return to_login() };
     // Asked again on every request, so a revoked token ends its session at once.
     match identify(&admin.app, &token).await {
         Ok(Some(actor)) if actor.allows(Scope::Read) => {
-            request.extensions_mut().insert(actor);
-            request.extensions_mut().insert(SessionId(id));
+            request.extensions_mut().insert(Signed { actor, id, csrf });
             next.run(request).await
         }
         Ok(_) => {
@@ -197,6 +237,33 @@ async fn require_session(State(admin): State<Admin>, mut request: Request, next:
         }
         Err(_) => server_error(),
     }
+}
+
+/// The `csrf` field of a urlencoded body (the first one; empty when there is none). The token is
+/// hex, so nothing needs decoding: an encoded variant simply does not match.
+fn submitted_csrf(body: &[u8]) -> &[u8] {
+    body.split(|byte| *byte == b'&').find_map(|pair| pair.strip_prefix(b"csrf=")).unwrap_or(&[])
+}
+
+/// Behind the login, every request that is not a `GET` or `HEAD` must carry the session's CSRF
+/// token as the form field `csrf`, compared in constant time; otherwise 403 and the handler never
+/// runs. It is a layer, not a call each handler remembers: **a route that changes anything must
+/// be added to the signed-in router, and then it is covered.** `/login` has no session yet and
+/// keeps the `Origin`/`Host` check of `guard`.
+async fn require_csrf(request: Request, next: Next) -> Response {
+    if matches!(*request.method(), Method::GET | Method::HEAD) {
+        return next.run(request).await;
+    }
+    let refused = || (StatusCode::FORBIDDEN, "refused").into_response();
+    let Some(csrf) = request.extensions().get::<Signed>().map(|me| me.csrf.clone()) else {
+        return refused();
+    };
+    let (parts, body) = request.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, FORM_LIMIT).await else { return refused() };
+    if !session::csrf_matches(&csrf, submitted_csrf(&bytes)) {
+        return refused();
+    }
+    next.run(Request::from_parts(parts, Body::from(bytes))).await
 }
 
 fn server_error() -> Response {
@@ -209,12 +276,16 @@ fn failed(cause: impl Display) -> Response {
     server_error()
 }
 
-fn page(actor: &Actor, title: &str, body: &str) -> Response {
-    Html(pages::layout(title, Some(&actor.name), body)).into_response()
+fn viewer(me: &Signed) -> pages::Viewer<'_> {
+    pages::Viewer { name: &me.actor.name, csrf: &me.csrf }
 }
 
-fn not_found(actor: &Actor) -> Response {
-    let body = pages::layout("Not found", Some(&actor.name), "<p>There is nothing here.</p>");
+fn page(me: &Signed, title: &str, body: &str) -> Response {
+    Html(pages::layout(title, Some(viewer(me)), body)).into_response()
+}
+
+fn not_found(me: &Signed) -> Response {
+    let body = pages::layout("Not found", Some(viewer(me)), "<p>There is nothing here.</p>");
     (StatusCode::NOT_FOUND, Html(body)).into_response()
 }
 
@@ -227,7 +298,46 @@ struct LoginForm {
     token: String,
 }
 
-async fn login(State(admin): State<Admin>, Form(form): Form<LoginForm>) -> Response {
+/// Asks the source to come back later, without touching the database.
+fn too_many(refused: Refused) -> Response {
+    let body = pages::layout(
+        "Sign in",
+        None,
+        "<p class=\"bad\">Too many sign-in attempts. Try again later.</p>",
+    );
+    let headers = [(RETRY_AFTER, refused.retry_after_secs.to_string())];
+    (StatusCode::TOO_MANY_REQUESTS, headers, Html(body)).into_response()
+}
+
+/// A flood of failures costs the database the rows `note` asks for: one per source and window.
+async fn audit_failure(admin: &Admin, source: IpAddr, name: &str, status: u16, note: AuditNote) {
+    if let Some(count) = note.summary {
+        collect_failures(admin, source, count, status).await;
+    }
+    if note.first {
+        record(&admin.app, name, &Method::POST, "/login", status).await;
+    }
+}
+
+/// One row for the failures of a window that were only counted.
+async fn collect_failures(admin: &Admin, source: IpAddr, count: u32, status: u16) {
+    let path = format!("/login ({count} failed attempts from {source})");
+    record(&admin.app, "anonymous", &Method::POST, &path, status).await;
+}
+
+async fn login(
+    State(admin): State<Admin>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Form(form): Form<LoginForm>,
+) -> Response {
+    // The TCP peer: the UI is plain HTTP inside a VPN with no proxy in front, so a forwarded
+    // header would only be something the sender writes.
+    let source = peer.ip().to_canonical();
+    let admitted = admin.throttle().admit(source, Instant::now());
+    if let Err(refused) = admitted {
+        return too_many(refused);
+    }
+    let _slot = Slot { throttle: admin.throttle.clone(), source };
     let found = match identify(&admin.app, &form.token).await {
         Ok(found) => found,
         Err(_) => return server_error(),
@@ -237,73 +347,76 @@ async fn login(State(admin): State<Admin>, Form(form): Form<LoginForm>) -> Respo
         Some(actor) => (actor.name.as_str(), StatusCode::FORBIDDEN),
         None => ("anonymous", StatusCode::UNAUTHORIZED),
     };
-    // The token itself is never written anywhere; the audit row carries the token's name only.
-    record(&admin.app, name, &Method::POST, "/login", status.as_u16()).await;
     if status != StatusCode::SEE_OTHER {
-        tokio::time::sleep(FAILED_LOGIN_DELAY).await;
+        // The token itself is never written anywhere; a row carries the token's name only.
+        let (delay, note) = admin.throttle().failure(source, Instant::now());
+        audit_failure(&admin, source, name, status.as_u16(), note).await;
+        // Held, not blocked: the runtime serves everything else meanwhile.
+        tokio::time::sleep(delay).await;
         let body = pages::layout("Sign in", None, &pages::login_form(true));
         return (status, Html(body)).into_response();
     }
-    let id = match session::new_id() {
-        Ok(id) => id,
-        Err(error) => return failed(error),
+    let uncollected = admin.throttle().success(source);
+    if let Some(count) = uncollected {
+        collect_failures(&admin, source, count, StatusCode::UNAUTHORIZED.as_u16()).await;
+    }
+    record(&admin.app, name, &Method::POST, "/login", status.as_u16()).await;
+    let (id, csrf) = match (session::new_id(), session::new_id()) {
+        (Ok(id), Ok(csrf)) => (id, csrf),
+        (Err(error), _) | (_, Err(error)) => return failed(error),
     };
     let cookie = format!(
         "{COOKIE_NAME}={id}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
         SESSION_LIFETIME.as_secs()
     );
-    admin.sessions().insert(id, form.token, Instant::now());
+    admin.sessions().insert(id, form.token, csrf, Instant::now());
     ([(SET_COOKIE, cookie)], Redirect::to("/")).into_response()
 }
 
-async fn logout(
-    State(admin): State<Admin>,
-    Extension(actor): Extension<Actor>,
-    Extension(SessionId(id)): Extension<SessionId>,
-) -> Response {
-    admin.sessions().remove(&id);
-    record(&admin.app, &actor.name, &Method::POST, "/logout", 303).await;
+async fn logout(State(admin): State<Admin>, Extension(me): Extension<Signed>) -> Response {
+    admin.sessions().remove(&me.id);
+    record(&admin.app, &me.actor.name, &Method::POST, "/logout", 303).await;
     ([(SET_COOKIE, CLEAR_COOKIE)], Redirect::to("/login")).into_response()
 }
 
-async fn index(State(admin): State<Admin>, Extension(actor): Extension<Actor>) -> Response {
+async fn index(State(admin): State<Admin>, Extension(me): Extension<Signed>) -> Response {
     let (_, axum::Json(report)) = crate::status::status(State(admin.app)).await;
-    page(&actor, "Status", &pages::status(&report))
+    page(&me, "Status", &pages::status(&report))
 }
 
 async fn workloads(
     State(admin): State<Admin>,
-    Extension(actor): Extension<Actor>,
+    Extension(me): Extension<Signed>,
 ) -> Result<Response, Response> {
     let client = admin.app.pool.get().await.map_err(failed)?;
     let list = store::list_workloads(&client).await.map_err(failed)?;
-    Ok(page(&actor, "Workloads", &pages::workloads(&list)))
+    Ok(page(&me, "Workloads", &pages::workloads(&list)))
 }
 
 async fn workload(
     State(admin): State<Admin>,
-    Extension(actor): Extension<Actor>,
+    Extension(me): Extension<Signed>,
     Path(id): Path<String>,
 ) -> Result<Response, Response> {
     let client = admin.app.pool.get().await.map_err(failed)?;
     let Some(found) = store::get_workload(&client, &id).await.map_err(failed)? else {
-        return Ok(not_found(&actor));
+        return Ok(not_found(&me));
     };
     let env = store::env_entries(&client, &id).await.map_err(failed)?;
     let releases = store::list_releases(&client, &id, pages::RELEASE_ROWS).await.map_err(failed)?;
-    Ok(page(&actor, &found.id, &pages::workload(&found, &env, &releases)))
+    Ok(page(&me, &found.id, &pages::workload(&found, &env, &releases)))
 }
 
 async fn release(
     State(admin): State<Admin>,
-    Extension(actor): Extension<Actor>,
+    Extension(me): Extension<Signed>,
     Path((id, number)): Path<(String, i64)>,
 ) -> Result<Response, Response> {
     let client = admin.app.pool.get().await.map_err(failed)?;
     let Some(found) = store::get_release(&client, &id, number).await.map_err(failed)? else {
-        return Ok(not_found(&actor));
+        return Ok(not_found(&me));
     };
-    Ok(page(&actor, &format!("Release {number}"), &pages::release(&found)))
+    Ok(page(&me, &format!("Release {number}"), &pages::release(&found)))
 }
 
 #[cfg(test)]
@@ -352,6 +465,16 @@ mod tests {
         assert_eq!(ok(Some("10.0.0.5:8081"), Some("null")), forbidden);
         assert_eq!(ok(Some("10.0.0.5:8081"), Some("https://10.0.0.5:8081")), forbidden);
         assert_eq!(ok(Some("10.0.0.5:8081"), Some("")), forbidden);
+    }
+
+    #[test]
+    fn the_csrf_field_is_read_from_a_form_body() {
+        assert_eq!(submitted_csrf(b"csrf=abc"), b"abc");
+        assert_eq!(submitted_csrf(b"a=1&csrf=abc&b=2"), b"abc");
+        assert_eq!(submitted_csrf(b"csrf=first&csrf=second"), b"first");
+        assert_eq!(submitted_csrf(b""), b"");
+        assert_eq!(submitted_csrf(b"x=csrf=abc"), b"");
+        assert_eq!(submitted_csrf(b"xcsrf=abc"), b"");
     }
 
     #[test]

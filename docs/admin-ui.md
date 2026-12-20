@@ -40,11 +40,52 @@ same token check:
   is the transport protection.
 - The session keeps the token and checks it again on every request, so revoking a token (or
   taking its `read` scope away) ends its sessions at once.
-- `POST /logout` destroys the session. Logins, successful and failed, and logouts go to the audit
-  log with the token's name (`anonymous` when the token is unknown); the token itself is never
-  written anywhere. A failed login is answered after 300 ms.
+- `POST /logout` destroys the session. Successful logins and logouts go to the audit log, one row
+  each, with the token's name; the token itself is never written anywhere. Failed logins are
+  throttled and written in aggregate, as described next.
 - There is no mutating action in the UI yet, so login and logout are the only requests that
-  change anything, and both are `SameSite=Strict` and `Host`/`Origin` checked.
+  change anything. `/login` is `SameSite=Strict` and `Host`/`Origin` checked (it has no session
+  to carry a CSRF token); `/logout` and every future mutating route also need the CSRF token
+  (see below).
+
+### Failed logins: tarpit and audit (`admin/throttle.rs`)
+
+The source is the **TCP peer address** (`ConnectInfo`): the UI is plain HTTP inside the VPN with
+no proxy in front, so `X-Forwarded-For` is ignored (anyone could write it). `/v1` has no such
+throttle (it answers a wrong token at once and does not audit it), so this is built for the admin
+login only, as a pure state machine with an injectable clock.
+
+- **Delay.** Each failure from one source is answered after 250 ms, then 500 ms, 1 s, 2 s, 4 s and
+  8 s, where it stays. A success, or ten minutes without a failure, starts over. The wait is
+  `tokio::time::sleep` on the single-threaded runtime, the std mutex is never held across it.
+- **Held requests are capped.** One source may have 3 login requests in progress and the daemon
+  32; a further one is refused at once with `429` and `Retry-After` (the delay the source's next
+  failure would wait, at least 1 s), before any database work. A request that is cancelled (the
+  client went away) frees its place.
+- **At most 256 sources are remembered**, and only those with failures or a request in progress.
+  When the map is full, the source that failed longest ago and holds no request is forgotten and
+  the newcomer starts at the 8 s delay, so a flood of fresh sources does not buy anyone a fresh
+  start. What can still happen: the forgotten source also loses its count, and coming back it is a
+  newcomer too (8 s while the map stays full). Pushing out a source that keeps failing needs 256
+  other sources failing after it, which a VPN of a few operators does not have.
+- **Audit.** Per source and 60-second window the first failure writes one row (`POST /login`, 401,
+  actor `anonymous`; 403 under the token's name when a valid token lacks the `read` scope). The
+  other failures in the window are only counted in memory. The count is written as one row
+  `POST /login (N failed attempts from <source>)` (actor `anonymous`) by the next failure of that
+  source after the window, or by its next successful login. A flood therefore costs the database
+  one row per source and minute plus one summary. Limits: a count that no later request from its
+  source collects is lost, and every count is lost on restart; the source address appears in the
+  summary row's path only.
+
+### CSRF tokens
+
+Every session has a random 256-bit token (hex, made with the session id, kept in memory beside it,
+never logged). Every signed-in page puts it into every form as the hidden field `csrf` (the sign-out
+form in the layout today). `require_csrf`, a layer on the whole signed-in router, refuses every
+request that is not a `GET` or `HEAD` unless its urlencoded body carries `csrf=<this session's
+token>` (constant-time comparison): `403`, and the handler never runs. A token of another session,
+an empty one and a missing one are all refused. It runs after the session check, so a request
+without a session is still redirected to the sign-in page.
 
 ## Shape
 
@@ -60,7 +101,19 @@ same token check:
 - Still to come, in the order of the operator's daily work: servers, live logs, the shadow
   report ([migration.md](migration.md) section 4), and the import verification report. Actions
   (deploy, restart, rollback) go through the management API's rules and its audit log when they
-  arrive, with CSRF tokens.
+  arrive, under the rule below.
+
+## Mutating actions (not yet built)
+
+**No mutating route may be added without the CSRF token.** The mechanism is a layer, not a call
+each handler must remember: a route that changes anything (any method but `GET` and `HEAD`) is
+added to the signed-in router in `admin/mod.rs`, which `require_csrf` covers, and its form is
+built with the layout's token (`pages::csrf_field`, or `pages::Viewer::csrf` from `page`). A route
+added outside that router, or a mutating `GET`, breaks the rule and is a review failure. Further
+rules for those handlers: check the scope of the signed-in token for the action (`read` is enough
+to look, not to change), write one audit row per action through the same code as the management
+API, never put a secret or an environment value on a page, and answer the form with a redirect so
+a reload does not repeat it.
 
 ## Licence note
 

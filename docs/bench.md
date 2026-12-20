@@ -150,6 +150,14 @@ a fix.)
   the baseline is lowered in a commit that says so.
 - Anything that adds resident memory to a daemon (scale-to-zero's waker in the edge, the admin UI in
   the API) must be measured against these lines in the same change.
+- **API with the admin UI on.** After the numbers above the script starts the API a second time
+  with `ENGINE_ADMIN_LISTEN` set, signs in with `curl`, loads the status page and the list of the 100
+  workloads, waits five seconds and prints `api+admin: <kB>`; the value is recorded as
+  `rss_kb.api_admin` in `idle-memory.json` (not part of the total) and the job only **warns** above
+  the API baseline plus 15%. One CI run on 2026-12-20, with the failed-login throttle and the CSRF
+  tokens in: **8616 kB (8.4 MiB)**, against 8628 kB for the API of the same run without the
+  listener, so the listener, one session and the throttle's empty map are within the run-to-run
+  spread. A single run, not a spread; the digits of the next runs go here.
 
 Caddy, outside the budget but in the comparison: 10.0 MiB with no routes, 14.0 MiB with 100 routes
 loaded and idle (the 188 to 204 MiB above was after 5000 routes and repeated reloads, so it is not
