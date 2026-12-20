@@ -104,14 +104,15 @@ Safe fallbacks, all of them "stay awake":
 - The workload has no port, or a runtime that cannot count connections (the trait default): not stopped.
 
 What it costs and what it does not cover:
-- Caddy keeps idle connections to an upstream after a request (measured in CI with `traefik/whoami`:
-  two connections, closed 90 and 120 seconds after their last use, and a configuration load did not close
-  them; the 90 s one is the default idle time of the controller's own probe client, which no longer
-  pools connections, so the 120 s ones are Caddy's own, still to be measured again). They look like any other established connection, so an app that served traffic counts as busy
-  for up to about two minutes after its last request. With the planned policy (15 minutes) this changes
-  nothing; a `sleep_after` below about two minutes behaves as if it were that long for an app that had
-  traffic. The edge could set a short `keep_alive` idle timeout on its routes to remove the floor
-  (a change in `caddy.rs`, not made here). The waker's own client keeps no idle connections.
+- Caddy keeps an idle connection to an upstream after a request; the controller reads it as somebody
+  being connected. Caddy's default idle time is about 2 minutes (measured as more than 90 s, see below; the exact default was not read from its documentation), which made every `sleep_after` below
+  about two minutes behave as if it were that long for an app that had traffic. The edge now sets
+  `keep_alive.idle_timeout` to 30 s on every route (`caddy.rs`). Measured with `traefik/whoami` in
+  the local gate (arm64), from the end of a request through Caddy until the app was marked asleep:
+  **31.8 s** with the setting, and **not asleep after 90 s** without it (the run was cut at 90 s, so the real
+  figure is higher; an earlier CI run saw 120 s). So a `sleep_after` below about 30 s behaves as
+  if it were about 30 s for an app that had traffic; with the planned policy (15 minutes) this
+  changes nothing. The waker's own client and the controller's probe client keep no idle connections.
 - An idle websocket looks the same as an idle keep-alive connection, so an app with a connected
   client never sleeps. That is the intent (stopping it would drop the client).
 - A request that arrives between the look and the stop (a few milliseconds, one database round trip)
@@ -191,7 +192,7 @@ waker under attack: 8 held requests at 1 MiB in and 1 MiB out, 16 MiB, then rele
 - The cap on wake-ups by known uptime-monitor user agents, and the 503 for them past the cap: a
   monitor that pings every minute keeps an app awake like any visitor.
 - Open connections: fixed by the busy check above (an app with an established inbound connection is
-  not stopped). What remains is the keep-alive floor of about two minutes described there.
+  not stopped). What remains is the keep-alive floor of about 30 seconds described there.
 - Websocket upgrades and streaming through the waker (it buffers, up to 1 MiB each way); only the
   first request after a wake can use it.
 - Wildcard hosts never sleep; several nodes (the waker and the controller assume one).

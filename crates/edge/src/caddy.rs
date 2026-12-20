@@ -77,7 +77,10 @@ pub fn render(routes: &[Route], options: &Options) -> (Value, Vec<String>) {
                         "selection_policy": { "policy": "round_robin" },
                         "try_duration": "3s"
                     },
-                    "health_checks": { "passive": { "fail_duration": "30s", "max_fails": 3 } }
+                    "health_checks": { "passive": { "fail_duration": "30s", "max_fails": 3 } },
+                    // Caddy keeps an idle upstream connection for 2 minutes by default, and the
+                    // controller reads every established connection as "somebody is connected".
+                    "transport": { "protocol": "http", "keep_alive": { "idle_timeout": "30s" } }
                 }],
                 "terminal": true
             })
@@ -169,6 +172,10 @@ mod tests {
             json!([{ "dial": "10.0.0.1:80" }, { "dial": "10.0.0.3:80" }])
         );
         assert_eq!(rendered[1]["match"][0]["host"], json!(["b.example.com"]));
+        assert_eq!(
+            rendered[0]["handle"][0]["transport"],
+            json!({ "protocol": "http", "keep_alive": { "idle_timeout": "30s" } })
+        );
     }
 
     #[test]
