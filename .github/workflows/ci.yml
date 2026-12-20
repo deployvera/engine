@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:17
+        image: postgres:18
         env:
           POSTGRES_PASSWORD: postgres
         ports: ["5432:5432"]
@@ -33,11 +34,9 @@ jobs:
       DOCKER_TESTS: "1"
       RAILPACK_TESTS: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Start a TLS Postgres with a throwaway CA (port 5433)
         run: |
           d="$RUNNER_TEMP/tls"; mkdir -p "$d"; cd "$d"
@@ -50,7 +49,7 @@ jobs:
           openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 2 -extfile ext.cnf
           sudo chown 999:999 server.key; sudo chmod 600 server.key
           docker run -d --name pgtls -p 5433:5432 -e POSTGRES_PASSWORD=postgres -v "$d":/tls:ro \
-            postgres:17 -c ssl=on -c ssl_cert_file=/tls/server.crt -c ssl_key_file=/tls/server.key
+            postgres:18 -c ssl=on -c ssl_cert_file=/tls/server.crt -c ssl_key_file=/tls/server.key
           for i in $(seq 1 30); do docker exec pgtls pg_isready -U postgres && break; sleep 1; done
           echo "ENGINE_TEST_TLS_DATABASE_URL=postgres://postgres:postgres@localhost:5433/postgres?sslmode=require" >> "$GITHUB_ENV"
           echo "ENGINE_TEST_TLS_CA_FILE=$d/ca.crt" >> "$GITHUB_ENV"
@@ -93,7 +92,7 @@ jobs:
           # The runner's client tools are older than the server; run the server's own.
           shim="$RUNNER_TEMP/pgshim"; mkdir -p "$shim"
           for tool in pg_dump pg_restore psql; do
-            printf '#!/bin/sh\nexec docker run --rm -i --network host -e PGHOST -e PGPORT -e PGUSER -e PGPASSWORD -e PGDATABASE postgres:17 %s "$@"\n' "$tool" > "$shim/$tool"
+            printf '#!/bin/sh\nexec docker run --rm -i --network host -e PGHOST -e PGPORT -e PGUSER -e PGPASSWORD -e PGDATABASE postgres:18 %s "$@"\n' "$tool" > "$shim/$tool"
             chmod +x "$shim/$tool"
           done
           export PATH="$shim:$PATH" PGHOST=127.0.0.1 PGPORT=5432 PGUSER=postgres PGPASSWORD=postgres PGDATABASE=postgres
@@ -116,7 +115,7 @@ jobs:
           export ENGINE_DATABASE_URL=postgres://postgres:postgres@localhost:5432/bench
           export ENGINE_BIN_DIR=target/debug ENGINE_BUILDER="$ENGINE_TEST_BUILDER" BENCH_OUT="$RUNNER_TEMP/bench-runs.csv"
           sh bench/run.sh engine 1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bench-runs
           path: ${{ runner.temp }}/bench-runs.csv
@@ -127,7 +126,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:17
+        image: postgres:18
         env:
           POSTGRES_PASSWORD: postgres
         ports: ["5432:5432"]
@@ -137,9 +136,9 @@ jobs:
       # Throwaway credentials of the CI service container above.
       ENGINE_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --release --locked -p controller -p api -p edge -p contract
       - name: Start Caddy on the host network
         run: |
@@ -151,34 +150,98 @@ jobs:
           docker stats --no-stream --format 'caddy memory, no routes: {{.MemUsage}}' caddy
           sh scripts/idle-memory.sh
           docker stats --no-stream --format 'caddy memory, 100 routes loaded: {{.MemUsage}}' caddy
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: idle-memory
           path: idle-memory.json
           if-no-files-found: ignore
 
+  release:
+    # Static musl binaries for the production server (docs/prod-demo.md, P1). An Actions artifact
+    # only: no secrets, nothing is published. Not on pull requests, so their CI time is unchanged.
+    if: github.event_name != 'pull_request'
+    needs: rust
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      TARGET: x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - run: rustup target add x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools
+      - run: cargo build --release --locked --target "$TARGET" -p agent -p api -p controller -p edge -p contract
+      - name: Collect, strip and verify the binaries
+        id: dist
+        run: |
+          set -eu
+          name="engine-${GITHUB_SHA::7}-x86_64-musl"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          mkdir -p "dist/$name"
+          for bin in engine-agent engine-api engine-controller engine-edge engine-migrate; do
+            install -m 755 "target/$TARGET/release/$bin" "dist/$name/$bin"
+            strip --strip-all "dist/$name/$bin"
+            # Static: no interpreter and no shared library, so the server's glibc is irrelevant.
+            if readelf -lW "dist/$name/$bin" | grep -q INTERP || readelf -dW "dist/$name/$bin" | grep -q NEEDED; then
+              echo "$bin is dynamically linked"; exit 1
+            fi
+            file "dist/$name/$bin"
+          done
+          cd "dist/$name"
+          sha256sum engine-agent engine-api engine-controller engine-edge engine-migrate > SHA256SUMS
+          printf 'commit %s\nrustc %s\nbuilt %s\ntarget %s\n' "$GITHUB_SHA" "$(rustc --version)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$TARGET" > BUILD-INFO
+          sha256sum -c SHA256SUMS
+          ls -l
+      - name: Smoke test the musl binaries
+        run: |
+          set -u
+          cd "dist/${{ steps.dist.outputs.name }}"
+          # The real thing for the database path: musl's resolver, rustls and the schema, on Postgres 18.
+          ENGINE_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres ./engine-migrate
+          # Without configuration every daemon must exit on its own with a message (the agent runs until
+          # stopped, hence the timeout); a loader or CPU failure would be 126, 127 or 128+.
+          for bin in engine-agent engine-api engine-controller engine-edge engine-migrate; do
+            code=0; env -i timeout 3 "./$bin" > /dev/null 2>&1 || code=$?
+            echo "$bin without configuration: exit $code"
+            case $code in 0 | 1 | 2 | 124) ;; *) exit 1 ;; esac
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.dist.outputs.name }}
+          path: dist/${{ steps.dist.outputs.name }}
+          retention-days: 30
+          if-no-files-found: error
+
   deny:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
   audit:
     # RustSec advisories, including unmaintained and yanked crates (cargo-deny checks the same
     # database for vulnerabilities; this job is the stricter second opinion).
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo install cargo-audit --locked
       - run: cargo audit --deny warnings
 
   secrets:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0  # scan the whole history, not just the tip
       - name: Scan history for secrets

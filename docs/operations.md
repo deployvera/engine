@@ -189,3 +189,11 @@ a full host disk stops the Docker VM in the middle of a run, so the gate checks 
 and, below the limit, marks the remaining steps SKIP, cleans up and exits non-zero), network access (Docker Hub, GitHub, crates.io, ghcr.io), and a first run of
 tens of minutes; reruns reuse the caches. Dev and test builds run without debug info
 (`CARGO_PROFILE_DEV_DEBUG=0`) to keep the cache small.
+
+## 10. Release binaries
+
+Every push to `main` builds the five binaries as static `x86_64-unknown-linux-musl` executables and
+keeps them for 30 days as the CI artifact `engine-<short-sha>-x86_64-musl`, with `SHA256SUMS` and
+`BUILD-INFO`. Nothing is published and nothing is built on the server; download and verify steps are
+in [prod-demo.md](prod-demo.md), prerequisite P1. CI runs its database tests, including the backup
+and restore rehearsal of section 6, on Postgres 18.
