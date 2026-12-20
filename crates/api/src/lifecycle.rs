@@ -3,11 +3,12 @@
 //! desired state or queues a release; the controller does the work and records the outcome.
 
 use crate::AppState;
+use crate::access::{Actor, Scope};
 use crate::error::ApiError;
-use crate::workloads::load;
-use axum::Json;
+use crate::workloads::{check_image, load};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::{Extension, Json};
 use contract::model::{Release, Source, Workload};
 use contract::store::{self, WorkloadPatch};
 use serde::Deserialize;
@@ -39,6 +40,7 @@ async fn set_replicas(client: &Client, id: &str, replicas: i32) -> Result<Worklo
 
 pub async fn deploy(
     State(app): State<AppState>,
+    Extension(actor): Extension<Actor>,
     Path(id): Path<String>,
     body: Option<Json<DeployBody>>,
 ) -> Result<(StatusCode, Json<Release>), ApiError> {
@@ -60,10 +62,12 @@ pub async fn deploy(
             if body.git_ref.is_some() {
                 return Err(ApiError::bad_request("ref can only be set for git sources"));
             }
-            let image = body.image.as_deref().unwrap_or(image);
-            if image.is_empty() || image.len() > 256 || image.contains(char::is_whitespace) {
-                return Err(ApiError::bad_request("image must be a reference without whitespace"));
+            // Running a different image than the configured one is a change of the workload.
+            if body.image.is_some() && !actor.allows(Scope::Write) {
+                return Err(ApiError::forbidden(Scope::Write.name()));
             }
+            let image = body.image.as_deref().unwrap_or(image);
+            check_image(image)?;
             store::enqueue_image(&client, &id, image, "image").await?
         }
     };

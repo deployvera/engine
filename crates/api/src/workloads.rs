@@ -6,7 +6,7 @@ use crate::error::ApiError;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use contract::model::{Source, Spec, Workload, valid_host, valid_workload_id};
+use contract::model::{Source, Spec, Workload, is_engine_image, valid_host, valid_workload_id};
 use contract::store::{self, NewWorkload, WorkloadPatch};
 use serde::Deserialize;
 use tokio_postgres::Client;
@@ -81,33 +81,66 @@ fn check_source(source: &Source, allow_local: bool) -> Result<(), ApiError> {
             builder::validate_git_url(url, allow_local).map_err(ApiError::bad_request)?;
             git_ref.as_deref().map_or(Ok(()), builder::validate_ref).map_err(ApiError::bad_request)
         }
-        Source::Image { image } => {
-            if image.is_empty() || image.len() > 256 || image.contains(char::is_whitespace) {
-                Err(ApiError::bad_request("image must be a reference without whitespace"))
-            } else {
-                Ok(())
-            }
-        }
+        Source::Image { image } => check_image(image),
     }
 }
 
+/// An image a client names must come from a registry: never the builder's `engine/` repository
+/// (that is another workload's built image) and never a local image id.
+pub(crate) fn check_image(image: &str) -> Result<(), ApiError> {
+    if image.is_empty() || image.len() > 256 || image.contains(char::is_whitespace) {
+        return Err(ApiError::bad_request("image must be a reference without whitespace"));
+    }
+    if is_engine_image(image) {
+        return Err(ApiError::bad_request(
+            "image must come from a registry: the engine/ repository (images built by this \
+             engine) and local image ids are refused",
+        ));
+    }
+    Ok(())
+}
+
+/// What would overlap `hosts`, for the queries of [`ensure_hosts_free`]: the wildcards that would
+/// cover each exact host, and the parents of each wildcard. A wildcard covers exactly one label.
+fn overlap_keys(hosts: &[String]) -> (Vec<String>, Vec<String>) {
+    let (mut covering, mut parents) = (Vec::new(), Vec::new());
+    for host in hosts {
+        match host.strip_prefix("*.") {
+            Some(parent) => parents.push(parent.to_owned()),
+            None => covering.extend(host.split_once('.').map(|(_, parent)| format!("*.{parent}"))),
+        }
+    }
+    (covering, parents)
+}
+
 /// A host belongs to one workload; routes written by hand for static setups are respected too.
+/// A wildcard `*.p` also conflicts with another owner's exact `x.p` (one label below `p`), and an
+/// exact `x.p` with another owner's `*.p`, so a wildcard cannot take over a name that is not its
+/// own. One workload may hold both.
 async fn ensure_hosts_free(client: &Client, id: &str, hosts: &[String]) -> Result<(), ApiError> {
     if hosts.is_empty() {
         return Ok(());
     }
+    let (covering, parents) = overlap_keys(hosts);
     let taken = client
         .query_opt(
-            "SELECT host FROM engine.routes WHERE host = ANY($2) AND workload_id IS DISTINCT FROM $1
-             UNION ALL
-             SELECT unnest(hosts) FROM engine.workloads WHERE id <> $1 AND hosts && $2
+            "WITH taken(host, owner) AS (
+                 SELECT host, workload_id FROM engine.routes
+                 UNION ALL
+                 SELECT unnest(hosts), id FROM engine.workloads
+             )
+             SELECT host FROM taken
+             WHERE owner IS DISTINCT FROM $1
+               AND (host = ANY($2)
+                    OR host = ANY($3)
+                    OR (host NOT LIKE '*.%' AND substr(host, strpos(host, '.') + 1) = ANY($4)))
              LIMIT 1",
-            &[&id, &hosts],
+            &[&id, &hosts, &covering, &parents],
         )
         .await?;
     match taken {
         Some(row) => Err(ApiError::conflict(format!(
-            "host {} is already used by another workload or route",
+            "host {} is already used by another workload or route, or overlaps a wildcard of one",
             row.get::<_, String>(0)
         ))),
         None => Ok(()),
@@ -212,5 +245,40 @@ pub async fn remove(
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::not_found(format!("no workload {id:?}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owned(hosts: &[&str]) -> Vec<String> {
+        hosts.iter().map(|host| host.to_string()).collect()
+    }
+
+    #[test]
+    fn overlap_keys_pair_wildcards_with_the_names_they_cover() {
+        let (covering, parents) = overlap_keys(&owned(&["shop.example.com", "*.apps.example.com"]));
+        assert_eq!(covering, ["*.example.com"]);
+        assert_eq!(parents, ["apps.example.com"]);
+        let (covering, parents) = overlap_keys(&owned(&["localhost"]));
+        assert!(covering.is_empty() && parents.is_empty());
+    }
+
+    #[test]
+    fn image_sources_must_come_from_a_registry() {
+        for good in ["busybox:1", "ghcr.io/org/app:1.2", "org/app"] {
+            assert!(check_image(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "has space",
+            "engine/app:3",
+            "docker.io/engine/app:3",
+            "registry.example.com/engine/app:3",
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(check_image(bad).is_err(), "{bad}");
+        }
     }
 }
