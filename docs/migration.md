@@ -137,7 +137,7 @@ Open for `engine-import` (3i), not decided yet: the exact archive layout and the
 | 3b | Scoped tokens and audit log; Postgres TLS; build-time variables and secrets. **Done** |
 | 3c | Isolation and resource hardening: an isolated shared network, container hardening, log, image and build-cache caps and GC, a scrubbed environment for build tools. **Done**; the idle-app option is still only a design |
 | 3d | On-demand TLS permission endpoint, reload benchmark, engine backups and restore rehearsal, health summary. **Done** ([operations.md](operations.md) sections 5 to 7) |
-| 3e | Benchmark harness (idle memory in CI, comparison with Coolify on a scratch machine, [bench.md](bench.md)) and the security review ([security-review.md](security-review.md)); `cargo audit` in CI |
+| 3e | Benchmark harness (idle memory in CI with `bench/baseline.json`, `bench/run.sh` and the four sample projects, [bench.md](bench.md)) and the first pass of the security review ([security-review.md](security-review.md)); `cargo audit` in CI. **Engine side done**; the comparison with Coolify runs on the production server in its own cgroup slice, off-peak, on copies of sample projects, and waits for an explicit go; the security findings (three confirmed high or medium) become a fix slice |
 | 3f | `api` integration with the `runtime` flag (coordinated release with the panel) |
 | 3g | Internal pilot, two weeks, the failure drills listed above |
 | 3h | Inventory of Coolify data on a restored backup, numbers recorded in section 2 |

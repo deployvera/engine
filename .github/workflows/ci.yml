@@ -107,6 +107,54 @@ jobs:
           fi
           leftover="$(psql -At -c "SELECT datname FROM pg_database WHERE datname LIKE 'engine_rehearsal_%'")"
           test -z "$leftover"                                           # scratch databases are dropped
+      - name: Benchmark harness smoke (one run per sample; shared runner, numbers are not comparable)
+        run: |
+          PGPASSWORD=postgres psql -h localhost -U postgres -c 'CREATE DATABASE bench'
+          cargo build --locked -p controller -p api -p edge -p contract
+          export ENGINE_DATABASE_URL=postgres://postgres:postgres@localhost:5432/bench
+          export ENGINE_BIN_DIR=target/debug ENGINE_BUILDER="$ENGINE_TEST_BUILDER" BENCH_OUT="$RUNNER_TEMP/bench-runs.csv"
+          sh bench/run.sh engine 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-runs
+          path: ${{ runner.temp }}/bench-runs.csv
+
+  idle-memory:
+    # The resource budget of docs/roadmap.md, measured on release builds with 100 idle workloads.
+    # Fails above the budget or 10% above bench/baseline.json.
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      # Throwaway credentials of the CI service container above.
+      ENGINE_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p controller -p api -p edge -p contract
+      - name: Start Caddy on the host network
+        run: |
+          docker run -d --name caddy --network host caddy:2
+          for _ in $(seq 1 30); do curl -sf http://127.0.0.1:2019/config/ >/dev/null && exit 0; sleep 1; done
+          docker logs caddy; exit 1
+      - name: Idle memory and CPU of the daemons with 100 idle workloads
+        run: |
+          docker stats --no-stream --format 'caddy memory, no routes: {{.MemUsage}}' caddy
+          sh scripts/idle-memory.sh
+          docker stats --no-stream --format 'caddy memory, 100 routes loaded: {{.MemUsage}}' caddy
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: idle-memory
+          path: idle-memory.json
+          if-no-files-found: ignore
 
   deny:
     runs-on: ubuntu-latest

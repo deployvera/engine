@@ -1,0 +1,5 @@
+{
+  "note": "Worst of four identical CI runs on 2026-12-20 (GitHub-hosted runner, release build, 100 idle image workloads, 60 s settle); the controller alone ranged 12.8 to 15.1 MiB between runs. Change only in a commit that says why.",
+  "workloads": 100,
+  "rss_kb": { "controller": 15496, "api": 8156, "edge": 7288, "total": 30484 }
+}
