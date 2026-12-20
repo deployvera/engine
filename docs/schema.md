@@ -23,6 +23,11 @@ version are additive (new tables, new nullable or defaulted columns).
 | `engine.workload_env` | Environment variables of a workload; `scope` says runtime, build or both (contract 2, scope in 4) | client | controller |
 | `engine.heartbeats` | One row per long-running component (`controller`, `edge`): when it last finished a pass and a few facts (contract 5) | controller, edge | API (`/v1/status`) |
 
+Contract 7 (scale to zero, off unless the components run with `ENGINE_SLEEP=true`, see
+[scale-to-zero.md](scale-to-zero.md)) adds three columns to `engine.workloads`: `sleep_after_secs`
+(client; NULL means never sleeps), `asleep` (controller: the container is stopped but kept and the
+edge routes the hosts to the waker) and `last_active_at` (edge and waker: last request seen).
+
 One writer per table keeps reasoning simple. `instances` has no foreign key to `nodes` on
 purpose: an agent may report before its node is registered.
 

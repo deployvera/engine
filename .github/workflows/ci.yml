@@ -86,6 +86,8 @@ jobs:
         run: |
           cargo test -p edge --test reload --locked -- --nocapture
           docker stats --no-stream --format 'caddy memory after loading 5000 routes: {{.MemUsage}}' caddy
+      - name: Scale to zero, end to end (the measured wake times go to docs/scale-to-zero.md)
+        run: cargo test -p edge --test sleep --locked -- --nocapture
       - name: Backup and restore rehearsal
         run: |
           # The runner's client tools are older than the server; run the server's own.

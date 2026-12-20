@@ -11,6 +11,9 @@
 //! - `ENGINE_EDGE_ASK_LISTEN`: where the permission endpoint listens (default `127.0.0.1:9123`).
 //!   Caddy asks it before requesting a certificate; keep it on loopback.
 //! - `ENGINE_EDGE_RESYNC_SECS`: safety-net resync and heartbeat interval (default 60).
+//! - `ENGINE_SLEEP=true`: scale to zero (docs/scale-to-zero.md). Off by default; when off, no
+//!   listener is opened and nothing else changes. `ENGINE_WAKER_LISTEN`: where the waker listens
+//!   (default `127.0.0.1:9124`, loopback only).
 
 use edge::ask::Hosts;
 use edge::{Config, caddy::Options};
@@ -49,6 +52,29 @@ async fn main() {
         resync: Duration::from_secs(resync),
     };
     let hosts = Hosts::default();
+    let waker = match edge::waker::Settings::from_env() {
+        Ok(settings) => settings,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    };
+    let waker = match waker {
+        None => None,
+        Some(settings) => {
+            let listener = match tokio::net::TcpListener::bind(settings.listen).await {
+                Ok(listener) => listener,
+                Err(error) => {
+                    eprintln!("cannot listen on {}: {error}", settings.listen);
+                    std::process::exit(2);
+                }
+            };
+            eprintln!("waker (scale to zero) on {}", settings.listen);
+            let waker = edge::waker::Waker::new(settings.listen.to_string());
+            tokio::spawn(axum::serve(listener, waker.router()).into_future());
+            Some(waker)
+        }
+    };
     if on_demand {
         let listener = match tokio::net::TcpListener::bind(&ask_listen).await {
             Ok(listener) => listener,
@@ -62,7 +88,7 @@ async fn main() {
     }
     loop {
         tokio::select! {
-            result = edge::run(&config, &hosts) => {
+            result = edge::run_with(&config, &hosts, waker.as_ref()) => {
                 if let Err(error) = result {
                     eprintln!("edge sync stopped: {error}");
                 }

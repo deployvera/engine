@@ -14,6 +14,7 @@
 pub mod config;
 pub mod plan;
 pub mod runtime;
+pub mod sleep;
 pub mod swap;
 pub mod work;
 
@@ -44,7 +45,17 @@ const HEARTBEAT_EVERY: Duration = Duration::from_secs(10);
 type Job<'a> = Pin<Box<dyn Future<Output = (String, bool)> + 'a>>;
 
 /// Runs until the database connection ends or a fatal problem occurs (the caller restarts it).
+/// Scale to zero is on only when `ENGINE_SLEEP=true`.
 pub async fn run<R: Runtime>(config: &Config, runtime: &R) -> Result<(), String> {
+    run_with(config, runtime, sleep::Settings::from_env().as_ref()).await
+}
+
+/// [`run`] with scale to zero given explicitly (`None`: off).
+pub async fn run_with<R: Runtime>(
+    config: &Config,
+    runtime: &R,
+    sleeping: Option<&sleep::Settings>,
+) -> Result<(), String> {
     let (client, mut notified) = contract::listen(&config.database_url).await?;
     contract::check(&client).await?;
     let locked: bool = client
@@ -89,7 +100,24 @@ pub async fn run<R: Runtime>(config: &Config, runtime: &R) -> Result<(), String>
             next_heartbeat = Instant::now() + HEARTBEAT_EVERY;
         }
         cooling.retain(|_, until| *until > Instant::now());
-        let skip: HashSet<String> = busy.iter().chain(cooling.keys()).cloned().collect();
+        let mut skip: HashSet<String> = busy.iter().chain(cooling.keys()).cloned().collect();
+        if let Some(settings) = sleeping {
+            match sleep::pass(&client, settings, &snapshot, &busy).await {
+                Ok(found) => {
+                    skip.extend(found.skip);
+                    for step in found.steps {
+                        let id = step.id().to_owned();
+                        busy.insert(id.clone());
+                        let ctx = &ctx;
+                        in_flight.push(Box::pin(async move {
+                            sleep::run(ctx, step).await;
+                            (id, false)
+                        }));
+                    }
+                }
+                Err(error) => eprintln!("sleep pass failed: {error}"),
+            }
+        }
         let actions = plan::plan(
             &snapshot.views,
             &snapshot.pending,
