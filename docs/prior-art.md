@@ -22,7 +22,7 @@ third-party code that actually lands in the repository.
 
 | Project | Licence (checked in the repo) | Language | Verdict |
 |---|---|---|---|
-| Coolify | Apache-2.0, no `NOTICE`, no proprietary paths | PHP/Laravel | Take small designs; leave the polling and queue architecture |
+| Coolify | Apache-2.0 (confirmed against the repository's `LICENSE` on 2026-12-20), no `NOTICE`, no proprietary paths | PHP/Laravel | Take designs and the operator-facing screens ([admin-ui.md](admin-ui.md)): reimplemented, files are not copied (different stack); any adapted piece gets the header and a `NOTICE` entry. Leave the polling and queue architecture |
 | Dokploy | Apache-2.0 **except** every `proprietary` directory (Source Available Licence): 41 paths, among them SSO, SCIM, audit log, custom roles, whitelabel, licence keys, forward-auth. `enterprise.ts` files talk to a paid licence server | TypeScript, Go agent | Ideas and Apache parts only; never touch `proprietary` or `enterprise` code |
 | CapRover | Apache-2.0 (copyright BigZee Ventures); GitHub shows "NOASSERTION" only because the file starts with a copyright line. Avoid its `pro` code | TypeScript | Small ideas; weakest on UI breadth |
 | Kamal | MIT | Ruby | Ideas (rolling deploys, lock, rollback) |

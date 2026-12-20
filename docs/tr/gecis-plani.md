@@ -34,3 +34,21 @@ dokunulmaz.
    3i içe aktarma.
 
 Kurucunun cevapları (2026-12-20): aynı sunucu; şimdilik ayrı derleme sunucusu yok ama derleyici tek çağrının arkasında, sonradan taşınabilir; taşınan loglar 30 gün sıcak, sonra kalıcı soğuk arşiv. Açık kalan: arşivin dosya düzeni ve geri getirme komutu (3i'de belirlenecek).
+
+## Yön güncellemesi (2026-12-20)
+
+Önceki "yeni projeler önce motorda" planı yerine şu sıra geçerli (ayrıntı: [../migration.md](../migration.md)):
+
+1. Motor tamamlanır ve ölçülür (3e), sonra `api` bayrağı (3f), gölge derlemeler (3g), yalnız VPN'den
+   erişilen yönetim arayüzü (3h) ve ücretsiz uygulamalar için uyku (3i) yapılır.
+2. **Gölge derleme:** Coolify'ın yaptığı her yeni derlemeyi motor da yalnız derler, trafik yok,
+   müşteriye etkisi yok. Sonuçlar karşılaştırılır.
+3. Denemeler ve testler sorunsuzsa **her şey** (projeler, uygulamalar, ortam değişkenleri ve gizliler,
+   alan adları, yayın geçmişi, loglar, veritabanları ve yedekleri) motora taşınır, sonra Coolify
+   durdurulur. Kuru çalıştırma, doğrulama sayıları ve geri dönüş yolu, geçişten önce planda yazılıdır.
+4. Hedef tek doğruluk kaynağı: iş yükü, alan adı, değişken ve sürüm için motor veritabanı yetkilidir;
+   platform veritabanı müşteri, plan ve faturayı tutar.
+
+Üretim sunucusuna ya da müşteri verisine dokunan her aşama (gölge derlemeyi başlatmak, her geçiş,
+veritabanı taşımaları, Coolify'ı durdurmak) işletmecinin açık onayını bekler.
+

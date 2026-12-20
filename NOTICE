@@ -10,6 +10,9 @@ Ideas that shaped the design were taken from other projects and are credited in
 docs/prior-art.md (kamal-proxy for the health-gated swap, CapRover for replacing queued builds,
 Dokploy and Kamal for rollback as a new release, Railpack's documentation for the build call
 shape); the code was written independently.
+Coolify (Apache-2.0, checked against its LICENSE file on 2026-12-20; it publishes no NOTICE file) is
+the model for the operator views of the admin UI (docs/admin-ui.md). Those views are reimplemented,
+not copied; if any file or text is ever adapted, an entry below records it.
 Dependencies fetched through Cargo are not listed here; their licences are checked in CI with
 cargo-deny (see deny.toml).
 
