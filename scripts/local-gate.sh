@@ -145,7 +145,9 @@ case " $steps " in *" secrets "*)
 esac
 
 start_runner() { # name image platform archdir
-  docker run -d --name "$1" --platform "$3" --network container:gate-dind \
+  # --pid: the controller reads /proc/<pid>/net/tcp of the containers the gate's daemon starts, so the
+  # pids that daemon reports must exist in the runner's /proc (on a real host they do).
+  docker run -d --name "$1" --platform "$3" --network container:gate-dind --pid container:gate-dind \
     -e DOCKER_HOST=tcp://127.0.0.1:2375 -e "GATE_PG_IMAGE=$pg_image" -e "GATE_SHA=$sha" \
     -e CARGO_HOME=/gate-cargo -e "CARGO_TARGET_DIR=/target/$4" -e "PATH=/gate-cargo/tools/bin:/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin" \
     -v "$src":/src:ro -v "$here/gate":/gate:ro ${history:+-v "$history/history.git":/history.git:ro} \
