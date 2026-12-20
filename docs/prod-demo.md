@@ -81,10 +81,15 @@ Everything of the engine lives under one name, so that it can be found and remov
   `/etc/engine/engine.env` (mode 600, owner `engine`) holds the configuration, never in a repository.
 - `engine.slice` and `engine.target`: the five daemons' units (from [examples/systemd](../examples/systemd))
   run in the slice with `MemoryMax=768M`, `CPUWeight=50`, `IOWeight=30`, and the target groups them.
-- **To verify before step 3:** I recall (not checked) that the `postgres:18` image changed its data
-  directory layout, so the volume is mounted at `/var/lib/postgresql` and no longer at
-  `/var/lib/postgresql/data`; read the image's documentation before creating the volume, since a
-  wrong mount point silently loses the data on container re-creation.
+- **Postgres 18 volume (verified 2026-12-20, read in `docker-library/postgres`, file
+  `18/trixie/Dockerfile`, lines 197 to 200):** "in 18+, PGDATA has changed ... and the VOLUME has
+  moved from /var/lib/postgresql/data to /var/lib/postgresql"; the file sets
+  `ENV PGDATA /var/lib/postgresql/18/docker` and `VOLUME /var/lib/postgresql`. So the named volume
+  is mounted at **`/var/lib/postgresql`**, never at `.../data` (a mount at the old path would leave
+  the real data directory inside the container's own layer and lose it when the container is
+  re-created). The first time, check with `docker exec engine-postgres psql -U postgres -c 'show
+  data_directory'` and `docker inspect` that the data sits in the volume, and restart the container
+  once before trusting it. A major upgrade later is a dump and restore, not an in-place change.
 - Docker containers: `engine-postgres` (`--memory 256m`), `engine-caddy` (`--memory 128m`,
   `--network host`, admin API on `127.0.0.1:2019` only), the `engine-build` buildx builder
   (`memory=2g,cpu-shares=128,cpu-quota=100000,cpu-period=100000`), and the demo workloads
