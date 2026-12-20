@@ -43,10 +43,12 @@ not notice.
     anything useful, so they get placeholder build variables only (a shadow build never starts the app).
   Demos only have to start and pass the health check. Never a real secret; placeholder values only.
   The samples under `bench/samples` stay in this private repository.
-- **P4. Worker check.** None of the repositories above is a worker. Confirm in a local run that a
-  workload **without a port** is supported by the health gate and that an image's own command can
-  be used before promising a worker demo; not verified yet. Until then the demos are web apps only
-  and workers wait for the windowed-worker design in [scale-to-zero.md](scale-to-zero.md).
+- **P4. Worker check: not supported today (read in the code, 2026-12-20).** A workload without a
+  port fails its release with "the workload has no port" (`crates/controller/src/work.rs`), and
+  the health gate needs a published port and an HTTP answer below 500
+  (`crates/controller/src/swap.rs`). So **there is no worker demo**: the demos are web apps only.
+  Workers need a "no port, running is healthy" mode, designed together with the daily window of
+  [scale-to-zero.md](scale-to-zero.md); until then they are out of scope for the engine.
 - **P5. The server's maintenance (03:00 UTC tonight) finished and the operator's go.**
 
 ## 3. Read-only checks first (no change on the server)
