@@ -1,6 +1,8 @@
 # Scale to zero for free-plan apps (slice 3i)
 
-Design, 2026-12-20, decisions by marketing on the founder's delegation. Nothing here is built.
+Design, 2026-12-20, decisions by marketing on the founder's delegation. A prototype exists behind
+`ENGINE_SLEEP=true` (see [Spike results](#spike-results) at the end); with the flag off nothing
+changes. Not built: everything under "Not done".
 Intent: "never sleeps" is the paid differentiator (Studio); free apps sleep. The sleep
 infrastructure lives in the engine, not in Coolify, and fits the resource rule of
 [roadmap.md](roadmap.md): near zero idle overhead and **no resident process per app**.
@@ -53,7 +55,109 @@ The waker adds a listener and a small table to the edge daemon (7 MiB today). Th
 reports the idle total against [bench.md](bench.md) in the same pull request; "wake under 10
 seconds" is a line of the benchmark for each sample project.
 
-## Open for the spike
+## How the prototype works
 
-Whether Caddy's per-host counters carry what is needed, what the route flip costs under load, and
-what the first wake of a cold image costs on the production server's disk.
+- Schema 6 adds `sleep_after_secs` (NULL: never sleeps), `asleep` and `last_active_at` to
+  `engine.workloads`. Policy is set through `contract::store::set_sleep_policy` for now; there is no
+  HTTP API field yet.
+- **Edge.** On each sync (existing resync or `NOTIFY`, no new loop) it streams Caddy's `/metrics`,
+  keeps the per-host request counters of the workloads that have a policy, and touches
+  `last_active_at` of those whose counter moved or that have a request in flight. Routes of sleeping
+  workloads are rewritten to the waker (`ENGINE_WAKER_LISTEN`, default `127.0.0.1:9124`, loopback
+  only, refused otherwise); Caddy keeps the Host header.
+- **Controller.** Level-triggered, in the same loop (`crates/controller/src/sleep.rs`). A settled
+  workload (no pending release, generation applied, replicas > 0) idle for `max(sleep_after,
+  ENGINE_SLEEP_MIN_AWAKE_SECS)` (default 60) is marked `asleep` and its container is **stopped, not
+  removed**. Sleeping workloads are left out of normal planning, so reconcile never restarts them.
+  A sleeping workload with fresh `last_active_at`, no policy any more, a queued release or a changed
+  spec is woken: the kept container is started, probed on its health path every 100 ms, the routes
+  move to its new published port, and only then is `asleep` cleared (one statement, one `NOTIFY`).
+  A container that does not come up is halted and the normal planner redeploys the live image. At
+  most two sleeps or wakes run at once.
+- **Waker** (`crates/edge/src/waker.rs`). Unknown host: 404, nothing woken. Browser (`Accept`
+  contains `text/html`): an immediate static page with `meta refresh` of one second (503 with
+  `Retry-After: 1`, so crawlers do not index it). Everyone else: held up to 10 s, then forwarded
+  straight to the app's upstream once the routing table says awake, else 503 `Retry-After: 1`.
+  Request bodies up to 1 MiB (413 above, 408 for a slow sender), responses up to 1 MiB (else 502),
+  at most 8 requests held at once (else 503), one wake request per workload per 2 s. The wake itself
+  is a `last_active_at` update, which fires the existing `engine_work` notification.
+
+## Spike results
+
+Measured on GitHub's shared runners (Ubuntu, Postgres 17, `caddy:2`, Docker, image
+`traefik/whoami:v1.10`), so noisy; the numbers come from `cargo test -p edge --test sleep --
+--nocapture` and the idle-memory job of the pull request.
+
+**Caddy per-host counters: usable, with three conditions.**
+- JSON: `apps.http.metrics = {"per_host": true}` (marked experimental by Caddy; a per-server
+  `metrics` is deprecated). The admin API serves them at `/metrics` as Prometheus text:
+  `caddy_http_requests_total{handler,host,server}` and `caddy_http_requests_in_flight{...}`.
+- Caddy keeps these counters **per loaded configuration**: every changed configuration load starts
+  them from zero (an unchanged load is skipped and keeps them). A bare "did the counter change"
+  comparison therefore mistakes a reload for traffic or hides one-request-per-sync traffic (our first
+  CI run woke a sleeping app that way). The edge reads the global
+  `caddy_config_last_reload_success_timestamp_seconds` in the same page: when it moved, the counter is
+  the traffic since the previous load, otherwise it is compared with the last value. Covered by unit
+  tests, and by the end-to-end test (an app with a request a second never sleeps; an idle one does).
+- Only hosts matched by an exact host matcher get a label; wildcard routes would be `_other`, so a
+  workload with a wildcard host never sleeps. A request that matches no route is not counted at all
+  (checked: no series for an unknown host), so a stranger cannot grow Caddy's memory.
+- Cost: `/metrics` is about 10 KB with no hosts and 16 KB with 100; the edge streams it line by line
+  (one chunk and one line in memory, filtered to the hosts of workloads with a policy). Caddy's
+  resident set with 100 routes: 16.2 MiB without, 16.5 MiB with per-host counters.
+- Open connections: `caddy_http_requests_in_flight` shows a request or websocket in progress, but it
+  lives in the same per-configuration registry, so a connection opened before a configuration load is
+  invisible after it. See "Not done".
+
+**Route flip.** A flip is an ordinary Caddy load (about 100 ms at 1000 routes, [bench.md](bench.md)),
+and a load of an unchanged table is skipped by Caddy. In the end-to-end test the flip had already
+happened by the time the held request was answered (the waker forwards to the upstream itself, so
+the flip is not on the wake's critical path); the first request through Caddy after the held answer
+needed no extra wait.
+
+**Times** (kept container, already created; `whoami` starts in well under a second, a real app's boot
+time is added on top):
+
+| What | Measured (two CI runs) |
+|---|---|
+| Idle app goes to sleep after a policy of 3 s (edge and controller resync 1 s) | 3.3 s |
+| Splash page for a browser | 1.5 to 3.3 ms |
+| Controller side of a wake (start, probe every 100 ms, route moved) | 121 to 445 ms |
+| Wake seen by a request held at the waker | 128 to 190 ms |
+| Wake seen by a browser reloading the splash page | 162 to 487 ms |
+
+First wake of a cold image (needs a pull) was not measured: the container is created at deploy time,
+so a wake never pulls.
+
+**Idle memory** (`scripts/idle-memory.sh`, release builds, 100 idle workloads, resident set in kB;
+three runs of the same job in one pull request, so the spread is the run-to-run noise):
+
+| | controller | api | edge | total |
+|---|---|---|---|---|
+| flag off, run A | 12636 | 7612 | 6940 | 27188 |
+| flag off, run B | 13244 | 7584 | 7192 | 28020 |
+| flag on, 100 workloads watched, 10 asleep | 13760 | 7676 | 6796 | 28232 |
+
+The flag adds a listener and a reqwest client to the edge and one query per controller pass; the
+difference is inside the noise. Threads stay at one per daemon. Worst case transient memory of the
+waker under attack: 8 held requests at 1 MiB in and 1 MiB out, 16 MiB, then released.
+
+## Not done
+
+- Workers without an HTTP port (the daily window), and the per-plan settings that feed it.
+- The management API fields (`sleep_after`) and anything in the panel; the policy is set through
+  `contract::store` only.
+- The splash page's live progress feed (waking, starting, health check, ready): the page only
+  reloads once a second.
+- The cap on wake-ups by known uptime-monitor user agents, and the 503 for them past the cap: a
+  monitor that pings every minute keeps an app awake like any visitor.
+- Open connections across a configuration load (see above): an app whose only traffic is an idle
+  websocket opened before the last load can be put to sleep, which closes the connection (the client
+  reconnects and wakes it). A way to keep these awake is open.
+- Websocket upgrades and streaming through the waker (it buffers, up to 1 MiB each way); only the
+  first request after a wake can use it.
+- Wildcard hosts never sleep; several nodes (the waker and the controller assume one).
+- A kept container that fails to start is not retried; the normal redeploy of the live image takes
+  over (and the route points at the dead port until it is up).
+- Idle detection is as coarse as the edge's resync (60 s by default), so `sleep_after` should be
+  several minutes.

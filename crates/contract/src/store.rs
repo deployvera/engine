@@ -419,3 +419,96 @@ pub async fn heartbeat(
         .await?;
     Ok(())
 }
+
+// --- scale to zero (contract 7, docs/scale-to-zero.md) ------------------------------------------
+
+/// What the sleep decision needs about one workload that has a sleep policy or is asleep.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SleepState {
+    pub id: String,
+    /// `None`: never sleeps (a workload whose policy was removed while asleep is woken).
+    pub sleep_after_secs: Option<i32>,
+    pub asleep: bool,
+    /// Seconds since `last_active_at` (since the last change of the workload when it is unset).
+    pub idle_secs: f64,
+    /// A wildcard host cannot be told apart in the edge's per-host counters, so such a workload
+    /// never sleeps.
+    pub wildcard: bool,
+}
+
+/// Sets (or, with `None`, removes) the sleep policy. Starts the idle clock; does not touch
+/// `generation`, so nothing is redeployed. `false` when the workload does not exist.
+pub async fn set_sleep_policy(
+    client: &Client,
+    id: &str,
+    sleep_after_secs: Option<i32>,
+) -> Result<bool, Error> {
+    Ok(client
+        .execute(
+            "UPDATE engine.workloads SET sleep_after_secs = $2, last_active_at = now()
+             WHERE id = $1",
+            &[&id, &sleep_after_secs],
+        )
+        .await?
+        > 0)
+}
+
+/// Workloads with a sleep policy, and sleeping ones whose policy is gone. One small query.
+pub async fn sleep_states(client: &Client) -> Result<Vec<SleepState>, Error> {
+    let rows = client
+        .query(
+            "SELECT id, sleep_after_secs, asleep,
+                    EXTRACT(EPOCH FROM now() - COALESCE(last_active_at, updated_at))::float8,
+                    EXISTS (SELECT 1 FROM unnest(hosts) AS host WHERE host LIKE '*.%')
+             FROM engine.workloads WHERE sleep_after_secs IS NOT NULL OR asleep",
+            &[],
+        )
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| SleepState {
+            id: row.get(0),
+            sleep_after_secs: row.get(1),
+            asleep: row.get(2),
+            idle_secs: row.get(3),
+            wildcard: row.get(4),
+        })
+        .collect())
+}
+
+/// Records that the workload's container is (about to be) stopped and tells the edge to point its
+/// routes at the waker. `false` when it was asleep already.
+pub async fn mark_asleep(client: &Client, id: &str) -> Result<bool, Error> {
+    let sql = format!(
+        "WITH changed AS (
+             UPDATE engine.workloads SET asleep = true WHERE id = $1 AND NOT asleep RETURNING 1)
+         SELECT pg_notify('{}', '') FROM changed",
+        crate::ROUTES_CHANNEL
+    );
+    Ok(!client.query(&sql, &[&id]).await?.is_empty())
+}
+
+/// Ends the sleep: with `upstream` the workload's routes move to it in the same statement, so the
+/// edge never sees "awake" next to an old address. Starts a fresh idle clock.
+pub async fn mark_awake(client: &Client, id: &str, upstream: Option<&str>) -> Result<(), Error> {
+    let sql = format!(
+        "WITH moved AS (
+             UPDATE engine.routes SET upstreams = ARRAY[$2::text], updated_at = now()
+             WHERE workload_id = $1 AND $2::text IS NOT NULL RETURNING 1),
+         changed AS (
+             UPDATE engine.workloads SET asleep = false, last_active_at = now()
+             WHERE id = $1 RETURNING 1)
+         SELECT pg_notify('{}', '') FROM changed",
+        crate::ROUTES_CHANNEL
+    );
+    client.query(&sql, &[&id, &upstream]).await?;
+    Ok(())
+}
+
+/// The edge saw traffic for these workloads (or the waker was asked to wake them). One statement,
+/// one notification, however many workloads.
+pub async fn touch_active(client: &Client, ids: &[String]) -> Result<u64, Error> {
+    Ok(client
+        .execute("UPDATE engine.workloads SET last_active_at = now() WHERE id = ANY($1)", &[&ids])
+        .await?)
+}

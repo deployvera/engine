@@ -119,6 +119,12 @@ pub fn render(routes: &[Route], options: &Options) -> (Value, Vec<String>) {
     (document, skipped)
 }
 
+/// Turns on Caddy's per-host request counters (served by the admin API at `/metrics`). Only used
+/// with scale to zero; hosts without a route of their own are counted under one `_other` label.
+pub fn enable_host_metrics(document: &mut Value) {
+    document["apps"]["http"]["metrics"] = json!({ "per_host": true });
+}
+
 /// Loads a configuration through Caddy's admin API (`POST /load`).
 pub async fn apply(
     http: &reqwest::Client,

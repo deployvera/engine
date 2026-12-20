@@ -100,6 +100,14 @@ pub trait Runtime {
     async fn start(&self, spec: &ContainerSpec) -> Result<Instance, String>;
     /// Stops (waiting up to `grace`) and removes a container; succeeds when it is already gone.
     async fn stop(&self, id: &str, grace: Duration) -> Result<(), String>;
+    /// Stops a container but keeps it (scale to zero); succeeds when it is stopped or gone.
+    async fn halt(&self, _id: &str, _grace: Duration) -> Result<(), String> {
+        Err("this runtime cannot halt a container".into())
+    }
+    /// Starts a halted container again and returns it with its (new) published port.
+    async fn resume(&self, _instance: &Instance) -> Result<Instance, String> {
+        Err("this runtime cannot resume a container".into())
+    }
     /// All managed containers, running or not.
     async fn list(&self) -> Result<Vec<Instance>, String>;
     /// Running and not restarted since it was started: a container that crashed and was restarted
@@ -291,6 +299,39 @@ impl Runtime for DockerRuntime {
             Err(error) => return Err(describe(error)),
         }
         self.remove(id).await
+    }
+
+    async fn halt(&self, id: &str, grace: Duration) -> Result<(), String> {
+        let seconds = i32::try_from(grace.as_secs()).unwrap_or(i32::MAX);
+        let options = StopContainerOptionsBuilder::new().t(seconds).build();
+        // bollard counts Docker's 304 (already stopped) as success.
+        match self.docker.stop_container(id, Some(options)).await {
+            Ok(_) => Ok(()),
+            Err(error) if is_not_found(&error) => Ok(()),
+            Err(error) => Err(describe(error)),
+        }
+    }
+
+    async fn resume(&self, instance: &Instance) -> Result<Instance, String> {
+        self.docker
+            .start_container(&instance.id, None::<StartContainerOptions>)
+            .await
+            .map_err(|error| format!("starting container: {error}"))?;
+        // The published port is chosen again at every start.
+        let info = self
+            .docker
+            .inspect_container(&instance.id, None::<InspectContainerOptions>)
+            .await
+            .map_err(describe)?;
+        let host_port = info
+            .network_settings
+            .and_then(|settings| settings.ports)
+            .into_iter()
+            .flatten()
+            .filter_map(|(_, bindings)| bindings)
+            .flatten()
+            .find_map(|binding| binding.host_port?.parse().ok());
+        Ok(Instance { running: true, host_port, ..instance.clone() })
     }
 
     async fn list(&self) -> Result<Vec<Instance>, String> {

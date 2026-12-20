@@ -404,9 +404,12 @@ name = "edge"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "builder",
  "contract",
+ "controller",
  "reqwest",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-postgres",
 ]

@@ -16,3 +16,8 @@ reqwest.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true
+
+[dev-dependencies]
+builder.workspace = true
+controller = { path = "../controller" }
+tempfile.workspace = true

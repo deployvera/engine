@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Scale to zero (docs/scale-to-zero.md), behind `ENGINE_SLEEP=true`. Nothing here runs, and no
+//! query is made, when the flag is off.
+//!
+//! The edge keeps `last_active_at` current from Caddy's per-host counters. Each controller pass
+//! compares it with the workload's `sleep_after_secs` ([`decide`], a pure function): an idle
+//! workload is marked `asleep` and its container is stopped but kept (the edge then routes its
+//! hosts to the waker). A sleeping workload whose `last_active_at` is fresh again (the waker or the
+//! edge saw a request), whose policy is gone or that has work to do is woken: the kept container is
+//! started, health-checked, the routes move to its new port, and only then `asleep` is cleared.
+//! Sleeping workloads are left out of normal planning, so the planner never restarts them.
+
+use crate::plan::WorkloadView;
+use crate::runtime::{Instance, Runtime};
+use crate::work::{Ctx, Snapshot};
+use contract::store::{self, SleepState};
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+use tokio::time::{Instant, sleep};
+use tokio_postgres::Client;
+
+const DEFAULT_MIN_AWAKE: Duration = Duration::from_secs(60);
+/// Sleeps and wakes that run at the same time; the rest waits for the next pass. Bounds the wake
+/// storm after a restart of the engine or of Caddy.
+const MAX_CONCURRENT: usize = 2;
+const STOP_GRACE: Duration = Duration::from_secs(10);
+/// A woken container is probed this often (the app is usually ready after a fraction of a second).
+const WAKE_PROBE_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// A workload that was just woken may not sleep again before it was idle this long, whatever
+    /// its policy says: a crawler or a monitor cannot make it flap.
+    pub min_awake: Duration,
+}
+
+impl Settings {
+    /// `None` unless `ENGINE_SLEEP=true`. `ENGINE_SLEEP_MIN_AWAKE_SECS` sets the minimum awake time.
+    pub fn from_env() -> Option<Self> {
+        if std::env::var("ENGINE_SLEEP").as_deref() != Ok("true") {
+            return None;
+        }
+        let min_awake = std::env::var("ENGINE_SLEEP_MIN_AWAKE_SECS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .map_or(DEFAULT_MIN_AWAKE, Duration::from_secs);
+        Some(Self { min_awake })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// Mark asleep (when not yet) and stop the running containers, keeping them.
+    Sleep(String),
+    /// Start the kept container (when `start`), then clear `asleep`.
+    Wake { id: String, start: bool },
+}
+
+impl Step {
+    pub fn id(&self) -> &str {
+        match self {
+            Step::Sleep(id) | Step::Wake { id, .. } => id,
+        }
+    }
+}
+
+/// What the decision for one workload looks at.
+pub struct Facts<'a> {
+    pub state: &'a SleepState,
+    pub view: &'a WorkloadView,
+    /// A release is queued or built and waits for its deploy.
+    pub pending_release: bool,
+    pub running: usize,
+}
+
+fn settled(facts: &Facts<'_>) -> bool {
+    facts.view.replicas > 0
+        && facts.view.observed_generation == facts.view.generation
+        && !facts.pending_release
+}
+
+/// The one thing to do for a workload, if anything.
+pub fn decide(settings: &Settings, facts: &Facts<'_>) -> Option<Step> {
+    let state = facts.state;
+    let id = state.id.clone();
+    let after = state.sleep_after_secs.map(f64::from);
+    if state.asleep {
+        let wanted = after.is_none_or(|after| state.idle_secs < after) || !settled(facts);
+        if wanted {
+            let start = facts.view.replicas > 0 && !facts.pending_release;
+            return Some(Step::Wake { id, start });
+        }
+        return (facts.running > 0).then_some(Step::Sleep(id));
+    }
+    let after = after?;
+    let limit = after.max(settings.min_awake.as_secs_f64());
+    (!state.wildcard && settled(facts) && facts.running > 0 && state.idle_secs >= limit)
+        .then_some(Step::Sleep(id))
+}
+
+/// The steps of one pass and the workloads normal planning must leave alone.
+#[derive(Debug, Default)]
+pub struct Pass {
+    pub steps: Vec<Step>,
+    pub skip: HashSet<String>,
+}
+
+pub fn choose(
+    settings: &Settings,
+    states: &[SleepState],
+    snapshot: &Snapshot,
+    busy: &HashSet<String>,
+) -> Pass {
+    let views: HashMap<&str, &WorkloadView> =
+        snapshot.views.iter().map(|view| (view.id.as_str(), view)).collect();
+    let working = states.iter().filter(|s| s.asleep && busy.contains(&s.id)).count();
+    let mut room = MAX_CONCURRENT.saturating_sub(working);
+    let mut pass = Pass::default();
+    for state in states {
+        if state.asleep {
+            pass.skip.insert(state.id.clone());
+        }
+        let Some(view) = views.get(state.id.as_str()) else { continue };
+        if busy.contains(&state.id) || room == 0 {
+            continue;
+        }
+        let running = snapshot
+            .instances
+            .iter()
+            .filter(|instance| instance.workload == state.id && instance.running)
+            .count();
+        let facts =
+            Facts { state, view, pending_release: snapshot.pending.contains(&state.id), running };
+        if let Some(step) = decide(settings, &facts) {
+            room -= 1;
+            pass.skip.insert(state.id.clone());
+            pass.steps.push(step);
+        }
+    }
+    pass
+}
+
+/// One query, then the pure decisions.
+pub async fn pass(
+    client: &Client,
+    settings: &Settings,
+    snapshot: &Snapshot,
+    busy: &HashSet<String>,
+) -> Result<Pass, String> {
+    let states = store::sleep_states(client).await.map_err(|error| error.to_string())?;
+    Ok(choose(settings, &states, snapshot, busy))
+}
+
+pub async fn run<R: Runtime>(ctx: &Ctx<'_, R>, step: Step) {
+    let outcome = match &step {
+        Step::Sleep(id) => put_to_sleep(ctx, id).await,
+        Step::Wake { id, start } => wake(ctx, id, *start).await,
+    };
+    if let Err(error) = outcome {
+        eprintln!("sleep step for {} failed: {error}", step.id());
+    }
+}
+
+fn text(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
+
+/// Marks the workload asleep first (the edge points its routes at the waker), then stops the
+/// container. A stop that fails is retried by the next pass (asleep and still running).
+async fn put_to_sleep<R: Runtime>(ctx: &Ctx<'_, R>, id: &str) -> Result<(), String> {
+    if store::mark_asleep(ctx.client, id).await.map_err(text)? {
+        eprintln!("{id}: no requests, going to sleep");
+    }
+    for instance in ctx.runtime.list().await? {
+        if instance.workload == id && instance.running {
+            ctx.runtime.halt(&instance.id, STOP_GRACE).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn wake<R: Runtime>(ctx: &Ctx<'_, R>, id: &str, start: bool) -> Result<(), String> {
+    let began = Instant::now();
+    let Some(workload) = store::get_workload(ctx.client, id).await.map_err(text)? else {
+        return Ok(());
+    };
+    let mut upstream = None;
+    if start {
+        let kept: Option<Instance> = ctx
+            .runtime
+            .list()
+            .await?
+            .into_iter()
+            .filter(|instance| {
+                instance.workload == id && Some(instance.release) == workload.current_release
+            })
+            .max_by_key(|instance| instance.running);
+        if let Some(kept) = kept {
+            let health = &workload.spec.health;
+            let timeout = Duration::from_secs(health.timeout_seconds);
+            match start_and_check(ctx.runtime, &kept, &health.path, timeout).await {
+                Ok(instance) => upstream = instance.upstream(),
+                Err(error) => {
+                    // The normal planner finds no running container and redeploys the live image.
+                    eprintln!("{id}: the kept container did not wake up ({error}); redeploying");
+                    let _ = ctx.runtime.halt(&kept.id, Duration::ZERO).await;
+                }
+            }
+        }
+    }
+    store::mark_awake(ctx.client, id, upstream.as_deref()).await.map_err(text)?;
+    eprintln!("{id}: awake after {} ms", began.elapsed().as_millis());
+    Ok(())
+}
+
+async fn start_and_check<R: Runtime>(
+    runtime: &R,
+    kept: &Instance,
+    path: &str,
+    timeout: Duration,
+) -> Result<Instance, String> {
+    let instance = if kept.running { kept.clone() } else { runtime.resume(kept).await? };
+    let port = instance.host_port.ok_or("the container publishes no port")?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !runtime.is_running(&instance.id).await {
+            return Err("the container exited".into());
+        }
+        if runtime.probe(port, path).await {
+            return Ok(instance);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("no healthy answer within {} s", timeout.as_secs()));
+        }
+        sleep(WAKE_PROBE_INTERVAL).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> Settings {
+        Settings { min_awake: Duration::from_secs(60) }
+    }
+
+    fn state(after: Option<i32>, asleep: bool, idle: f64) -> SleepState {
+        SleepState {
+            id: "app".into(),
+            sleep_after_secs: after,
+            asleep,
+            idle_secs: idle,
+            wildcard: false,
+        }
+    }
+
+    fn view() -> WorkloadView {
+        WorkloadView {
+            id: "app".into(),
+            replicas: 1,
+            hosts: vec!["app.example.com".into()],
+            image: "engine/app:1".into(),
+            generation: 2,
+            observed_generation: 2,
+            current_release: Some(1),
+            latest_release: Some("live".into()),
+        }
+    }
+
+    fn decision(
+        state: &SleepState,
+        view: &WorkloadView,
+        pending: bool,
+        running: usize,
+    ) -> Option<Step> {
+        decide(&settings(), &Facts { state, view, pending_release: pending, running })
+    }
+
+    fn sleep_step() -> Option<Step> {
+        Some(Step::Sleep("app".into()))
+    }
+
+    fn wake_step(start: bool) -> Option<Step> {
+        Some(Step::Wake { id: "app".into(), start })
+    }
+
+    #[test]
+    fn an_idle_workload_sleeps_after_its_timeout_and_not_before() {
+        let view = view();
+        assert_eq!(decision(&state(Some(900), false, 901.0), &view, false, 1), sleep_step());
+        assert_eq!(decision(&state(Some(900), false, 899.0), &view, false, 1), None);
+        assert_eq!(
+            decision(&state(None, false, 1e9), &view, false, 1),
+            None,
+            "no policy, no sleep"
+        );
+    }
+
+    #[test]
+    fn the_minimum_awake_time_wins_over_a_short_policy() {
+        let view = view();
+        assert_eq!(decision(&state(Some(3), false, 30.0), &view, false, 1), None);
+        assert_eq!(decision(&state(Some(3), false, 61.0), &view, false, 1), sleep_step());
+    }
+
+    #[test]
+    fn nothing_sleeps_while_work_is_pending_or_nothing_runs_or_hosts_are_wildcards() {
+        let idle = state(Some(60), false, 1000.0);
+        assert_eq!(decision(&idle, &view(), true, 1), None, "a release is pending");
+        assert_eq!(decision(&idle, &view(), false, 0), None, "no container is running");
+        let changing = WorkloadView { observed_generation: 1, ..view() };
+        assert_eq!(decision(&idle, &changing, false, 1), None, "the spec just changed");
+        let stopped = WorkloadView { replicas: 0, ..view() };
+        assert_eq!(decision(&idle, &stopped, false, 1), None, "replicas 0 is the planner's job");
+        let wildcard = SleepState { wildcard: true, ..idle };
+        assert_eq!(decision(&wildcard, &view(), false, 1), None, "per-host counters cannot see it");
+    }
+
+    #[test]
+    fn a_sleeping_workload_wakes_on_fresh_activity_or_work_and_otherwise_stays_down() {
+        let view = view();
+        assert_eq!(decision(&state(Some(900), true, 2.0), &view, false, 0), wake_step(true));
+        assert_eq!(decision(&state(Some(900), true, 5000.0), &view, false, 0), None);
+        assert_eq!(decision(&state(None, true, 5000.0), &view, false, 0), wake_step(true));
+        assert_eq!(decision(&state(Some(900), true, 5000.0), &view, true, 0), wake_step(false));
+        let changed = WorkloadView { generation: 3, ..view };
+        assert_eq!(decision(&state(Some(900), true, 5000.0), &changed, false, 0), wake_step(true));
+    }
+
+    #[test]
+    fn a_sleeping_workload_whose_container_still_runs_is_stopped_again() {
+        assert_eq!(decision(&state(Some(900), true, 5000.0), &view(), false, 1), sleep_step());
+    }
+
+    fn snapshot(running: bool) -> Snapshot {
+        Snapshot {
+            views: vec![view()],
+            pending: HashSet::new(),
+            instances: vec![Instance {
+                id: "c1".into(),
+                workload: "app".into(),
+                release: 1,
+                running,
+                host_port: Some(40_000),
+            }],
+            routes: vec![],
+        }
+    }
+
+    #[test]
+    fn sleeping_workloads_are_kept_out_of_planning_and_the_pass_is_capped() {
+        let asleep = [state(Some(900), true, 5000.0)];
+        let pass = choose(&settings(), &asleep, &snapshot(false), &HashSet::new());
+        assert!(pass.steps.is_empty());
+        assert!(pass.skip.contains("app"), "the planner must not restart a sleeping container");
+
+        let mut many: Vec<SleepState> = Vec::new();
+        let mut views = Vec::new();
+        for n in 0..5 {
+            many.push(SleepState { id: format!("a{n}"), ..state(Some(60), false, 1000.0) });
+            views.push(WorkloadView { id: format!("a{n}"), ..view() });
+        }
+        let instances = (0..5)
+            .map(|n| Instance {
+                id: format!("c{n}"),
+                workload: format!("a{n}"),
+                release: 1,
+                running: true,
+                host_port: Some(40_000 + n),
+            })
+            .collect();
+        let crowd = Snapshot { views, pending: HashSet::new(), instances, routes: vec![] };
+        let pass = choose(&settings(), &many, &crowd, &HashSet::new());
+        assert_eq!(pass.steps.len(), MAX_CONCURRENT);
+        let busy = HashSet::from(["a0".to_owned()]);
+        let asleep_busy = [SleepState { id: "a0".into(), ..state(Some(60), true, 5000.0) }];
+        let pass = choose(&settings(), &asleep_busy, &crowd, &busy);
+        assert!(pass.steps.is_empty(), "a workload a job works on is left to that job");
+        assert!(pass.skip.contains("a0"));
+    }
+}
