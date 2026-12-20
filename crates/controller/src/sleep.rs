@@ -5,7 +5,9 @@
 //! The edge keeps `last_active_at` current from Caddy's per-host counters. Each controller pass
 //! compares it with the workload's `sleep_after_secs` ([`decide`], a pure function): an idle
 //! workload is marked `asleep` and its container is stopped but kept (the edge then routes its
-//! hosts to the waker). A sleeping workload whose `last_active_at` is fresh again (the waker or the
+//! hosts to the waker), unless somebody is connected: the controller first counts the established
+//! inbound TCP connections in the container's network namespace ([`Runtime::inbound_connections`])
+//! and leaves the app up when there is one or when that cannot be told. A sleeping workload whose `last_active_at` is fresh again (the waker or the
 //! edge saw a request), whose policy is gone or that has work to do is woken: the kept container is
 //! started, health-checked, the routes move to its new port, and only then `asleep` is cleared.
 //! Sleeping workloads are left out of normal planning, so the planner never restarts them.
