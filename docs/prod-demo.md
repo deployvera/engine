@@ -14,27 +14,33 @@ not notice.
 
 | Question | Proposal | Why |
 |---|---|---|
-| Engine Postgres | **A separate container** (`postgres:17`, the version CI tests), its own volume, its own role and database, published on loopback only, memory ceiling 256 MiB | The platform's own database is being upgraded and is critical: sharing it couples our upgrades, backups and failures to it. The engine needs LISTEN/NOTIFY and a few connections, nothing the platform database has to carry. Cost: about 50 to 100 MiB resident (to be measured) |
+| Engine Postgres | **A separate container** (`postgres:18`, the same major as the platform's database, so one major version to track and patch; CI tests 17 today and moves to 18 first, see P2), its own volume, its own role and database, published on loopback only, memory ceiling 256 MiB | The platform's own database is being upgraded and is critical: sharing it couples our upgrades, backups and failures to it. The engine needs LISTEN/NOTIFY and a few connections, nothing the platform database has to carry. Cost: about 50 to 100 MiB resident (to be measured) |
 | Who owns ports 80/443 | **Traefik keeps them.** The engine's Caddy listens on a private address and port only; Traefik forwards the demo hostnames to it | Nothing about public ingress changes; Caddy's own HTTPS is switched off (`ENGINE_EDGE_AUTO_HTTPS=false`), Traefik terminates TLS with the certificates it already issues |
 | Demo hostnames | `demo-<name>.apps.deployvera.com`, one Traefik router per name (or one `HostRegexp` router), no new DNS record if the existing wildcard record covers them (to verify) | A name under the existing wildcard needs no DNS change. A separate customer apex is not bought for now ([customer-domain.md](customer-domain.md) is a future plan) |
 | Admin UI | `ENGINE_ADMIN_LISTEN` on the tailnet address only (for example `10.0.0.5:8081`); no Traefik route, no public route | [admin-ui.md](admin-ui.md); read-only |
-| Binaries | Built **in CI**, never on the server | A build on the server takes memory and disk from the neighbours; CI binaries are reproducible and checksummed (prerequisite P1) |
+| Binaries | Built **in CI** as **static `x86_64-unknown-linux-musl`** binaries, never on the server | A build on the server takes memory and disk from the neighbours; static binaries make the server's glibc irrelevant; the artifact is pinned and checksummed and the install step verifies the sha256 (prerequisite P1) |
 | Scale to zero | **Off** until the two sleep must-fixes are merged (no halt with established inbound connections; the flaky stop test explained). Then on for demo workloads only | A sleep bug that stops a busy app is not acceptable |
 
 ## 2. Prerequisites (before the server is touched)
 
 - **P1. A release job in CI**: builds `engine-agent`, `engine-api`, `engine-controller`, `engine-edge`,
-  `engine-migrate` in release mode for the server's architecture and libc, uploads them with a
-  `SHA256SUMS` file as a workflow artifact. The runner's glibc must not be newer than the server's
-  (read-only check R1 below), otherwise build for a `musl` target.
+  `engine-migrate` in release mode for `x86_64-unknown-linux-musl` (static; confirm the server is
+  x86_64 in R1; the dependencies need to build for musl, checked in that job), uploads them with a
+  `SHA256SUMS` file as a workflow artifact, pinned by run id and commit.
 - **P2. The sleep must-fixes, the PSL wildcard check and the admin hardening merged** (admin UI
-  stays off on the server until the hardening is in).
-- **P3. Demo sources.** Three small apps in a **public** repository: a static site, a Node web app,
-  a worker. The samples under `bench/samples` of this repository are the starting point. Publishing
-  them is a decision of the operator (this repository is private).
+  stays off on the server until the hardening is in), and CI's Postgres service moved to 18.
+- **P3. Demo sources, without publishing anything new.** In this order: (1) **well-known public
+  images** (a web echo, a static web server) as image-source workloads: they exercise create,
+  deploy, health-gated swap, rollback, hosts and, later, sleep, with nothing of ours published;
+  (2) a **git-built** demo from an **existing public repository of ours**, if there is one
+  (the operator names it); (3) only if neither is enough, a new public repository, which needs the
+  founder's approval first. The samples under `bench/samples` stay in this private repository.
+  Image-source demos mean the build path is exercised by the shadow builds (section 9) and by CI,
+  not by a customer-visible demo.
 - **P4. Worker check.** Confirm in a local run that a workload **without a port** (a worker) is
-  supported by the health gate. Not verified yet; if it is not, the demo shows two web apps and the
-  worker waits for the windowed-worker design in [scale-to-zero.md](scale-to-zero.md).
+  supported by the health gate and that an image's own command can be used. Not verified yet; if
+  not, the demo shows web apps only and the worker waits for the windowed-worker design in
+  [scale-to-zero.md](scale-to-zero.md).
 - **P5. The server's maintenance (03:00 UTC tonight) finished and the operator's go.**
 
 ## 3. Read-only checks first (no change on the server)
@@ -47,8 +53,9 @@ Each prints a fact that this runbook assumes. Record the answers in the PR befor
 | R2 | Docker and buildx versions after the maintenance; does `docker buildx create --driver docker-container` work | `docker version`, `docker buildx version` |
 | R3 | Free memory, swap, disk | `free -m`, `df -h`, `docker system df` |
 | R4 | Ports in use: 8088, 2019, 5433, 9123, 9124, 18080, 8081 | `ss -ltnp` |
-| R5 | How the reverse proxy takes extra routes: a file provider directory? Its name, whether it reloads on change, which Docker network it sits on, and the address from which it can reach the host | read its configuration; do not edit |
-| R6 | Does the wildcard DNS record already cover `demo-*.apps.deployvera.com`; which names exist | `dig +short demo-x.apps.deployvera.com` |
+| R5 | How the reverse proxy takes extra routes: expected to be a watched file-provider directory that reloads on change (one file, no proxy restart); confirm its location, that it watches, which Docker network the proxy sits on and the address from which it can reach the host | read its configuration; do not edit |
+| R6 | Does the wildcard DNS record already cover `demo-*.apps.deployvera.com`; **does the existing wildcard certificate cover those names**, or would the proxy request a new certificate per host (then use the existing wildcard certificate and add no ACME load) | `dig +short demo-x.apps.deployvera.com`; read the proxy's certificate resolver settings and stored certificate names |
+| R8 | The platform's nightly database backup and off-site jobs: which they are, when they run, where they write, so the engine database joins them | list the timers and read the units; do not run them |
 | R7 | Time sync, `docker info` storage driver, `vm.max_map_count`, user namespaces | `timedatectl`, `docker info` |
 
 If R5 shows the proxy cannot be given a file route without a restart of the proxy, **stop and ask**:
@@ -88,10 +95,11 @@ Everything of the engine lives under one name, so that it can be found and remov
    token is shown once and stored in the operator's password manager, not in a repository).
 3. Start `engine-postgres`, create the role and database, run `engine-migrate`.
 4. Start `engine-caddy`, the `engine-build` builder, then `engine.target`.
-5. `GET /v1/status` on the loopback API answers 200 with every check ok.
-6. Add the **one** route file to the reverse proxy (from R5): host rules `demo-*` to
+5. Add the engine database to the nightly local and off-site backup of the platform's database (R8), or a dedicated dump timer next to it using `scripts/backup.sh` (the copy that leaves the machine is encrypted, see [operations.md](operations.md) section 6).
+6. `GET /v1/status` on the loopback API answers 200 with every check ok.
+7. Add the **one** route file to the reverse proxy (from R5): host rules `demo-*` to
    `http://<gateway>:8088`. Nothing else of the proxy changes.
-7. Create the demo workloads through the API from the demo repository, deploy, check
+8. Create the demo workloads through the API (image sources first, see P3), deploy, check
    `https://demo-<name>.apps.deployvera.com` from outside and the admin UI from the tailnet.
 
 ## 6. Upgrade and rollback
@@ -103,6 +111,7 @@ Everything of the engine lives under one name, so that it can be found and remov
   the dump ([operations.md](operations.md) section 6). Demo data is disposable: the last resort is
   to drop and recreate the engine database.
 - Releases of a demo workload roll back through the API as for any workload.
+- **Restore drill** (before the demos are announced, then monthly): run `scripts/restore-rehearsal.sh` against the newest dump of the engine database, require the schema version and table counts to match, drop the throw-away database; and once, a full restore into a second container as in [operations.md](operations.md) section 6, with the daemons pointed at it, to prove they converge.
 
 ## 7. Stop everything with one command
 
@@ -127,8 +136,9 @@ Collected for at least seven days, shown next to the numbers of [bench.md](bench
 - build time, image size and cache size of the demos (cold and warm), for the Coolify comparison;
 - reload and wake times if scale to zero is on.
 
-**Stop immediately (`engine-stop`) if**: memory available on the host falls below 6 GiB, disk free
-below 25 GiB, host load stays above the platform's own normal peak for 5 minutes, any neighbour
+**Stop immediately (`engine-stop`) if**: any customer container is OOM-killed during the demo
+window (`dmesg`/`docker events` watched by the probe), memory available on the host falls below
+6 GiB, disk free below 25 GiB, host load stays above the platform's own normal peak for 5 minutes, any neighbour
 probe fails or doubles its p99 during an engine build, or anything unexplained appears in the audit
 log.
 
@@ -159,7 +169,7 @@ customer phase.
 
 ## 11. Open questions
 
-- Is the demo source repository public, and who publishes it (P3)?
-- R5: how the reverse proxy takes a route file and reaches the host.
+- Which existing public repository of ours, if any, can serve as the git-built demo (P3)? A new public repository needs the founder's approval.
+- R5 and R6: how the reverse proxy takes a route file, reaches the host, and which certificate serves the demo names.
 - Is the builder's memory of 2 GiB enough for the demos' builds (a Node build peaked at what in the
   CI measurements; to be read from the harness runs), or does a demo build need more?
