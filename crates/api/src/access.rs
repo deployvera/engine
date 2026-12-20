@@ -101,7 +101,7 @@ fn bearer(request: &Request) -> Option<String> {
     value.strip_prefix("Bearer ").map(str::to_owned)
 }
 
-async fn identify(app: &AppState, given: &str) -> Result<Option<Actor>, ApiError> {
+pub(crate) async fn identify(app: &AppState, given: &str) -> Result<Option<Actor>, ApiError> {
     if bool::from(given.as_bytes().ct_eq(app.token.as_bytes())) {
         return Ok(Some(Actor { name: "bootstrap".to_owned(), scopes: vec![Scope::Admin] }));
     }
@@ -128,7 +128,7 @@ async fn identify(app: &AppState, given: &str) -> Result<Option<Actor>, ApiError
     Ok(Some(Actor { name: row.get(1), scopes }))
 }
 
-async fn record(app: &AppState, actor: &str, method: &Method, path: &str, status: u16) {
+pub(crate) async fn record(app: &AppState, actor: &str, method: &Method, path: &str, status: u16) {
     let result = async {
         let client = app.pool.get().await.map_err(|error| error.to_string())?;
         client

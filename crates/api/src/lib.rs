@@ -7,6 +7,7 @@
 //! the endpoints still to come: `docs/management-api.md`.
 
 mod access;
+pub mod admin;
 mod error;
 mod lifecycle;
 mod logs;
