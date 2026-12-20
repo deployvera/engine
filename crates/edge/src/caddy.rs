@@ -2,6 +2,7 @@
 //! Translates the routing table into Caddy's JSON configuration and loads it.
 
 use serde_json::{Value, json};
+use std::cmp::Ordering;
 
 /// One domain name and the upstreams ("address:port") that serve it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,12 +25,14 @@ pub struct Options {
     pub internal_ca: bool,
 }
 
-/// Hosts are plain DNS names, optionally with a leading `*.` wildcard label.
+/// Hosts are plain DNS names, optionally with a leading `*.` wildcard label whose parent has a
+/// dot (`*.com` would cover a whole top-level domain; the API refuses it too).
 fn host_is_valid(host: &str) -> bool {
     let name = host.strip_prefix("*.").unwrap_or(host);
     !name.is_empty()
         && host.len() <= 253
         && !name.starts_with(['.', '-'])
+        && (name.len() == host.len() || name.contains('.'))
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
 }
 
@@ -46,8 +49,19 @@ pub fn is_valid(route: &Route) -> bool {
         && route.upstreams.iter().all(|upstream| upstream_is_valid(upstream))
 }
 
+/// Caddy takes the first route that matches, so an exact host must come before any wildcard that
+/// also covers it. Exact hosts first (by name), then wildcards, the longest parent first.
+fn match_order(a: &str, b: &str) -> Ordering {
+    match (a.strip_prefix("*."), b.strip_prefix("*.")) {
+        (None, None) => a.cmp(b),
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+        (Some(a), Some(b)) => b.len().cmp(&a.len()).then_with(|| a.cmp(b)),
+    }
+}
+
 /// Builds the Caddy configuration. Returns it with the hosts of the routes that were skipped
-/// because they are invalid or duplicated. Output is deterministic (sorted by host).
+/// because they are invalid or duplicated. Output is deterministic (see [`match_order`]).
 pub fn render(routes: &[Route], options: &Options) -> (Value, Vec<String>) {
     let mut skipped = Vec::new();
     let mut valid: Vec<&Route> = Vec::new();
@@ -58,7 +72,7 @@ pub fn render(routes: &[Route], options: &Options) -> (Value, Vec<String>) {
             skipped.push(route.host.clone());
         }
     }
-    valid.sort_by(|a, b| a.host.cmp(&b.host));
+    valid.sort_by(|a, b| match_order(&a.host, &b.host));
 
     let routes: Vec<Value> = valid
         .iter()
@@ -172,6 +186,38 @@ mod tests {
     }
 
     #[test]
+    fn exact_hosts_come_before_wildcards_whatever_the_input_order() {
+        let routes = [
+            route("*.apps.example.com", &["10.0.0.1:80"]),
+            route("*.b.apps.example.com", &["10.0.0.2:80"]),
+            route("shop.apps.example.com", &["10.0.0.3:80"]),
+            route("*.example.com", &["10.0.0.4:80"]),
+            route("a.example.com", &["10.0.0.5:80"]),
+        ];
+        let hosts = |routes: &[Route]| -> Vec<String> {
+            let (document, _) = render(routes, &options());
+            let rendered = document["apps"]["http"]["servers"]["engine"]["routes"].clone();
+            rendered
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|route| route["match"][0]["host"][0].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let expected = [
+            "a.example.com",
+            "shop.apps.example.com",
+            "*.b.apps.example.com",
+            "*.apps.example.com",
+            "*.example.com",
+        ];
+        assert_eq!(hosts(&routes), expected);
+        let mut reversed = routes.to_vec();
+        reversed.reverse();
+        assert_eq!(hosts(&reversed), expected);
+    }
+
+    #[test]
     fn skips_invalid_and_duplicate_routes() {
         let routes = [
             route("ok.example.com", &["10.0.0.1:80"]),
@@ -194,6 +240,8 @@ mod tests {
         assert!(is_valid(&route("*.apps.example.com", &["[fd00::1]:8080"])));
         assert!(!is_valid(&route("*.", &["10.0.0.1:80"])));
         assert!(!is_valid(&route("-x.example.com", &["10.0.0.1:80"])));
+        assert!(!is_valid(&route("*.com", &["10.0.0.1:80"])), "a wildcard over a whole TLD");
+        assert!(is_valid(&route("localhost", &["10.0.0.1:80"])));
     }
 
     #[test]

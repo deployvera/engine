@@ -16,6 +16,7 @@ use bollard::query_parameters::{
     LogsOptionsBuilder, PruneImagesOptionsBuilder, RemoveContainerOptionsBuilder,
     RemoveImageOptions, StartContainerOptions, StopContainerOptionsBuilder,
 };
+use contract::model::is_engine_image;
 use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -122,6 +123,14 @@ pub struct DockerRuntime {
     hardening: Hardening,
 }
 
+/// Images the engine built (`engine/...`) and local image ids exist only on this host. When one is
+/// gone (cleaned up) the name must not fall through to a pull: it would fetch whatever a stranger
+/// published under that name on a public registry.
+fn refuse_pull(image: &str) -> Option<String> {
+    is_engine_image(image)
+        .then(|| format!("image {image} was cleaned up and cannot be pulled; rebuild the release"))
+}
+
 fn describe(error: DockerError) -> String {
     error.to_string()
 }
@@ -166,6 +175,9 @@ impl DockerRuntime {
     async fn ensure_image(&self, image: &str) -> Result<(), String> {
         if self.docker.inspect_image(image, None::<InspectImageOptions>).await.is_ok() {
             return Ok(());
+        }
+        if let Some(refusal) = refuse_pull(image) {
+            return Err(refusal);
         }
         let options = CreateImageOptionsBuilder::new().from_image(image).build();
         let mut pull = self.docker.create_image(Some(options), None, None);
@@ -343,5 +355,23 @@ impl Runtime for DockerRuntime {
         let options = PruneImagesOptionsBuilder::default().filters(&filters).build();
         self.docker.prune_images(Some(options)).await.map_err(describe)?;
         Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refuse_pull;
+
+    #[test]
+    fn built_images_are_never_pulled() {
+        let refusal = refuse_pull("engine/app:3").unwrap();
+        assert!(refusal.contains("engine/app:3") && refusal.contains("rebuild the release"));
+        assert!(refuse_pull("docker.io/engine/app:3").is_some());
+        assert!(
+            refuse_pull("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                .is_some()
+        );
+        assert!(refuse_pull("busybox:1").is_none());
+        assert!(refuse_pull("ghcr.io/org/app:1.2").is_none());
     }
 }

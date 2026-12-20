@@ -240,6 +240,7 @@ async fn scoped_tokens_are_enforced_revocable_and_audited() {
     let (reader_id, reader) = make("reader", json!(["read"])).await;
     let (_, deployer) = make("deployer", json!(["read", "deploy"])).await;
     let (_, writer) = make("writer", json!(["write"])).await;
+    let (_, builder) = make("builder", json!(["deploy", "write"])).await;
 
     // Token creation is validated.
     for bad in [
@@ -282,6 +283,15 @@ async fn scoped_tokens_are_enforced_revocable_and_audited() {
     // A deployer deploys but cannot change or delete.
     let (status, _) = api.call_as(&deployer, "POST", &deploy, None).await;
     assert_eq!(status, StatusCode::ACCEPTED);
+
+    // Running another image than the configured one needs write as well (finding 10).
+    let other_image = json!({"image": "busybox:2"});
+    let (status, _) = api.call_as(&deployer, "POST", &deploy, Some(other_image.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = api.call_as(&builder, "POST", &deploy, Some(other_image)).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (status, _) = api.call_as(&builder, "POST", &deploy, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
     let one = format!("/v1/workloads/{id}");
     let (status, _) = api.call_as(&deployer, "PATCH", &one, Some(json!({"port": 9}))).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -319,6 +329,129 @@ async fn scoped_tokens_are_enforced_revocable_and_audited() {
     assert!(has("deployer", "POST", 202), "{audit}");
     assert!(has("deployer", "DELETE", 403), "{audit}");
     assert!(!audit.to_string().contains("s3cr3t-audit-value"));
+    let (status, _) = api.call("DELETE", &one, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn wildcard_hosts_cannot_take_over_names_of_other_workloads() {
+    let Ok(url) = std::env::var("ENGINE_TEST_DATABASE_URL") else {
+        eprintln!("ENGINE_TEST_DATABASE_URL not set, skipped");
+        return;
+    };
+    let mut db = contract::connect(&url).await.unwrap();
+    contract::migrate(&mut db).await.unwrap();
+    let api = Api { base: start(&url).await, http: Client::new() };
+
+    let nonce =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let (p, q) = (format!("p{nonce:x}.example.test"), format!("q{nonce:x}.example.test"));
+    let ids: Vec<String> =
+        ["w1", "w2", "w3", "w4"].iter().map(|n| format!("{n}{nonce:x}")).collect();
+    let create = |id: &str, hosts: Value| json!({"id": id, "source": {"kind": "image", "image": "busybox:1"}, "hosts": hosts});
+    let hosts_of = |hosts: Value| json!({ "hosts": hosts });
+
+    // A wildcard over a whole top-level domain is refused.
+    for bad in ["*.com", "*.localhost"] {
+        let body = create(&ids[0], json!([bad]));
+        let (status, _) = api.call("POST", "/v1/workloads", Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    // A wildcard conflicts with another workload's exact host one label below it, and the other
+    // way round; deeper names and the parent itself are not covered.
+    let wildcard = format!("*.{p}");
+    let (status, body) =
+        api.call("POST", "/v1/workloads", Some(create(&ids[0], json!([wildcard])))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let shop = format!("shop.{p}");
+    let (status, _) = api.call("POST", "/v1/workloads", Some(create(&ids[1], json!([shop])))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (deep, parent) = (format!("a.b.{p}"), p.clone());
+    let (status, body) =
+        api.call("POST", "/v1/workloads", Some(create(&ids[1], json!([deep, parent])))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let one = format!("/v1/workloads/{}", ids[1]);
+    let (status, _) = api.call("PATCH", &one, Some(hosts_of(json!([shop])))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // The same workload may hold the wildcard and a name under it.
+    let both = json!([format!("*.{p}"), shop]);
+    let (status, body) =
+        api.call("PATCH", &format!("/v1/workloads/{}", ids[0]), Some(hosts_of(both))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // An exact host first, a wildcard over it second.
+    let exact = format!("x.{q}");
+    let (status, body) =
+        api.call("POST", "/v1/workloads", Some(create(&ids[2], json!([exact])))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let over = format!("*.{q}");
+    let (status, _) = api.call("POST", "/v1/workloads", Some(create(&ids[3], json!([over])))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    for id in &ids {
+        let _ = api.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
+    }
+}
+
+#[tokio::test]
+async fn image_sources_and_limits_are_checked() {
+    let Ok(url) = std::env::var("ENGINE_TEST_DATABASE_URL") else {
+        eprintln!("ENGINE_TEST_DATABASE_URL not set, skipped");
+        return;
+    };
+    let mut db = contract::connect(&url).await.unwrap();
+    contract::migrate(&mut db).await.unwrap();
+    let api = Api { base: start(&url).await, http: Client::new() };
+
+    let nonce =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let id = format!("i{nonce:x}");
+    let source = |image: &str| json!({"kind": "image", "image": image});
+    let local_id = format!("sha256:{}", "0123456789abcdef".repeat(4));
+    let refused = [
+        "engine/other:1",
+        "docker.io/engine/x",
+        "registry.example.com/engine/x:2",
+        local_id.as_str(),
+    ];
+
+    // Creating, changing and deploying with a built or local image is refused (finding 2).
+    for image in refused {
+        let body = json!({"id": id, "source": source(image)});
+        let (status, body) = api.call("POST", "/v1/workloads", Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{image}: {body}");
+    }
+    let body = json!({"id": id, "source": source("busybox:1")});
+    let (status, body) = api.call("POST", "/v1/workloads", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let one = format!("/v1/workloads/{id}");
+    let ghcr = json!({"source": source("ghcr.io/org/app:1.2")});
+    let (status, body) = api.call("PATCH", &one, Some(ghcr)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for image in refused {
+        let (status, body) = api.call("PATCH", &one, Some(json!({"source": source(image)}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "patch {image}: {body}");
+        let deploy = Some(json!({"image": image}));
+        let (status, body) = api.call("POST", &format!("{one}/deploy"), deploy).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "deploy {image}: {body}");
+    }
+
+    // Limits above the bounds are refused (finding 5).
+    for spec in [
+        json!({"limits": {"memory_mb": 65537}}),
+        json!({"limits": {"memory_mb": 1048576}}),
+        json!({"limits": {"cpus": 65}}),
+        json!({"limits": {"cpus": 256}}),
+    ] {
+        let (status, body) = api.call("PATCH", &one, Some(json!({"spec": spec}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{spec}: {body}");
+    }
+    let top = json!({"spec": {"limits": {"memory_mb": 65536, "cpus": 64}}});
+    let (status, body) = api.call("PATCH", &one, Some(top)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
     let (status, _) = api.call("DELETE", &one, None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 }

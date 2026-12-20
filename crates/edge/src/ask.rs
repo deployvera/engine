@@ -30,7 +30,9 @@ impl Hosts {
         if hosts.contains(&domain) {
             return true;
         }
-        domain.split_once('.').is_some_and(|(_, parent)| hosts.contains(&format!("*.{parent}")))
+        domain.split_once('.').is_some_and(|(label, parent)| {
+            !label.is_empty() && hosts.contains(&format!("*.{parent}"))
+        })
     }
 }
 
@@ -68,6 +70,7 @@ mod tests {
         assert!(!hosts.allows("apps.example.com"), "the wildcard does not cover its own parent");
         assert!(!hosts.allows("other.example.com"));
         assert!(!hosts.allows(""));
+        assert!(!hosts.allows(".apps.example.com"), "an empty label is no label");
     }
 
     #[test]

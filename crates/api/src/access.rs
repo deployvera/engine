@@ -52,7 +52,7 @@ pub struct Actor {
 }
 
 impl Actor {
-    fn allows(&self, needed: Scope) -> bool {
+    pub fn allows(&self, needed: Scope) -> bool {
         self.scopes.iter().any(|scope| *scope == Scope::Admin || *scope == needed)
     }
 }

@@ -83,6 +83,10 @@ fn valid_user(user: &str) -> bool {
         && parts.next().is_none()
 }
 
+/// Upper bounds of a single workload's limits, so a request cannot ask for more than any node has.
+pub const MAX_MEMORY_MB: u64 = 65_536;
+pub const MAX_CPUS: f64 = 64.0;
+
 impl Spec {
     pub fn validate(&self) -> Result<(), String> {
         if !self.health.path.starts_with('/') || self.health.path.contains(char::is_whitespace) {
@@ -94,11 +98,11 @@ impl Spec {
         if !(100..=10_000).contains(&self.health.interval_ms) {
             return Err("health.interval_ms must be between 100 and 10000".into());
         }
-        if self.limits.memory_mb.is_some_and(|mb| !(16..=1_048_576).contains(&mb)) {
-            return Err("limits.memory_mb must be between 16 and 1048576".into());
+        if self.limits.memory_mb.is_some_and(|mb| !(16..=MAX_MEMORY_MB).contains(&mb)) {
+            return Err(format!("limits.memory_mb must be between 16 and {MAX_MEMORY_MB}"));
         }
-        if self.limits.cpus.is_some_and(|cpus| !(0.01..=256.0).contains(&cpus)) {
-            return Err("limits.cpus must be between 0.01 and 256".into());
+        if self.limits.cpus.is_some_and(|cpus| !(0.01..=MAX_CPUS).contains(&cpus)) {
+            return Err(format!("limits.cpus must be between 0.01 and {MAX_CPUS}"));
         }
         if self.drain_seconds > 300 {
             return Err("drain_seconds must be at most 300".into());
@@ -153,13 +157,39 @@ pub fn valid_workload_id(id: &str) -> bool {
         && !id.ends_with('-')
 }
 
-/// Plain DNS names, optionally with a leading `*.` wildcard label.
+/// Plain DNS names, optionally with a leading `*.` wildcard label. A wildcard needs a parent with
+/// a dot (`*.example.com`): `*.com` or `*.localhost` would cover a whole top-level domain.
+/// shortcut: multi-label public suffixes (`*.co.uk`) are not recognised, no suffix list is bundled.
 pub fn valid_host(host: &str) -> bool {
     let name = host.strip_prefix("*.").unwrap_or(host);
     !name.is_empty()
         && host.len() <= 253
         && !name.starts_with(['.', '-'])
+        && (name.len() == host.len() || name.contains('.'))
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+}
+
+/// Repository namespace of the images the builder produces (`engine/<workload>:<release>`).
+pub const BUILT_IMAGE_NAMESPACE: &str = "engine/";
+
+/// True for a reference to an image that only exists because this engine built it, or to a local
+/// image by id: the `engine/` repository (also behind a registry prefix such as
+/// `registry.example.com/engine/x`), `sha256:` ids and bare hex ids. Such a reference must never
+/// come from a client (it would run another workload's image) and must never be pulled.
+pub fn is_engine_image(image: &str) -> bool {
+    let image = image.to_ascii_lowercase();
+    if image.starts_with("sha256:") {
+        return true;
+    }
+    if (12..=64).contains(&image.len()) && image.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    // A first component with a dot or colon, or `localhost`, is a registry, not a repository.
+    let repository = match image.split_once('/') {
+        Some((first, rest)) if first.contains(['.', ':']) || first == "localhost" => rest,
+        _ => image.as_str(),
+    };
+    repository.starts_with(BUILT_IMAGE_NAMESPACE)
 }
 
 /// Where an environment variable applies.
@@ -245,6 +275,56 @@ mod tests {
         assert!(tiny.validate().is_err());
         let unknown = Spec { strategy: Some("nixpacks".into()), ..Spec::default() };
         assert!(unknown.validate().is_err());
+    }
+
+    #[test]
+    fn spec_limits_have_upper_bounds() {
+        let limits =
+            |memory_mb, cpus| Spec { limits: Limits { memory_mb, cpus }, ..Spec::default() };
+        assert!(limits(Some(MAX_MEMORY_MB), Some(MAX_CPUS)).validate().is_ok());
+        assert!(limits(Some(MAX_MEMORY_MB + 1), None).validate().is_err());
+        assert!(limits(Some(1_048_576), None).validate().is_err());
+        assert!(limits(None, Some(MAX_CPUS + 1.0)).validate().is_err());
+        assert!(limits(None, Some(256.0)).validate().is_err());
+        assert!(limits(None, Some(f64::NAN)).validate().is_err());
+    }
+
+    #[test]
+    fn wildcard_hosts_need_a_parent_with_a_dot() {
+        for good in ["*.example.com", "*.a.b.example.com", "app.example.com", "localhost"] {
+            assert!(valid_host(good), "{good}");
+        }
+        for bad in ["*.com", "*.localhost", "*.", "*", "*.-x.com", "*..com", "*.exa mple.com"] {
+            assert!(!valid_host(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn built_and_local_images_are_recognised() {
+        for internal in [
+            "engine/app:3",
+            "engine/app",
+            "ENGINE/app:3",
+            "docker.io/engine/app:3",
+            "registry.example.com/engine/app:3",
+            "registry.example.com:5000/engine/app",
+            "localhost/engine/app",
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "0123456789ab",
+        ] {
+            assert!(is_engine_image(internal), "{internal}");
+        }
+        for ordinary in [
+            "busybox:1",
+            "busybox",
+            "ghcr.io/org/app:1.2",
+            "org/engine/app:1",
+            "engine:5000/app",
+            "engineer/app",
+            "registry.example.com/org/engine/app",
+        ] {
+            assert!(!is_engine_image(ordinary), "{ordinary}");
+        }
     }
 
     #[test]
