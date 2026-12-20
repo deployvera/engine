@@ -48,7 +48,8 @@ impl Error {
 const WORKLOAD_COLUMNS: &str = "id, image, replicas, node_id, port, hosts, spec, source, \
                                 generation, observed_generation, current_release";
 
-const RELEASE_COLUMNS: &str = "id, workload_id, status, source_ref, image, error, \
+const RELEASE_COLUMNS: &str = "id, workload_id, status, source_ref, image, error, kind, \
+    external, build_stats, \
     to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at, \
     to_char(finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS finished_at";
 
@@ -84,6 +85,9 @@ fn to_release(row: &Row, log: Option<String>) -> Release {
         error: row.get("error"),
         created_at: row.get("created_at"),
         finished_at: row.get("finished_at"),
+        kind: row.get("kind"),
+        external: row.get("external"),
+        build_stats: row.get("build_stats"),
         log,
     }
 }
@@ -181,6 +185,27 @@ pub async fn enqueue_build(
     Ok(to_release(&client.query_one(&sql, &[&workload_id, &git_ref]).await?, None))
 }
 
+/// Queues a shadow build: built and measured, never started. `None` when `max_queued` shadow
+/// builds are already queued or building (the check and the insert are one statement, so
+/// concurrent callers can overshoot the limit only by their own number).
+pub async fn enqueue_shadow(
+    client: &Client,
+    workload_id: &str,
+    git_ref: Option<&str>,
+    external: Option<&serde_json::Value>,
+    max_queued: i64,
+) -> Result<Option<Release>, Error> {
+    let sql = format!(
+        "INSERT INTO engine.releases (workload_id, status, source_ref, kind, external)
+         SELECT $1::text, 'queued', $2::text, 'shadow', $3::jsonb
+         WHERE (SELECT count(*) FROM engine.releases
+                WHERE kind = 'shadow' AND status IN ('queued', 'building')) < $4
+         RETURNING {RELEASE_COLUMNS}"
+    );
+    let row = client.query_opt(&sql, &[&workload_id, &git_ref, &external, &max_queued]).await?;
+    Ok(row.map(|row| to_release(&row, None)))
+}
+
 /// Queues a release of an image that already exists (an image source, a restart, a rollback).
 /// `origin` is recorded in `source_ref`.
 pub async fn enqueue_image(
@@ -202,7 +227,7 @@ pub async fn list_releases(
     limit: i64,
 ) -> Result<Vec<Release>, Error> {
     let sql = format!(
-        "SELECT {RELEASE_COLUMNS} FROM engine.releases WHERE workload_id = $1
+        "SELECT {RELEASE_COLUMNS} FROM engine.releases WHERE workload_id = $1 AND kind = 'normal'
          ORDER BY id DESC LIMIT $2"
     );
     let rows = client.query(&sql, &[&workload_id, &limit]).await?;
@@ -234,7 +259,7 @@ pub async fn rollback_target(
 ) -> Result<Option<Release>, Error> {
     let sql = format!(
         "SELECT {RELEASE_COLUMNS} FROM engine.releases
-         WHERE workload_id = $1 AND COALESCE(image, '') <> ''
+         WHERE workload_id = $1 AND kind = 'normal' AND COALESCE(image, '') <> ''
            AND (($2::bigint IS NULL AND status = 'superseded')
              OR ($2::bigint IS NOT NULL AND id = $2 AND status IN ('live', 'superseded')))
          ORDER BY id DESC LIMIT 1"
@@ -333,7 +358,8 @@ pub async fn images_to_keep(
         .query(
             "SELECT image FROM (
                  SELECT image, row_number() OVER (PARTITION BY workload_id ORDER BY id DESC) AS rank
-                 FROM engine.releases WHERE image IS NOT NULL AND image <> ''
+                 FROM engine.releases
+                 WHERE kind = 'normal' AND image IS NOT NULL AND image <> ''
              ) recent WHERE rank <= $1
              UNION SELECT image FROM engine.workloads WHERE image <> ''",
             &[&keep],
@@ -358,7 +384,8 @@ pub async fn trim_release_logs(client: &Client, keep: i64) -> Result<u64, Error>
         .execute(
             "UPDATE engine.releases SET log = '' WHERE log <> '' AND id IN (
                  SELECT id FROM (
-                     SELECT id, row_number() OVER (PARTITION BY workload_id ORDER BY id DESC) AS rank
+                     SELECT id, row_number() OVER (
+                                PARTITION BY workload_id, kind ORDER BY id DESC) AS rank
                      FROM engine.releases
                  ) numbered WHERE rank > $1
              )",

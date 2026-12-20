@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Runs against a real Postgres when `ENGINE_TEST_DATABASE_URL` is set (CI sets it).
 
+use contract::model::Spec;
+use contract::store::{self, NewWorkload};
+
 #[tokio::test]
 async fn migrate_is_idempotent_and_creates_the_contract_tables() {
     let Ok(url) = std::env::var("ENGINE_TEST_DATABASE_URL") else {
@@ -36,4 +39,99 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
             "workloads"
         ]
     );
+}
+
+#[tokio::test]
+async fn shadow_releases_stay_out_of_deploys_history_and_retention() {
+    let Ok(url) = std::env::var("ENGINE_TEST_DATABASE_URL") else {
+        eprintln!("ENGINE_TEST_DATABASE_URL not set, skipped");
+        return;
+    };
+    let mut client = contract::connect(&url).await.unwrap();
+    contract::migrate(&mut client).await.unwrap();
+
+    let id = "shadow-store-test";
+    let _ = client.execute("DELETE FROM engine.workloads WHERE id = $1", &[&id]).await;
+    let new = NewWorkload {
+        id: id.into(),
+        source: None,
+        port: Some(8080),
+        hosts: vec![],
+        spec: Spec::default(),
+        replicas: 1,
+        node_id: None,
+    };
+    store::create_workload(&client, &new).await.unwrap();
+    client
+        .execute(
+            "INSERT INTO engine.releases (workload_id, status, image, log)
+             VALUES ($1, 'superseded', 'engine/shadow-store-test:1', 'normal log')",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    // Newer shadow releases with an image and a log (worst case): they must not push the normal
+    // release out of the newest-N windows, nor be offered for rollback.
+    for n in 0..3 {
+        client
+            .execute(
+                "INSERT INTO engine.releases (workload_id, status, kind, image, log)
+                 VALUES ($1, 'shadowed', 'shadow', $2, 'shadow log')",
+                &[&id, &format!("engine/shadow-store-test:s{n}")],
+            )
+            .await
+            .unwrap();
+    }
+    let keep = store::images_to_keep(&client, 1).await.unwrap();
+    assert!(keep.contains("engine/shadow-store-test:1"));
+    assert!(!keep.iter().any(|image| image.starts_with("engine/shadow-store-test:s")));
+    store::trim_release_logs(&client, 1).await.unwrap();
+    let logs = client
+        .query("SELECT log FROM engine.releases WHERE workload_id = $1 ORDER BY id", &[&id])
+        .await
+        .unwrap();
+    let logs: Vec<String> = logs.iter().map(|row| row.get(0)).collect();
+    assert_eq!(logs, ["normal log", "", "", "shadow log"]);
+    let history = store::list_releases(&client, id, 10).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].kind, "normal");
+    assert!(store::rollback_target(&client, id, None).await.unwrap().is_some());
+    let first_shadow: i64 = client
+        .query_one(
+            "SELECT min(id) FROM engine.releases WHERE kind = 'shadow' AND workload_id = $1",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(store::rollback_target(&client, id, Some(first_shadow)).await.unwrap().is_none());
+
+    // The database refuses a shadow release in a deploy state.
+    let live = client
+        .execute(
+            "INSERT INTO engine.releases (workload_id, status, kind) VALUES ($1, 'live', 'shadow')",
+            &[&id],
+        )
+        .await;
+    assert!(live.is_err());
+    let unknown = client
+        .execute(
+            "INSERT INTO engine.releases (workload_id, status, kind) VALUES ($1, 'queued', 'odd')",
+            &[&id],
+        )
+        .await;
+    assert!(unknown.is_err());
+
+    // The queue limit: counts queued and building shadow builds engine-wide.
+    let _ = client
+        .execute("DELETE FROM engine.releases WHERE kind = 'shadow' AND status IN ('queued', 'building')", &[])
+        .await;
+    let first = store::enqueue_shadow(&client, id, Some("main"), None, 2).await.unwrap().unwrap();
+    assert_eq!((first.kind.as_str(), first.status.as_str()), ("shadow", "queued"));
+    assert_eq!(first.source_ref.as_deref(), Some("main"));
+    assert!(store::enqueue_shadow(&client, id, None, None, 2).await.unwrap().is_some());
+    assert!(store::enqueue_shadow(&client, id, None, None, 2).await.unwrap().is_none());
+    assert!(store::enqueue_shadow(&client, id, None, None, 0).await.unwrap().is_none());
+
+    assert!(store::delete_workload(&client, id).await.unwrap());
 }

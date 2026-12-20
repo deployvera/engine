@@ -19,7 +19,7 @@ use subtle::ConstantTimeEq;
 pub enum Scope {
     /// Every `GET` except tokens and the audit log.
     Read,
-    /// Deploy, restart, rollback, stop and start an existing workload.
+    /// Deploy, restart, rollback, stop and start an existing workload; queue a shadow build.
     Deploy,
     /// Create, change and delete workloads; replace environment variables.
     Write,
@@ -57,7 +57,8 @@ impl Actor {
     }
 }
 
-const DEPLOY_ACTIONS: [&str; 5] = ["deploy", "restart", "stop", "start", "rollback"];
+const DEPLOY_ACTIONS: [&str; 6] =
+    ["deploy", "restart", "stop", "start", "rollback", "shadow-builds"];
 
 /// The scope a request needs, from its method and path alone. Unknown shapes fail closed.
 pub fn required_scope(method: &Method, path: &str) -> Scope {
@@ -183,6 +184,10 @@ mod tests {
         assert_eq!(required_scope(&get, "/v1/workloads/a/logs"), Scope::Read);
         assert_eq!(required_scope(&post, "/v1/workloads/a/deploy"), Scope::Deploy);
         assert_eq!(required_scope(&post, "/v1/workloads/a/rollback"), Scope::Deploy);
+        assert_eq!(required_scope(&post, "/v1/workloads/a/shadow-builds"), Scope::Deploy);
+        assert_eq!(required_scope(&get, "/v1/shadow/report"), Scope::Read);
+        assert_eq!(required_scope(&post, "/v1/shadow/report"), Scope::Admin);
+        assert_eq!(required_scope(&post, "/v1/workloads/a/shadow-builds/1"), Scope::Write);
         assert_eq!(required_scope(&post, "/v1/workloads"), Scope::Write);
         assert_eq!(required_scope(&Method::PUT, "/v1/workloads/a/env"), Scope::Write);
         assert_eq!(required_scope(&Method::DELETE, "/v1/workloads/a"), Scope::Write);

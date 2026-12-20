@@ -12,7 +12,7 @@ use contract::model::{Source, Workload};
 use contract::store;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::time::sleep;
@@ -48,7 +48,7 @@ pub async fn snapshot<R: Runtime>(client: &Client, runtime: &R) -> Result<Snapsh
     let latest: HashMap<String, String> = client
         .query(
             "SELECT DISTINCT ON (workload_id) workload_id, status FROM engine.releases
-             ORDER BY workload_id, id DESC",
+             WHERE kind = 'normal' ORDER BY workload_id, id DESC",
             &[],
         )
         .await
@@ -130,12 +130,14 @@ pub async fn remove_orphan<R: Runtime>(runtime: &R, container: &str) {
 struct Pending {
     id: i64,
     status: String,
+    kind: String,
     source_ref: Option<String>,
     image: Option<String>,
 }
 
-/// Works through the workload's queued and built releases, oldest first. A newer queued release
-/// replaces older queued ones that have not started building.
+/// Works through the workload's queued and built releases, oldest first, normal ones before
+/// shadow ones. A newer queued release replaces older queued ones that have not started building
+/// (shadow builds are never replaced: each one is a comparison data point).
 pub async fn release_job<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &str) {
     loop {
         match next_release(ctx.client, workload_id).await {
@@ -159,17 +161,18 @@ async fn next_release(client: &Client, workload_id: &str) -> Result<Option<Pendi
         .execute(
             "UPDATE engine.releases SET status = 'cancelled', finished_at = now(),
                  error = 'replaced by a newer queued release'
-             WHERE workload_id = $1 AND status = 'queued'
+             WHERE workload_id = $1 AND status = 'queued' AND kind = 'normal'
                AND id < (SELECT max(id) FROM engine.releases
-                         WHERE workload_id = $1 AND status = 'queued')",
+                         WHERE workload_id = $1 AND status = 'queued' AND kind = 'normal')",
             &[&workload_id],
         )
         .await
         .map_err(text)?;
     let row = client
         .query_opt(
-            "SELECT id, status, source_ref, image FROM engine.releases
-             WHERE workload_id = $1 AND status IN ('queued', 'built') ORDER BY id LIMIT 1",
+            "SELECT id, status, kind, source_ref, image FROM engine.releases
+             WHERE workload_id = $1 AND status IN ('queued', 'built')
+             ORDER BY kind = 'shadow', id LIMIT 1",
             &[&workload_id],
         )
         .await
@@ -177,8 +180,9 @@ async fn next_release(client: &Client, workload_id: &str) -> Result<Option<Pendi
     Ok(row.map(|row| Pending {
         id: row.get(0),
         status: row.get(1),
-        source_ref: row.get(2),
-        image: row.get(3),
+        kind: row.get(2),
+        source_ref: row.get(3),
+        image: row.get(4),
     }))
 }
 
@@ -190,6 +194,9 @@ async fn process<R: Runtime>(
     let Some(workload) = store::get_workload(ctx.client, workload_id).await.map_err(text)? else {
         return Ok(()); // deleted; its releases went with it
     };
+    if pending.kind == "shadow" {
+        return shadow_phase(ctx, &workload, &pending).await;
+    }
     if pending.status == "queued" {
         match build_phase(ctx, &workload, &pending).await? {
             Some(image) => pending.image = Some(image),
@@ -278,7 +285,7 @@ async fn build_phase<R: Runtime>(
             |log| async move { build(ctx, workload, pending, &log).await },
         )
         .await;
-    match built {
+    match built.map(|(image, _)| image) {
         Ok(image) => {
             ctx.client
                 .execute(
@@ -301,7 +308,7 @@ async fn build<R: Runtime>(
     workload: &Workload,
     pending: &Pending,
     log: &Log,
-) -> Result<String, String> {
+) -> Result<(String, Strategy), String> {
     let Some(Source::Git { url, git_ref }) = &workload.source else {
         return Err("only workloads with a git source can be built".into());
     };
@@ -340,8 +347,56 @@ async fn build<R: Runtime>(
     {
         eprintln!("build cache cleanup failed: {error}");
     }
-    built?;
-    Ok(tag)
+    Ok((tag, built?))
+}
+
+/// A shadow release: built like any other (same limiter, build variables only), then measured and
+/// its image removed. Nothing is started, no runtime variable is read, no route is touched.
+async fn shadow_phase<R: Runtime>(
+    ctx: &Ctx<'_, R>,
+    workload: &Workload,
+    pending: &Pending,
+) -> Result<(), String> {
+    let _permit = ctx.builds.acquire().await.map_err(text)?;
+    set_status(ctx.client, pending.id, "building").await?;
+    let started = Instant::now();
+    let built =
+        logged(
+            ctx.client,
+            pending.id,
+            |log| async move { build(ctx, workload, pending, &log).await },
+        )
+        .await;
+    let seconds = started.elapsed().as_secs_f64();
+    let (tag, strategy) = match built {
+        Ok(built) => built,
+        Err(reason) => return fail_release(ctx.client, pending.id, &reason).await,
+    };
+    let image_bytes = match ctx.runtime.image_size(&tag).await {
+        Ok(bytes) => Some(bytes),
+        Err(error) => {
+            eprintln!("cannot read the size of {tag}: {error}");
+            None
+        }
+    };
+    if let Err(error) = ctx.runtime.remove_image(&tag).await {
+        // The hourly cleanup removes it: it is in no release's image list.
+        eprintln!("cannot remove the shadow image {tag}: {error}");
+    }
+    let stats = serde_json::json!({
+        "seconds": seconds,
+        "image_bytes": image_bytes,
+        "strategy": strategy.name(),
+    });
+    ctx.client
+        .execute(
+            "UPDATE engine.releases SET status = 'shadowed', build_stats = $2, error = NULL,
+                 finished_at = now() WHERE id = $1",
+            &[&pending.id, &stats],
+        )
+        .await
+        .map(|_| ())
+        .map_err(text)
 }
 
 /// Starts the new container, waits for it, moves the route, retires the old containers.
@@ -541,7 +596,8 @@ async fn converge<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &str) -> Result<(),
         .collect();
     let latest: Option<String> = client
         .query_opt(
-            "SELECT status FROM engine.releases WHERE workload_id = $1 ORDER BY id DESC LIMIT 1",
+            "SELECT status FROM engine.releases WHERE workload_id = $1 AND kind = 'normal'
+             ORDER BY id DESC LIMIT 1",
             &[&workload_id],
         )
         .await

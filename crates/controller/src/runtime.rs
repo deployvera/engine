@@ -115,6 +115,14 @@ pub trait Runtime {
     async fn prune_images(&self, _keep: &HashSet<String>) -> Result<usize, String> {
         Ok(0)
     }
+    /// Size in bytes of a local image (shadow builds report it before removing the image).
+    async fn image_size(&self, _image: &str) -> Result<u64, String> {
+        Err("this runtime has no images".into())
+    }
+    /// Removes one image tag (and the layers only it used); succeeds when it is already gone.
+    async fn remove_image(&self, _image: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 pub struct DockerRuntime {
@@ -335,6 +343,25 @@ impl Runtime for DockerRuntime {
             text.push_str(&output.to_string());
         }
         text
+    }
+
+    async fn image_size(&self, image: &str) -> Result<u64, String> {
+        let info = self
+            .docker
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await
+            .map_err(describe)?;
+        Ok(info.size.and_then(|size| u64::try_from(size).ok()).unwrap_or(0))
+    }
+
+    async fn remove_image(&self, image: &str) -> Result<(), String> {
+        // Removing the last tag also removes the layers nothing else uses; the hourly cleanup
+        // prunes what is left (it must not run while another build is importing its image).
+        match self.docker.remove_image(image, None::<RemoveImageOptions>, None).await {
+            Ok(_) => Ok(()),
+            Err(error) if is_not_found(&error) => Ok(()),
+            Err(error) => Err(describe(error)),
+        }
     }
 
     async fn prune_images(&self, keep: &HashSet<String>) -> Result<usize, String> {
