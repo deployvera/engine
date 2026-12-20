@@ -113,7 +113,7 @@ containers keep serving. Move to WAL archiving if that day matters.
 failing check named. The controller and the edge write a heartbeat row on every pass (at most every
 10 s and every 60 s), so a stopped or hung component shows up as silence rather than being guessed
 at. A monitor should alert on a non-200 answer lasting more than a minute. Whether the engine
-**restarts cleanly** after a host reboot or a Docker restart is a pilot drill (3g), not something
+**restarts cleanly** after a host reboot or a Docker restart is a drill before the first cutover (3k), not something
 the status check proves.
 
 ## 8. Reload cost

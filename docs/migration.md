@@ -1,18 +1,40 @@
 # Moving to the engine, step by step
 
-Plan, 2026-12-19. Direction from the founder: keep building the engine, move over step by step,
-**new projects start on the engine first**, old projects are looked at afterwards, and the data
-Coolify holds (build and deploy history, application logs) moves with them. Nothing here touches
-the production server: every step below is either engine code, a design, or a read-only look at a
-*restored backup copy*.
+Plan, 2026-12-19, direction updated 2026-12-20. Nothing here touches the production server until
+the explicit go named in each stage: every step below is either engine code, a design, or a
+read-only look at a *restored backup copy*.
 
-## 1. Gate: "new projects start on the engine"
+## Direction, 2026-12-20 (replaces "new projects start on the engine first")
+
+1. Finish the engine and measure it (3e), then build the pieces the move needs: the `api` flag (3f),
+   shadow builds (3g), the VPN-only admin UI (3h), scale to zero for free apps (3i).
+2. **Shadow builds:** every new build Coolify does is also built by the engine, build only, no
+   traffic, no customer impact. The results are compared (section 4).
+3. **Only if the trials and the tests show no problems**, move *all* data from Coolify (projects,
+   applications, variables and secrets, domains, deployment history, logs, databases and their
+   backups), then stop Coolify (section 5). This is the part that must not be forgotten: the plan
+   has a dry run, verification counts and a rollback path before any cutover.
+4. Goal: **one source of truth.** Today the platform database and Coolify's own database describe
+   the same applications and drift apart. After the move the engine's schema is authoritative for
+   workloads, domains, variables and releases; the platform keeps customers, plans and billing and
+   stores only the engine workload id.
+
+Each of these stages needs an **explicit go** from the operator before it touches the production
+server or customer data: starting shadow builds (they read customer repositories and build
+variables), each cutover, the database moves, and stopping Coolify. The comparison with Coolify
+([bench.md](bench.md)) runs on the production server inside its own cgroup slice on copies of
+sample projects, with the same caveat.
+
+The "internal pilot, two weeks" of the earlier plan is replaced by the shadow phase; a new-projects
+pilot is not planned. The checklist in section 1 is still the gate for the first cutover.
+
+## 1. Gate: what must be true before the first cutover
 
 ### Mechanism
 
 The panel's API (the `deployvera/api` repository, called `api` below; not this repository's `api` crate, which is the engine's management API) owns the choice, not the engine. A project gets a `runtime` value,
 `coolify` (default) or `engine`. New projects are created with the value the operator has set as
-default; the operator can also set it per account or per project, which is how the first pilot runs.
+default; the operator can also set it per account or per project, which is how a cutover of one project runs.
 Flipping the default is one setting, and it only affects projects created afterwards. The engine
 is driven through the management API ([management-api.md](management-api.md)); `api` stores
 the engine workload id next to the project. The panel needs no second UI at first: it shows the
@@ -34,17 +56,17 @@ same status, release list and logs, read from whichever backend the project uses
 | **Security review (before the gate opens)** | The review in [security-review.md](security-review.md) is done, every finding is fixed or accepted in writing; `cargo audit` and `cargo deny` run in CI | 3e |
 | Shared server | The engine runs under cgroup limits at low priority, builds in their own limited BuildKit, and neighbouring applications show no noticeable latency change during an engine build or swap ([operations.md](operations.md)) | 3c done, measured in 3e and 3g |
 | Integration | `api` creates, deploys, reads status and logs through the engine API; the panel shows them | 3f (in `api`) |
-| Proof | An internal pilot project runs for two weeks, including a bad release, a rollback, a host reboot and a Docker restart | 3g |
+| Proof | The shadow phase meets its exit criteria (section 4), and a bad release, a rollback, a host reboot and a Docker restart have been rehearsed on an internal project | 3g, 3k |
 
 ### Where it runs
 
 Decision, 2026-12-20: **on the same server for now**, next to the existing platform; a separate
 server, for builds or for the engine as a whole, may come later. Because the engine then shares
 CPU, memory, disk and the Docker daemon with live customers, it runs under cgroup limits at low
-priority, builds run in their own resource-limited BuildKit, and the pilot must show that
-neighbouring applications do not notice it ([operations.md](operations.md)). The builder sits behind
+priority, builds run in their own resource-limited BuildKit, and the shadow phase and the first cutovers
+must show that neighbouring applications do not notice it ([operations.md](operations.md)). The builder sits behind
 one call so a separate build host changes no API ([operations.md](operations.md), section 3).
-Until the engine has customers, the pilot uses its own projects and domains only.
+Until a project has been cut over, the engine serves no customer traffic.
 
 ### Rollback plan
 
@@ -128,21 +150,107 @@ Decision, 2026-12-20: imported logs follow the engine's normal log retention in 
   design, so it lives on cheap off-site storage, not on the server. The per-release log cap and the
   container log cap already limit what is imported ([roadmap.md](roadmap.md)).
 
-Open for `engine-import` (3i), not decided yet: the exact archive layout and the retrieval command.
+Open for `engine-import` (3j), not decided yet: the exact archive layout and the retrieval command.
 
-## 3. Order of work
+## 4. Shadow builds (3g)
+
+Goal: learn, with real projects and without any customer impact, whether the engine builds what
+Coolify builds, as fast, before anything moves.
+
+- **Hook.** When `api` triggers or receives a Coolify deploy, it also sends the engine a shadow build
+  of the same commit. The engine keeps a shadow workload per project (no hosts, no replicas); a
+  shadow release has kind `shadow` (schema v6, with the sleep columns of
+  [scale-to-zero.md](scale-to-zero.md)).
+- **Build only.** The engine builds the image and stops there: no container is ever started and no
+  runtime environment is copied, because a started copy of a bot or worker with real credentials
+  can steal the live one's connection or send mail. Only variables of scope `build` or `both` are
+  passed. (A start-up comparison happens at the canary cutover, where the real thing runs anyway.)
+- **Cost kept low.** The limited builder (low CPU weight), concurrency one, a shadow build is skipped
+  when more than a few are queued, the image is removed after the report, the copied variables are
+  deleted after seven days, and a setting in `api` turns the hook off at once.
+- **Report per build:** engine result and time, image size, the strategy it chose, and for Coolify the
+  result and time that `api` passes along. A disagreement is a finding to explain, never an average.
+- **Exit criteria** (a judgement, fixed before the data arrives): at least 14 days and at least 100
+  builds, every project built at least three times; build-success parity of at least 99% with every
+  disagreement explained; median build time not slower than Coolify's; the measured overhead
+  inside the resource budget.
+- Open design question for 3f: how the engine gets read access to private repositories (the same deploy
+  keys Coolify holds, or a separate read-only key per project).
+
+## 5. Moving everything (3j to 3m)
+
+Principles: per project and reversible until Coolify is stopped; every stage waits for an explicit
+go; **no secret leaves the server**; counts and hashes in all reports, never values.
+
+### What moves
+
+| Data | Source | Target | Verified by |
+|---|---|---|---|
+| Projects and applications | Coolify database | `workloads` (source, port, strategy, limits) | count per project and per source kind |
+| Variables and secrets | Coolify database, encrypted with its application key | `workload_env` (scope `runtime`, `build` or `both`) | count, and a salted hash of every value compared on both sides; values never printed |
+| Domains | Coolify database | workload hosts; certificates are issued again by the edge | set of hosts per workload equal |
+| Deployment history | `application_deployment_queues` | `releases` with `origin = imported:coolify` | count per application, oldest and newest timestamps |
+| Logs | deploy logs in the table, runtime logs in Docker's log files | capped per release; 30 days hot, then a zstd archive per application and month in the off-site target ([section 2](#2-moving-coolify-history-and-logs)) | byte count and sha256 per archive file; scrub count |
+| Databases | Coolify-managed containers and volumes | engine workloads with volumes (needs roadmap phase 5) | per table row counts and a checksum, before and after |
+| Database backups and their schedules | Coolify's backup tables and files | engine backup records and files | file count, bytes, sha256 |
+| Persistent volumes, file storages | Coolify | engine volumes | file count and bytes |
+| Scheduled tasks, webhooks, deploy keys | Coolify | engine equivalents | count |
+| Users, plans, billing | platform database | stay where they are | not moved |
+
+### Where it runs
+
+Inventory and import run **on the server, over the operator's SSH session**, against a restored copy
+of the Coolify database in a throwaway Postgres container on the local interface only (deleted after
+the run), reading Coolify's application key in place. Nothing secret goes into a repository, CI,
+the operator's laptop or a log. The engine target for a dry run is a scratch engine database, not the
+live one.
+
+### Stages
+
+1. **3j inventory and dry run.** Restore the copy, count tables and bytes ([section 2](#2-moving-coolify-history-and-logs)),
+   then `engine-import --dry-run` into the scratch database and produce the verification report: every
+   count above, source against target. The real run does not start until the report shows no
+   difference that is not explained.
+2. **3k cutover, one project at a time.** Order: an internal non-critical project, then free apps
+   (after scale to zero, [scale-to-zero.md](scale-to-zero.md)), then paid apps, **databases last**. Per
+   project: import, lower the DNS TTL in advance, deploy on the engine, check it next to the running
+   Coolify copy (health, logs, a request through the edge with a host header), switch the domain,
+   watch, leave the Coolify copy stopped for 30 days.
+3. **3l databases.** Dump with a write freeze in an announced off-peak window, restore on the engine,
+   verify row counts and checksums, switch the applications. A **reverse-dump rehearsal** must have
+   succeeded first, so a rollback after writes landed on the engine copy is possible. Zero downtime
+   (logical replication) only for a database where the inventory shows a customer needs it.
+4. **3m stop Coolify.** When every project has been on the engine for 30 days without a rollback, stop
+   (not delete) Coolify and keep its database and volumes for another 30 days. The mirror columns
+   that hold Coolify identifiers in the platform database stay until then, because rollback uses them.
+
+### Rollback
+
+- Before a project's domain switches: delete the engine workload; Coolify never stopped.
+- After the switch: switch the domain back to the Coolify copy, which is still stopped but intact;
+  start it, check it, then stop the engine workload. For a database, restore the reverse dump into
+  the Coolify database first.
+- After Coolify is stopped: start it from its kept database and volumes; projects that changed on the
+  engine since (new releases, new variables) are re-created there from git and `api`'s variable
+  values, as in the per-project rollback of section 1.
+
+## 6. Order of work
 
 | Slice | Content |
 |---|---|
 | 3b | Scoped tokens and audit log; Postgres TLS; build-time variables and secrets. **Done** |
-| 3c | Isolation and resource hardening: an isolated shared network, container hardening, log, image and build-cache caps and GC, a scrubbed environment for build tools. **Done**; the idle-app option is still only a design |
-| 3d | On-demand TLS permission endpoint, reload benchmark, engine backups and restore rehearsal, health summary. **Done** ([operations.md](operations.md) sections 5 to 7) |
-| 3e | Benchmark harness (idle memory in CI with `bench/baseline.json`, `bench/run.sh` and the four sample projects, [bench.md](bench.md)) and the first pass of the security review ([security-review.md](security-review.md)); `cargo audit` in CI. **Engine side done**; the comparison with Coolify runs on the production server in its own cgroup slice, off-peak, on copies of sample projects, and waits for an explicit go; the security findings (three confirmed high or medium) become a fix slice |
-| 3f | `api` integration with the `runtime` flag (coordinated release with the panel) |
-| 3g | Internal pilot, two weeks, the failure drills listed above |
-| 3h | Inventory of Coolify data on a restored backup, numbers recorded in section 2 |
-| 3i | `engine-import` and the first imported project |
+| 3c | Isolation and resource hardening. **Done** |
+| 3d | On-demand TLS permission endpoint, reload benchmark, backups and restore rehearsal, health summary. **Done** ([operations.md](operations.md) sections 5 to 7) |
+| 3e | Measurement rig (idle memory in CI, `bench/run.sh`, sample projects) and the first pass of the security review. **Engine side done** ([bench.md](bench.md), [security-review.md](security-review.md)); the Coolify comparison waits for a go; the findings become a fix slice (the first three first) |
+| 3e-fix | Fixes for the security findings, starting with host overlap and image-source references |
+| 3f | `api` integration with the `runtime` flag, shadow hook (coordinated release with the panel) |
+| 3g | Shadow builds (section 4) |
+| 3h | Admin UI, reachable only over the VPN ([admin-ui.md](admin-ui.md)); parallel to 3g |
+| 3i | Scale to zero for free apps ([scale-to-zero.md](scale-to-zero.md)); done before free apps move |
+| 3j | Inventory on a restored copy, then the import dry run (section 5) |
+| 3k | Cutover per project |
+| 3l | Databases |
+| 3m | Stop Coolify |
 
-Slices 3c and 3d are done; 3e is engine-only and next. 3f needs a decision in `api`; 3h needs a backup copy
-from the operator; the comparison in 3e needs a scratch machine with Coolify installed, never the
-production server.
+3f needs a decision in `api`; 3j needs the operator at the server; 3g, 3k, 3l and 3m each need an
+explicit go.
