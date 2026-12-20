@@ -1,7 +1,8 @@
 # Security review before the gate opens
 
-Status, 2026-12-20: **the review has not been done.** This file is its plan and the list of gaps
-already known from reading the code. The gate in [migration.md](migration.md) stays closed until
+Status, 2026-12-20: **the review is not closed.** A first pass (a read-only static review by an
+agent, findings below, not yet read by a human) is done; the independent human review is still
+needed. This file is the plan and the list of gaps known from reading the code. The gate in [migration.md](migration.md) stays closed until
 every row below is closed (fixed and tested) or accepted in writing by the founder with the risk
 named. The review is done by someone who did not write the code under review, with the
 `security-reviewer` agent as a first pass and a human reading the result.
@@ -32,6 +33,44 @@ learn secrets from build output.
 | Logs and audit | Can a customer read another's logs; can logs hold secrets? | The API's `read` scope can read every workload's logs by design (the panel enforces ownership); builds mask secrets | A token has no per-workload restriction yet. The panel's API must be the only holder of tokens; per-workload scopes are a possible later change |
 | Certificate permission endpoint | Can a stranger make the edge request certificates for names that are not ours? Can the endpoint be abused? | Ask for registered, unregistered, wildcard-child and missing names (done, unit and CI tests) | Answers 200 only for a name with a valid route; unauthenticated by necessity (Caddy cannot send a token), reveals one bit, listens on loopback by default. **Open:** a deployer who binds `ENGINE_EDGE_ASK_LISTEN` to a public address exposes which names are hosted |
 | Backups | Do backups leak the environment variables? Do they restore? | Backup mode, restore rehearsal (CI) | Dumps are owner-only, contain `workload_env` in clear text; the off-site copy must be encrypted by the operator's tooling (documented, **not enforced** by the script) |
+| Admin UI (planned, 3h) | Can anyone off the VPN reach it? Can a page in the operator's browser act on it? | Listener bound to the tailnet address only, no route in the public edge (test: the edge's route table and Caddy config never mention it); requests with a foreign `Host` or `Origin` refused; token in a header, no cookies | **Design only.** Risks to close when it exists: DNS rebinding and cross-site requests from a browser on the VPN, a token in the page, UI actions missing from the audit log |
+| Shadow builds (planned, 3g) | What does a build of a customer's repository read and keep? Can it start anything? | Build only, never run; build-time variables only, no runtime environment; copies of build variables cleaned after the report; builds on the limited builder | **Design only.** Needs the build-time variables and git access of real projects on the server: scope per project, retention of the copies, and a switch that turns the hook off |
+| Scale to zero (planned, 3i) | Can a stranger wake or hold apps, or exhaust memory with held requests? | Wake and splash tests: held-body cap, concurrent wake limit, wake-rate cap, unknown host never wakes | **Design only** ([migration.md](migration.md)); the wake listener is one more unauthenticated surface of the edge |
+| Coolify import (planned, 3j) | Do the key and the data stay on the server and out of logs? | Import runs on the server against a restored copy in a throwaway local Postgres; the key is read in place; dry run by default; counts and hashes only in output | **Design only.** Nothing secret in a repository, CI, the operator's laptop or a log |
+
+## First pass, 2026-12-20 (static read, nothing was run)
+
+Done by the `security-reviewer` agent over the API, controller, builder, edge and scripts. Items 1 to
+3 were re-read in the code by the author and confirmed; the rest are the reviewer's claims and stay
+**unverified** until reproduced by a test. The API is meant to have one client (the panel), so the
+tenant-reachable findings below depend on what the panel passes through; they are still defects
+of the engine, which must not rely on that.
+
+| # | Severity | Where | Finding | Fix | State |
+|---|---|---|---|---|---|
+| 1 | high | `edge/src/caddy.rs` (routes sorted by host string), `contract/src/model.rs` `valid_host`, `api/src/workloads.rs` `ensure_hosts_free` | A wildcard host (`*.example.com`, even `*.com`) is accepted for any workload; `*` sorts before letters, so the wildcard route is matched before exact routes and takes other workloads' traffic. Exact-string host ownership does not see the overlap. The certificate permission endpoint then also approves every name under the wildcard | Exact hosts before wildcards; refuse a wildcard that overlaps an existing host or whose parent is a public suffix or outside an operator allow-list | **open, confirmed in code** |
+| 2 | high | `api/src/workloads.rs` `check_source`, `controller/src/runtime.rs` `ensure_image` | An image source accepts `engine/<other-workload>:<n>`, the tag the builder gives another workload's build, and `ensure_image` runs any image already in the local Docker: one workload can run another's built image (its source and baked-in files) | Refuse `engine/` and `sha256:` references on image sources | **open, confirmed in code** |
+| 3 | medium | `controller/src/runtime.rs` `ensure_image` | Rollback or restart to a release whose `engine/<id>:<n>` image was cleaned up pulls that name from Docker Hub | Never pull `engine/*`; fail the release | **open, confirmed in code** |
+| 4 | medium | `builder/src/lib.rs` clone | `git clone` of a tenant-chosen http(s) URL runs on the host network (loopback, link-local, metadata); errors reach the release log | Resolve and refuse private ranges, or clone in a throwaway container | open, unverified |
+| 5 | medium | `contract/src/model.rs` `Spec::validate` | Memory and CPU limits accepted up to 1 TiB and 256 CPUs with no node cap or admission check | Node maximum, sum of limits per node | open, unverified |
+| 6 | medium | controller build slot | No per-tenant build quota; the timeout is per step, not per build; no cap on clone or build output size | Per-tenant quota, wall-clock limit per build, size caps | open, unverified |
+| 7 | medium | `builder/src/lib.rs`, `model.rs` | Build variable names such as `LD_AUDIT`, `HTTPS_PROXY`, `SSL_CERT_FILE` reach the host-side `railpack prepare` process | Pass `prepare` only `RAILPACK_*` names or an allow-list | open, unverified |
+| 8 | medium | `builder/src/lib.rs` `detect` | `is_file()` follows symlinks in a cloned tree; a symlinked `package.json` could expose host file content in a parse error | Refuse symlinks before `prepare` | open, unverified |
+| 9 | medium | `controller/src/runtime.rs` loopback publish | Whether a container can reach other workloads' loopback-published ports through the bridge gateway depends on Docker's `route_localnet` handling; CI tests only container-to-container by IP | Docker 28.3.3 or later and a test from inside a container to the gateway and to `127.0.0.1` | open, unverified |
+| 10 | low | `api/src/releases.rs` | The `deploy` scope may override the image of an image source | Require `write` | open |
+| 11 | low | `builder/src/lib.rs` | A plain sha256 of the secrets is passed as a build argument and lands in image history (brute-forceable for weak secrets) | HMAC with an engine key | open |
+| 12 | low | `builder/src/lib.rs` | `ssh://` sources run with the controller's `HOME` | https only | open, unverified |
+| 13 | low | builder, `api/src/logs.rs` | Unbounded output lines and channels; follow-mode SSE buffers without limit | Line cap, bounded channels | open |
+| 14 | low | `scripts/engine-up.sh` | Fixed admin token on loopback with local sources on, in CI and dev use | Random token | **fixed in this slice** |
+
+Checked and found clean by the reviewer: API authentication and scope mapping (raw path, no method
+override), every SQL statement parameterised, token hashing and constant-time comparison, variable
+name validation, git option injection, container creation options (not privileged, all capabilities
+dropped then seven kept, no mounts, limits, log caps), work directory paths, build environment
+scrubbing, secrets off command lines, error bodies, Caddy JSON generation, the backup scripts.
+Not checked: Docker, Postgres and Caddy runtime behaviour, dependency CVEs, the agent and scheduler
+crates. The earlier line "request body size limit: to review" is covered: axum's default JSON limit
+of 2 MB applies.
 
 ## How the review closes
 
