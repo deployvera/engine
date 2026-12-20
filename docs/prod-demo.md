@@ -29,18 +29,24 @@ not notice.
   `SHA256SUMS` file as a workflow artifact, pinned by run id and commit.
 - **P2. The sleep must-fixes, the PSL wildcard check and the admin hardening merged** (admin UI
   stays off on the server until the hardening is in), and CI's Postgres service moved to 18.
-- **P3. Demo sources, without publishing anything new.** In this order: (1) **well-known public
-  images** (a web echo, a static web server) as image-source workloads: they exercise create,
-  deploy, health-gated swap, rollback, hosts and, later, sleep, with nothing of ours published;
-  (2) a **git-built** demo from an **existing public repository of ours**, if there is one
-  (the operator names it); (3) only if neither is enough, a new public repository, which needs the
-  founder's approval first. The samples under `bench/samples` stay in this private repository.
-  Image-source demos mean the build path is exercised by the shadow builds (section 9) and by CI,
-  not by a customer-visible demo.
-- **P4. Worker check.** Confirm in a local run that a workload **without a port** (a worker) is
-  supported by the health gate and that an image's own command can be used. Not verified yet; if
-  not, the demo shows web apps only and the worker waits for the windowed-worker design in
-  [scale-to-zero.md](scale-to-zero.md).
+- **P3. Demo sources: existing public repositories of ours, nothing new is published.** Read on
+  2026-12-20 (public, no secrets needed to start):
+  - `hello-deployvera` (MIT): a tiny Node web app, no Dockerfile (the **Railpack** path), reads
+    `PORT`, health at `/healthz`. Git-built demo 1.
+  - `deployvera-template-mcp-server`: Node with a `Dockerfile` (the **Dockerfile** path), reads
+    `PORT`, health at `/health`; it starts without `MCP_AUTH_TOKEN` (every request is then
+    refused as unauthorised), so a placeholder value or none is enough. Git-built demo 2.
+  - One **well-known public image** as an image-source demo (a web echo or a static web server):
+    create, health-gated swap, rollback, hosts and, later, sleep with nothing of ours involved.
+  - `deployvera-template-whatsapp-bot`, `-voice-webhook` (Node, Dockerfile) and `-n8n` (Dockerfile)
+    are **shadow-build** subjects (section 9), not served demos: they need real credentials to do
+    anything useful, so they get placeholder build variables only (a shadow build never starts the app).
+  Demos only have to start and pass the health check. Never a real secret; placeholder values only.
+  The samples under `bench/samples` stay in this private repository.
+- **P4. Worker check.** None of the repositories above is a worker. Confirm in a local run that a
+  workload **without a port** is supported by the health gate and that an image's own command can
+  be used before promising a worker demo; not verified yet. Until then the demos are web apps only
+  and workers wait for the windowed-worker design in [scale-to-zero.md](scale-to-zero.md).
 - **P5. The server's maintenance (03:00 UTC tonight) finished and the operator's go.**
 
 ## 3. Read-only checks first (no change on the server)
@@ -145,7 +151,7 @@ log.
 ## 9. Shadow builds of our own projects
 
 Only **our own** projects, only ones that build without secrets, and only public repositories
-until private repository access is built. Create a workload with the git source, trigger
+(the templates of P3 first) until private repository access is built. Create a workload with the git source, trigger
 `POST /v1/workloads/{id}/shadow-builds` by hand with the other builder's result in `external`, read
 `GET /v1/shadow/report`. The platform hook that does this for every build (3f) is not built; this
 is a handful of manual data points to learn how the two builders differ, **not** the exit criteria
@@ -169,7 +175,6 @@ customer phase.
 
 ## 11. Open questions
 
-- Which existing public repository of ours, if any, can serve as the git-built demo (P3)? A new public repository needs the founder's approval.
 - R5 and R6: how the reverse proxy takes a route file, reaches the host, and which certificate serves the demo names.
 - Is the builder's memory of 2 GiB enough for the demos' builds (a Node build peaked at what in the
   CI measurements; to be read from the harness runs), or does a demo build need more?

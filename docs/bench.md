@@ -155,7 +155,7 @@ a fix.)
   workloads, waits five seconds and prints `api+admin: <kB>`; the value is recorded as
   `rss_kb.api_admin` in `idle-memory.json` (not part of the total) and the job only **warns** above
   the API baseline plus 15%. One CI run on 2026-12-20, with the failed-login throttle and the CSRF
-  tokens in: **8616 kB (8.4 MiB)**, against 8628 kB for the API of the same run without the
+  tokens in: **8444 to 8616 kB (8.2 to 8.4 MiB)** over two runs, against 8628 kB for the API of the same run without the
   listener, so the listener, one session and the throttle's empty map are within the run-to-run
   spread. A single run, not a spread; the digits of the next runs go here.
 
