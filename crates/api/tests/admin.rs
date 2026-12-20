@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The admin UI against a real Postgres (`ENGINE_TEST_DATABASE_URL`; CI sets it): sign-in,
-//! `Host`/`Origin` checks, escaping, and that no environment value ever reaches a page.
+//! `Host`/`Origin` checks, escaping, that no environment value ever reaches a page, the failed-login
+//! tarpit and its aggregated audit rows, and CSRF tokens.
+//!
+//! Tests run in parallel against one database, so each one that fails logins does so from a source
+//! address of its own (`127.0.0.N`, all of them loopback on Linux) and with a token of its own
+//! (a `deploy`-only token: refused with 403 under its own name), which keeps their audit rows apart.
 
 use reqwest::{Client, Response, StatusCode, redirect::Policy};
 use serde_json::{Value, json};
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
 
 const TOKEN: &str = "test-token-0123456789";
 const XSS: &str = "<script>alert(1)</script>";
@@ -35,6 +42,13 @@ impl Ui {
             request = request.header(*name, *value);
         }
         request.send().await.unwrap()
+    }
+
+    /// The same server, reached from another source address.
+    fn via(&self, source: &str) -> Ui {
+        let address: IpAddr = source.parse().unwrap();
+        let http = Client::builder().redirect(Policy::none()).local_address(address).build();
+        Ui { base: self.base.clone(), authority: self.authority.clone(), http: http.unwrap() }
     }
 
     async fn login(&self, token: &str) -> Response {
@@ -87,6 +101,32 @@ async fn api_call(
     let status = response.status();
     let text = response.text().await.unwrap();
     (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+}
+
+/// The hidden `csrf` field of a signed-in page.
+fn csrf_of(page: &str) -> String {
+    let marker = "name=\"csrf\" value=\"";
+    let from = page.find(marker).expect("a signed-in page carries the csrf field") + marker.len();
+    page[from..].split('"').next().unwrap().to_owned()
+}
+
+async fn make_token(http: &Client, public: &str, name: &str, scopes: Value) -> Value {
+    let body = json!({"name": name, "scopes": scopes});
+    api_call(http, public, "POST", "/v1/tokens", Some(body)).await.1
+}
+
+fn nonce() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+}
+
+async fn rows_of(db: &tokio_postgres::Client, actor: &str, status: i32) -> i64 {
+    let query = "SELECT count(*) FROM engine.audit_log WHERE actor = $1 AND status = $2";
+    db.query_one(query, &[&actor, &status]).await.unwrap().get(0)
+}
+
+async fn rows_at(db: &tokio_postgres::Client, path: &str) -> i64 {
+    let query = "SELECT count(*) FROM engine.audit_log WHERE path = $1";
+    db.query_one(query, &[&path]).await.unwrap().get(0)
 }
 
 async fn audit_rows(db: &tokio_postgres::Client, actor: &str, status: i32) -> i64 {
@@ -162,10 +202,11 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
     let same = ui.post("/login", "token=nope", &[("Origin", own_origin.as_str())]).await;
     assert_eq!(same.status(), StatusCode::UNAUTHORIZED, "an own Origin passes the check");
 
-    // A wrong token is refused, audited by name "anonymous", and never written down.
+    // A wrong token is refused, audited by name "anonymous", and never written down. (From a
+    // source of its own: the failure above already opened the audit window of the first one.)
     let wrong = "nope-secret-token-value";
     let before = audit_rows(&db, "anonymous", 401).await;
-    let refused = ui.login(wrong).await;
+    let refused = ui.via("127.0.0.2").login(wrong).await;
     assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
     assert!(refused.headers().get("set-cookie").is_none());
     assert_eq!(audit_rows(&db, "anonymous", 401).await, before + 1);
@@ -197,8 +238,7 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
     assert!(!signed_in.text().await.unwrap().contains(TOKEN));
 
     // Data to look at: a workload with secret variables and a release whose texts are hostile.
-    let nonce =
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let nonce = nonce();
     let id = format!("a{nonce:x}");
     let http = Client::new();
     let create = json!({"id": id, "port": 8080, "hosts": [format!("{id}.example.test")],
@@ -270,27 +310,27 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
     // Sign-out destroys the session.
     let out = ui.post("/logout", "", &[]).await;
     assert_eq!(out.status(), StatusCode::SEE_OTHER, "no session: back to the login page");
-    let sign_out =
-        ui.http.post(format!("{}/logout", ui.base)).header("Cookie", &cookie).send().await.unwrap();
+    let csrf = csrf_of(&ui.get("/", Some(&cookie)).await.text().await.unwrap());
+    let sign_out = ui
+        .http
+        .post(format!("{}/logout", ui.base))
+        .header("Cookie", &cookie)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(format!("csrf={csrf}"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(sign_out.status(), StatusCode::SEE_OTHER);
     assert!(sign_out.headers()["set-cookie"].to_str().unwrap().contains("Max-Age=0"));
     assert_eq!(ui.get("/", Some(&cookie)).await.status(), StatusCode::SEE_OTHER);
 
     // Tokens: read is enough, deploy alone is not, and revoking ends the session at once.
-    let make = |name: String, scopes: Value| {
-        let http = http.clone();
-        let public = public.clone();
-        async move {
-            let body = json!({"name": name, "scopes": scopes});
-            api_call(&http, &public, "POST", "/v1/tokens", Some(body)).await.1
-        }
-    };
-    let deployer = make(format!("d{nonce:x}"), json!(["deploy"])).await;
-    let denied = ui.login(deployer["token"].as_str().unwrap()).await;
+    let deployer = make_token(&http, &public, &format!("d{nonce:x}"), json!(["deploy"])).await;
+    let denied = ui.via("127.0.0.3").login(deployer["token"].as_str().unwrap()).await;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     assert!(denied.headers().get("set-cookie").is_none());
     assert!(audit_rows(&db, &format!("d{nonce:x}"), 403).await >= 1);
-    let reader = make(format!("r{nonce:x}"), json!(["read"])).await;
+    let reader = make_token(&http, &public, &format!("r{nonce:x}"), json!(["read"])).await;
     let cookie = ui.session(reader["token"].as_str().unwrap()).await;
     assert_eq!(ui.get("/workloads", Some(&cookie)).await.status(), StatusCode::OK);
     let revoke = format!("/v1/tokens/{}", reader["id"]);
@@ -309,4 +349,149 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
     }
 
     api_call(&http, &public, "DELETE", &format!("/v1/workloads/{id}"), None).await;
+}
+
+async fn setup() -> Option<(tokio_postgres::Client, String, Ui)> {
+    let Ok(url) = std::env::var("ENGINE_TEST_DATABASE_URL") else {
+        eprintln!("ENGINE_TEST_DATABASE_URL not set, skipped");
+        return None;
+    };
+    let mut db = contract::connect(&url).await.unwrap();
+    contract::migrate(&mut db).await.unwrap();
+    let (public, ui) = start(&url).await;
+    Some((db, public, ui))
+}
+
+#[tokio::test]
+async fn failed_logins_wait_longer_each_time_are_audited_once_and_a_correct_login_still_works() {
+    let Some((db, public, ui)) = setup().await else { return };
+    let name = format!("t{:x}", nonce());
+    let deployer = make_token(&Client::new(), &public, &name, json!(["deploy"])).await;
+    let denied = deployer["token"].as_str().unwrap();
+    let source = "127.0.0.11";
+    let me = ui.via(source);
+
+    // Each failure waits twice as long as the one before (250 ms, 500 ms, 1 s): lower bounds only.
+    let mut waited = Vec::new();
+    for _ in 0..3 {
+        let started = Instant::now();
+        assert_eq!(me.login(denied).await.status(), StatusCode::FORBIDDEN);
+        waited.push(started.elapsed());
+    }
+    for (got, least) in waited.iter().zip([250u64, 500, 1000]) {
+        assert!(*got >= Duration::from_millis(least), "waited {got:?}, at least {least} ms");
+    }
+    // Another source does not inherit the delay.
+    let started = Instant::now();
+    let other = ui.via("127.0.0.12");
+    assert_eq!(other.login(denied).await.status(), StatusCode::FORBIDDEN);
+    assert!(started.elapsed() < Duration::from_millis(900), "a fresh source waits 250 ms only");
+
+    // Three failures from one source in one window are one audit row, not three.
+    assert_eq!(rows_of(&db, &name, 403).await, 2, "one row per source (this one and the other)");
+
+    // A correct login is not delayed, works from the same source, and collects the failures that
+    // were only counted (two) as one row.
+    let started = Instant::now();
+    assert_eq!(me.login(TOKEN).await.status(), StatusCode::SEE_OTHER);
+    assert!(started.elapsed() < Duration::from_millis(900));
+    assert_eq!(rows_at(&db, &format!("/login (2 failed attempts from {source})")).await, 1);
+    // The count starts over: the next failure waits the base delay again.
+    let started = Instant::now();
+    assert_eq!(me.login(denied).await.status(), StatusCode::FORBIDDEN);
+    assert!(started.elapsed() < Duration::from_millis(900));
+    assert_eq!(rows_of(&db, &name, 403).await, 3, "a new window opens a new row");
+}
+
+#[tokio::test]
+async fn logins_held_beyond_the_cap_are_refused_at_once_with_retry_after() {
+    let Some((db, public, ui)) = setup().await else { return };
+    let name = format!("c{:x}", nonce());
+    let deployer = make_token(&Client::new(), &public, &name, json!(["deploy"])).await;
+    let denied = deployer["token"].as_str().unwrap().to_owned();
+    let me = ui.via("127.0.0.21");
+
+    // Two sequential failures (about 0.75 s), so the next three are held for 1 s, 2 s and 4 s.
+    for _ in 0..2 {
+        assert_eq!(me.login(&denied).await.status(), StatusCode::FORBIDDEN);
+    }
+    let held: Vec<_> = (0..3)
+        .map(|_| {
+            let (me, denied) = (me.via("127.0.0.21"), denied.clone());
+            tokio::spawn(async move { me.login(&denied).await.status() })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let started = Instant::now();
+    let refused = me.login(&denied).await;
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry: u64 = refused.headers()["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((1..=8).contains(&retry), "Retry-After {retry}");
+    assert!(started.elapsed() < Duration::from_millis(700), "refused at once, not held");
+    assert!(refused.headers().get("set-cookie").is_none());
+    // Even a correct token is refused while the source is over its cap ...
+    assert_eq!(me.login(TOKEN).await.status(), StatusCode::TOO_MANY_REQUESTS);
+    // ... and another source is not affected.
+    assert_eq!(ui.via("127.0.0.22").login(TOKEN).await.status(), StatusCode::SEE_OTHER);
+
+    for task in held {
+        assert_eq!(task.await.unwrap(), StatusCode::FORBIDDEN);
+    }
+    // The slots are free again once the held requests ended.
+    assert_eq!(me.login(TOKEN).await.status(), StatusCode::SEE_OTHER);
+    // Refusals cost the database nothing: three held plus two sequential failures in one window
+    // are one row.
+    assert_eq!(rows_of(&db, &name, 403).await, 1);
+}
+
+#[tokio::test]
+async fn every_post_behind_the_login_needs_the_sessions_csrf_token() {
+    let Some((_, _, ui)) = setup().await else { return };
+    let ui = ui.via("127.0.0.31");
+    let cookie = ui.session(TOKEN).await;
+    let other = ui.session(TOKEN).await;
+    let page = ui.get("/", Some(&cookie)).await.text().await.unwrap();
+    let csrf = csrf_of(&page);
+    assert_eq!(csrf.len(), 64);
+    assert!(csrf.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(!page.contains(&cookie["engine_admin=".len()..]), "the session id is not in the page");
+    // A token of its own per session, and on every signed-in page.
+    let theirs = csrf_of(&ui.get("/workloads", Some(&other)).await.text().await.unwrap());
+    assert_ne!(csrf, theirs);
+    assert_eq!(csrf_of(&ui.get("/workloads", Some(&cookie)).await.text().await.unwrap()), csrf);
+
+    let logout = |cookie: &str, body: Option<String>| {
+        let mut request = ui.http.post(format!("{}/logout", ui.base)).header("Cookie", cookie);
+        if let Some(body) = body {
+            let form = "application/x-www-form-urlencoded";
+            request = request.header("Content-Type", form).body(body);
+        }
+        async move { request.send().await.unwrap() }
+    };
+    let flipped = format!("{}{}", &csrf[..63], if csrf.ends_with('0') { '1' } else { '0' });
+    for (what, body) in [
+        ("no body", None),
+        ("an empty field", Some("csrf=".to_owned())),
+        ("no field", Some("other=1".to_owned())),
+        ("a wrong token", Some(format!("csrf={flipped}"))),
+        ("a short token", Some(format!("csrf={}", &csrf[..32]))),
+        ("another session's token", Some(format!("csrf={theirs}"))),
+        ("the session id", Some(format!("csrf={}", &cookie["engine_admin=".len()..]))),
+    ] {
+        let response = logout(&cookie, body).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{what}");
+        assert!(response.headers().get("set-cookie").is_none(), "{what}");
+        assert_eq!(
+            ui.get("/", Some(&cookie)).await.status(),
+            StatusCode::OK,
+            "{what}: session lives"
+        );
+    }
+    // The right token, among other fields, ends that session and only that one.
+    let response = logout(&cookie, Some(format!("a=1&csrf={csrf}"))).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert!(response.headers()["set-cookie"].to_str().unwrap().contains("Max-Age=0"));
+    assert_eq!(ui.get("/", Some(&cookie)).await.status(), StatusCode::SEE_OTHER);
+    assert_eq!(ui.get("/", Some(&other)).await.status(), StatusCode::OK);
 }

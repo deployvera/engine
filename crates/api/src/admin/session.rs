@@ -11,10 +11,11 @@ pub const MAX_SESSIONS: usize = 8;
 /// Fixed from the moment of login; activity does not extend it.
 pub const SESSION_LIFETIME: Duration = Duration::from_secs(8 * 60 * 60);
 
-/// No `Debug`: the entry holds the API token the session was opened with.
+/// No `Debug`: the entry holds the API token the session was opened with and its CSRF token.
 struct Entry {
     id: String,
     token: String,
+    csrf: String,
     expires: Instant,
 }
 
@@ -28,24 +29,31 @@ fn same(a: &str, b: &str) -> bool {
     bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
 
+/// Does `submitted` equal the session's CSRF token? Constant time; an empty or missing value
+/// never matches. Every mutating request goes through this (see `require_csrf` in `mod.rs`).
+pub fn csrf_matches(expected: &str, submitted: &[u8]) -> bool {
+    !submitted.is_empty() && bool::from(expected.as_bytes().ct_eq(submitted))
+}
+
 impl Sessions {
     fn prune(&mut self, now: Instant) {
         self.entries.retain(|entry| entry.expires > now);
     }
 
     /// Opens a session; expired ones go first, then the oldest if the cap is still reached.
-    pub fn insert(&mut self, id: String, token: String, now: Instant) {
+    pub fn insert(&mut self, id: String, token: String, csrf: String, now: Instant) {
         self.prune(now);
         while self.entries.len() >= MAX_SESSIONS {
             self.entries.remove(0);
         }
-        self.entries.push(Entry { id, token, expires: now + SESSION_LIFETIME });
+        self.entries.push(Entry { id, token, csrf, expires: now + SESSION_LIFETIME });
     }
 
-    /// The token a live session was opened with.
-    pub fn token(&mut self, id: &str, now: Instant) -> Option<String> {
+    /// The API token and the CSRF token of a live session.
+    pub fn lookup(&mut self, id: &str, now: Instant) -> Option<(String, String)> {
         self.prune(now);
-        self.entries.iter().find(|entry| same(&entry.id, id)).map(|entry| entry.token.clone())
+        let entry = self.entries.iter().find(|entry| same(&entry.id, id))?;
+        Some((entry.token.clone(), entry.csrf.clone()))
     }
 
     pub fn remove(&mut self, id: &str) {
@@ -53,7 +61,7 @@ impl Sessions {
     }
 }
 
-/// 256 random bits as hex.
+/// 256 random bits as hex: a session id or a CSRF token. Neither is ever logged.
 pub fn new_id() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|error| error.to_string())?;
@@ -69,11 +77,14 @@ mod tests {
         let now = Instant::now();
         let mut sessions = Sessions::default();
         for n in 0..=MAX_SESSIONS {
-            sessions.insert(format!("id{n}"), format!("token{n}"), now);
+            sessions.insert(format!("id{n}"), format!("token{n}"), "c".into(), now);
         }
-        assert_eq!(sessions.token("id0", now), None);
+        assert_eq!(sessions.lookup("id0", now), None);
         for n in 1..=MAX_SESSIONS {
-            assert_eq!(sessions.token(&format!("id{n}"), now), Some(format!("token{n}")));
+            assert_eq!(
+                sessions.lookup(&format!("id{n}"), now),
+                Some((format!("token{n}"), "c".to_owned()))
+            );
         }
     }
 
@@ -81,17 +92,17 @@ mod tests {
     fn sessions_expire_and_expired_ones_do_not_count_against_the_cap() {
         let start = Instant::now();
         let mut sessions = Sessions::default();
-        sessions.insert("old".into(), "t".into(), start);
+        sessions.insert("old".into(), "t".into(), "c".into(), start);
         let almost = start + SESSION_LIFETIME - Duration::from_secs(1);
-        assert!(sessions.token("old", almost).is_some());
+        assert!(sessions.lookup("old", almost).is_some());
         let later = start + SESSION_LIFETIME;
-        assert_eq!(sessions.token("old", later), None);
+        assert_eq!(sessions.lookup("old", later), None);
 
         for n in 0..MAX_SESSIONS {
-            sessions.insert(format!("a{n}"), "t".into(), start);
+            sessions.insert(format!("a{n}"), "t".into(), "c".into(), start);
         }
-        sessions.insert("fresh".into(), "t".into(), later);
-        assert!(sessions.token("fresh", later).is_some());
+        sessions.insert("fresh".into(), "t".into(), "c".into(), later);
+        assert!(sessions.lookup("fresh", later).is_some());
         assert_eq!(sessions.entries.len(), 1, "the eight expired ones were pruned, not evicted");
     }
 
@@ -99,11 +110,21 @@ mod tests {
     fn remove_destroys_only_that_session() {
         let now = Instant::now();
         let mut sessions = Sessions::default();
-        sessions.insert("a".into(), "ta".into(), now);
-        sessions.insert("b".into(), "tb".into(), now);
+        sessions.insert("a".into(), "ta".into(), "ca".into(), now);
+        sessions.insert("b".into(), "tb".into(), "cb".into(), now);
         sessions.remove("a");
-        assert_eq!(sessions.token("a", now), None);
-        assert_eq!(sessions.token("b", now), Some("tb".into()));
+        assert_eq!(sessions.lookup("a", now), None);
+        assert_eq!(sessions.lookup("b", now), Some(("tb".into(), "cb".into())));
+    }
+
+    #[test]
+    fn csrf_tokens_match_only_exactly() {
+        let token = new_id().unwrap();
+        assert!(csrf_matches(&token, token.as_bytes()));
+        assert!(!csrf_matches(&token, b""));
+        assert!(!csrf_matches(&token, &token.as_bytes()[1..]));
+        assert!(!csrf_matches(&token, new_id().unwrap().as_bytes()));
+        assert!(!csrf_matches("", b""));
     }
 
     #[test]

@@ -36,13 +36,26 @@ pub fn esc(text: &str) -> String {
     out
 }
 
-/// A whole page. `body` is HTML already built with [`esc`]; `who` is the signed-in token's name.
-pub fn layout(title: &str, who: Option<&str>, body: &str) -> String {
-    let nav = who.map_or_else(String::new, |name| {
+/// The signed-in person a page is built for: the token's name, and the session's CSRF token that
+/// every form on the page must carry as the hidden field `csrf`.
+pub struct Viewer<'a> {
+    pub name: &'a str,
+    pub csrf: &'a str,
+}
+
+/// The hidden field every form of a signed-in page carries. The token is hex, escaped anyway.
+pub fn csrf_field(csrf: &str) -> String {
+    format!("<input type=\"hidden\" name=\"csrf\" value=\"{}\">", esc(csrf))
+}
+
+/// A whole page. `body` is HTML already built with [`esc`]; `viewer` is set on signed-in pages.
+pub fn layout(title: &str, viewer: Option<Viewer>, body: &str) -> String {
+    let nav = viewer.map_or_else(String::new, |viewer| {
         format!(
             "<nav><a href=\"/\">Status</a><a href=\"/workloads\">Workloads</a><span>{}\
-             <form method=\"post\" action=\"/logout\"><button>Sign out</button></form></span></nav>",
-            esc(name)
+             <form method=\"post\" action=\"/logout\">{}<button>Sign out</button></form></span></nav>",
+            esc(viewer.name),
+            csrf_field(viewer.csrf)
         )
     });
     let title = esc(title);
@@ -308,9 +321,16 @@ mod tests {
 
     #[test]
     fn layout_escapes_the_title_and_the_signed_in_name() {
-        let page = layout("<b>", Some("<i>"), "");
+        let page = layout("<b>", Some(Viewer { name: "<i>", csrf: "c" }), "");
         assert!(!page.contains("<b>") && !page.contains("<i>"));
         assert!(page.contains("&lt;b&gt;") && page.contains("&lt;i&gt;"));
+    }
+
+    #[test]
+    fn the_sign_out_form_carries_the_csrf_token() {
+        let page = layout("t", Some(Viewer { name: "n", csrf: "abc\"123" }), "");
+        assert!(page.contains("<input type=\"hidden\" name=\"csrf\" value=\"abc&quot;123\">"));
+        assert!(!layout("t", None, "").contains("csrf"));
     }
 
     #[test]
