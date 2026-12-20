@@ -11,6 +11,7 @@ mod error;
 mod lifecycle;
 mod logs;
 mod releases;
+mod status;
 mod tokens;
 mod workloads;
 
@@ -74,6 +75,7 @@ async fn info() -> Json<serde_json::Value> {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/v1/info", get(info))
+        .route("/v1/status", get(status::status))
         .route("/v1/workloads", get(workloads::list).post(workloads::create))
         .route(
             "/v1/workloads/{id}",

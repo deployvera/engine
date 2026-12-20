@@ -30,6 +30,8 @@ learn secrets from build output.
 | Transport | Is every hop encrypted? | Read the connection code | Postgres: TLS with verification (done). API: no TLS of its own, must sit behind the edge or a private network |
 | Supply chain | Known-vulnerable or unmaintained dependencies, licences | `cargo audit` and `cargo deny` in CI (`audit` job added with this file), `Cargo.lock` committed | `cargo deny` already runs; `cargo audit` is added |
 | Logs and audit | Can a customer read another's logs; can logs hold secrets? | The API's `read` scope can read every workload's logs by design (the panel enforces ownership); builds mask secrets | A token has no per-workload restriction yet. The panel's API must be the only holder of tokens; per-workload scopes are a possible later change |
+| Certificate permission endpoint | Can a stranger make the edge request certificates for names that are not ours? Can the endpoint be abused? | Ask for registered, unregistered, wildcard-child and missing names (done, unit and CI tests) | Answers 200 only for a name with a valid route; unauthenticated by necessity (Caddy cannot send a token), reveals one bit, listens on loopback by default. **Open:** a deployer who binds `ENGINE_EDGE_ASK_LISTEN` to a public address exposes which names are hosted |
+| Backups | Do backups leak the environment variables? Do they restore? | Backup mode, restore rehearsal (CI) | Dumps are owner-only, contain `workload_env` in clear text; the off-site copy must be encrypted by the operator's tooling (documented, **not enforced** by the script) |
 
 ## How the review closes
 

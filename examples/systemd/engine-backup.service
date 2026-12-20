@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Example unit; not tested in CI (no systemd there). Daily backup of the engine schema followed by
+# a restore rehearsal; the timer next to it starts it. Check the paths on your host.
+[Unit]
+Description=Backup of the engine database and a restore rehearsal
+After=network-online.target postgresql.service
+
+[Service]
+Type=oneshot
+# ENGINE_BACKUP_DIR, ENGINE_BACKUP_KEEP and the PG* connection variables (see scripts/backup.sh).
+EnvironmentFile=/etc/engine/backup.env
+ExecStart=/usr/local/libexec/engine/backup.sh
+ExecStart=/usr/local/libexec/engine/restore-rehearsal.sh
+# Backups give way to everything else on a shared server.
+Nice=19
+IOSchedulingClass=idle
+MemoryMax=256M
+NoNewPrivileges=true
+PrivateTmp=true

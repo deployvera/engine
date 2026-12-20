@@ -16,6 +16,12 @@ pub struct Options {
     pub listen: Vec<String>,
     /// Let Caddy obtain and renew certificates for the route hosts.
     pub automatic_https: bool,
+    /// Issue certificates on demand, at the first TLS handshake for a name, after Caddy has asked
+    /// this URL "may I?" (see [`crate::ask`]). Needs `automatic_https`. Nothing is issued at
+    /// load time, so a restart never causes a burst of certificate requests.
+    pub on_demand_ask: Option<String>,
+    /// Sign with Caddy's own local CA instead of ACME (tests and private networks only).
+    pub internal_ca: bool,
 }
 
 /// Hosts are plain DNS names, optionally with a leading `*.` wildcard label.
@@ -75,13 +81,27 @@ pub fn render(routes: &[Route], options: &Options) -> (Value, Vec<String>) {
         })
         .collect();
 
-    let document = json!({
+    let on_demand = options.automatic_https.then_some(options.on_demand_ask.as_ref()).flatten();
+    let mut document = json!({
         "apps": { "http": { "servers": { "engine": {
             "listen": options.listen,
             "routes": routes,
-            "automatic_https": { "disable": !options.automatic_https }
+            "automatic_https": {
+                "disable": !options.automatic_https,
+                "disable_certificates": on_demand.is_some()
+            }
         }}}}
     });
+    if let Some(endpoint) = on_demand {
+        let mut policy = json!({ "on_demand": true });
+        if options.internal_ca {
+            policy["issuers"] = json!([{ "module": "internal" }]);
+        }
+        document["apps"]["tls"] = json!({ "automation": {
+            "policies": [policy],
+            "on_demand": { "permission": { "module": "http", "endpoint": endpoint } }
+        }});
+    }
     (document, skipped)
 }
 
@@ -110,7 +130,12 @@ mod tests {
     }
 
     fn options() -> Options {
-        Options { listen: vec![":8080".into()], automatic_https: false }
+        Options {
+            listen: vec![":8080".into()],
+            automatic_https: false,
+            on_demand_ask: None,
+            internal_ca: false,
+        }
     }
 
     #[test]
@@ -124,7 +149,10 @@ mod tests {
 
         let server = &document["apps"]["http"]["servers"]["engine"];
         assert_eq!(server["listen"], json!([":8080"]));
-        assert_eq!(server["automatic_https"], json!({ "disable": true }));
+        assert_eq!(
+            server["automatic_https"],
+            json!({ "disable": true, "disable_certificates": false })
+        );
         let rendered = server["routes"].as_array().unwrap();
         assert_eq!(rendered[0]["match"][0]["host"], json!(["a.example.com"]));
         assert_eq!(
@@ -170,11 +198,45 @@ mod tests {
 
     #[test]
     fn automatic_https_follows_the_option() {
-        let on = Options { listen: vec![":80".into(), ":443".into()], automatic_https: true };
+        let on = Options {
+            listen: vec![":80".into(), ":443".into()],
+            automatic_https: true,
+            ..options()
+        };
         let (document, _) = render(&[], &on);
         assert_eq!(
             document["apps"]["http"]["servers"]["engine"]["automatic_https"],
-            json!({ "disable": false })
+            json!({ "disable": false, "disable_certificates": false })
         );
+        assert!(document["apps"].get("tls").is_none());
+    }
+
+    #[test]
+    fn on_demand_certificates_ask_the_endpoint_and_skip_load_time_issuing() {
+        let ask = Options {
+            automatic_https: true,
+            on_demand_ask: Some("http://127.0.0.1:9123/ask".into()),
+            ..options()
+        };
+        let (document, _) = render(&[], &ask);
+        let server = &document["apps"]["http"]["servers"]["engine"];
+        assert_eq!(server["automatic_https"]["disable_certificates"], json!(true));
+        let automation = &document["apps"]["tls"]["automation"];
+        assert_eq!(automation["policies"], json!([{ "on_demand": true }]));
+        assert_eq!(
+            automation["on_demand"]["permission"],
+            json!({ "module": "http", "endpoint": "http://127.0.0.1:9123/ask" })
+        );
+
+        let internal = Options { internal_ca: true, ..ask.clone() };
+        let (document, _) = render(&[], &internal);
+        assert_eq!(
+            document["apps"]["tls"]["automation"]["policies"][0]["issuers"],
+            json!([{ "module": "internal" }])
+        );
+
+        // Without automatic HTTPS nothing is issued, whatever the ask setting says.
+        let off = Options { automatic_https: false, ..ask };
+        assert!(render(&[], &off).0["apps"].get("tls").is_none());
     }
 }

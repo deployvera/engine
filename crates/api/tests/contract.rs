@@ -322,3 +322,50 @@ async fn scoped_tokens_are_enforced_revocable_and_audited() {
     let (status, _) = api.call("DELETE", &one, None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 }
+
+#[tokio::test]
+async fn status_is_healthy_only_while_the_components_report() {
+    let Ok(url) = std::env::var("ENGINE_TEST_DATABASE_URL") else {
+        eprintln!("ENGINE_TEST_DATABASE_URL not set, skipped");
+        return;
+    };
+    let mut db = contract::connect(&url).await.unwrap();
+    contract::migrate(&mut db).await.unwrap();
+    let api = Api { base: start(&url).await, http: Client::new() };
+    let anonymous = api.http.get(format!("{}/v1/status", api.base)).send().await.unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+    for component in ["controller", "edge"] {
+        contract::store::heartbeat(&db, component, &json!({"routes": 3})).await.unwrap();
+    }
+    let (status, body) = api.call("GET", "/v1/status", None).await;
+    for check in ["database", "schema", "controller", "edge"] {
+        assert_eq!(body["checks"][check]["ok"], true, "{check}: {body}");
+    }
+    assert_eq!(body["checks"]["edge"]["detail"], json!({"routes": 3}));
+    assert!(body["summary"]["releases"]["queued"].is_number(), "{body}");
+    if std::env::var("DOCKER_TESTS").is_ok() {
+        assert_eq!((status, &body["healthy"]), (StatusCode::OK, &json!(true)), "{body}");
+    }
+
+    // A controller that went quiet makes the engine unhealthy.
+    db.execute(
+        "UPDATE engine.heartbeats SET seen_at = now() - interval '10 minutes'
+         WHERE component = 'controller'",
+        &[],
+    )
+    .await
+    .unwrap();
+    let (status, body) = api.call("GET", "/v1/status", None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["healthy"], false);
+    assert_eq!(body["checks"]["controller"]["ok"], false);
+    assert_eq!(body["checks"]["edge"]["ok"], true);
+
+    // So does an edge that never reported.
+    db.execute("DELETE FROM engine.heartbeats WHERE component = 'edge'", &[]).await.unwrap();
+    let (status, body) = api.call("GET", "/v1/status", None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["checks"]["edge"]["ok"], false);
+    assert!(body["checks"]["edge"]["error"].is_string());
+}

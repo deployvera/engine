@@ -27,8 +27,8 @@ same status, release list and logs, read from whichever backend the project uses
 | Builds | Build-time environment variables and secrets (many apps need them to build) | 3b, done |
 | Isolation | One customer's container cannot reach another's container, network or disk; containers run with dropped privileges and enforced limits | 3c, done (re-verified in 3e) |
 | Resources | Log, image and build-cache storage bounded by default; per-app overhead the engine adds is zero processes and a known disk footprint ([bench.md](bench.md), budget in [roadmap.md](roadmap.md)) | 3c, done except the measurement (3e) |
-| Edge | TLS certificates on demand with the permission endpoint ("is this a registered domain"), reload time measured with a realistic route count | 3d |
-| Operations | Engine Postgres backed up and a restore rehearsed; controller, API and edge restart cleanly; a status check that says "engine healthy" | 3d |
+| Edge | TLS certificates on demand with the permission endpoint ("is this a registered domain"), reload time measured with a realistic route count | 3d, done (numbers in [bench.md](bench.md)) |
+| Operations | Engine Postgres backed up and a restore rehearsed; controller, API and edge restart cleanly; a status check that says "engine healthy" | 3d, done except the restart drill (3g) |
 | **Speed (measurable)** | Against Coolify, on the same sample projects and the same hardware, the engine is not slower in any line of [bench.md](bench.md): first build, cached build, release time, idle memory, idle CPU | 3e |
 | **Resource budget (measurable)** | The idle memory budget in [roadmap.md](roadmap.md) holds in the benchmark; CI fails when it regresses by more than 10% | 3e |
 | **Security review (before the gate opens)** | The review in [security-review.md](security-review.md) is done, every finding is fixed or accepted in writing; `cargo audit` and `cargo deny` run in CI | 3e |
@@ -136,13 +136,13 @@ Open for `engine-import` (3i), not decided yet: the exact archive layout and the
 |---|---|
 | 3b | Scoped tokens and audit log; Postgres TLS; build-time variables and secrets. **Done** |
 | 3c | Isolation and resource hardening: an isolated shared network, container hardening, log, image and build-cache caps and GC, a scrubbed environment for build tools. **Done**; the idle-app option is still only a design |
-| 3d | On-demand TLS permission endpoint, reload benchmark, engine backups and restore, health summary |
+| 3d | On-demand TLS permission endpoint, reload benchmark, engine backups and restore rehearsal, health summary. **Done** ([operations.md](operations.md) sections 5 to 7) |
 | 3e | Benchmark harness (idle memory in CI, comparison with Coolify on a scratch machine, [bench.md](bench.md)) and the security review ([security-review.md](security-review.md)); `cargo audit` in CI |
 | 3f | `api` integration with the `runtime` flag (coordinated release with the panel) |
 | 3g | Internal pilot, two weeks, the failure drills listed above |
 | 3h | Inventory of Coolify data on a restored backup, numbers recorded in section 2 |
 | 3i | `engine-import` and the first imported project |
 
-Slices 3c to 3e are engine-only and start now. 3f needs a decision in `api`; 3h needs a backup copy
+Slices 3c and 3d are done; 3e is engine-only and next. 3f needs a decision in `api`; 3h needs a backup copy
 from the operator; the comparison in 3e needs a scratch machine with Coolify installed, never the
 production server.

@@ -58,6 +58,7 @@ private network or behind the edge).
 |---|---|
 | `GET /healthz` | No auth. |
 | `GET /v1/info` | API and schema version. |
+| `GET /v1/status` | Read scope. "Is the engine healthy": 200 when every check passes, 503 otherwise, same body either way. Checks: `database`, `schema` (at least the version this build needs), `docker`, `controller` and `edge` (each writes a heartbeat in `engine.heartbeats` on every pass; silent for more than 120 s / 180 s counts as down, and a component that never reported is down). `summary` adds workload count and release queue facts (queued, running, age of the oldest queued, failures in the last day). It is meant for a monitor or a person; `/healthz` stays the plain liveness answer of the API process. |
 | `GET/POST /v1/workloads`, `GET/PATCH/DELETE /v1/workloads/{id}` | Validation: id, port, hosts (lowercased, a host belongs to exactly one workload or route, otherwise 409), replicas 0 or 1, spec, git URL and ref, image reference. `PATCH` replaces `spec` as a whole. |
 | `POST .../deploy` | Optional `{"ref": ...}` (git) or `{"image": ...}` (image sources). Answers 202 with the queued release; a newer queued release cancels older queued ones. |
 | `POST .../restart`, `.../rollback` | A new release of the live image, or of an earlier release (`{"release": id}`, default the last superseded one). They go through the same health-gated swap as a deploy. |
