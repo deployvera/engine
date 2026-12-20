@@ -77,12 +77,17 @@ async fn read(app: &AppState) -> Result<(i32, Beat, Beat, Value), String> {
         .query_one(
             "SELECT COALESCE((SELECT max(version) FROM engine.schema_version), 0),
                     (SELECT count(*) FROM engine.workloads),
-                    (SELECT count(*) FROM engine.releases WHERE status = 'queued'),
-                    (SELECT count(*) FROM engine.releases WHERE status IN ('building', 'deploying')),
-                    (SELECT COALESCE(extract(epoch FROM now() - min(created_at)), 0)::float8
-                       FROM engine.releases WHERE status = 'queued'),
                     (SELECT count(*) FROM engine.releases
-                       WHERE status = 'failed' AND finished_at > now() - interval '1 day')",
+                       WHERE kind = 'normal' AND status = 'queued'),
+                    (SELECT count(*) FROM engine.releases
+                       WHERE kind = 'normal' AND status IN ('building', 'deploying')),
+                    (SELECT COALESCE(extract(epoch FROM now() - min(created_at)), 0)::float8
+                       FROM engine.releases WHERE kind = 'normal' AND status = 'queued'),
+                    (SELECT count(*) FROM engine.releases
+                       WHERE kind = 'normal' AND status = 'failed'
+                         AND finished_at > now() - interval '1 day'),
+                    (SELECT count(*) FROM engine.releases
+                       WHERE kind = 'shadow' AND status = 'queued')",
             &[],
         )
         .await
@@ -94,6 +99,7 @@ async fn read(app: &AppState) -> Result<(i32, Beat, Beat, Value), String> {
             "running": counts.get::<_, i64>(3),
             "oldest_queued_seconds": counts.get::<_, f64>(4).round(),
             "failed_last_day": counts.get::<_, i64>(5),
+            "shadow_queued": counts.get::<_, i64>(6),
         },
     });
     Ok((counts.get(0), beat("controller"), beat("edge"), summary))

@@ -22,6 +22,8 @@ const LOG_FLUSH_DELAY: Duration = Duration::from_millis(300);
 /// A build log can be large; keep the first part and say so.
 const MAX_LOG_BYTES: usize = 2 * 1024 * 1024;
 const STOP_GRACE: Duration = Duration::from_secs(10);
+/// How often a shadow build looks for customer builds: while it waits to start, and while it runs.
+const SHADOW_POLL: Duration = Duration::from_secs(5);
 
 /// What a job needs.
 pub struct Ctx<'a, R> {
@@ -350,23 +352,83 @@ async fn build<R: Runtime>(
     Ok((tag, built?))
 }
 
+/// Customer builds come first. A shadow build starts only when no normal release is queued or
+/// building, and gives way (is stopped and queued again) as soon as one is queued.
+fn shadow_may_start(normal_queued: i64, normal_building: i64) -> bool {
+    normal_queued == 0 && normal_building == 0
+}
+
+fn shadow_must_yield(normal_queued: i64) -> bool {
+    normal_queued > 0
+}
+
+/// How many normal releases are queued and building.
+async fn normal_builds(client: &Client) -> Result<(i64, i64), String> {
+    let row = client
+        .query_one(
+            "SELECT count(*) FILTER (WHERE status = 'queued'),
+                    count(*) FILTER (WHERE status = 'building')
+             FROM engine.releases WHERE kind = 'normal' AND status IN ('queued', 'building')",
+            &[],
+        )
+        .await
+        .map_err(text)?;
+    Ok((row.get(0), row.get(1)))
+}
+
+/// Resolves once a normal release is queued. A failed read counts as "not yet".
+async fn normal_build_queued(client: &Client) {
+    loop {
+        sleep(SHADOW_POLL).await;
+        if normal_builds(client).await.is_ok_and(|(queued, _)| shadow_must_yield(queued)) {
+            return;
+        }
+    }
+}
+
 /// A shadow release: built like any other (same limiter, build variables only), then measured and
 /// its image removed. Nothing is started, no runtime variable is read, no route is touched.
+///
+/// It never slows a customer build: CPU weights cannot do that here (builds share one permit, and
+/// a per-build weight needs a newer buildx and BuildKit than the engine can assume), so the shadow
+/// build waits for an idle queue and is stopped and queued again when a customer build arrives.
 async fn shadow_phase<R: Runtime>(
     ctx: &Ctx<'_, R>,
     workload: &Workload,
     pending: &Pending,
 ) -> Result<(), String> {
+    let (queued, building) = normal_builds(ctx.client).await?;
+    if !shadow_may_start(queued, building) {
+        // Back to the job loop, which runs a queued normal release of this workload first.
+        sleep(SHADOW_POLL).await;
+        return Ok(());
+    }
     let _permit = ctx.builds.acquire().await.map_err(text)?;
+    let (queued, building) = normal_builds(ctx.client).await?; // it may have waited for the permit
+    if !shadow_may_start(queued, building) {
+        return Ok(());
+    }
     set_status(ctx.client, pending.id, "building").await?;
     let started = Instant::now();
-    let built =
-        logged(
+    let built = tokio::select! {
+        built = logged(
             ctx.client,
             pending.id,
             |log| async move { build(ctx, workload, pending, &log).await },
-        )
-        .await;
+        ) => built,
+        // Dropping the build kills its client process, and BuildKit stops the build with it.
+        () = normal_build_queued(ctx.client) => {
+            let line = "stopped: a customer build is queued; this shadow build runs again later\n";
+            ctx.client
+                .execute(
+                    "UPDATE engine.releases SET status = 'queued', log = log || $2 WHERE id = $1",
+                    &[&pending.id, &line],
+                )
+                .await
+                .map_err(text)?;
+            return Ok(());
+        }
+    };
     let seconds = started.elapsed().as_secs_f64();
     let (tag, strategy) = match built {
         Ok(built) => built,
@@ -636,4 +698,23 @@ async fn converge<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &str) -> Result<(),
         .await
         .map_err(text)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{shadow_may_start, shadow_must_yield};
+
+    #[test]
+    fn a_shadow_build_starts_only_on_an_idle_customer_queue() {
+        assert!(shadow_may_start(0, 0));
+        assert!(!shadow_may_start(1, 0));
+        assert!(!shadow_may_start(0, 1));
+        assert!(!shadow_may_start(3, 2));
+    }
+
+    #[test]
+    fn a_running_shadow_build_yields_to_a_queued_customer_build_only() {
+        assert!(!shadow_must_yield(0));
+        assert!(shadow_must_yield(1));
+    }
 }
