@@ -79,7 +79,7 @@ async fn probe_caddy_keepalive() {
             store::enqueue_image(&client, &id, image, "image").await.unwrap();
             let deadline = Instant::now() + Duration::from_secs(240);
             loop {
-                let r = http.get("http://127.0.0.1:8080/").header("Host", &host).send().await;
+                let r = http.get("http://127.0.0.1:8080/").header("Host", &host).header("Connection", "close").send().await;
                 if let Ok(r) = r {
                     if r.status() == 200 && r.text().await.unwrap_or_default().contains("Hostname:") {
                         break;
@@ -90,20 +90,27 @@ async fn probe_caddy_keepalive() {
             }
             let container = runtime.list().await.unwrap().into_iter().find(|c| c.workload == id).unwrap();
             let began = Instant::now();
-            // one more request, then watch
-            http.get("http://127.0.0.1:8080/").header("Host", &host).send().await.unwrap();
-            println!("PROBE last request at 0 s");
-            let mut changed = false;
-            for second in 0..150 {
+            for second in 0..4 {
                 let n = runtime.inbound_connections(&container.id, 80).await;
-                println!("PROBE t={}s established={:?}", began.elapsed().as_secs(), n);
-                if second == 20 && !changed {
-                    changed = true;
-                    client.execute("INSERT INTO engine.routes (host, upstreams) VALUES ($1, ARRAY['127.0.0.1:1'])", &[&format!("{id}x.probe.example")]).await.unwrap();
-                    println!("PROBE added a route at t={}s", began.elapsed().as_secs());
-                }
+                println!("PROBE after close-requests t={}s established={:?}", second, n);
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
+            http.get("http://127.0.0.1:8080/").header("Host", &host).header("Connection", "close").send().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            println!("PROBE after one more Connection: close request: {:?}", runtime.inbound_connections(&container.id, 80).await);
+            // plain, on a client that keeps alive
+            let keep = reqwest::Client::new();
+            keep.get("http://127.0.0.1:8080/").header("Host", &host).send().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            println!("PROBE after one plain request: {:?}", runtime.inbound_connections(&container.id, 80).await);
+            // an open raw connection straight to the app, then closed
+            let port = container.host_port.unwrap();
+            let raw = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            println!("PROBE raw connection open: {:?}", runtime.inbound_connections(&container.id, 80).await);
+            drop(raw);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            println!("PROBE raw connection closed: {:?} (began {:?})", runtime.inbound_connections(&container.id, 80).await, began.elapsed());
             store::delete_workload(&client, &id).await.unwrap();
             let _ = client.execute("DELETE FROM engine.routes WHERE host = $1", &[&format!("{id}x.probe.example")]).await;
             controller.abort();
