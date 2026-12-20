@@ -81,6 +81,10 @@ Everything of the engine lives under one name, so that it can be found and remov
   `/etc/engine/engine.env` (mode 600, owner `engine`) holds the configuration, never in a repository.
 - `engine.slice` and `engine.target`: the five daemons' units (from [examples/systemd](../examples/systemd))
   run in the slice with `MemoryMax=768M`, `CPUWeight=50`, `IOWeight=30`, and the target groups them.
+- **To verify before step 3:** I recall (not checked) that the `postgres:18` image changed its data
+  directory layout, so the volume is mounted at `/var/lib/postgresql` and no longer at
+  `/var/lib/postgresql/data`; read the image's documentation before creating the volume, since a
+  wrong mount point silently loses the data on container re-creation.
 - Docker containers: `engine-postgres` (`--memory 256m`), `engine-caddy` (`--memory 128m`,
   `--network host`, admin API on `127.0.0.1:2019` only), the `engine-build` buildx builder
   (`memory=2g,cpu-shares=128,cpu-quota=100000,cpu-period=100000`), and the demo workloads
