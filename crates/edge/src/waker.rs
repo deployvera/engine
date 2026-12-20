@@ -118,6 +118,9 @@ impl Waker {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(30))
+            // An idle pooled connection is an open connection to the app: the controller would
+            // count it as somebody being connected and keep the app awake for another idle period.
+            .pool_max_idle_per_host(0)
             .build()
             .unwrap_or_default();
         Self(Arc::new(Inner {

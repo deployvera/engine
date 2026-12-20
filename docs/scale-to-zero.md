@@ -82,6 +82,44 @@ seconds" is a line of the benchmark for each sample project.
   at most 8 requests held at once (else 503), one wake request per workload per 2 s. The wake itself
   is a `last_active_at` update, which fires the existing `engine_work` notification.
 
+## Open connections (the busy check)
+
+Caddy's counters cannot see a websocket or a stream that was opened before the last configuration
+load, so the controller asks the kernel instead. Before it stops a container it reads the container's
+network namespace from the host (`State.Pid` from Docker, then `/proc/<pid>/net/tcp` and `tcp6`) and
+counts the sockets in state `ESTABLISHED` whose **local** port is the workload's port (a connection
+the app opened itself has the port on the remote side and does not count; `LISTEN`, `TIME_WAIT` and
+the other states do not count either). One or more means somebody is connected: the stop is skipped
+and the workload is treated as active (`touch_active`, the same clock the edge feeds), so it is looked
+at again after another idle period, not on every pass, and a busy app can never occupy the two sleep
+slots of a pass for ever.
+
+Safe fallbacks, all of them "stay awake":
+- `/proc/<pid>/net/tcp` cannot be read (no permission: the controller needs the rights to read the
+  namespace of a Docker container, in practice root; Docker on another host, rootless Docker or a
+  non-Linux host): not stopped, one log line per workload, retried after the next idle period.
+- The table has no listener on the port (the pid is not the container's, because the controller sees
+  another pid namespace than the Docker daemon, or the app does not listen where the workload says):
+  treated as unreadable. This also guards against reading the wrong process.
+- The workload has no port, or a runtime that cannot count connections (the trait default): not stopped.
+
+What it costs and what it does not cover:
+- Caddy keeps idle connections to an upstream after a request (measured in CI with `traefik/whoami`:
+  two connections, closed 90 and 120 seconds after their last use, and a configuration load did not close
+  them; the 90 s one is the default idle time of the controller's own probe client, which no longer
+  pools connections, so the 120 s ones are Caddy's own, still to be measured again). They look like any other established connection, so an app that served traffic counts as busy
+  for up to about two minutes after its last request. With the planned policy (15 minutes) this changes
+  nothing; a `sleep_after` below about two minutes behaves as if it were that long for an app that had
+  traffic. The edge could set a short `keep_alive` idle timeout on its routes to remove the floor
+  (a change in `caddy.rs`, not made here). The waker's own client keeps no idle connections.
+- An idle websocket looks the same as an idle keep-alive connection, so an app with a connected
+  client never sleeps. That is the intent (stopping it would drop the client).
+- A request that arrives between the look and the stop (a few milliseconds, one database round trip)
+  can still hit a stopping container; the edge's route flip has the same window. Unchanged.
+- The test (`crates/edge/tests/sleep.rs`) holds a raw connection open past the policy and the minimum
+  awake time and checks the app stays up and sleeps normally after the close, and keeps a slow request
+  running through a Caddy configuration load.
+
 ## Spike results
 
 Measured on GitHub's shared runners (Ubuntu, Postgres 17, `caddy:2`, Docker, image
@@ -107,7 +145,8 @@ Measured on GitHub's shared runners (Ubuntu, Postgres 17, `caddy:2`, Docker, ima
   resident set with 100 routes: 16.2 MiB without, 16.5 MiB with per-host counters.
 - Open connections: `caddy_http_requests_in_flight` shows a request or websocket in progress, but it
   lives in the same per-configuration registry, so a connection opened before a configuration load is
-  invisible after it. See "Not done".
+  invisible after it. The controller therefore does not rely on it; it looks at the container's own
+  TCP table before every stop ([Open connections](#open-connections-the-busy-check)).
 
 **Route flip.** A flip is an ordinary Caddy load (about 100 ms at 1000 routes, [bench.md](bench.md)),
 and a load of an unchanged table is skipped by Caddy. In the end-to-end test the flip had already
@@ -151,9 +190,8 @@ waker under attack: 8 held requests at 1 MiB in and 1 MiB out, 16 MiB, then rele
   reloads once a second.
 - The cap on wake-ups by known uptime-monitor user agents, and the 503 for them past the cap: a
   monitor that pings every minute keeps an app awake like any visitor.
-- Open connections across a configuration load (see above): an app whose only traffic is an idle
-  websocket opened before the last load can be put to sleep, which closes the connection (the client
-  reconnects and wakes it). A way to keep these awake is open.
+- Open connections: fixed by the busy check above (an app with an established inbound connection is
+  not stopped). What remains is the keep-alive floor of about two minutes described there.
 - Websocket upgrades and streaming through the waker (it buffers, up to 1 MiB each way); only the
   first request after a wake can use it.
 - Wildcard hosts never sleep; several nodes (the waker and the controller assume one).

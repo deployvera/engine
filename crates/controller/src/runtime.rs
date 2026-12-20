@@ -108,6 +108,13 @@ pub trait Runtime {
     async fn resume(&self, _instance: &Instance) -> Result<Instance, String> {
         Err("this runtime cannot resume a container".into())
     }
+    /// Established inbound TCP connections to `port` inside the container's network namespace
+    /// (scale to zero must not stop a container somebody is talking to). `Err` when the table
+    /// cannot be read or does not belong to a server on `port`: the caller then treats the
+    /// container as busy.
+    async fn inbound_connections(&self, _id: &str, _port: u16) -> Result<usize, String> {
+        Err("this runtime cannot count connections".into())
+    }
     /// All managed containers, running or not.
     async fn list(&self) -> Result<Vec<Instance>, String>;
     /// Running and not restarted since it was started: a container that crashed and was restarted
@@ -131,6 +138,53 @@ pub trait Runtime {
     async fn remove_image(&self, _image: &str) -> Result<(), String> {
         Ok(())
     }
+}
+
+/// What one table of `/proc/<pid>/net/tcp` (or `tcp6`) says about a local TCP port.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PortUse {
+    /// Sockets in state ESTABLISHED (`01`) whose local end is the port: inbound connections.
+    pub established: usize,
+    /// A socket in state LISTEN (`0A`) on the port.
+    pub listening: bool,
+}
+
+/// Parses a `/proc/net/tcp` style table. Rows read `sl local remote st ...`, addresses as
+/// `HEXADDR:HEXPORT`; the header line has no `:` in its second field and is skipped. Only the
+/// LOCAL port counts: a connection the container opened itself to a remote `port` is not inbound.
+pub fn port_use(table: &str, port: u16) -> PortUse {
+    let mut found = PortUse::default();
+    for line in table.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(local), Some(state)) = (fields.nth(1), fields.nth(1)) else { continue };
+        let Some((_, local_port)) = local.rsplit_once(':') else { continue };
+        if u16::from_str_radix(local_port, 16) != Ok(port) {
+            continue;
+        }
+        match state {
+            "01" => found.established += 1,
+            "0A" => found.listening = true,
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Reads the IPv4 and IPv6 tables of the network namespace of process `pid`. `tcp6` is optional
+/// (a namespace without IPv6 has none); any other failure is an error.
+fn read_port_use(pid: i64, port: u16) -> Result<PortUse, String> {
+    let read = |name: &str| std::fs::read_to_string(format!("/proc/{pid}/net/{name}"));
+    let v4 = read("tcp").map_err(|error| format!("reading /proc/{pid}/net/tcp: {error}"))?;
+    let v6 = match read("tcp6") {
+        Ok(table) => table,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(format!("reading /proc/{pid}/net/tcp6: {error}")),
+    };
+    let (v4, v6) = (port_use(&v4, port), port_use(&v6, port));
+    Ok(PortUse {
+        established: v4.established + v6.established,
+        listening: v4.listening || v6.listening,
+    })
 }
 
 pub struct DockerRuntime {
@@ -162,7 +216,13 @@ impl DockerRuntime {
 
     pub fn connect_with(hardening: Hardening) -> Result<Self, String> {
         let docker = Docker::connect_with_local_defaults().map_err(describe)?;
-        Ok(Self { docker, http: reqwest::Client::new(), hardening })
+        // A probe needs no keep-alive: an idle pooled connection to the app is an open inbound
+        // connection (see `inbound_connections`) and would keep it awake for the pool's 90 s.
+        let http = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .build()
+            .map_err(|error| error.to_string())?;
+        Ok(Self { docker, http, hardening })
     }
 
     /// Creates the shared network if it is not there yet (a race with another creator is fine).
@@ -334,6 +394,26 @@ impl Runtime for DockerRuntime {
         Ok(Instance { running: true, host_port, ..instance.clone() })
     }
 
+    async fn inbound_connections(&self, id: &str, port: u16) -> Result<usize, String> {
+        let info = self
+            .docker
+            .inspect_container(id, None::<InspectContainerOptions>)
+            .await
+            .map_err(describe)?;
+        let state = info.state.unwrap_or_default();
+        let pid = state.pid.unwrap_or(0);
+        if state.running != Some(true) || pid <= 0 {
+            return Ok(0); // nothing runs, so nobody is connected
+        }
+        let found = read_port_use(pid, port)?;
+        // The host's /proc must be the one the daemon's pid belongs to (not another pid
+        // namespace, not a reused pid): a server on the port has to show up in the same table.
+        if !found.listening {
+            return Err(format!("pid {pid} has no listener on port {port}; not its container"));
+        }
+        Ok(found.established)
+    }
+
     async fn list(&self) -> Result<Vec<Instance>, String> {
         let filters = HashMap::from([("label", vec![format!("{LABEL_MANAGED}=true")])]);
         let options = ListContainersOptionsBuilder::default().all(true).filters(&filters).build();
@@ -428,7 +508,69 @@ impl Runtime for DockerRuntime {
 
 #[cfg(test)]
 mod tests {
-    use super::refuse_pull;
+    use super::{PortUse, port_use, refuse_pull};
+
+    const HEADER: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when \
+retrnsmt   uid  timeout inode\n";
+    const TAIL: &str = "00000000:00000000 00:00000000 00000000     0        0 4242 1 \
+0000000000000000 100 0 0 10 0";
+
+    fn row(n: u32, local: &str, remote: &str, state: &str) -> String {
+        format!("{n:>4}: {local} {remote} {state} {TAIL}\n")
+    }
+
+    #[test]
+    fn only_established_sockets_on_the_local_port_count_as_inbound() {
+        let table = [
+            HEADER.to_owned(),
+            row(0, "00000000:0050", "00000000:0000", "0A"), // listening on 80
+            row(1, "0242AC11:0050", "0242AC01:E5C2", "01"), // inbound, port 80
+            row(2, "0242AC11:0050", "0242AC01:E5C4", "01"), // inbound, port 80
+            row(3, "0242AC11:0050", "0242AC01:E5C6", "06"), // TIME_WAIT
+            row(4, "0242AC11:0050", "0242AC01:E5C8", "08"), // CLOSE_WAIT
+            row(5, "0242AC11:D2F0", "0242AC01:0050", "01"), // outbound, REMOTE port 80
+            row(6, "0242AC11:1F90", "0242AC01:E5CA", "01"), // inbound to another port (8080)
+            row(7, "0242AC11:0051", "0242AC01:E5CC", "01"), // port 81, not 80
+        ]
+        .concat();
+        assert_eq!(port_use(&table, 80), PortUse { established: 2, listening: true });
+        assert_eq!(port_use(&table, 8080), PortUse { established: 1, listening: false });
+        assert_eq!(port_use(&table, 22), PortUse::default());
+    }
+
+    #[test]
+    fn ipv6_rows_use_the_same_rules() {
+        let any = "00000000000000000000000000000000";
+        let mapped = "0000000000000000FFFF00000242AC11";
+        let table = [
+            HEADER.to_owned(),
+            row(0, &format!("{any}:1F90"), &format!("{any}:0000"), "0A"),
+            row(1, &format!("{mapped}:1F90"), &format!("{mapped}:E5C2"), "01"),
+            row(2, &format!("{mapped}:E5C4"), &format!("{mapped}:1F90"), "01"), // outbound
+        ]
+        .concat();
+        assert_eq!(port_use(&table, 8080), PortUse { established: 1, listening: true });
+    }
+
+    #[test]
+    fn a_header_alone_an_empty_file_and_garbage_count_nothing() {
+        assert_eq!(port_use(HEADER, 80), PortUse::default());
+        assert_eq!(port_use("", 80), PortUse::default());
+        assert_eq!(port_use("not a table\n0: x\n1: a:b c d\n:\n", 80), PortUse::default());
+        // A port that is not hexadecimal never matches (and never panics).
+        assert_eq!(port_use(&row(0, "0100007F:zz", "0100007F:0000", "01"), 80), PortUse::default());
+    }
+
+    #[test]
+    fn the_established_state_is_matched_exactly() {
+        // `10` is LISTEN's neighbour in hex (TCP_LISTEN is 0A, TCP_CLOSING 0B); only `01` counts.
+        let table = [
+            row(0, "0100007F:0050", "0100007F:E5C2", "10"),
+            row(1, "0100007F:0050", "0100007F:E5C4", "1"),
+        ]
+        .concat();
+        assert_eq!(port_use(&table, 80), PortUse::default());
+    }
 
     #[test]
     fn built_images_are_never_pulled() {

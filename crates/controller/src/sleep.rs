@@ -5,7 +5,9 @@
 //! The edge keeps `last_active_at` current from Caddy's per-host counters. Each controller pass
 //! compares it with the workload's `sleep_after_secs` ([`decide`], a pure function): an idle
 //! workload is marked `asleep` and its container is stopped but kept (the edge then routes its
-//! hosts to the waker). A sleeping workload whose `last_active_at` is fresh again (the waker or the
+//! hosts to the waker), unless somebody is connected: the controller first counts the established
+//! inbound TCP connections in the container's network namespace ([`Runtime::inbound_connections`])
+//! and leaves the app up when there is one or when that cannot be told. A sleeping workload whose `last_active_at` is fresh again (the waker or the
 //! edge saw a request), whose policy is gone or that has work to do is woken: the kept container is
 //! started, health-checked, the routes move to its new port, and only then `asleep` is cleared.
 //! Sleeping workloads are left out of normal planning, so the planner never restarts them.
@@ -14,7 +16,8 @@ use crate::plan::WorkloadView;
 use crate::runtime::{Instance, Runtime};
 use crate::work::{Ctx, Snapshot};
 use contract::store::{self, SleepState};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 use tokio_postgres::Client;
@@ -165,16 +168,99 @@ fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-/// Marks the workload asleep first (the edge points its routes at the waker), then stops the
-/// container. A stop that fails is retried by the next pass (asleep and still running).
+/// Why a workload may not be stopped right now.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Hold {
+    /// This many established inbound connections: somebody is using the app (a websocket, a
+    /// stream, a slow request, or an idle keep-alive connection of the proxy).
+    Busy(usize),
+    /// The connection table could not be read or does not belong to the app: stopping would be a
+    /// guess, so the app stays up.
+    Unverified(String),
+}
+
+/// Combines the answers for the containers of one workload; a count above zero wins.
+fn hold(answers: impl IntoIterator<Item = Result<usize, String>>) -> Option<Hold> {
+    let (mut busy, mut unverified) = (0, None);
+    for answer in answers {
+        match answer {
+            Ok(count) => busy += count,
+            Err(error) => unverified = unverified.or(Some(error)),
+        }
+    }
+    if busy > 0 { Some(Hold::Busy(busy)) } else { unverified.map(Hold::Unverified) }
+}
+
+/// Workloads whose unreadable connection table was reported already (one line per workload, not
+/// one per pass). Bounded by the number of workloads.
+static REPORTED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn report_once(id: &str, why: Option<&str>) {
+    let mut reported = REPORTED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    match why {
+        Some(why) if reported.insert(id.to_owned()) => {
+            eprintln!("{id}: cannot check its open connections ({why}); it stays awake");
+        }
+        Some(_) => {}
+        None => {
+            reported.remove(id);
+        }
+    }
+}
+
+/// Looks at the network namespace of every running container of the workload.
+async fn connections<R: Runtime>(
+    ctx: &Ctx<'_, R>,
+    id: &str,
+    running: &[Instance],
+) -> Result<Option<Hold>, String> {
+    if running.is_empty() {
+        return Ok(None);
+    }
+    let workload = store::get_workload(ctx.client, id).await.map_err(text)?;
+    let Some(port) = workload.and_then(|w| w.port).and_then(|port| u16::try_from(port).ok()) else {
+        return Ok(Some(Hold::Unverified("the workload has no port".into())));
+    };
+    let mut answers = Vec::with_capacity(running.len());
+    for instance in running {
+        answers.push(ctx.runtime.inbound_connections(&instance.id, port).await);
+    }
+    Ok(hold(answers))
+}
+
+/// Stops the containers, unless somebody is connected to the app (or that cannot be told): then
+/// the workload counts as active (`touch_active`, the same clock the edge feeds), so it is looked
+/// at again after another idle period, not on every pass. A stranger's connection can only keep
+/// an app up, never take it down. Otherwise it marks the workload asleep first (the edge points
+/// its routes at the waker), then stops the containers. A stop that fails is retried by the next
+/// pass (asleep and still running).
 async fn put_to_sleep<R: Runtime>(ctx: &Ctx<'_, R>, id: &str) -> Result<(), String> {
+    let running: Vec<Instance> = ctx
+        .runtime
+        .list()
+        .await?
+        .into_iter()
+        .filter(|instance| instance.workload == id && instance.running)
+        .collect();
+    match connections(ctx, id, &running).await? {
+        Some(Hold::Busy(count)) => {
+            report_once(id, None);
+            eprintln!("{id}: {count} open connection(s), not going to sleep");
+            return store::touch_active(ctx.client, &[id.to_owned()]).await.map(drop).map_err(text);
+        }
+        Some(Hold::Unverified(why)) => {
+            report_once(id, Some(&why));
+            return store::touch_active(ctx.client, &[id.to_owned()]).await.map(drop).map_err(text);
+        }
+        None => report_once(id, None),
+    }
     if store::mark_asleep(ctx.client, id).await.map_err(text)? {
         eprintln!("{id}: no requests, going to sleep");
     }
-    for instance in ctx.runtime.list().await? {
-        if instance.workload == id && instance.running {
-            ctx.runtime.halt(&instance.id, STOP_GRACE).await?;
-        }
+    for instance in running {
+        let began = Instant::now();
+        ctx.runtime.halt(&instance.id, STOP_GRACE).await?;
+        eprintln!("{id}: container stopped in {} ms", began.elapsed().as_millis());
     }
     Ok(())
 }
@@ -325,6 +411,16 @@ mod tests {
         assert_eq!(decision(&state(Some(900), true, 5000.0), &view, true, 0), wake_step(false));
         let changed = WorkloadView { generation: 3, ..view };
         assert_eq!(decision(&state(Some(900), true, 5000.0), &changed, false, 0), wake_step(true));
+    }
+
+    #[test]
+    fn a_connection_or_a_table_that_cannot_be_read_keeps_the_workload_up() {
+        assert_eq!(hold([Ok(0), Ok(0)]), None, "nobody is connected");
+        assert_eq!(hold([]), None);
+        assert_eq!(hold([Ok(0), Ok(2), Ok(1)]), Some(Hold::Busy(3)));
+        let denied = || Err::<usize, String>("permission denied".into());
+        assert_eq!(hold([Ok(0), denied()]), Some(Hold::Unverified("permission denied".into())));
+        assert_eq!(hold([denied(), Ok(1)]), Some(Hold::Busy(1)), "a live connection is the reason");
     }
 
     #[test]
