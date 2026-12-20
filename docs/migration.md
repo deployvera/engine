@@ -166,8 +166,9 @@ Coolify builds, as fast, before anything moves.
   can steal the live one's connection or send mail. Only variables of scope `build` or `both` are
   passed. (A start-up comparison happens at the canary cutover, where the real thing runs anyway.)
 - **Cost kept low.** The limited builder (low CPU weight), concurrency one, a shadow build is skipped
-  when more than a few are queued, the image is removed after the report, the copied variables are
-  deleted after seven days, and a setting in `api` turns the hook off at once.
+  when more than a few are queued, a shadow build never delays a customer build (below), the image
+  is removed after the report, the copied variables are deleted after seven days, and a setting in
+  `api` turns the hook off at once.
 - **Report per build:** engine result and time, image size, the strategy it chose, and for Coolify the
   result and time that `api` passes along. A disagreement is a finding to explain, never an average.
 - **Exit criteria** (a judgement, fixed before the data arrives): at least 14 days and at least 100
@@ -181,7 +182,8 @@ Coolify builds, as fast, before anything moves.
 
 - `POST /v1/workloads/{id}/shadow-builds` (deploy scope) queues a shadow release of a git workload,
   with the platform's own result (`external`) if known; 429 with `Retry-After` above
-  `ENGINE_SHADOW_MAX_QUEUED` (default 3) queued or building shadow builds engine-wide.
+  `ENGINE_SHADOW_MAX_QUEUED` (default 3) queued or building shadow builds engine-wide (exact:
+  the count and the insert run under a transaction-scoped advisory lock).
 - The controller builds it through the normal queue and limiter with build variables only, records
   `build_stats` (seconds, image bytes, strategy), removes the image and ends it `shadowed`. Nothing is
   started, no runtime variable is read, no route or replica count changes; shadow releases are
@@ -189,6 +191,17 @@ Coolify builds, as fast, before anything moves.
 - `GET /v1/shadow/report?since=` (read scope): totals, parity of the engine's result with the
   platform's, median seconds on both sides and the list of disagreements (error cut to 300 characters;
   no variables, no logs).
+- Customer builds come first. A shadow build starts only while no normal release is queued or
+  building; while it runs, the controller looks every 5 seconds, and when a normal release is
+  queued it stops the shadow build (it kills the build client; BuildKit is expected to cancel a build whose client went away, as it does after the build timeout, but a leftover step is not ruled out and ends with the build cache cleanup) and queues it
+  again, so the customer build waits at most those 5 seconds. The shadow build restarts from the
+  beginning later, and its recorded time covers only the run that finished. Under steady customer
+  traffic shadow builds can starve; that is accepted (the queue cap answers 429) and shows in the
+  report as `pending`. A CPU weight was not used: builds share one permit (concurrency one), so a
+  weight between a shadow and a customer build would never apply, and per-build CPU limits in
+  `docker buildx build` (`--resource cpu-shares=...`) exist only in newer buildx with a BuildKit
+  that supports per-step limits, cover only `RUN` steps and not fetching, planning or export.
+- `GET /v1/status` counts normal releases only; `summary.releases.shadow_queued` shows the shadow queue.
 
 **Not implemented yet:**
 
@@ -198,8 +211,6 @@ Coolify builds, as fast, before anything moves.
   engine can clone anonymously can be shadow-built.
 - The shadow workload per project (its creation and the copy of build-scope variables) and the
   deletion of the copied variables after seven days.
-- The CPU weight of the limited builder is whatever the builder crate sets today; a dedicated lower
-  weight for shadow builds is not set.
 - The exit-criteria evaluation (14 days, 100 builds, three per project): the report gives the raw
   numbers per window, not the verdict.
 

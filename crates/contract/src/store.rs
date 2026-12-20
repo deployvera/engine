@@ -185,9 +185,13 @@ pub async fn enqueue_build(
     Ok(to_release(&client.query_one(&sql, &[&workload_id, &git_ref]).await?, None))
 }
 
+/// Arbitrary constant: serializes the shadow queue's count-then-insert across connections.
+const SHADOW_QUEUE_LOCK: i64 = 0x7368_6164_6f77;
+
 /// Queues a shadow build: built and measured, never started. `None` when `max_queued` shadow
-/// builds are already queued or building (the check and the insert are one statement, so
-/// concurrent callers can overshoot the limit only by their own number).
+/// builds are already queued or building. The count and the insert run in one transaction under
+/// a transaction-scoped advisory lock (two statements: under READ COMMITTED the second sees what
+/// a caller that held the lock before us committed), so the limit is exact.
 pub async fn enqueue_shadow(
     client: &Client,
     workload_id: &str,
@@ -202,8 +206,23 @@ pub async fn enqueue_shadow(
                 WHERE kind = 'shadow' AND status IN ('queued', 'building')) < $4
          RETURNING {RELEASE_COLUMNS}"
     );
-    let row = client.query_opt(&sql, &[&workload_id, &git_ref, &external, &max_queued]).await?;
-    Ok(row.map(|row| to_release(&row, None)))
+    client.batch_execute("BEGIN").await?;
+    let result = async {
+        client.execute("SELECT pg_advisory_xact_lock($1)", &[&SHADOW_QUEUE_LOCK]).await?;
+        client.query_opt(&sql, &[&workload_id, &git_ref, &external, &max_queued]).await
+    }
+    .await;
+    match result {
+        Ok(row) => {
+            client.batch_execute("COMMIT").await?;
+            Ok(row.map(|row| to_release(&row, None)))
+        }
+        Err(error) => {
+            // A pooled connection must not go back inside an aborted transaction.
+            let _ = client.batch_execute("ROLLBACK").await;
+            Err(error.into())
+        }
+    }
 }
 
 /// Queues a release of an image that already exists (an image source, a restart, a rollback).
