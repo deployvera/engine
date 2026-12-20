@@ -29,8 +29,8 @@ dokunulmaz.
    jeton kapsamları ([security-review.md](../security-review.md)); `cargo audit` ve `cargo deny` CI'da.
    Bugün bilinen açıklar: kapsayıcılar ortak ağda, derleme araçları denetleyicinin ortamını
    devralıyor, eski imajlar ve derleme önbelleği hiç temizlenmiyor.
-5. **Sıra:** 3b jeton+denetim+TLS+gizli değerler (bitti), 3c yalıtım ve kaynak sertleştirme, 3d edge
-   ve yedek, 3e ölçüm düzeneği ve güvenlik incelemesi, 3f api entegrasyonu, 3g pilot, 3h envanter,
+5. **Sıra:** 3b jeton+denetim+TLS+gizli değerler (bitti), 3c yalıtım ve kaynak sertleştirme (bitti), 3d edge
+   ve yedek (bitti: istek üzerine TLS izin ucu, yeniden yükleme ölçümü, yedek ve geri yükleme provası, `/v1/status`), 3e ölçüm düzeneği ve güvenlik incelemesi, 3f api entegrasyonu, 3g pilot, 3h envanter,
    3i içe aktarma.
 
 Kurucunun cevapları (2026-12-20): aynı sunucu; şimdilik ayrı derleme sunucusu yok ama derleyici tek çağrının arkasında, sonradan taşınabilir; taşınan loglar 30 gün sıcak, sonra kalıcı soğuk arşiv. Açık kalan: arşivin dosya düzeni ve geri getirme komutu (3i'de belirlenecek).

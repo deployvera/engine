@@ -376,3 +376,19 @@ pub async fn purge_audit(client: &Client, days: i32) -> Result<u64, Error> {
         )
         .await?)
 }
+
+/// Records that `component` is alive and has just finished a pass.
+pub async fn heartbeat(
+    client: &Client,
+    component: &str,
+    detail: &serde_json::Value,
+) -> Result<(), Error> {
+    client
+        .execute(
+            "INSERT INTO engine.heartbeats (component, seen_at, detail) VALUES ($1, now(), $2)
+             ON CONFLICT (component) DO UPDATE SET seen_at = now(), detail = EXCLUDED.detail",
+            &[&component, detail],
+        )
+        .await?;
+    Ok(())
+}

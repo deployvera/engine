@@ -37,6 +37,9 @@ const LOCK_KEY: i64 = 0x656e_6769_6e63;
 /// the moment it ends; this keeps such a workload from spinning the loop.
 const CONVERGE_COOLDOWN: Duration = Duration::from_secs(5);
 
+/// The controller says it is alive at most this often (the status check allows several misses).
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(10);
+
 /// The workload a job worked on, and whether it was a converge pass.
 type Job<'a> = Pin<Box<dyn Future<Output = (String, bool)> + 'a>>;
 
@@ -69,6 +72,7 @@ pub async fn run<R: Runtime>(config: &Config, runtime: &R) -> Result<(), String>
     let mut cooling: HashMap<String, Instant> = HashMap::new();
     eprintln!("controller running");
     let mut next_housekeeping = Instant::now();
+    let mut next_heartbeat = Instant::now();
 
     // LISTEN is active before the first read, so no change can fall between the two.
     loop {
@@ -77,6 +81,13 @@ pub async fn run<R: Runtime>(config: &Config, runtime: &R) -> Result<(), String>
             next_housekeeping = Instant::now() + config.policy.housekeeping;
         }
         let snapshot = work::snapshot(&client, runtime).await?;
+        if Instant::now() >= next_heartbeat {
+            let detail = serde_json::json!({ "jobs": in_flight.len() });
+            if let Err(error) = contract::store::heartbeat(&client, "controller", &detail).await {
+                eprintln!("heartbeat failed: {error}");
+            }
+            next_heartbeat = Instant::now() + HEARTBEAT_EVERY;
+        }
         cooling.retain(|_, until| *until > Instant::now());
         let skip: HashSet<String> = busy.iter().chain(cooling.keys()).cloned().collect();
         let actions = plan::plan(

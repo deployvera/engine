@@ -82,6 +82,31 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - name: Reload benchmark and Caddy memory (the numbers go to docs/bench.md)
+        run: |
+          cargo test -p edge --test reload --locked -- --nocapture
+          docker stats --no-stream --format 'caddy memory after loading 5000 routes: {{.MemUsage}}' caddy
+      - name: Backup and restore rehearsal
+        run: |
+          # The runner's client tools are older than the server; run the server's own.
+          shim="$RUNNER_TEMP/pgshim"; mkdir -p "$shim"
+          for tool in pg_dump pg_restore psql; do
+            printf '#!/bin/sh\nexec docker run --rm -i --network host -e PGHOST -e PGPORT -e PGUSER -e PGPASSWORD -e PGDATABASE postgres:17 %s "$@"\n' "$tool" > "$shim/$tool"
+            chmod +x "$shim/$tool"
+          done
+          export PATH="$shim:$PATH" PGHOST=127.0.0.1 PGPORT=5432 PGUSER=postgres PGPASSWORD=postgres PGDATABASE=postgres
+          export ENGINE_BACKUP_DIR="$RUNNER_TEMP/backups" ENGINE_BACKUP_KEEP=2
+          sh scripts/backup.sh; sleep 1; sh scripts/backup.sh; sleep 1; sh scripts/backup.sh
+          test "$(ls "$ENGINE_BACKUP_DIR"/engine-*.dump | wc -l)" = 2   # the oldest was pruned
+          newest="$(ls "$ENGINE_BACKUP_DIR"/engine-*.dump | sort | tail -n 1)"
+          test "$(stat -c %a "$newest")" = 600                          # owner only
+          ENGINE_REHEARSAL_STRICT=1 sh scripts/restore-rehearsal.sh
+          head -c 1000 "$newest" > "$RUNNER_TEMP/broken.dump"
+          if sh scripts/restore-rehearsal.sh "$RUNNER_TEMP/broken.dump"; then
+            echo "a broken dump passed the rehearsal"; exit 1
+          fi
+          leftover="$(psql -At -c "SELECT datname FROM pg_database WHERE datname LIKE 'engine_rehearsal_%'")"
+          test -z "$leftover"                                           # scratch databases are dropped
 
   deny:
     runs-on: ubuntu-latest

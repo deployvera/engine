@@ -1,6 +1,7 @@
 # Benchmark: engine against Coolify
 
-Status, 2026-12-20: **nothing here has been measured yet.** This file fixes what will be measured
+Status, 2026-12-20: **nothing in the comparison below has been measured yet** (the edge reload
+numbers further down are the only measurement so far). This file fixes what will be measured
 and how, so the numbers cannot be chosen after the fact. The harness is slice 3e. Every result table
 below is empty on purpose; a number appears only with the raw runs behind it.
 
@@ -65,6 +66,41 @@ without, because the engine's budget excludes them but the comparison with Cooli
 | Added per app, memory | (four samples) | not measured | | | | |
 | Added per app, disk | (four samples) | not measured | | | | |
 | Engine daemons alone | idle | not measured | | n/a | n/a | budget 30 MB |
+
+## Edge reload (measured in CI, slice 3d)
+
+Not a comparison with Coolify, a property of the engine's design: every routing change rebuilds and
+loads the whole Caddy configuration. Measured by `crates/edge/tests/reload.rs` on a GitHub-hosted
+Linux runner (shared, so treat the digits as an order of magnitude), Caddy 2 in Docker on the host
+network, five loads per size, two runs on 2026-12-20 (the median of each run, so the spread between
+runs is visible):
+
+| Routes in the table | Median load time |
+|---|---|
+| 100 | 12 to 14 ms |
+| 1000 | 94 to 123 ms |
+| 5000 | 435 to 618 ms |
+
+Load time grows linearly (about 0.1 ms per route), so a deploy that changes one route costs a
+tenth of a second at 1000 routes.
+
+**Reloads are not perfectly hitless.** Requests were sent one after another, each on a new
+connection (about 70 to 100 per second), to a stable route while the 1000-route table was loaded 20
+times back to back (one load every 150 ms). Four CI runs lost 0 of 291, 2 of 208, 2 of 191 and
+2 of 208 requests, all `connection closed before the response` at the moment of a handoff. That is about
+0.1 request per reload at this rate, and it only happens when a request is in flight exactly as the
+old server instance retires. A client that retries an idle connection (every browser does) never
+shows it, and a deploy causes one or two reloads, not twenty. It is still a difference from a
+proxy that updates routes without any handoff, so 3e measures the same thing on Coolify's proxy
+and records it as a line of the gate; candidates if it matters: Caddy's `grace_period`, reloads
+only on real route changes (already so), or a proxy that updates routes in place. The CI test fails
+above 2% lost requests.
+
+**Open finding for 3e:** Caddy's resident memory read right after these loads was 188 to 204 MiB with 5000
+routes loaded (shared runner, after repeated reloads, so it includes garbage the Go runtime has not
+returned yet). That is not an idle baseline and it is far above the daemon budget (which excludes
+Caddy, but not the comparison with Coolify's proxy). 3e measures Caddy at idle and at 100 and 1000
+routes after the memory settles, and tries `GOMEMLIMIT` before anything else.
 
 ## Regression check in CI
 

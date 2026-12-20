@@ -66,9 +66,16 @@ async fn serves_routes_written_to_postgres_and_follows_notifications() {
     let config = Config {
         database_url: url,
         admin_url: admin,
-        options: Options { listen: vec![format!(":{LISTEN_PORT}")], automatic_https: false },
+        options: Options {
+            listen: vec![format!(":{LISTEN_PORT}")],
+            automatic_https: false,
+            on_demand_ask: None,
+            internal_ca: false,
+        },
+        resync: Duration::from_secs(60),
     };
-    let edge = tokio::spawn(async move { edge::run(&config).await });
+    let hosts = edge::ask::Hosts::default();
+    let edge = tokio::spawn(async move { edge::run(&config, &hosts).await });
 
     let http = reqwest::Client::new();
     let (first, second) = ("first.edge-test.example", "second.edge-test.example");
