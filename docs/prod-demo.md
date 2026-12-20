@@ -14,7 +14,7 @@ not notice.
 
 | Question | Proposal | Why |
 |---|---|---|
-| Engine Postgres | **A separate container** (`postgres:18`, the same major as the platform's database, so one major version to track and patch; CI tests 17 today and moves to 18 first, see P2), its own volume, its own role and database, published on loopback only, memory ceiling 256 MiB | The platform's own database is being upgraded and is critical: sharing it couples our upgrades, backups and failures to it. The engine needs LISTEN/NOTIFY and a few connections, nothing the platform database has to carry. Cost: about 50 to 100 MiB resident (to be measured) |
+| Engine Postgres | **A separate container** (`postgres:18-trixie`, pinned by digest at install time, see section 4; the same major as the platform's database, so one major version to track and patch; CI tests 17 today and moves to 18 first, see P2), its own volume, its own role and database, published on loopback only, memory ceiling 256 MiB | The platform's own database is being upgraded and is critical: sharing it couples our upgrades, backups and failures to it. The engine needs LISTEN/NOTIFY and a few connections, nothing the platform database has to carry. Cost: about 50 to 100 MiB resident (to be measured) |
 | Who owns ports 80/443 | **Traefik keeps them.** The engine's Caddy listens on a private address and port only; Traefik forwards the demo hostnames to it | Nothing about public ingress changes; Caddy's own HTTPS is switched off (`ENGINE_EDGE_AUTO_HTTPS=false`), Traefik terminates TLS with the certificates it already issues |
 | Demo hostnames | `demo-<name>.apps.deployvera.com`, one Traefik router per name (or one `HostRegexp` router), no new DNS record if the existing wildcard record covers them (to verify) | A name under the existing wildcard needs no DNS change. A separate customer apex is not bought for now ([customer-domain.md](customer-domain.md) is a future plan) |
 | Admin UI | `ENGINE_ADMIN_LISTEN` on the tailnet address only (for example `10.0.0.5:8081`); no Traefik route, no public route | [admin-ui.md](admin-ui.md); read-only |
@@ -29,18 +29,26 @@ not notice.
   `SHA256SUMS` file as a workflow artifact, pinned by run id and commit.
 - **P2. The sleep must-fixes, the PSL wildcard check and the admin hardening merged** (admin UI
   stays off on the server until the hardening is in), and CI's Postgres service moved to 18.
-- **P3. Demo sources, without publishing anything new.** In this order: (1) **well-known public
-  images** (a web echo, a static web server) as image-source workloads: they exercise create,
-  deploy, health-gated swap, rollback, hosts and, later, sleep, with nothing of ours published;
-  (2) a **git-built** demo from an **existing public repository of ours**, if there is one
-  (the operator names it); (3) only if neither is enough, a new public repository, which needs the
-  founder's approval first. The samples under `bench/samples` stay in this private repository.
-  Image-source demos mean the build path is exercised by the shadow builds (section 9) and by CI,
-  not by a customer-visible demo.
-- **P4. Worker check.** Confirm in a local run that a workload **without a port** (a worker) is
-  supported by the health gate and that an image's own command can be used. Not verified yet; if
-  not, the demo shows web apps only and the worker waits for the windowed-worker design in
-  [scale-to-zero.md](scale-to-zero.md).
+- **P3. Demo sources: existing public repositories of ours, nothing new is published.** Read on
+  2026-12-20 (public, no secrets needed to start):
+  - `hello-deployvera` (MIT): a tiny Node web app, no Dockerfile (the **Railpack** path), reads
+    `PORT`, health at `/healthz`. Git-built demo 1.
+  - `deployvera-template-mcp-server`: Node with a `Dockerfile` (the **Dockerfile** path), reads
+    `PORT`, health at `/health`; it starts without `MCP_AUTH_TOKEN` (every request is then
+    refused as unauthorised), so a placeholder value or none is enough. Git-built demo 2.
+  - One **well-known public image** as an image-source demo (a web echo or a static web server):
+    create, health-gated swap, rollback, hosts and, later, sleep with nothing of ours involved.
+  - `deployvera-template-whatsapp-bot`, `-voice-webhook` (Node, Dockerfile) and `-n8n` (Dockerfile)
+    are **shadow-build** subjects (section 9), not served demos: they need real credentials to do
+    anything useful, so they get placeholder build variables only (a shadow build never starts the app).
+  Demos only have to start and pass the health check. Never a real secret; placeholder values only.
+  The samples under `bench/samples` stay in this private repository.
+- **P4. Worker check: not supported today (read in the code, 2026-12-20).** A workload without a
+  port fails its release with "the workload has no port" (`crates/controller/src/work.rs`), and
+  the health gate needs a published port and an HTTP answer below 500
+  (`crates/controller/src/swap.rs`). So **there is no worker demo**: the demos are web apps only.
+  Workers need a "no port, running is healthy" mode, designed together with the daily window of
+  [scale-to-zero.md](scale-to-zero.md); until then they are out of scope for the engine.
 - **P5. The server's maintenance (03:00 UTC tonight) finished and the operator's go.**
 
 ## 3. Read-only checks first (no change on the server)
@@ -73,6 +81,22 @@ Everything of the engine lives under one name, so that it can be found and remov
   `/etc/engine/engine.env` (mode 600, owner `engine`) holds the configuration, never in a repository.
 - `engine.slice` and `engine.target`: the five daemons' units (from [examples/systemd](../examples/systemd))
   run in the slice with `MemoryMax=768M`, `CPUWeight=50`, `IOWeight=30`, and the target groups them.
+- **Postgres image: `postgres:18-trixie`, pinned by digest.** The volume and data-directory
+  facts below were read in the Debian (`trixie`) variant only; the Alpine variants (`18/alpine*`)
+  were **not** read and are not allowed until someone reads their Dockerfile. At install time,
+  pull the tag, record its digest (`docker image inspect --format '{{index .RepoDigests 0}}'`) in
+  the install notes, and start the container from `postgres:18-trixie@sha256:<digest>`, so a later
+  re-pull cannot change the minor version behind our back; a minor update is a deliberate change of
+  that digest, after a dump.
+- **Postgres 18 volume (verified 2026-12-20, read in `docker-library/postgres`, file
+  `18/trixie/Dockerfile`, lines 197 to 200):** "in 18+, PGDATA has changed ... and the VOLUME has
+  moved from /var/lib/postgresql/data to /var/lib/postgresql"; the file sets
+  `ENV PGDATA /var/lib/postgresql/18/docker` and `VOLUME /var/lib/postgresql`. So the named volume
+  is mounted at **`/var/lib/postgresql`**, never at `.../data` (a mount at the old path would leave
+  the real data directory inside the container's own layer and lose it when the container is
+  re-created). The first time, check with `docker exec engine-postgres psql -U postgres -c 'show
+  data_directory'` and `docker inspect` that the data sits in the volume, and restart the container
+  once before trusting it. A major upgrade later is a dump and restore, not an in-place change.
 - Docker containers: `engine-postgres` (`--memory 256m`), `engine-caddy` (`--memory 128m`,
   `--network host`, admin API on `127.0.0.1:2019` only), the `engine-build` buildx builder
   (`memory=2g,cpu-shares=128,cpu-quota=100000,cpu-period=100000`), and the demo workloads
@@ -145,7 +169,7 @@ log.
 ## 9. Shadow builds of our own projects
 
 Only **our own** projects, only ones that build without secrets, and only public repositories
-until private repository access is built. Create a workload with the git source, trigger
+(the templates of P3 first) until private repository access is built. Create a workload with the git source, trigger
 `POST /v1/workloads/{id}/shadow-builds` by hand with the other builder's result in `external`, read
 `GET /v1/shadow/report`. The platform hook that does this for every build (3f) is not built; this
 is a handful of manual data points to learn how the two builders differ, **not** the exit criteria
@@ -169,7 +193,6 @@ customer phase.
 
 ## 11. Open questions
 
-- Which existing public repository of ours, if any, can serve as the git-built demo (P3)? A new public repository needs the founder's approval.
 - R5 and R6: how the reverse proxy takes a route file, reaches the host, and which certificate serves the demo names.
 - Is the builder's memory of 2 GiB enough for the demos' builds (a Node build peaked at what in the
   CI measurements; to be read from the harness runs), or does a demo build need more?
