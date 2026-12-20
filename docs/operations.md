@@ -1,5 +1,7 @@
 # Running the engine next to other workloads
 
+First use on the production server, with demo workloads only: [prod-demo.md](prod-demo.md).
+
 Decision, 2026-12-20: for now the engine runs **on the same server** as the existing platform, not
 on a separate host. That makes the engine's own footprint and its effect on its neighbours a hard
 requirement, not a nicety: whatever the engine does, applications managed by the existing platform
