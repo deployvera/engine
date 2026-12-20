@@ -81,7 +81,7 @@ async fn probe_caddy_keepalive() {
             loop {
                 let r = http.get("http://127.0.0.1:8080/").header("Host", &host).send().await;
                 if let Ok(r) = r {
-                    if r.status() == 200 {
+                    if r.status() == 200 && r.text().await.unwrap_or_default().contains("Hostname:") {
                         break;
                     }
                 }
