@@ -43,5 +43,48 @@ jobs:
           docker run -d --name caddy --network host caddy:2
           for _ in $(seq 1 30); do curl -sf http://127.0.0.1:2019/config/ >/dev/null && exit 0; sleep 1; done
           docker logs caddy; exit 1
-      - name: TEMP probe
-        run: cargo test -p edge --test probe --locked -- --nocapture
+      - name: TEMP new test, once
+        continue-on-error: true
+        run: cargo test -p edge --test sleep --locked -- --nocapture
+      - name: TEMP baseline loop (main's code and main's test), 15 times
+        continue-on-error: true
+        run: |
+          git fetch -q origin main
+          git worktree add -q "$RUNNER_TEMP/base" origin/main
+          cd "$RUNNER_TEMP/base"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/base-target"
+          cargo test -p edge --test sleep --locked --no-run
+          docker events --format '{{.Time}} {{.Type}} {{.Action}} {{.Actor.Attributes.name}} {{.Actor.Attributes.signal}} {{.Actor.Attributes.exitCode}}' > "$RUNNER_TEMP/events.log" 2>&1 &
+          fails=0
+          for i in $(seq 1 15); do
+            echo "=== baseline run $i $(date -u +%T)"
+            if ! cargo test -p edge --test sleep --locked -- --nocapture > "$RUNNER_TEMP/run$i.log" 2>&1; then
+              fails=$((fails+1))
+              echo "=== baseline run $i FAILED"
+              tail -40 "$RUNNER_TEMP/run$i.log"
+              docker ps -a --format '{{.Names}} {{.Status}}' | head -20
+              tail -60 "$RUNNER_TEMP/events.log"
+            else
+              grep -E "went to sleep|panicked" "$RUNNER_TEMP/run$i.log" || true
+            fi
+          done
+          echo "baseline failures: $fails of 15"
+      - name: TEMP negative control (new test, guard disabled)
+        continue-on-error: true
+        run: |
+          mkdir "$RUNNER_TEMP/neg"
+          git ls-files -z | xargs -0 -I{} cp --parents {} "$RUNNER_TEMP/neg/"
+          cd "$RUNNER_TEMP/neg"
+          sed -i 's/    if running.is_empty() {/    if true {/' crates/controller/src/sleep.rs
+          grep -n "if true {" crates/controller/src/sleep.rs
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/neg-target"
+          cargo test -p edge --test sleep -- --nocapture 2>&1 | tail -40
+      - name: TEMP new test, 6 more times
+        continue-on-error: true
+        run: |
+          fails=0
+          for i in $(seq 1 6); do
+            echo "=== new run $i $(date -u +%T)"
+            cargo test -p edge --test sleep --locked -- --nocapture > "$RUNNER_TEMP/new$i.log" 2>&1 || { fails=$((fails+1)); tail -50 "$RUNNER_TEMP/new$i.log"; }
+          done
+          echo "new test failures: $fails of 6"
