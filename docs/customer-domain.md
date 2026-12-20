@@ -1,6 +1,7 @@
 # Default hostnames of customer apps: a separate apex domain
 
-Design, 2026-12-20. Nothing here is built or bought. The domain purchase is a founder decision.
+Design, 2026-12-20. **Future plan only:** the founder decided not to buy a separate domain for now
+(2026-12-20); customer apps keep `*.apps.deployvera.com`. Nothing here is built or bought.
 
 ## Why
 
