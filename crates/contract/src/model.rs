@@ -143,6 +143,14 @@ pub struct Release {
     pub error: Option<String>,
     pub created_at: String,
     pub finished_at: Option<String>,
+    /// `normal`, or `shadow` for a build-only release that never runs.
+    pub kind: String,
+    /// Shadow releases: what the platform reported about the other builder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external: Option<serde_json::Value>,
+    /// Shadow releases: what the engine measured (seconds, image bytes, strategy).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_stats: Option<serde_json::Value>,
     /// Only filled when a single release is read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log: Option<String>,

@@ -177,6 +177,32 @@ Coolify builds, as fast, before anything moves.
 - Open design question for 3f: how the engine gets read access to private repositories (the same deploy
   keys Coolify holds, or a separate read-only key per project).
 
+**Implemented in the engine (schema v6):**
+
+- `POST /v1/workloads/{id}/shadow-builds` (deploy scope) queues a shadow release of a git workload,
+  with the platform's own result (`external`) if known; 429 with `Retry-After` above
+  `ENGINE_SHADOW_MAX_QUEUED` (default 3) queued or building shadow builds engine-wide.
+- The controller builds it through the normal queue and limiter with build variables only, records
+  `build_stats` (seconds, image bytes, strategy), removes the image and ends it `shadowed`. Nothing is
+  started, no runtime variable is read, no route or replica count changes; shadow releases are
+  invisible to deploy, restart, rollback, retention and the deploy history.
+- `GET /v1/shadow/report?since=` (read scope): totals, parity of the engine's result with the
+  platform's, median seconds on both sides and the list of disagreements (error cut to 300 characters;
+  no variables, no logs).
+
+**Not implemented yet:**
+
+- The hook in `api` (the platform side): sending a shadow build for every Coolify build, passing
+  Coolify's result and time, and the setting that turns it off.
+- Read access to private repositories: until it is decided, only workloads whose repository the
+  engine can clone anonymously can be shadow-built.
+- The shadow workload per project (its creation and the copy of build-scope variables) and the
+  deletion of the copied variables after seven days.
+- The CPU weight of the limited builder is whatever the builder crate sets today; a dedicated lower
+  weight for shadow builds is not set.
+- The exit-criteria evaluation (14 days, 100 builds, three per project): the report gives the raw
+  numbers per window, not the verdict.
+
 ## 5. Moving everything (3j to 3m)
 
 Principles: per project and reversible until Coolify is stopped; every stage waits for an explicit

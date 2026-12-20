@@ -17,7 +17,7 @@ version are additive (new tables, new nullable or defaulted columns).
 | `engine.workloads` | Desired: image, replicas, port, hosts, spec, `generation` | client | scheduler |
 | `engine.instances` | Observed: containers per node (state, exit code, health) | agent | client, scheduler |
 | `engine.routes` | Routing: host to ready upstreams (`address:port`); `workload_id` is set on routes the controller wrote | controller, or a client for static setups | edge |
-| `engine.releases` | One row per deploy attempt: status, image, log, error (contract 2) | client (queues), controller (progress) | client |
+| `engine.releases` | One row per deploy attempt: status, image, log, error (contract 2); `kind`, `external`, `build_stats` for shadow builds (contract 6) | client (queues), controller (progress) | client |
 | `engine.api_tokens` | Management API tokens: SHA-256 of the token, scopes, usage, revocation (contract 3) | API | API |
 | `engine.audit_log` | One row per state-changing or refused API call; no request bodies (contract 3) | API | API |
 | `engine.workload_env` | Environment variables of a workload; `scope` says runtime, build or both (contract 2, scope in 4) | client | controller |
@@ -50,6 +50,26 @@ container never becomes healthy the release is `failed` and the old one keeps se
 `workloads.generation` counts changes of the desired state; `observed_generation` is the generation
 whose replicas and routes the controller has applied. Container-level changes (environment, port,
 limits) take effect at the next deploy or restart.
+
+## Shadow builds (contract 6)
+
+`releases.kind` is `normal` (the default; every row that exists before contract 6) or `shadow`.
+A shadow release is queued like a build, goes through the same queue, concurrency limit and build
+variables (scope `build` or `both` only), and is never deployed: the controller measures the build,
+removes the image and sets the terminal status **`shadowed`** (`failed` and `cancelled` as for any
+release). The `releases.status` check allows `shadowed`, and a second check
+(`releases_shadow_never_runs`) refuses a shadow row in `built`, `deploying`, `live` or `superseded`.
+
+| Column | Meaning |
+|---|---|
+| `kind` | `normal` or `shadow` |
+| `external` | JSON, written when queued: what the platform saw the other builder do, `{"status": "finished" \| "failed" \| "cancelled", "seconds": number}` |
+| `build_stats` | JSON, written by the controller when the build is done: `{"seconds": number, "image_bytes": number or null, "strategy": "dockerfile" \| "railpack"}`; `seconds` covers fetching the source and building |
+
+Everything that picks releases to run, keep or show filters on `kind = 'normal'`: the latest release
+the planner looks at, rollback targets, the newest-N windows of image and log retention and the
+deploy history. Queued shadow releases are never replaced by newer ones (each is a data point), and
+a normal release of the same workload is built before a queued shadow one.
 
 ## Isolation and retention (controller behaviour, no schema change)
 

@@ -12,6 +12,7 @@ mod error;
 mod lifecycle;
 mod logs;
 mod releases;
+mod shadow;
 mod status;
 mod tokens;
 mod workloads;
@@ -87,6 +88,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/workloads/{id}/stop", post(lifecycle::stop))
         .route("/v1/workloads/{id}/start", post(lifecycle::start))
         .route("/v1/workloads/{id}/rollback", post(lifecycle::rollback))
+        .route("/v1/workloads/{id}/shadow-builds", post(shadow::create))
+        .route("/v1/shadow/report", get(shadow::report))
         .route("/v1/workloads/{id}/releases", get(releases::list))
         .route("/v1/workloads/{id}/releases/{release}", get(releases::show))
         .route("/v1/workloads/{id}/env", get(releases::env_keys).put(releases::env_replace))
