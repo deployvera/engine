@@ -14,7 +14,7 @@ not notice.
 
 | Question | Proposal | Why |
 |---|---|---|
-| Engine Postgres | **A separate container** (`postgres:18-trixie`, pinned by digest at install time, see section 4; the same major as the platform's database, so one major version to track and patch; CI tests 17 today and moves to 18 first, see P2), its own volume, its own role and database, published on loopback only, memory ceiling 256 MiB | The platform's own database is being upgraded and is critical: sharing it couples our upgrades, backups and failures to it. The engine needs LISTEN/NOTIFY and a few connections, nothing the platform database has to carry. Cost: about 50 to 100 MiB resident (to be measured) |
+| Engine Postgres | **A separate container** (`postgres:18-trixie`, pinned by digest at install time, see section 4; the same major as the platform's database, so one major version to track and patch; CI tests on 18 too), its own volume, its own role and database, published on loopback only, memory ceiling 256 MiB | The platform's own database is being upgraded and is critical: sharing it couples our upgrades, backups and failures to it. The engine needs LISTEN/NOTIFY and a few connections, nothing the platform database has to carry. Cost: about 50 to 100 MiB resident (to be measured) |
 | Who owns ports 80/443 | **Traefik keeps them.** The engine's Caddy listens on a private address and port only; Traefik forwards the demo hostnames to it | Nothing about public ingress changes; Caddy's own HTTPS is switched off (`ENGINE_EDGE_AUTO_HTTPS=false`), Traefik terminates TLS with the certificates it already issues |
 | Demo hostnames | `demo-<name>.apps.deployvera.com`, one Traefik router per name (or one `HostRegexp` router), no new DNS record if the existing wildcard record covers them (to verify) | A name under the existing wildcard needs no DNS change. A separate customer apex is not bought for now ([customer-domain.md](customer-domain.md) is a future plan) |
 | Admin UI | `ENGINE_ADMIN_LISTEN` on the tailnet address only (for example `10.0.0.5:8081`); no Traefik route, no public route | [admin-ui.md](admin-ui.md); read-only |
@@ -27,8 +27,24 @@ not notice.
   `engine-migrate` in release mode for `x86_64-unknown-linux-musl` (static; confirm the server is
   x86_64 in R1; the dependencies need to build for musl, checked in that job), uploads them with a
   `SHA256SUMS` file as a workflow artifact, pinned by run id and commit.
+  **Exists now** (the `release` job of `.github/workflows/ci.yml`): it runs on every push to `main` and
+  on manual dispatch, after the `rust` job passes, never on pull requests. It builds the five binaries
+  for `x86_64-unknown-linux-musl`, strips them, fails if any has an interpreter or a shared library,
+  runs `engine-migrate` against a throwaway Postgres 18 and uploads the artifact
+  `engine-<short-sha>-x86_64-musl` (30 days; `SHA256SUMS` and `BUILD-INFO` with the commit, rustc
+  version and date). It publishes nothing and uses no secrets. Download and verify:
+
+  ```sh
+  gh run list -R deployvera/engine --workflow CI --branch main --status success --limit 5
+  gh run download <run-id> -R deployvera/engine -n engine-<short-sha>-x86_64-musl -D engine-dl
+  (cd engine-dl && sha256sum -c SHA256SUMS && cat BUILD-INFO)
+  ```
+
+  Compare `commit` in `BUILD-INFO` with the commit that is to be deployed. The file mode is lost in
+  the artifact download: `chmod 755` the binaries after verifying. Run it on another branch with
+  `gh workflow run ci.yml --ref <branch>`.
 - **P2. The sleep must-fixes, the PSL wildcard check and the admin hardening merged** (admin UI
-  stays off on the server until the hardening is in), and CI's Postgres service moved to 18.
+  stays off on the server until the hardening is in). CI's Postgres service is on 18 already.
 - **P3. Demo sources: existing public repositories of ours, nothing new is published.** Read on
   2026-12-20 (public, no secrets needed to start):
   - `hello-deployvera` (MIT): a tiny Node web app, no Dockerfile (the **Railpack** path), reads

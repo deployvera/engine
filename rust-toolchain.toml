@@ -1,0 +1,7 @@
+# The compiler every build uses, locally and in CI (`rustup toolchain install` reads this file).
+# The static musl target for the release job is added there, not here, so that a local build does
+# not download it. Raise the version on purpose, in a commit of its own.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
