@@ -3,6 +3,7 @@
 //! Pure functions over snapshots, so every rule is unit-tested without Postgres or Docker.
 
 use crate::runtime::Instance;
+use contract::model::ComposeRoute;
 use std::collections::{HashMap, HashSet};
 
 /// What the planner needs to know about a workload.
@@ -17,6 +18,8 @@ pub struct WorkloadView {
     pub current_release: Option<i64>,
     /// Status of the newest release, if any.
     pub latest_release: Option<String>,
+    /// The routes of a Compose workload (`None` for every other workload).
+    pub compose: Option<Vec<ComposeRoute>>,
 }
 
 /// A route the controller wrote.
@@ -35,6 +38,8 @@ pub enum Action {
     Converge(String),
     /// Remove a container whose workload no longer exists.
     RemoveOrphan(String),
+    /// Take down the Compose project of a workload that no longer exists.
+    RemoveComposeProject(String),
 }
 
 /// Running containers of `workload` that should not run next to the current release: when the
@@ -127,7 +132,7 @@ pub fn plan(
     for workload in workloads.iter().filter(|workload| !in_flight.contains(&workload.id)) {
         if pending.contains(&workload.id) {
             actions.push(Action::Release(workload.id.clone()));
-        } else if needs_convergence(workload, instances, routes) {
+        } else if workload.compose.is_none() && needs_convergence(workload, instances, routes) {
             actions.push(Action::Converge(workload.id.clone()));
         }
     }
@@ -148,6 +153,7 @@ mod tests {
             observed_generation: 3,
             current_release: Some(1),
             latest_release: Some("live".into()),
+            compose: None,
         }
     }
 

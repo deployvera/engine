@@ -104,6 +104,37 @@ fn check_source(source: &Source, allow_local: bool) -> Result<(), ApiError> {
     }
 }
 
+/// Hosts of a Compose workload's routes.
+fn compose_hosts(spec: &Spec) -> Vec<String> {
+    spec.compose.as_ref().map(|compose| compose.hosts()).unwrap_or_default()
+}
+
+/// A Compose workload runs a git repository's file and is routed only through `spec.compose`:
+/// its own `hosts` and `port` stay empty. Route hosts are normalised like `hosts`.
+fn check_compose(
+    spec: &mut Spec,
+    source: Option<&Source>,
+    hosts: &[String],
+    port: Option<i32>,
+) -> Result<(), ApiError> {
+    let Some(compose) = spec.compose.as_mut() else { return Ok(()) };
+    if !matches!(source, Some(Source::Git { .. })) {
+        return Err(ApiError::bad_request("a Compose workload needs a git source"));
+    }
+    if !hosts.is_empty() || port.is_some() {
+        return Err(ApiError::bad_request(
+            "a Compose workload is routed through spec.compose.routes; leave hosts and port out",
+        ));
+    }
+    builder::clean_relative_path(&compose.file).ok().flatten().ok_or_else(|| {
+        ApiError::bad_request("spec.compose.file: not a path inside the repository")
+    })?;
+    for route in &mut compose.routes {
+        route.hosts = check_hosts(std::mem::take(&mut route.hosts))?;
+    }
+    compose.validate().map_err(ApiError::bad_request)
+}
+
 /// An image a client names must come from a registry: never the builder's `engine/` repository
 /// (that is another workload's built image) and never a local image id.
 pub(crate) fn check_image(image: &str) -> Result<(), ApiError> {
@@ -147,6 +178,9 @@ async fn ensure_hosts_free(client: &Client, id: &str, hosts: &[String]) -> Resul
                  SELECT host, workload_id FROM engine.routes
                  UNION ALL
                  SELECT unnest(hosts), id FROM engine.workloads
+                 UNION ALL
+                 SELECT jsonb_array_elements_text(r->'hosts'), w.id
+                   FROM engine.workloads w, jsonb_array_elements(w.spec->'compose'->'routes') r
              )
              SELECT host FROM taken
              WHERE owner IS DISTINCT FROM $1
@@ -203,6 +237,9 @@ pub async fn show(
 
 /// What a shadow token may create: a build-only workload that never runs and is never routed.
 fn check_shadow_create(body: &CreateBody) -> Result<(), ApiError> {
+    if body.spec.compose.is_some() {
+        return Err(ApiError::forbidden_because("a shadow workload cannot use Compose".to_owned()));
+    }
     let refuse = |detail: &str| Err(ApiError::forbidden_because(detail.to_owned()));
     if !body.id.starts_with(SHADOW_PREFIX) {
         return refuse("a shadow token may only create workloads named shadow-*");
@@ -228,7 +265,7 @@ fn check_shadow_source(source: Option<&Source>) -> Result<(), ApiError> {
 pub async fn create(
     State(app): State<AppState>,
     Extension(actor): Extension<Actor>,
-    Json(body): Json<CreateBody>,
+    Json(mut body): Json<CreateBody>,
 ) -> Result<(StatusCode, Json<Workload>), ApiError> {
     if actor.is_shadow() {
         check_shadow_create(&body)?;
@@ -245,9 +282,11 @@ pub async fn create(
         check_source(source, app.allow_local_sources)?;
     }
     let hosts = check_hosts(body.hosts)?;
+    check_compose(&mut body.spec, body.source.as_ref(), &hosts, body.port)?;
 
     let client = app.pool.get().await?;
     ensure_hosts_free(&client, &body.id, &hosts).await?;
+    ensure_hosts_free(&client, &body.id, &compose_hosts(&body.spec)).await?;
     let _room = app.admission_lock.lock().await;
     if body.replicas > 0 {
         let after = app.node.footprint(&body.spec);
@@ -276,7 +315,7 @@ pub async fn update(
     State(app): State<AppState>,
     Extension(actor): Extension<Actor>,
     Path(id): Path<String>,
-    Json(body): Json<PatchBody>,
+    Json(mut body): Json<PatchBody>,
 ) -> Result<Json<Workload>, ApiError> {
     if actor.is_shadow() {
         if body.port.is_some() || body.hosts.is_some() || body.replicas.is_some() {
@@ -286,6 +325,11 @@ pub async fn update(
         }
         if body.source.is_some() {
             check_shadow_source(body.source.as_ref())?;
+        }
+        if body.spec.as_ref().is_some_and(|spec| spec.compose.is_some()) {
+            return Err(ApiError::forbidden_because(
+                "a shadow workload cannot use Compose".to_owned(),
+            ));
         }
     }
     check_port(body.port)?;
@@ -301,6 +345,19 @@ pub async fn update(
     let client = app.pool.get().await?;
     if let Some(hosts) = &hosts {
         ensure_hosts_free(&client, &id, hosts).await?;
+    }
+    if body.spec.is_some() || body.source.is_some() || hosts.is_some() || body.port.is_some() {
+        // A change to one of these must leave the whole workload consistent.
+        let current = load(&client, &id).await?;
+        let mut spec = body.spec.clone().unwrap_or_else(|| current.spec.clone());
+        let source = body.source.as_ref().or(current.source.as_ref());
+        let hosts_now = hosts.as_ref().unwrap_or(&current.hosts);
+        let port = body.port.or(current.port);
+        check_compose(&mut spec, source, hosts_now, port)?;
+        ensure_hosts_free(&client, &id, &compose_hosts(&spec)).await?;
+        if body.spec.is_some() {
+            body.spec = Some(spec);
+        }
     }
     let _room = app.admission_lock.lock().await;
     if body.spec.is_some() || body.replicas.is_some() {
@@ -328,11 +385,24 @@ pub async fn update(
         .ok_or_else(|| ApiError::not_found(format!("no workload {id:?}")))
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveQuery {
+    /// Compose workloads: also delete the named volumes of the project (default: keep them).
+    #[serde(default)]
+    purge: bool,
+}
+
 pub async fn remove(
     State(app): State<AppState>,
     Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<RemoveQuery>,
 ) -> Result<StatusCode, ApiError> {
     let client = app.pool.get().await?;
+    if query.purge {
+        load(&client, &id).await?;
+        store::request_compose_purge(&client, &id).await?;
+    }
     if store::delete_workload(&client, &id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {

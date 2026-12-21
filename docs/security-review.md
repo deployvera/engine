@@ -74,6 +74,62 @@ Not checked: Docker, Postgres and Caddy runtime behaviour, dependency CVEs, the 
 crates. The earlier line "request body size limit: to review" is covered: axum's default JSON limit
 of 2 MB applies.
 
+## Compose workloads
+
+A repository's Compose file is the most powerful input the engine takes (Coolify applies no deny
+list: `privileged`, the Docker socket or host mounts run as written). The engine never runs the
+file it was given.
+
+1. **Resolve in a sandbox.** `docker compose config --format json` runs in a throwaway
+   `docker:29-cli` container: no network, all capabilities dropped, `no-new-privileges`, non-root,
+   read-only root, memory and PID limits, and it sees only a copy of the checkout streamed in as a
+   tar (without `.git`). `include`, `extends` and `env_file` can therefore read the repository and
+   nothing else on the host (for example the controller's database password). Interpolation
+   variables are the workload's runtime variables, passed through a private env file (mode 0600,
+   deleted afterwards), never a command line. Symbolic links that leave the tree are refused first.
+2. **Validate the resolved model against an allowlist** (`controller/src/compose_policy.rs`),
+   because anchors, `extends` and `${VAR}` can turn a safe-looking field unsafe. Every problem is
+   reported, naming the service and the key; unknown keys are refused.
+3. **Run only the engine's file** (`engine.compose.json`, mode 0600, project `dv-<id>`).
+
+*Accepted:* top level `name`, `services`, `networks` (the project's own plain bridge only),
+`volumes` (named, prefixed by the project, no driver or driver options) and `x-*`; per service
+`image` (a registry reference, never `engine/*` or a local id), `build` (`context` inside the
+checkout, `dockerfile`, `args`, `target`, `network` none or default), `command`, `entrypoint`,
+`working_dir`, `user`, `hostname`, `domainname`, `tty`, `stdin_open`, `read_only`, `stop_signal`,
+`stop_grace_period`, `platform`, `environment`, `expose`, `healthcheck`, `depends_on`, `volumes`
+(relative bind mounts inside the checkout, project named volumes, tmpfs up to 256 MiB), `tmpfs`,
+`labels` (not `com.docker.compose.*` or `engine.*`), `networks` (aliases only), `network_mode`
+(`none`, or `service:<sibling>`), `security_opt` (only `no-new-privileges`), `mem_limit`,
+`mem_reservation`, `shm_size`, `cpu_shares`, `cpus`, `pids_limit`, `scale` (1) and
+`deploy.resources.limits|reservations` (`cpus`, `memory`) with `replicas` 1.
+
+*Refused unless empty or false:* `privileged`, `cap_add`, `devices`, `device_cgroup_rules`,
+`gpus` and device reservations, `pid`/`uts`/`userns_mode`, `ipc`/`cgroup` other than private or
+shareable, `network_mode` of the host or another container, `sysctls`, `cgroup_parent`, `runtime`,
+`storage_opt`, `container_name`, `links`, `external_links`, `extends`, `env_file` (already inlined by
+Compose), `provider`, `post_start`, `pre_stop`, `use_api_socket`, `secrets`, `configs`,
+`volumes_from`, `extra_hosts`, `dns`, `ulimits`, `group_add`, `oom_kill_disable`, `oom_score_adj`,
+`mac_address`; published ports (`published`, `host_ip`); the Docker socket or any bind mount
+outside the checkout (and `.git`); `bind.propagation`, image and other mount types; external
+networks, volumes, secrets and configs; volume drivers; remote or outside build contexts,
+`additional_contexts`, build `secrets` and `ssh`; top-level `include`, `secrets`, `configs`,
+`models`.
+
+*Injected on every service (overriding the file):* `cap_drop: [ALL]` with `CHOWN`, `DAC_OVERRIDE`,
+`FOWNER`, `SETGID`, `SETUID`, `NET_BIND_SERVICE` added back, `no-new-privileges`, `init`, a PID
+limit, a memory limit (the workload's limit split between the services, else the engine default;
+a service may ask for less, never more; no swap), CPU limit, `restart: unless-stopped`,
+`json-file` logging 10 MB x 3, and the labels `engine.compose`, `engine.workload`,
+`engine.release`. Compose containers carry no `engine.managed` label, so the single-container
+logic never touches them.
+
+Open risks: the in-place deploy is not health-gated blue/green; the pinned file holds interpolated
+values in `releases.compose` (same sensitivity as `workload_env`); the sandbox image is pulled by
+tag unless `ENGINE_COMPOSE_IMAGE` pins a digest; admission counts a Compose workload once, not per
+service; bind-mounted data lives in per-release checkouts (use named volumes); the Docker socket
+is still the controller's, so a Docker or Compose parsing bug is not covered by the allowlist.
+
 ## How the review closes
 
 1. Write the missing tests first (isolation, hostile builds) so each finding is reproducible.

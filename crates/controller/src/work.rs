@@ -3,15 +3,16 @@
 //! containers and routes. Everything a job decides is recorded in `engine.releases`, so a client
 //! (and the operator) can see why a deploy failed.
 
+use crate::compose_work;
 use crate::config::Config;
 use crate::plan::{self, RouteView, WorkloadView};
-use crate::runtime::{ContainerSpec, Instance, Runtime};
+use crate::runtime::{ComposeContainer, ContainerSpec, Instance, Runtime};
 use crate::swap::{Plan, retire, start_and_wait};
 use crate::watch::watched;
 use builder::{Build, BuildOptions, Log, Strategy};
 use contract::model::{Source, Workload};
 use contract::store;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
@@ -36,7 +37,7 @@ pub struct Ctx<'a, R> {
     pub builds: &'a Semaphore,
 }
 
-fn text(error: impl std::fmt::Display) -> String {
+pub(crate) fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
@@ -46,6 +47,8 @@ pub struct Snapshot {
     pub pending: HashSet<String>,
     pub instances: Vec<Instance>,
     pub routes: Vec<RouteView>,
+    /// Containers of the Compose workloads (not in `instances`).
+    pub containers: Vec<ComposeContainer>,
 }
 
 pub async fn snapshot<R: Runtime>(client: &Client, runtime: &R) -> Result<Snapshot, String> {
@@ -82,7 +85,8 @@ pub async fn snapshot<R: Runtime>(client: &Client, runtime: &R) -> Result<Snapsh
         .map(|row| RouteView { host: row.get(0), workload_id: row.get(1), upstreams: row.get(2) })
         .collect();
     let views = workloads.iter().map(|w| view(w, latest.get(&w.id).cloned())).collect();
-    Ok(Snapshot { views, pending, instances: runtime.list().await?, routes })
+    let containers = runtime.compose_containers().await?;
+    Ok(Snapshot { views, pending, instances: runtime.list().await?, routes, containers })
 }
 
 fn view(workload: &Workload, latest_release: Option<String>) -> WorkloadView {
@@ -95,6 +99,7 @@ fn view(workload: &Workload, latest_release: Option<String>) -> WorkloadView {
         observed_generation: workload.observed_generation,
         current_release: workload.current_release,
         latest_release,
+        compose: workload.spec.compose.as_ref().map(|compose| compose.routes.clone()),
     }
 }
 
@@ -203,6 +208,9 @@ async fn process<R: Runtime>(
     };
     let stuck = ctx.config.policy.stuck_after;
     let of = format!("release {} of {workload_id}", pending.id);
+    if pending.kind == "shadow" && compose_work::is_compose(&workload) {
+        return skip_shadow(ctx.client, pending.id, "Compose workloads are not shadow-built").await;
+    }
     if pending.kind == "shadow" {
         let what = format!("{of} in state building (shadow build)");
         return watched(what, stuck, shadow_phase(ctx, &workload, &pending)).await;
@@ -221,7 +229,7 @@ async fn process<R: Runtime>(
 }
 
 /// Appends the lines of `rx` to the release's log, a batch at a time.
-async fn flush_log(client: &Client, release_id: i64, mut rx: UnboundedReceiver<String>) {
+pub(crate) async fn flush_log(client: &Client, release_id: i64, mut rx: UnboundedReceiver<String>) {
     let mut written = 0usize;
     while let Some(first) = rx.recv().await {
         let mut batch = first + "\n";
@@ -250,7 +258,7 @@ async fn flush_log(client: &Client, release_id: i64, mut rx: UnboundedReceiver<S
 }
 
 /// Runs `work` with a log sender and stores what it logs in the release while it runs.
-async fn logged<T, F, Fut>(client: &Client, release_id: i64, work: F) -> T
+pub(crate) async fn logged<T, F, Fut>(client: &Client, release_id: i64, work: F) -> T
 where
     F: FnOnce(Log) -> Fut,
     Fut: Future<Output = T>,
@@ -260,7 +268,11 @@ where
     result
 }
 
-async fn set_status(client: &Client, release_id: i64, status: &str) -> Result<(), String> {
+pub(crate) async fn set_status(
+    client: &Client,
+    release_id: i64,
+    status: &str,
+) -> Result<(), String> {
     client
         .execute("UPDATE engine.releases SET status = $2 WHERE id = $1", &[&release_id, &status])
         .await
@@ -297,7 +309,11 @@ async fn release_cancelled(client: &Client, release_id: i64) {
 
 /// Records a failure: the release is `failed` with the reason, the previous release keeps serving.
 /// A release that was cancelled meanwhile stays cancelled. Its repository token is deleted.
-async fn fail_release(client: &Client, release_id: i64, reason: &str) -> Result<(), String> {
+pub(crate) async fn fail_release(
+    client: &Client,
+    release_id: i64,
+    reason: &str,
+) -> Result<(), String> {
     eprintln!("release {release_id} failed: {reason}");
     let line = format!("ERROR: {reason}\n");
     client
@@ -362,6 +378,12 @@ async fn build<R: Runtime>(
     pending: &Pending,
     log: &Log,
 ) -> Result<(String, Strategy), String> {
+    if compose_work::is_compose(workload) {
+        let image =
+            compose_work::build(ctx, workload, pending.id, pending.source_ref.as_deref(), log)
+                .await?;
+        return Ok((image, Strategy::Dockerfile));
+    }
     let Some(Source::Git { url, git_ref, base_directory, dockerfile }) = &workload.source else {
         return Err("only workloads with a git source can be built".into());
     };
@@ -420,6 +442,7 @@ async fn build<R: Runtime>(
             dockerfile: dockerfile.as_deref(),
             memory_mb: build_limits.memory_mb,
             cpus: build_limits.cpus,
+            ..BuildOptions::default()
         },
     };
     let built = builder::build(&request, &ctx.config.tools, log).await;
@@ -463,7 +486,11 @@ fn host_loaded(load: f64, max: f64) -> bool {
 }
 
 /// Ends a shadow release that was not started. The platform can queue it again.
-async fn skip_shadow(client: &Client, release_id: i64, reason: &str) -> Result<(), String> {
+pub(crate) async fn skip_shadow(
+    client: &Client,
+    release_id: i64,
+    reason: &str,
+) -> Result<(), String> {
     let stats = serde_json::json!({ "reason": reason });
     let line = format!("skipped: {reason}; nothing was built\n");
     client
@@ -617,6 +644,9 @@ async fn deploy_phase<R: Runtime>(
     let Some(image) = pending.image.clone() else {
         return fail_release(ctx.client, pending.id, "the release has no image").await;
     };
+    if let Some(spec) = &workload.spec.compose {
+        return compose_work::deploy(ctx, workload, spec, pending.id, &image).await;
+    }
     let Some(port) = workload.port.and_then(|port| u16::try_from(port).ok()) else {
         return fail_release(ctx.client, pending.id, "the workload has no port").await;
     };
@@ -676,12 +706,22 @@ async fn deploy_phase<R: Runtime>(
     }
 }
 
+/// Images of the newest releases, including the services' images of Compose releases.
+async fn keep_images(
+    client: &Client,
+    keep: i64,
+) -> Result<HashSet<String>, contract::store::Error> {
+    let mut images = store::images_to_keep(client, keep).await?;
+    images.extend(store::compose_to_keep(client, keep).await?.0);
+    Ok(images)
+}
+
 /// Removes engine images no release needs. Waits while a build is running: its new image may not
 /// be recorded yet.
-async fn prune_images<R: Runtime>(ctx: &Ctx<'_, R>) {
+pub(crate) async fn prune_images<R: Runtime>(ctx: &Ctx<'_, R>) {
     let policy = &ctx.config.policy;
     let keep = match store::builds_running(ctx.client).await {
-        Ok(0) => store::images_to_keep(ctx.client, policy.keep_images).await,
+        Ok(0) => keep_images(ctx.client, policy.keep_images).await,
         Ok(_) => return,
         Err(error) => Err(error),
     };
@@ -699,6 +739,7 @@ async fn prune_images<R: Runtime>(ctx: &Ctx<'_, R>) {
 pub async fn housekeeping<R: Runtime>(ctx: &Ctx<'_, R>) {
     let policy = &ctx.config.policy;
     prune_images(ctx).await;
+    compose_work::housekeeping(ctx).await;
     match store::trim_release_logs(ctx.client, policy.keep_release_logs).await {
         Ok(0) => {}
         Ok(count) => eprintln!("emptied the log of {count} old release(s)"),
@@ -726,7 +767,22 @@ async fn go_live(
     let Some(workload) = store::get_workload(client, workload_id).await.map_err(text)? else {
         return Err("the workload was deleted during the deploy".into());
     };
-    sync_routes(client, workload_id, &workload.hosts, &[upstream.to_owned()]).await?;
+    let table = workload.hosts.iter().map(|h| (h.clone(), vec![upstream.to_owned()])).collect();
+    go_live_table(client, workload_id, release_id, image, table).await
+}
+
+/// [`go_live`] for a route table that is already known (host -> upstreams).
+pub(crate) async fn go_live_table(
+    client: &Client,
+    workload_id: &str,
+    release_id: i64,
+    image: &str,
+    table: BTreeMap<String, Vec<String>>,
+) -> Result<(), String> {
+    let Some(workload) = store::get_workload(client, workload_id).await.map_err(text)? else {
+        return Err("the workload was deleted during the deploy".into());
+    };
+    sync_route_table(client, workload_id, &table).await?;
     client
         .execute(
             "UPDATE engine.releases SET status = 'superseded', finished_at = COALESCE(finished_at, now())
@@ -753,6 +809,10 @@ async fn go_live(
     Ok(())
 }
 
+pub async fn remove_compose_project<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &str) {
+    compose_work::remove_project(ctx, workload_id).await;
+}
+
 // --- routes and convergence ------------------------------------------------------------------
 
 /// Makes the routes this workload owns exactly `hosts` -> `upstreams`. Only rows the workload
@@ -763,7 +823,17 @@ async fn sync_routes(
     hosts: &[String],
     upstreams: &[String],
 ) -> Result<(), String> {
-    for host in hosts {
+    let table = hosts.iter().map(|host| (host.clone(), upstreams.to_vec())).collect();
+    sync_route_table(client, workload_id, &table).await
+}
+
+/// [`sync_routes`] with an upstream list per host.
+pub(crate) async fn sync_route_table(
+    client: &Client,
+    workload_id: &str,
+    table: &BTreeMap<String, Vec<String>>,
+) -> Result<(), String> {
+    for (host, upstreams) in table {
         client
             .execute(
                 "INSERT INTO engine.routes (host, upstreams, workload_id) VALUES ($1, $2, $3)
@@ -771,11 +841,12 @@ async fn sync_routes(
                     SET upstreams = EXCLUDED.upstreams, updated_at = now()
                   WHERE engine.routes.workload_id = EXCLUDED.workload_id
                     AND engine.routes.upstreams IS DISTINCT FROM EXCLUDED.upstreams",
-                &[host, &upstreams, &workload_id],
+                &[host, upstreams, &workload_id],
             )
             .await
             .map_err(text)?;
     }
+    let hosts: Vec<&String> = table.keys().collect();
     client
         .execute(
             "DELETE FROM engine.routes WHERE workload_id = $1 AND NOT (host = ANY($2))",
@@ -816,7 +887,11 @@ async fn converge<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &str) -> Result<(),
         .map(|row| row.get(0));
     let view = view(&workload, latest);
 
-    if workload.replicas <= 0 {
+    if let Some(spec) = &workload.spec.compose {
+        if !compose_work::converge(ctx, &workload, spec, &view).await? {
+            return Ok(());
+        }
+    } else if workload.replicas <= 0 {
         for instance in &instances {
             ctx.runtime.stop(&instance.id, STOP_GRACE).await?;
         }

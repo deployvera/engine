@@ -53,6 +53,14 @@ services() {
     -v gate-pgtlsdata:/var/lib/postgresql "$GATE_PG_IMAGE" \
     -c ssl=on -c ssl_cert_file=/tls/server.crt -c ssl_key_file=/tls/server.key >/dev/null
   docker run -d --name caddy --network host caddy:2 >/dev/null
+  # The runner image has the Docker CLI and buildx but not the Compose plugin (GitHub's runners
+  # have it): copy it from the CLI image that also reads Compose files in production.
+  if ! docker compose version >/dev/null 2>&1; then
+    mkdir -p "$HOME/.docker/cli-plugins"
+    cli=$(docker create docker:29-cli)
+    docker cp "$cli:/usr/local/libexec/docker/cli-plugins/docker-compose" "$HOME/.docker/cli-plugins/docker-compose"
+    docker rm "$cli" >/dev/null
+  fi
   wait_for "postgres" pg_isready -h 127.0.0.1 -p 5432 -U postgres
   wait_for "tls postgres" pg_isready -h 127.0.0.1 -p 5433 -U postgres
   wait_for "caddy" curl -sf http://127.0.0.1:2019/config/ || { docker logs caddy; exit 1; }

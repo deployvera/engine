@@ -29,6 +29,7 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
         [
             "api_tokens",
             "audit_log",
+            "compose_purge",
             "container_actions",
             "coolify_import",
             "heartbeats",
@@ -43,6 +44,17 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
             "workloads"
         ]
     );
+
+    let compose: i64 = client
+        .query_one(
+            "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'engine'
+               AND table_name = 'releases' AND column_name = 'compose'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(compose, 1, "contract 13 adds releases.compose");
 
     let columns = client
         .query(

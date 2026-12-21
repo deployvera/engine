@@ -107,7 +107,16 @@ pub async fn restart(
     }
     let _room = app.admission_lock.lock().await;
     admit_start(&app, &client, &workload).await?;
-    let release = store::enqueue_image(&client, &id, &workload.image, "restart").await?;
+    let release = if workload.spec.compose.is_some() {
+        let current = workload.current_release.ok_or_else(|| {
+            ApiError::conflict("the workload has no live release to restart; deploy first")
+        })?;
+        store::enqueue_compose_copy(&client, &id, current, "restart")
+            .await?
+            .ok_or_else(|| ApiError::conflict("the live release has no Compose file"))?
+    } else {
+        store::enqueue_image(&client, &id, &workload.image, "restart").await?
+    };
     if workload.replicas == 0 {
         set_replicas(&client, &id, 1).await?;
     }
@@ -149,7 +158,13 @@ pub async fn rollback(
     let _room = app.admission_lock.lock().await;
     admit_start(&app, &client, &workload).await?;
     let origin = format!("rollback to release {}", target.id);
-    let release = store::enqueue_image(&client, &id, &image, &origin).await?;
+    let release = if workload.spec.compose.is_some() {
+        store::enqueue_compose_copy(&client, &id, target.id, &origin)
+            .await?
+            .ok_or_else(|| ApiError::conflict("that release has no Compose file"))?
+    } else {
+        store::enqueue_image(&client, &id, &image, &origin).await?
+    };
     if workload.replicas == 0 {
         set_replicas(&client, &id, 1).await?;
     }
