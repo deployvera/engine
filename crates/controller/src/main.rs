@@ -15,10 +15,13 @@
 //! - `ENGINE_KEEP_IMAGES` (3), `ENGINE_KEEP_RELEASE_LOGS` (50), `ENGINE_AUDIT_RETENTION_DAYS`
 //!   (365), `ENGINE_BUILD_CACHE_MB` (5120): what is kept; the rest is removed hourly and after
 //!   deploys and builds.
+//! - `ENGINE_STUCK_MINUTES` (10): a release job running longer than this is reported once in the
+//!   log (and again when it ends); Docker calls and loop steps are reported after 60 seconds.
 //! - `ENGINE_ALLOW_LOCAL_SOURCES=true`: accept `file://` repositories (local trials only).
 
 use controller::config::Config;
 use controller::runtime::{DockerRuntime, Hardening};
+use controller::watch::Watched;
 use std::time::Duration;
 
 const RESTART_DELAY: Duration = Duration::from_secs(2);
@@ -38,7 +41,7 @@ async fn main() {
         pids_limit: config.policy.pids_limit,
     };
     let runtime = match DockerRuntime::connect_with(hardening) {
-        Ok(runtime) => runtime,
+        Ok(runtime) => Watched(runtime),
         Err(error) => {
             eprintln!("cannot connect to Docker: {error}");
             std::process::exit(2);

@@ -118,6 +118,16 @@ at. A monitor should alert on a non-200 answer lasting more than a minute. Wheth
 **restarts cleanly** after a host reboot or a Docker restart is a drill before the first cutover (3k), not something
 the status check proves.
 
+A hang that keeps the heartbeat alive is possible too (the controller runs on one thread, so one
+Docker or database call that never returns freezes every job). The controller therefore watches
+itself and says so in its log, once when it starts and once when it ends: a Docker call or a step of
+its own loop (state read, housekeeping, sleep pass) after 60 seconds, a release job after
+`ENGINE_STUCK_MINUTES` (default 10). The line names what is waiting, for example
+`watchdog: docker start of <container> (release 12) is still running after 60 s` or
+`watchdog: release 12 of <workload> in state built/deploying ... is still running after 600 s`. It
+only reports: nothing is cancelled, and a long build or pull also trips it (the second line gives
+the real duration).
+
 ## 8. Reload cost
 
 Measured by `crates/edge/tests/reload.rs` in CI; numbers in [bench.md](bench.md). Every change of

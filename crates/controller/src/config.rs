@@ -19,6 +19,9 @@ pub struct Policy {
     pub build_cache_mb: u64,
     /// Cleanup of images, logs and audit entries runs at most this often.
     pub housekeeping: Duration,
+    /// A release job that has not finished after this long is reported once in the log
+    /// (`ENGINE_STUCK_MINUTES`); nothing is cancelled.
+    pub stuck_after: Duration,
 }
 
 impl Default for Policy {
@@ -31,6 +34,7 @@ impl Default for Policy {
             audit_retention_days: 365,
             build_cache_mb: 5_120,
             housekeeping: Duration::from_secs(3600),
+            stuck_after: Duration::from_secs(10 * 60),
         }
     }
 }
@@ -84,6 +88,7 @@ impl Config {
                 .unwrap_or(365),
             build_cache_mb: number("ENGINE_BUILD_CACHE_MB", defaults.build_cache_mb)?,
             housekeeping: defaults.housekeeping,
+            stuck_after: Duration::from_secs(number("ENGINE_STUCK_MINUTES", 10)?.max(1) * 60),
         };
         Ok(Self {
             database_url,
