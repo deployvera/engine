@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
 const UNKNOWN_OWNER: &str = "sahibi bilinmiyor";
+const PLATFORM_LANE: &str = "Platform";
 /// Networks named on a card besides its own group: a container on a dozen networks stays readable.
 const MAX_ALSO_ON: usize = 3;
 
@@ -171,7 +172,8 @@ fn group_key(
                     .join(" \u{b7} "),
             ),
             (Kind::CoolifyApp, None) => (UNKNOWN_OWNER.to_owned(), String::new()),
-            (kind, _) => (kind.label().to_owned(), String::new()),
+            // Our own processes (Coolify core, engine, host helpers) are one lane, listed first.
+            _ => (PLATFORM_LANE.to_owned(), "coolify, engine, host helpers".to_owned()),
         },
     }
 }
@@ -256,14 +258,12 @@ pub fn board(
     if containers.is_empty() {
         return "<p>No containers match.</p>".to_owned();
     }
-    let mut groups: BTreeMap<String, Placed> = BTreeMap::new();
+    let mut groups: BTreeMap<(bool, String), Placed> = BTreeMap::new();
     for &container in containers {
         let (title, subtitle) = group_key(container, mode, owners);
-        let group = groups.entry(title.clone()).or_insert_with(|| Placed {
-            title,
-            subtitle,
-            members: Vec::new(),
-        });
+        let group = groups
+            .entry((title != PLATFORM_LANE, title.clone()))
+            .or_insert_with(|| Placed { title, subtitle, members: Vec::new() });
         group.members.push(container);
     }
     let mut html = String::new();

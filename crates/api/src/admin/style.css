@@ -130,3 +130,4 @@ body:has(.zoomwrap,.cv) main>.zoomwrap,body:has(.zoomwrap,.cv) main>.cv.on{flex:
 .board.cam .node{user-select:text}
 
 .card.mini .chev{cursor:pointer;color:var(--muted,#9ca3af);padding:0 4px}.card.mini .chev:hover{color:var(--lime)}
+.edge.hotonly:not(.hot){stroke:none}.lanelbl{position:absolute;font-size:12px;font-weight:600;line-height:18px;color:var(--mute)}

@@ -319,6 +319,23 @@ domains as links, owner, traffic, links, Open); a quick double click opens the d
 `?customer=` and `?project=` and a highlight box (Enter fits the matches). Without script the same data is a
 plain list. Nothing on the page posts anything.
 
+**Canvas views and evidence.** There is no application to database wire without evidence: a DeployVera
+record (`links` on database entries of the owner lookup, `via` `managed` or `connection`) or the app's container
+environment naming the database's resource uuid (`via` `env`, found by the controller's slow pass; only the
+yes/no relation is stored, never an env name or value). The side panel lists the via; a database without
+evidence says `Connected apps: none recorded`. Two views, `Edge` (default) and `Customers` (`?view=`, kept in
+`localStorage`). `Edge` is a two-sided tree: the Edge in the middle, customers left and right in block columns
+(busiest nearest; the column count is the one that fits largest), every customer open by default as a block
+(customer node on top, resources in a roughly square grid beneath, busiest first; big blocks put evidenced
+databases in a fourth column), a chevron per customer and `collapse all` / `expand all`
+(`engine-canvas-collapsed`). Edge-to-customer wires run through the gutters: a thin shared bus, the last leg
+carrying the traffic width, the whole route only when lit. Our own processes are one always-open `Platform` lane
+above the Edge in the groups DeployVera (Coolify project `DeployVera` with no owner), Coolify (core
+containers), Engine (`engine*` containers and workloads) and Host helpers (tailscale, loopback), read from the
+host snapshot; the Host board's By-customer view lists the same lane first. `Customers` packs the zones in a 2D
+grid, cards and zones can be dragged (browser-only, `engine-canvas-pos`, `reset layout`), links are on by default
+(`links` button).
+
 **Customers** (`/customers`, `/customers/{code}`): one row per customer from the owner cache (containers,
 running, apps, dbs, domains, requests 24 h; search and sorting by query string). A customer page lists the
 Host cards of its containers and its Coolify resources with domains as links (`https://`, new tab,
