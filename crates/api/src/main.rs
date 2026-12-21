@@ -11,6 +11,9 @@
 //!   example `10.0.0.5:8081`). Unset: no admin listener. `0.0.0.0` and `::` are refused.
 //! - `ENGINE_ADMIN_ALLOWED_HOSTS`: extra `Host` values (`name:port`, comma separated) the admin
 //!   UI answers to besides its own address.
+//! - `DEPLOYVERA_OWNER_LOOKUP_URL`, `DEPLOYVERA_OWNER_LOOKUP_TOKEN` (both or neither): where the
+//!   admin Host pages ask which DeployVera customer owns a Coolify resource (`http://` internal
+//!   address). Unset: the lookup is off.
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
@@ -31,7 +34,19 @@ async fn serve() -> Result<(), String> {
     let admin = match std::env::var("ENGINE_ADMIN_LISTEN") {
         Ok(listen) => {
             let hosts = std::env::var("ENGINE_ADMIN_ALLOWED_HOSTS").ok();
-            Some(api::admin::settings(&listen, hosts.as_deref())?)
+            let settings = api::admin::settings(&listen, hosts.as_deref())?;
+            // Both or neither: a URL without its token (or the reverse) is a mistake, not "off".
+            let lookup = (
+                std::env::var("DEPLOYVERA_OWNER_LOOKUP_URL"),
+                std::env::var("DEPLOYVERA_OWNER_LOOKUP_TOKEN"),
+            );
+            Some(match lookup {
+                (Ok(url), Ok(token)) => settings.with_owner_lookup(&url, &token)?,
+                (Err(_), Err(_)) => settings,
+                _ => {
+                    return Err("set DEPLOYVERA_OWNER_LOOKUP_URL and DEPLOYVERA_OWNER_LOOKUP_TOKEN together or not at all".into());
+                }
+            })
         }
         Err(_) => None,
     };

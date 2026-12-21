@@ -29,7 +29,9 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
         [
             "api_tokens",
             "audit_log",
+            "container_actions",
             "heartbeats",
+            "host_topology",
             "instances",
             "nodes",
             "releases",

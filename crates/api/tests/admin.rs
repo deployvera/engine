@@ -517,3 +517,144 @@ async fn every_post_behind_the_login_needs_the_sessions_csrf_token() {
     assert_eq!(ui.get("/", Some(&cookie)).await.status(), StatusCode::SEE_OTHER);
     assert_eq!(ui.get("/", Some(&other)).await.status(), StatusCode::OK);
 }
+
+fn host_container(id: &str, name: &str, kind: contract::host::Kind) -> contract::host::Container {
+    contract::host::Container {
+        id: id.into(),
+        name: name.into(),
+        image: format!("repo/{XSS}:1"),
+        kind,
+        resource_uuid: name.starts_with("web").then_some("aaaaaaaaaaaaaaaaaaaa1111".into()),
+        networks: vec!["coolify".into(), "other".into()],
+        ports: vec!["8080->80/tcp".into()],
+        state: "running".into(),
+        health: None,
+        restarts: 1,
+        status: "Up 1 hour".into(),
+        started_at: None,
+        cpu_percent: Some(2.5),
+        mem_bytes: Some(64 << 20),
+        mem_limit: None,
+    }
+}
+
+async fn act(
+    ui: &Ui,
+    cookie: &str,
+    csrf: Option<&str>,
+    container: &str,
+    action: &str,
+    confirm: &str,
+) -> Response {
+    let mut body = format!("container={container}&action={action}&confirm={confirm}");
+    if let Some(csrf) = csrf {
+        body.push_str(&format!("&csrf={csrf}"));
+    }
+    ui.http
+        .post(format!("{}/host/actions", ui.base))
+        .header("Cookie", cookie)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn action_status(db: &tokio_postgres::Client, id: &str, by: &str) -> Vec<(String, String)> {
+    let rows = db
+        .query(
+            "SELECT action, status FROM engine.container_actions
+             WHERE container_id = $1 AND requested_by = $2 ORDER BY id",
+            &[&id, &by],
+        )
+        .await
+        .unwrap();
+    rows.iter().map(|row| (row.get(0), row.get(1))).collect()
+}
+
+#[tokio::test]
+async fn host_pages_show_the_snapshot_and_actions_are_checked_queued_and_audited() {
+    use contract::host::{Kind, Snapshot};
+    let Some((db, public, ui)) = setup().await else { return };
+    let http = Client::new();
+    let nonce = nonce();
+    let (web, proxy) = ("0123456789ab", "fedcba987654");
+    let snapshot = Snapshot {
+        containers: vec![
+            host_container(web, "web-app", Kind::CoolifyApp),
+            host_container(proxy, "coolify-proxy", Kind::CoolifyCore),
+        ],
+    };
+    contract::host::snapshot_put(&db, &snapshot).await.unwrap();
+
+    // Behind the login, like every page.
+    for path in ["/host", "/host.json", "/host/actions", &format!("/host/c/{web}")] {
+        assert_eq!(ui.get(path, None).await.status(), StatusCode::SEE_OTHER, "{path}");
+    }
+    let name = format!("h{nonce:x}");
+    let admin = make_token(&http, &public, &name, json!(["admin"])).await;
+    let cookie = ui.session(admin["token"].as_str().unwrap()).await;
+
+    let page = ui.get("/host", Some(&cookie)).await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let page = page.text().await.unwrap();
+    assert!(page.contains(&format!("href=\"/host/c/{web}\"")) && page.contains("coolify-proxy"));
+    assert!(page.contains("sahibi bilinmiyor"), "no owner lookup configured");
+    assert!(!page.contains(XSS), "image escaped");
+    let live = ui.get("/host.json", Some(&cookie)).await;
+    assert!(live.headers()["content-type"].to_str().unwrap().starts_with("application/json"));
+    assert_eq!(live.headers()["cache-control"], "no-store");
+    let live: Value = live.json().await.unwrap();
+    assert_eq!(live["stale"], false);
+    assert_eq!(live["containers"][0]["id"], web);
+    assert!(!live.to_string().contains("example.com"));
+    let by_customer = ui.get("/host?group=customer&q=web-app", Some(&cookie)).await;
+    assert!(by_customer.text().await.unwrap().contains("sahibi bilinmiyor"));
+
+    let csrf = csrf_of(&ui.get("/host/actions", Some(&cookie)).await.text().await.unwrap());
+    let free = ui.get(&format!("/host/c/{web}"), Some(&cookie)).await.text().await.unwrap();
+    assert!(free.contains("value=\"restart\"") && !free.contains(XSS));
+    let locked = ui.get(&format!("/host/c/{proxy}"), Some(&cookie)).await.text().await.unwrap();
+    assert!(locked.contains("protected") && !locked.contains("value=\"restart\""));
+    assert_eq!(ui.get("/host/c/not-an-id", Some(&cookie)).await.status(), StatusCode::NOT_FOUND);
+
+    // CSRF is required; a wrong typed name, a protected name and a read-only token are refused.
+    assert_eq!(act(&ui, &cookie, None, web, "start", "").await.status(), StatusCode::FORBIDDEN);
+    assert!(action_status(&db, web, &name).await.is_empty(), "nothing is recorded without CSRF");
+    let wrong = act(&ui, &cookie, Some(&csrf), web, "stop", "web-ap").await;
+    assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+    let locked = act(&ui, &cookie, Some(&csrf), proxy, "restart", "coolify-proxy").await;
+    assert_eq!(locked.status(), StatusCode::FORBIDDEN);
+    assert_eq!(action_status(&db, web, &name).await, [("stop".to_owned(), "refused".to_owned())]);
+    assert_eq!(
+        action_status(&db, proxy, &name).await,
+        [("restart".to_owned(), "refused".to_owned())]
+    );
+    let reader = make_token(&http, &public, &format!("rd{nonce:x}"), json!(["read"])).await;
+    let read_cookie = ui.via("127.0.0.4").session(reader["token"].as_str().unwrap()).await;
+    let read_csrf = csrf_of(&ui.get("/host", Some(&read_cookie)).await.text().await.unwrap());
+    let denied = act(&ui, &read_cookie, Some(&read_csrf), web, "start", "").await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN, "read scope may look, not touch");
+
+    // An accepted restart is queued for the controller, and the history shows its outcome.
+    let ok = act(&ui, &cookie, Some(&csrf), web, "restart", "web-app").await;
+    assert_eq!(ok.status(), StatusCode::SEE_OTHER);
+    assert_eq!(ok.headers()["location"], "/host/actions");
+    let queued = contract::host::claim_actions(&db, 50).await.unwrap();
+    let mine = queued.iter().find(|row| row.requested_by == name).expect("queued row");
+    assert_eq!((mine.action.as_str(), mine.container_id.as_str()), ("restart", web));
+    contract::host::finish_action(&db, mine.id, "done", Some("restarted")).await.unwrap();
+    let history = ui.get("/host/actions", Some(&cookie)).await.text().await.unwrap();
+    assert!(history.contains("restarted") && history.contains("refused"));
+    assert!(rows_at(&db, "/host/actions").await > 0, "audited in the usual log");
+
+    // At most ten accepted requests per token and minute.
+    let mut last = StatusCode::OK;
+    for _ in 0..12 {
+        last = act(&ui, &cookie, Some(&csrf), web, "start", "").await.status();
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    db.execute("DELETE FROM engine.container_actions WHERE requested_by = $1", &[&name])
+        .await
+        .unwrap();
+}

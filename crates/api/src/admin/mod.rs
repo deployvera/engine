@@ -12,6 +12,9 @@
 //! Design: `docs/admin-ui.md`.
 
 mod canvas;
+mod host;
+mod host_routes;
+mod owners;
 mod pages;
 mod session;
 mod throttle;
@@ -50,17 +53,28 @@ const CONTENT_SECURITY: &str = "default-src 'none'; script-src 'self'; style-src
      form-action 'self'; frame-ancestors 'none'";
 
 /// The one script (drag to pan the Canvas), served from this listener behind the login.
+/// The owner lookup never holds a page longer than this.
+const OWNER_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 const CANVAS_JS: &str = include_str!("canvas.js");
 
 /// What `ENGINE_ADMIN_LISTEN` and `ENGINE_ADMIN_ALLOWED_HOSTS` say, already checked.
 pub struct Settings {
     listen: SocketAddr,
     hosts: Vec<String>,
+    owners: Option<owners::Config>,
 }
 
 impl Settings {
     pub fn listen(&self) -> SocketAddr {
         self.listen
+    }
+
+    /// Turns the on-demand owner lookup on (`DEPLOYVERA_OWNER_LOOKUP_URL` and `_TOKEN`); without
+    /// it the Host pages say "sahibi bilinmiyor" and the engine contacts nobody.
+    pub fn with_owner_lookup(mut self, url: &str, token: &str) -> Result<Self, String> {
+        self.owners = Some(owners::Config::new(url, token)?);
+        Ok(self)
     }
 }
 
@@ -94,7 +108,7 @@ pub fn settings(listen: &str, allowed_hosts: Option<&str>) -> Result<Settings, S
         }
         hosts.push(entry.to_ascii_lowercase());
     }
-    Ok(Settings { listen, hosts })
+    Ok(Settings { listen, hosts, owners: None })
 }
 
 #[derive(Clone)]
@@ -103,6 +117,7 @@ struct Admin {
     hosts: Arc<[String]>,
     sessions: Arc<Mutex<Sessions>>,
     throttle: Arc<Mutex<Throttle>>,
+    owners: Arc<owners::Owners>,
 }
 
 /// A std mutex, never held across an await point.
@@ -153,11 +168,16 @@ pub fn router(
         hosts: settings.hosts.clone().into(),
         sessions: Arc::new(Mutex::new(Sessions::default())),
         throttle: Arc::new(Mutex::new(Throttle::default())),
+        owners: Arc::new(owners::Owners::new(settings.owners.clone(), OWNER_LOOKUP_TIMEOUT)),
     };
     let signed_in = Router::new()
         .route("/", get(canvas_page))
         .route("/status", get(index))
         .route("/static/canvas.js", get(canvas_js))
+        .route("/host", get(host_routes::host_page))
+        .route("/host.json", get(host_routes::host_json))
+        .route("/host/c/{id}", get(host_routes::container_page))
+        .route("/host/actions", get(host_routes::actions_page).post(host_routes::post_action))
         .route("/workloads", get(workloads))
         .route("/workloads/{id}", get(workload))
         .route("/workloads/{id}/releases/{release}", get(release))

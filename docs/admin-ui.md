@@ -119,7 +119,86 @@ without a session is still redirected to the sign-in page.
   (deploy, restart, rollback) go through the management API's rules and its audit log when they
   arrive, under the rule below.
 
-## Mutating actions (not yet built)
+## Host: live topology and container actions (contract 9)
+
+The **Host** page shows every Docker container on the server, not only the engine's workloads:
+engine workloads, Coolify applications and databases, Coolify core (`coolify`, `coolify-db`,
+`coolify-redis`, `coolify-realtime`, `coolify-proxy`), tailnet proxies and anything else. The board
+groups them **by network** (default; a container also gets a dashed wire to each further network it
+joins), **by owner** (engine / coolify app / coolify core / system) or **by customer**
+(`?group=customer`). A search box (`?q=`, matches name, image, uuid, customer number, email,
+project, plan) filters on the server and live in the browser. A card shows state (with health),
+image, cpu, memory, restarts and Docker's status text; it links to `/host/c/{id}` with the details,
+the owner and the actions. `/host/actions` lists the last 50 requests and their outcome.
+
+### Who does what (the API still has no Docker access)
+
+- The **controller** (`controller/src/host.rs`, the same thread, its own database connection)
+  collects. While an admin Host page was opened in the last minute (`host_topology.wanted_until`,
+  extended by the API at most every 30 s and announced with `NOTIFY engine_host`) it lists the
+  containers, inspects each one and reads one stats sample of each running one (8 at a time), and
+  writes **one row** of `engine.host_topology` about every 5 s (a cycle with many containers takes
+  as long as it takes). With nobody looking it collects nothing. The snapshot is built only from
+  fields on an allow-list: short id, name, image `repo:tag` (digest dropped), networks, published
+  ports, state, health, restart count, start time, Docker's status text, cpu %, memory. Environment
+  variables, command lines, mounts and label **values** are never read into it (the labels
+  `engine.managed`, `coolify.managed` and `coolify.name` are looked at only to classify the
+  container and extract the Coolify resource uuid; `coolify.*` label names are from memory of
+  Coolify's behaviour and are unverified, the container name is the primary source).
+- The **API** renders the page from the last snapshot (marked *stale* after 30 s, *no snapshot yet*
+  when none) and serves `/host.json` (session + `Host`/`Origin` guard, `no-store`; states, stats,
+  no owner data). `canvas.js` polls it every 5 s with `fetch` (same origin) and updates the pills
+  and numbers with `textContent`; if the set of containers changed it reloads. Without JS the page
+  shows the last snapshot.
+- **Actions.** `POST /host/actions` (`container`, `action` = `start|stop|restart`, `confirm`,
+  `csrf`) is on the CSRF-covered router and needs a token with the **`admin` scope** (a read token
+  can look, not touch). The API takes the container from the latest snapshot, applies
+  `contract::host::protected_reason`, requires for stop and restart that `confirm` equals the
+  container's name exactly, and allows 10 accepted actions per token name and minute (429 after).
+  Every outcome, refusals included, is a row of `engine.container_actions` (and an audit row in the
+  usual `audit_log`). An accepted one is `pending`; the controller claims it (`running`), inspects the
+  container **again** and checks the protected list against what Docker says now, executes it
+  (stop and restart wait 10 s) and records `done`, `failed` or `refused`. A request nobody finished
+  in 5 minutes is marked failed. Logs of containers are not offered (kept out to stay small).
+
+**Protected list** (cannot be started, stopped or restarted from here; shown disabled with the
+reason, enforced by the API and again by the controller, by container name first so a wrong
+`kind` cannot unprotect anything): `coolify`, `coolify-db`, `coolify-redis`, `coolify-realtime`,
+`coolify-proxy`, every other name starting `coolify-`, `engine` and every name starting `engine-`
+(name the engine's own Postgres `engine-postgres` or similar), any name containing `tailscale` or
+`tailnet`, and every container carrying the engine's own labels (engine workloads belong to the
+controller; use the management API).
+
+### Which customer owns a container (on demand, nothing stored)
+
+The engine has no access to the DeployVera database and keeps no copy. When a Host page is rendered
+the Coolify resource uuids on it that are not in the in-memory cache go to the DeployVera API in
+**one batched request** (at most 500 uuids, single flight, 2 s timeout):
+
+```
+POST $DEPLOYVERA_OWNER_LOOKUP_URL            (plain http:// on an internal/tailnet address)
+Authorization: Bearer $DEPLOYVERA_OWNER_LOOKUP_TOKEN
+{"uuids":["<a-z0-9, 20-32 chars>", ...]}
+
+200 {"owners":{"<uuid>":{"kind":"application|database|service","customer":"DV-1234",
+     "email":"...","service_label":"...","plan":"...","project":"..."}}}
+```
+
+A uuid the platform does not know is left out (or `null`). Unknown fields are ignored; `customer` is
+required; strings are cut to 32 / 254 / 60 / 60 / 80 characters and stripped of control characters,
+and everything is escaped when drawn. The cache lives in memory only: 10 minutes for a hit, 2 for an
+unknown, at most 5000 entries, gone on restart, so no customer address is ever written to the
+engine's database or logs. The 5 s poll never asks. If the request fails or times out the page is
+drawn without owners and says `sahip bilgisi alınamadı`; with the two variables unset the lookup is
+off and the page says `sahibi bilinmiyor`. Set `DEPLOYVERA_OWNER_LOOKUP_URL` and
+`DEPLOYVERA_OWNER_LOOKUP_TOKEN` together (the daemon refuses to start with only one). The engine's
+HTTP client has no TLS, so the URL must be `http://` to an internal address; this is the **one**
+outbound destination of `engine-api`, so if the unit restricts outbound traffic
+(`IPAddressAllow=`), allow exactly that address and port.
+
+## Mutating actions
+
+The container actions above are the first mutating routes. The rule stands for every later one:
 
 **No mutating route may be added without the CSRF token.** The mechanism is a layer, not a call
 each handler must remember: a route that changes anything (any method but `GET` and `HEAD`) is
