@@ -288,6 +288,7 @@ mod tests {
             cpu_percent: None,
             mem_bytes: None,
             mem_limit: None,
+            uses: Vec::new(),
         };
         let html = page(
             &data,

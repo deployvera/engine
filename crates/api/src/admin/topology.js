@@ -496,9 +496,19 @@
         var p = edgeDefs[edgeDefs.length - 1].p;
         p.style.setProperty('--w', w.toFixed(2) + 'px'); p.style.setProperty('--a', (0.12 + 0.3 * w / 4).toFixed(2));
       }
+      var inItems = {};
+      c.items.forEach(function (n) { inItems[n.id] = true; });
+      c.wired = {}; c.apps = c.apps;
+      data.links.forEach(function (l) {
+        if (!l.lazy && inItems[l.source] && inItems[l.target]) {
+          c.wired[l.target] = c.wired[l.target] || l.source;
+          addPath([l.source, l.target], function () { return geo.cards[l.source] && geo.cards[l.target] ? edgePath(geo.cards[l.source], geo.cards[l.target]) : ''; });
+        }
+      });
       c.items.forEach(function (n) {
         var m = mini(n.id, n.type, n.name, (n.urls && n.urls[0] ? n.urls[0].replace(/^https?:\/\//, '') : n.subtitle) || '', n.req, n.status);
         m.style.width = MW + 'px'; world.appendChild(m); els.cards[n.id] = m;
+        if (c.wired[n.id]) return;
         addPath([c.id, n.id], function () { return geo.cards[c.id] && geo.cards[n.id] ? edgePath(geo.cards[c.id], geo.cards[n.id]) : ''; });
         if (!c.domain[n.id]) edgeDefs[edgeDefs.length - 1].p.classList.add('stub');
       });
@@ -516,13 +526,25 @@
       var s = si === 0 ? 1 : -1, order = [];
       cs.forEach(function (c, i) { if (i % 2 === 0) order.push(c); else order.unshift(c); });
       var total = 0;
-      order.forEach(function (c) { c.bh = Math.max(CH, c.items.length * (MH + TGAP) - TGAP); total += c.bh + BGAP; });
+      order.forEach(function (c) {
+        c.col3 = c.items.filter(function (n) { return !c.wired[n.id]; });
+        c.col4 = c.items.filter(function (n) { return c.wired[n.id]; });
+        c.y3 = {}; var yy = 0;
+        c.col3.forEach(function (n) { c.y3[n.id] = yy; yy += MH + TGAP; });
+        c.y4 = {}; var y4 = 0;
+        c.col4.sort(function (a, b) { return (c.y3[c.wired[a.id]] || 0) - (c.y3[c.wired[b.id]] || 0); });
+        c.col4.forEach(function (n) { y4 = Math.max(y4, c.y3[c.wired[n.id]] || 0); c.y4[n.id] = y4; y4 += MH + TGAP; });
+        c.ih = Math.max(yy, y4) - TGAP;
+        c.bh = Math.max(CH, c.ih); total += c.bh + BGAP;
+      });
       var y = -(total - BGAP) / 2;
       var cx = s > 0 ? EW / 2 + 110 : -(EW / 2 + 110) - CW, ix = s > 0 ? cx + CW + 80 : cx - 80 - MW;
+      var jx = s > 0 ? ix + MW + 60 : ix - 60 - MW;
       order.forEach(function (c) {
         geo.cards[c.id] = { x: cx, y: y + (c.bh - CH) / 2, w: CW, h: CH };
-        var iy = y + (c.bh - (c.items.length * (MH + TGAP) - TGAP)) / 2;
-        c.items.forEach(function (n, k) { geo.cards[n.id] = { x: ix, y: iy + k * (MH + TGAP), w: MW, h: MH }; });
+        var iy = y + (c.bh - Math.max(c.ih, 0)) / 2;
+        c.col3.forEach(function (n) { geo.cards[n.id] = { x: ix, y: iy + c.y3[n.id], w: MW, h: MH }; });
+        c.col4.forEach(function (n) { geo.cards[n.id] = { x: jx, y: iy + c.y4[n.id], w: MW, h: MH }; });
         y += c.bh + BGAP;
       });
     });
@@ -571,13 +593,13 @@
       panel.appendChild(el('div', 'meta', 'Containers'));
       n.children.forEach(function (k) { var r = el('div', 'pr'); r.appendChild(dot(k.status)); r.appendChild(el('span', 'mono', k.name)); panel.appendChild(r); });
     }
-    var rel = data.links.filter(related(id)).filter(function (l) { return l.source !== 'edge' || n.type === 'application' || n.type === 'service'; });
+    var rel = data.links.filter(related(id));
     if (n.type === 'database' && !rel.length) panel.appendChild(el('div', 'meta', 'Connected apps: none recorded'));
     if (rel.length) {
       panel.appendChild(el('div', 'meta', 'Links'));
       rel.forEach(function (l) {
         var o = nodesById[l.source === id ? l.target : l.source]; if (!o) return;
-        var b = el('button', 'lk', o.name); b.type = 'button'; b.onclick = function () { select(o.id); }; panel.appendChild(b);
+        var b = el('button', 'lk', o.name + (l.via ? ' (' + l.via + ')' : '')); b.type = 'button'; b.onclick = function () { select(o.id); }; panel.appendChild(b);
       });
     }
     if (n.link) { var open = el('a', 'open', 'Open'); open.href = n.link; panel.appendChild(open); }

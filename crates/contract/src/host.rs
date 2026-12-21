@@ -63,6 +63,10 @@ pub struct Container {
     pub cpu_percent: Option<f64>,
     pub mem_bytes: Option<u64>,
     pub mem_limit: Option<u64>,
+    /// Resource uuids of OTHER containers that appear in the values of this container's environment
+    /// (found by the slow pass). Only this yes/no relation is kept: never an env name or value.
+    #[serde(default)]
+    pub uses: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]

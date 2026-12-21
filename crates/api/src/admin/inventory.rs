@@ -635,6 +635,7 @@ mod tests {
             cpu_percent: None,
             mem_bytes: None,
             mem_limit: None,
+            uses: Vec::new(),
         }
     }
 
@@ -648,6 +649,7 @@ mod tests {
                 service_label: None,
                 plan: "pro".into(),
                 project: "p".into(),
+                links: Vec::new(),
             },
         )])
     }

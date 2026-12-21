@@ -204,6 +204,32 @@ pub fn build(input: &Input, filter: &Filter) -> Value {
     }
     // No app -> database wires: the same Coolify environment proves nothing. Until the owner lookup
     // returns recorded links (deployment_managed_resources / database_connections) there are none.
+    // App -> database wires only with evidence: a DeployVera record (`managed`, `connection`, from the
+    // owner lookup) or the app's environment naming the database's uuid (`env`, from the host pass).
+    let db_ids: BTreeSet<&str> =
+        nodes.iter().filter(|n| n["type"] == "database").filter_map(|n| n["id"].as_str()).collect();
+    let present: BTreeSet<&str> = nodes.iter().filter_map(|n| n["id"].as_str()).collect();
+    let mut wired: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    for db in &db_ids {
+        for link in input.owners.get(*db).map(|o| o.links.as_slice()).unwrap_or_default() {
+            if present.contains(link.app_uuid.as_str()) && link.app_uuid != *db {
+                let key = (link.app_uuid.clone(), (*db).to_owned());
+                wired.entry(key).or_default().insert(link.via.clone());
+            }
+        }
+    }
+    for c in &input.snapshot.containers {
+        let Some(app) = c.resource_uuid.as_deref().filter(|a| present.contains(a)) else {
+            continue;
+        };
+        for db in c.uses.iter().filter(|u| db_ids.contains(u.as_str()) && u.as_str() != app) {
+            wired.entry((app.to_owned(), db.clone())).or_default().insert("env".to_owned());
+        }
+    }
+    for ((app, db), via) in wired {
+        let via = via.into_iter().collect::<Vec<_>>().join(", ");
+        links.push(json!({"id": format!("{app}>{db}"), "source": app, "target": db, "via": via}));
+    }
     let mut ordered_zones: Vec<Value> = Vec::new();
     if filter.customer.is_empty() && filter.project.is_empty() {
         nodes.push(json!({
@@ -328,6 +354,7 @@ pub fn page(value: &Value, filter: &Filter) -> String {
 mod tests {
     use super::*;
     use crate::admin::coolify::{APPLICATION, DATABASE, ENVIRONMENT, Project, pick};
+    use crate::admin::owners::Link;
     use contract::host::{Container, Kind};
     use contract::model::Spec;
 
@@ -376,6 +403,10 @@ mod tests {
     }
 
     fn run(filter: &Filter) -> Value {
+        run_with(filter, Vec::new(), Vec::new())
+    }
+
+    fn run_with(filter: &Filter, uses: Vec<String>, db_links: Vec<Link>) -> Value {
         let c = Container {
             id: "0123456789ab".into(),
             name: format!("{A}-1"),
@@ -392,19 +423,35 @@ mod tests {
             cpu_percent: None,
             mem_bytes: None,
             mem_limit: None,
+            uses,
         };
         let snapshot = Snapshot { containers: vec![c], facts: None, detail_age_secs: None };
-        let owners = HashMap::from([(
-            A.to_owned(),
-            Owner {
-                kind: "app".into(),
-                customer: "DV-1".into(),
-                email: "a@example.com".into(),
-                service_label: None,
-                plan: "pro".into(),
-                project: "p".into(),
-            },
-        )]);
+        let owners = HashMap::from([
+            (
+                A.to_owned(),
+                Owner {
+                    kind: "app".into(),
+                    customer: "DV-1".into(),
+                    email: "a@example.com".into(),
+                    service_label: None,
+                    plan: "pro".into(),
+                    project: "p".into(),
+                    links: Vec::new(),
+                },
+            ),
+            (
+                D.to_owned(),
+                Owner {
+                    kind: "database".into(),
+                    customer: "DV-1".into(),
+                    email: String::new(),
+                    service_label: None,
+                    plan: "pro".into(),
+                    project: "p".into(),
+                    links: db_links,
+                },
+            ),
+        ]);
         let d = data();
         let entries = [workload()];
         build(
@@ -471,5 +518,31 @@ mod tests {
             !html.contains("<form method=\"post\""),
             "read-only: no forms that change anything"
         );
+    }
+
+    #[test]
+    fn a_database_is_wired_only_with_evidence_and_the_via_is_kept() {
+        let via = |v: &Value| {
+            v["links"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|l| l["id"] == format!("{A}>{D}"))
+                .map(|l| l["via"].as_str().unwrap().to_owned())
+        };
+        assert_eq!(via(&run(&Filter::default())), None, "same environment alone is no evidence");
+        let rec = vec![
+            Link { app_uuid: A.into(), via: "managed".into() },
+            Link { app_uuid: A.into(), via: "connection".into() },
+        ];
+        assert_eq!(
+            via(&run_with(&Filter::default(), Vec::new(), rec)).as_deref(),
+            Some("connection, managed")
+        );
+        assert_eq!(
+            via(&run_with(&Filter::default(), vec![D.into()], Vec::new())).as_deref(),
+            Some("env")
+        );
+        assert_eq!(via(&run_with(&Filter::default(), vec![A.into()], Vec::new())), None);
     }
 }
