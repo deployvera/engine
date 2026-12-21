@@ -20,6 +20,11 @@ pub struct Plan {
     pub health_path: String,
     pub timeout: Duration,
     pub interval: Duration,
+    /// Failed probes in a row (after the start period) that end the wait early; 0: only the
+    /// timeout does.
+    pub retries: u32,
+    /// Added to `timeout`; probes that fail during it are not counted.
+    pub start_period: Duration,
 }
 
 /// Starts the new container and waits until it is healthy. On failure the container is removed
@@ -48,7 +53,10 @@ pub async fn start_and_wait<R: Runtime>(
         plan.spec.name, plan.health_path
     ));
 
-    let deadline = Instant::now() + plan.timeout;
+    let started = Instant::now();
+    let grace_ends = started + plan.start_period;
+    let deadline = grace_ends + plan.timeout;
+    let mut failures = 0u32;
     loop {
         if !runtime.is_running(&instance.id).await {
             discard(runtime, &instance, log).await;
@@ -58,12 +66,22 @@ pub async fn start_and_wait<R: Runtime>(
             let _ = log.send("healthy".to_owned());
             return Ok(instance);
         }
+        if Instant::now() >= grace_ends {
+            failures += 1;
+            if plan.retries > 0 && failures >= plan.retries {
+                discard(runtime, &instance, log).await;
+                return Err(format!(
+                    "no healthy answer from GET {} after {failures} failed probes in a row",
+                    plan.health_path
+                ));
+            }
+        }
         if Instant::now() >= deadline {
             discard(runtime, &instance, log).await;
             return Err(format!(
                 "no healthy answer from GET {} within {} s",
                 plan.health_path,
-                plan.timeout.as_secs()
+                (plan.start_period + plan.timeout).as_secs()
             ));
         }
         sleep(plan.interval).await;
@@ -170,6 +188,8 @@ mod tests {
             health_path: "/".into(),
             timeout: Duration::from_millis(timeout_ms),
             interval: Duration::from_millis(5),
+            retries: 0,
+            start_period: Duration::ZERO,
         }
     }
 
@@ -221,5 +241,61 @@ mod tests {
         };
         retire(&runtime, &[old(1), old(0)], Duration::from_millis(1), &log).await;
         assert_eq!(*runtime.stopped.lock().unwrap(), ["c-1", "c-0"]);
+    }
+
+    #[tokio::test]
+    async fn gives_up_after_the_configured_number_of_failed_probes() {
+        let runtime = Fake::new(None, false);
+        let (log, _lines) = unbounded_channel();
+        let plan = Plan { retries: 3, ..plan(60_000) };
+        let started = std::time::Instant::now();
+        let error = start_and_wait(&runtime, &plan, &log).await.unwrap_err();
+        assert!(error.contains("3 failed probes"), "{error}");
+        assert_eq!(*runtime.probes.lock().unwrap(), 3);
+        assert_eq!(*runtime.stopped.lock().unwrap(), ["c-2"]);
+        assert!(started.elapsed() < Duration::from_secs(5), "ended long before the timeout");
+    }
+
+    #[tokio::test]
+    async fn zero_retries_keeps_waiting_until_the_timeout() {
+        let runtime = Fake::new(None, false);
+        let (log, _lines) = unbounded_channel();
+        let error = start_and_wait(&runtime, &plan(100), &log).await.unwrap_err();
+        assert!(error.contains("within 0 s"), "{error}");
+        assert!(*runtime.probes.lock().unwrap() > 3, "more probes than any small retry count");
+    }
+
+    #[tokio::test]
+    async fn failures_in_the_start_period_are_not_counted_and_extend_the_wait() {
+        let runtime = Fake::new(None, false);
+        let (log, _lines) = unbounded_channel();
+        let plan = Plan { retries: 2, start_period: Duration::from_millis(120), ..plan(60_000) };
+        let started = std::time::Instant::now();
+        let error = start_and_wait(&runtime, &plan, &log).await.unwrap_err();
+        assert!(error.contains("2 failed probes"), "{error}");
+        assert!(started.elapsed() >= Duration::from_millis(120));
+        // 120 ms at 5 ms per probe is far more than the two that count.
+        assert!(*runtime.probes.lock().unwrap() > 5);
+    }
+
+    #[tokio::test]
+    async fn a_container_that_answers_in_the_start_period_is_healthy_at_once() {
+        let runtime = Fake::new(Some(2), false);
+        let (log, _lines) = unbounded_channel();
+        let plan = Plan { retries: 1, start_period: Duration::from_secs(30), ..plan(1_000) };
+        let started = std::time::Instant::now();
+        start_and_wait(&runtime, &plan, &log).await.unwrap();
+        assert_eq!(*runtime.probes.lock().unwrap(), 3);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn the_timeout_counts_from_the_end_of_the_start_period() {
+        let runtime = Fake::new(None, false);
+        let (log, _lines) = unbounded_channel();
+        let plan = Plan { start_period: Duration::from_millis(100), ..plan(100) };
+        let started = std::time::Instant::now();
+        start_and_wait(&runtime, &plan, &log).await.unwrap_err();
+        assert!(started.elapsed() >= Duration::from_millis(200));
     }
 }

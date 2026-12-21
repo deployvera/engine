@@ -12,6 +12,14 @@ pub enum Source {
         url: String,
         #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
         git_ref: Option<String>,
+        /// Subdirectory of the repository that is the build context (Coolify's base directory;
+        /// `/` or unset is the repository root). Checked by `builder::clean_relative_path`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_directory: Option<String>,
+        /// Dockerfile, relative to the base directory (a leading `/` is that directory, as in
+        /// Coolify's Dockerfile location). Setting it selects the Dockerfile strategy.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dockerfile: Option<String>,
     },
     /// A ready-made image; every deploy pulls it as it is.
     Image { image: String },
@@ -26,12 +34,117 @@ pub struct Health {
     /// Give up (and keep the old release) after this many seconds.
     pub timeout_seconds: u64,
     pub interval_ms: u64,
+    /// Consecutive failed probes (after the start period) that fail the deploy before
+    /// `timeout_seconds` is up. 0 (default): only the timeout ends the wait.
+    pub retries: u32,
+    /// Grace period after the container started: it is added to `timeout_seconds`, and probes that
+    /// fail during it do not count towards `retries`. A probe that succeeds in it is healthy.
+    pub start_period_secs: u64,
 }
 
 impl Default for Health {
     fn default() -> Self {
-        Self { path: "/".into(), timeout_seconds: 60, interval_ms: 1000 }
+        Self {
+            path: "/".into(),
+            timeout_seconds: 60,
+            interval_ms: 1000,
+            retries: 0,
+            start_period_secs: 0,
+        }
     }
+}
+
+pub const MAX_HEALTH_RETRIES: u32 = 100;
+pub const MAX_START_PERIOD_SECS: u64 = 600;
+
+/// Memory and CPU the build of one workload may use (its BuildKit runs on a builder with these
+/// limits). Unset: the engine's `ENGINE_BUILD_MEMORY_MB` / `ENGINE_BUILD_CPUS`, or no limit.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BuildLimits {
+    pub memory_mb: Option<u64>,
+    pub cpus: Option<f64>,
+}
+
+pub const MIN_BUILD_MEMORY_MB: u64 = 256;
+pub const MIN_BUILD_CPUS: f64 = 0.1;
+
+/// Basic authentication in front of a workload's hosts. Only the bcrypt hash is stored.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BasicAuth {
+    pub username: String,
+    pub password_hash: String,
+}
+
+impl std::fmt::Debug for BasicAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BasicAuth").field("username", &self.username).finish_non_exhaustive()
+    }
+}
+
+/// Highest bcrypt cost accepted: every request with credentials costs one hash computation, so a
+/// huge cost would let a client burn the edge's CPU.
+pub const MAX_BCRYPT_COST: u32 = 14;
+
+/// `$2a$`, `$2b$` or `$2y$`, a two-digit cost of 4 to [`MAX_BCRYPT_COST`], 22 salt and 31 hash
+/// characters of bcrypt's base64 alphabet (60 in all).
+pub fn valid_bcrypt_hash(hash: &str) -> bool {
+    let bytes = hash.as_bytes();
+    if bytes.len() != 60 || bytes[0] != b'$' || bytes[1] != b'2' || bytes[3] != b'$' {
+        return false;
+    }
+    let cost = std::str::from_utf8(&bytes[4..6]).ok().and_then(|text| text.parse::<u32>().ok());
+    matches!(bytes[2], b'a' | b'b' | b'y')
+        && bytes[6] == b'$'
+        && bytes[4..6].iter().all(u8::is_ascii_digit)
+        && cost.is_some_and(|cost| (4..=MAX_BCRYPT_COST).contains(&cost))
+        && bytes[7..].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'/')
+}
+
+impl BasicAuth {
+    pub fn validate(&self) -> Result<(), String> {
+        let user = &self.username;
+        if user.is_empty()
+            || user.len() > 64
+            || !user.chars().all(|c| c.is_ascii_graphic() && c != ':' && c != '"' && c != '\\')
+        {
+            return Err("edge.basic_auth.username must be 1 to 64 printable characters \
+                        without spaces, colon, quote or backslash"
+                .into());
+        }
+        if !valid_bcrypt_hash(&self.password_hash) {
+            return Err(format!(
+                "edge.basic_auth.password_hash must be a bcrypt hash ($2a$, $2b$ or $2y$, \
+                 cost 4 to {MAX_BCRYPT_COST}), never a plain password"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Options of the edge (Caddy) for the hosts of one workload.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Edge {
+    /// Answer with `X-Robots-Tag: noindex, nofollow`.
+    pub noindex: bool,
+    pub basic_auth: Option<BasicAuth>,
+}
+
+impl Edge {
+    pub fn validate(&self) -> Result<(), String> {
+        self.basic_auth.as_ref().map_or(Ok(()), BasicAuth::validate)
+    }
+}
+
+/// `nixpacks` is accepted from clients that still send it and stored as `railpack`: Nixpacks
+/// builds are converted to Railpack (what a client reads back is what really builds).
+fn strategy_from_input<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let strategy = Option::<String>::deserialize(deserializer)?;
+    Ok(strategy.map(|name| if name == "nixpacks" { "railpack".to_owned() } else { name }))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -50,13 +163,19 @@ pub struct Spec {
     /// How long the old container keeps running after traffic has moved, so requests in flight
     /// can finish.
     pub drain_seconds: u64,
-    /// `dockerfile` or `railpack`; unset picks by looking for a Dockerfile.
+    /// `dockerfile` or `railpack` (`nixpacks` is read as `railpack`); unset picks by looking for a
+    /// Dockerfile.
+    #[serde(deserialize_with = "strategy_from_input")]
     pub strategy: Option<String>,
     /// Run with a read-only root file system and a small in-memory `/tmp`. Off by default because
     /// many applications write next to their code.
     pub read_only: bool,
     /// User (and group) the container runs as, `uid` or `uid:gid`. Unset keeps the image's user.
     pub user: Option<String>,
+    /// Memory and CPU of this workload's builds.
+    pub build: BuildLimits,
+    /// Per-workload edge options: `X-Robots-Tag` and basic authentication.
+    pub edge: Edge,
 }
 
 impl Default for Spec {
@@ -68,6 +187,8 @@ impl Default for Spec {
             strategy: None,
             read_only: false,
             user: None,
+            build: BuildLimits::default(),
+            edge: Edge::default(),
         }
     }
 }
@@ -104,6 +225,27 @@ impl Spec {
         if self.limits.cpus.is_some_and(|cpus| !(0.01..=MAX_CPUS).contains(&cpus)) {
             return Err(format!("limits.cpus must be between 0.01 and {MAX_CPUS}"));
         }
+        if self.health.retries > MAX_HEALTH_RETRIES {
+            return Err(format!("health.retries must be at most {MAX_HEALTH_RETRIES}"));
+        }
+        if self.health.start_period_secs > MAX_START_PERIOD_SECS {
+            return Err(format!(
+                "health.start_period_secs must be at most {MAX_START_PERIOD_SECS}"
+            ));
+        }
+        if self
+            .build
+            .memory_mb
+            .is_some_and(|mb| !(MIN_BUILD_MEMORY_MB..=MAX_MEMORY_MB).contains(&mb))
+        {
+            return Err(format!(
+                "build.memory_mb must be between {MIN_BUILD_MEMORY_MB} and {MAX_MEMORY_MB}"
+            ));
+        }
+        if self.build.cpus.is_some_and(|cpus| !(MIN_BUILD_CPUS..=MAX_CPUS).contains(&cpus)) {
+            return Err(format!("build.cpus must be between {MIN_BUILD_CPUS} and {MAX_CPUS}"));
+        }
+        self.edge.validate()?;
         if self.drain_seconds > 300 {
             return Err("drain_seconds must be at most 300".into());
         }
@@ -298,7 +440,7 @@ mod tests {
         assert!(bad_path.validate().is_err());
         let tiny = Spec { limits: Limits { memory_mb: Some(1), cpus: None }, ..Spec::default() };
         assert!(tiny.validate().is_err());
-        let unknown = Spec { strategy: Some("nixpacks".into()), ..Spec::default() };
+        let unknown = Spec { strategy: Some("buildpacks".into()), ..Spec::default() };
         assert!(unknown.validate().is_err());
     }
 
@@ -406,9 +548,28 @@ mod tests {
         let source: Source = serde_json::from_str(json).unwrap();
         assert_eq!(
             source,
-            Source::Git { url: "https://example.com/a.git".into(), git_ref: Some("main".into()) }
+            Source::Git {
+                url: "https://example.com/a.git".into(),
+                git_ref: Some("main".into()),
+                base_directory: None,
+                dockerfile: None,
+            }
         );
         assert_eq!(serde_json::to_value(&source).unwrap()["ref"], "main");
+        // The new fields are optional, and absent ones are not written back.
+        assert_eq!(serde_json::to_value(&source).unwrap().get("base_directory"), None);
+        let nested: Source = serde_json::from_str(
+            r#"{"kind":"git","url":"https://example.com/a.git","base_directory":"/apps/web","dockerfile":"/Dockerfile.prod"}"#,
+        )
+        .unwrap();
+        assert!(matches!(&nested, Source::Git { base_directory: Some(b), dockerfile: Some(d), .. }
+            if b == "/apps/web" && d == "/Dockerfile.prod"));
+        assert!(
+            serde_json::from_str::<Source>(
+                r#"{"kind":"git","url":"https://example.com/a.git","context":"x"}"#
+            )
+            .is_err()
+        );
         assert!(serde_json::from_str::<Source>(r#"{"kind":"svn","url":"x"}"#).is_err());
     }
 
@@ -458,5 +619,92 @@ mod tests {
         assert_eq!(EnvScope::parse("both"), Some(EnvScope::Both));
         assert_eq!(EnvScope::parse("secret"), None);
         assert!(EnvScope::Build.at_build() && !EnvScope::Runtime.at_build());
+    }
+
+    #[test]
+    fn nixpacks_is_read_as_railpack_and_reported_as_such() {
+        let spec: Spec = serde_json::from_str(r#"{"strategy":"nixpacks"}"#).unwrap();
+        assert_eq!(spec.strategy.as_deref(), Some("railpack"));
+        assert!(spec.validate().is_ok());
+        assert_eq!(serde_json::to_value(&spec).unwrap()["strategy"], "railpack");
+        let kept: Spec = serde_json::from_str(r#"{"strategy":"dockerfile"}"#).unwrap();
+        assert_eq!(kept.strategy.as_deref(), Some("dockerfile"));
+        let none: Spec = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(none.strategy, None);
+    }
+
+    #[test]
+    fn health_retries_and_start_period_are_bounded_and_optional() {
+        let spec: Spec =
+            serde_json::from_str(r#"{"health":{"retries":3,"start_period_secs":20}}"#).unwrap();
+        assert_eq!((spec.health.retries, spec.health.start_period_secs), (3, 20));
+        assert!(spec.validate().is_ok());
+        let old: Spec = serde_json::from_str(r#"{"health":{"path":"/up"}}"#).unwrap();
+        assert_eq!((old.health.retries, old.health.start_period_secs), (0, 0));
+        for bad in [r#"{"health":{"retries":101}}"#, r#"{"health":{"start_period_secs":601}}"#] {
+            assert!(serde_json::from_str::<Spec>(bad).unwrap().validate().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn build_limits_are_bounded() {
+        let build =
+            |memory_mb, cpus| Spec { build: BuildLimits { memory_mb, cpus }, ..Spec::default() };
+        assert!(build(Some(2048), Some(2.0)).validate().is_ok());
+        assert!(build(Some(MIN_BUILD_MEMORY_MB - 1), None).validate().is_err());
+        assert!(build(Some(MAX_MEMORY_MB + 1), None).validate().is_err());
+        assert!(build(None, Some(0.01)).validate().is_err());
+        assert!(build(None, Some(MAX_CPUS + 1.0)).validate().is_err());
+        assert!(build(None, Some(f64::NAN)).validate().is_err());
+        assert!(serde_json::from_str::<Spec>(r#"{"build":{"ram":1}}"#).is_err());
+    }
+
+    const HASH: &str = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy";
+
+    #[test]
+    fn only_bcrypt_hashes_are_accepted_for_basic_auth() {
+        assert!(valid_bcrypt_hash(HASH));
+        assert!(valid_bcrypt_hash(&HASH.replace("$2a$", "$2y$")));
+        assert!(valid_bcrypt_hash(&HASH.replace("$2a$10$", "$2b$14$")));
+        for bad in [
+            "",
+            "hunter2",
+            "$2a$10$short",
+            // wrong prefix, cost out of range, bad characters, wrong length
+            &HASH.replace("$2a$", "$1a$"),
+            &HASH.replace("$2a$", "$2x$"),
+            &HASH.replace("$2a$10$", "$2a$03$"),
+            &HASH.replace("$2a$10$", "$2a$15$"),
+            &HASH.replace("$2a$10$", "$2a$1x$"),
+            &format!("{HASH}x"),
+            &HASH.replace('N', "!"),
+            "{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=",
+        ] {
+            assert!(!valid_bcrypt_hash(bad), "{bad}");
+        }
+        let auth = |username: &str, hash: &str| BasicAuth {
+            username: username.into(),
+            password_hash: hash.into(),
+        };
+        assert!(auth("admin", HASH).validate().is_ok());
+        for user in ["", "a:b", "a b", "a\"b", &"u".repeat(65)] {
+            assert!(auth(user, HASH).validate().is_err(), "{user:?}");
+        }
+        assert!(auth("admin", "plain-password").validate().is_err());
+        // The hash never shows up in Debug output.
+        assert!(!format!("{:?}", auth("admin", HASH)).contains("N9qo8"));
+    }
+
+    #[test]
+    fn edge_options_are_part_of_the_spec_and_validated() {
+        let json = format!(
+            r#"{{"edge":{{"noindex":true,"basic_auth":{{"username":"u","password_hash":"{HASH}"}}}}}}"#
+        );
+        let spec: Spec = serde_json::from_str(&json).unwrap();
+        assert!(spec.edge.noindex && spec.validate().is_ok());
+        let plain = r#"{"edge":{"basic_auth":{"username":"u","password_hash":"secret"}}}"#;
+        assert!(serde_json::from_str::<Spec>(plain).unwrap().validate().is_err());
+        assert!(serde_json::from_str::<Spec>(r#"{"edge":{"password":"x"}}"#).is_err());
+        assert!(!Spec::default().edge.noindex && Spec::default().edge.basic_auth.is_none());
     }
 }

@@ -23,7 +23,12 @@ fn nonce() -> u128 {
 
 async fn workload(client: &tokio_postgres::Client, tag: &str) -> String {
     let id = format!("{tag}{:x}", nonce());
-    let source = Source::Git { url: "https://example.com/app.git".into(), git_ref: None };
+    let source = Source::Git {
+        url: "https://example.com/app.git".into(),
+        git_ref: None,
+        base_directory: None,
+        dockerfile: None,
+    };
     let new = NewWorkload {
         id: id.clone(),
         source: Some(source),

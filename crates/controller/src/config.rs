@@ -70,6 +70,16 @@ fn shadow_max_load() -> Result<f64, String> {
     }
 }
 
+/// A build limit from the environment: unset or empty is no limit.
+fn limit<T: std::str::FromStr>(name: &str, what: &str) -> Result<Option<T>, String> {
+    match std::env::var(name) {
+        Ok(value) if !value.is_empty() => {
+            value.parse().map(Some).map_err(|_| format!("{name} must be {what}"))
+        }
+        _ => Ok(None),
+    }
+}
+
 fn number(name: &str, default: u64) -> Result<u64, String> {
     match std::env::var(name) {
         Ok(value) => value.parse().map_err(|_| format!("{name} must be a whole number")),
@@ -150,6 +160,10 @@ impl Config {
             )?),
             output_limit: number("ENGINE_BUILD_OUTPUT_MB", 64)?.saturating_mul(1024 * 1024),
             builder: std::env::var("ENGINE_BUILDER").ok().filter(|name| !name.is_empty()),
+            default_memory_mb: limit("ENGINE_BUILD_MEMORY_MB", "a whole number of MiB")?
+                .filter(|mb| *mb > 0),
+            default_cpus: limit::<f64>("ENGINE_BUILD_CPUS", "a number of CPUs")?
+                .filter(|cpus| cpus.is_finite() && *cpus > 0.0),
             allow_local_sources: std::env::var("ENGINE_ALLOW_LOCAL_SOURCES").as_deref()
                 == Ok("true"),
         };

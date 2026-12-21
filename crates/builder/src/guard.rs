@@ -194,6 +194,25 @@ pub fn refuse_escaping_symlinks(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The real path of `relative` under `root`, which must exist and be a directory (`file`: a file).
+/// Links are resolved, and the result must still be under the real `root`: a link that leaves the
+/// tree is refused here whatever the earlier walk saw.
+pub fn resolve_inside(root: &Path, relative: &str, file: bool) -> Result<PathBuf, String> {
+    let real_root = root.canonicalize().map_err(|error| format!("reading the source: {error}"))?;
+    let found = real_root
+        .join(relative)
+        .canonicalize()
+        .map_err(|_| format!("{relative} does not exist in the repository"))?;
+    if !found.starts_with(&real_root) {
+        return Err(format!("{relative} resolves to a path outside the repository"));
+    }
+    match (file, found.is_file(), found.is_dir()) {
+        (true, true, _) | (false, _, true) => Ok(found),
+        (true, ..) => Err(format!("{relative} is not a file")),
+        (false, ..) => Err(format!("{relative} is not a directory")),
+    }
+}
+
 /// Whether a link at `dir` (relative to the root) with this target stays under the root, judged
 /// by the path alone. Only leading `..` are allowed: a `..` after a name is read differently once
 /// that name is itself a link (`a/l/..` with `a/l -> ../..` leaves the tree although the path

@@ -174,7 +174,12 @@ async fn an_idle_app_sleeps_and_a_request_wakes_it() {
     let stranger = "stranger.sleep-test.example";
 
     let spec = Spec {
-        health: Health { path: "/".into(), timeout_seconds: 120, interval_ms: 200 },
+        health: Health {
+            path: "/".into(),
+            timeout_seconds: 120,
+            interval_ms: 200,
+            ..Health::default()
+        },
         drain_seconds: 0,
         ..Spec::default()
     };

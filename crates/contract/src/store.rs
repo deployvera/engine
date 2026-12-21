@@ -178,11 +178,90 @@ pub async fn enqueue_build(
     workload_id: &str,
     git_ref: Option<&str>,
 ) -> Result<Release, Error> {
+    enqueue_build_with_token(client, workload_id, git_ref, None).await
+}
+
+/// [`enqueue_build`] for a private repository: `git_token` is kept for an hour in
+/// `engine.release_credentials` (not on the release), read for the clone and deleted right after
+/// it, or when the release ends or is cancelled.
+pub async fn enqueue_build_with_token(
+    client: &Client,
+    workload_id: &str,
+    git_ref: Option<&str>,
+    git_token: Option<&str>,
+) -> Result<Release, Error> {
     let sql = format!(
         "INSERT INTO engine.releases (workload_id, status, source_ref)
          VALUES ($1, 'queued', $2) RETURNING {RELEASE_COLUMNS}"
     );
-    Ok(to_release(&client.query_one(&sql, &[&workload_id, &git_ref]).await?, None))
+    let Some(token) = git_token else {
+        return Ok(to_release(&client.query_one(&sql, &[&workload_id, &git_ref]).await?, None));
+    };
+    client.batch_execute("BEGIN").await?;
+    let result = async {
+        let row = client.query_one(&sql, &[&workload_id, &git_ref]).await?;
+        store_git_token(client, row.get("id"), token).await?;
+        Ok::<_, tokio_postgres::Error>(row)
+    }
+    .await;
+    match result {
+        Ok(row) => {
+            client.batch_execute("COMMIT").await?;
+            Ok(to_release(&row, None))
+        }
+        Err(error) => {
+            let _ = client.batch_execute("ROLLBACK").await;
+            Err(error.into())
+        }
+    }
+}
+
+/// Stops a queued or building normal release: it becomes `cancelled`, its token is deleted. The
+/// controller sees the status change and kills the running build. `None` when the release is
+/// not in one of those states (or not of this workload); the caller reads it to say why.
+pub async fn cancel_release(
+    client: &Client,
+    workload_id: &str,
+    release_id: i64,
+) -> Result<Option<Release>, Error> {
+    let sql = format!(
+        "UPDATE engine.releases SET status = 'cancelled', error = 'cancelled by request',
+             log = log || 'cancelled by request' || chr(10), finished_at = now()
+         WHERE id = $1 AND workload_id = $2 AND kind = 'normal'
+           AND status IN ('queued', 'building')
+         RETURNING {RELEASE_COLUMNS}"
+    );
+    let row = client.query_opt(&sql, &[&release_id, &workload_id]).await?;
+    if row.is_some() {
+        drop_git_token(client, release_id).await?;
+    }
+    Ok(row.map(|row| to_release(&row, None)))
+}
+
+/// Inserts the token of a release and removes expired ones.
+async fn store_git_token(
+    client: &Client,
+    release_id: i64,
+    token: &str,
+) -> Result<(), tokio_postgres::Error> {
+    client.execute("DELETE FROM engine.release_credentials WHERE expires_at < now()", &[]).await?;
+    let insert = format!(
+        "INSERT INTO engine.release_credentials (release_id, git_token, expires_at)
+         VALUES ($1, $2, now() + interval '{GIT_TOKEN_TTL}')"
+    );
+    client.execute(&insert, &[&release_id, &token]).await?;
+    Ok(())
+}
+
+/// Deletes the tokens of releases that are over (failed, cancelled, replaced).
+pub async fn drop_finished_git_tokens(client: &Client) -> Result<u64, Error> {
+    Ok(client
+        .execute(
+            "DELETE FROM engine.release_credentials c USING engine.releases r
+             WHERE r.id = c.release_id AND r.status IN ('cancelled', 'failed')",
+            &[],
+        )
+        .await?)
 }
 
 /// Arbitrary constant: serializes the shadow queue's count-then-insert across connections.
@@ -227,15 +306,7 @@ pub async fn enqueue_shadow_with_token(
         client.execute("SELECT pg_advisory_xact_lock($1)", &[&SHADOW_QUEUE_LOCK]).await?;
         let row = client.query_opt(&sql, &[&workload_id, &git_ref, &external, &max_queued]).await?;
         if let (Some(row), Some(token)) = (&row, git_token) {
-            let id: i64 = row.get("id");
-            client
-                .execute("DELETE FROM engine.release_credentials WHERE expires_at < now()", &[])
-                .await?;
-            let insert = format!(
-                "INSERT INTO engine.release_credentials (release_id, git_token, expires_at)
-                 VALUES ($1, $2, now() + interval '{GIT_TOKEN_TTL}')"
-            );
-            client.execute(&insert, &[&id, &token]).await?;
+            store_git_token(client, row.get("id"), token).await?;
         }
         Ok::<_, tokio_postgres::Error>(row)
     }

@@ -8,7 +8,7 @@ use crate::plan::{self, RouteView, WorkloadView};
 use crate::runtime::{ContainerSpec, Instance, Runtime};
 use crate::swap::{Plan, retire, start_and_wait};
 use crate::watch::watched;
-use builder::{Build, Log, Strategy};
+use builder::{Build, BuildOptions, Log, Strategy};
 use contract::model::{Source, Workload};
 use contract::store;
 use std::collections::{HashMap, HashSet};
@@ -25,6 +25,8 @@ const MAX_LOG_BYTES: usize = 2 * 1024 * 1024;
 const STOP_GRACE: Duration = Duration::from_secs(10);
 /// How often a shadow build looks for customer builds: while it waits to start, and while it runs.
 const SHADOW_POLL: Duration = Duration::from_secs(5);
+/// How often a running customer build looks for a cancel request.
+const CANCEL_POLL: Duration = Duration::from_secs(1);
 
 /// What a job needs.
 pub struct Ctx<'a, R> {
@@ -171,6 +173,8 @@ async fn next_release(client: &Client, workload_id: &str) -> Result<Option<Pendi
         )
         .await
         .map_err(text)?;
+    // A replaced release will never clone: its token goes now, not when it expires.
+    store::drop_finished_git_tokens(client).await.map_err(text)?;
     let row = client
         .query_opt(
             "SELECT id, status, kind, source_ref, image FROM engine.releases
@@ -264,19 +268,47 @@ async fn set_status(client: &Client, release_id: i64, status: &str) -> Result<()
         .map_err(text)
 }
 
+/// Moves a queued release to `building`. `false` when it is no longer queued (cancelled while it
+/// waited for a build slot): it must not start.
+async fn claim_build(client: &Client, release_id: i64) -> Result<bool, String> {
+    client
+        .execute(
+            "UPDATE engine.releases SET status = 'building' WHERE id = $1 AND status = 'queued'",
+            &[&release_id],
+        )
+        .await
+        .map(|changed| changed > 0)
+        .map_err(text)
+}
+
+/// Resolves once the release has been cancelled through the API. A failed read counts as "not
+/// yet".
+async fn release_cancelled(client: &Client, release_id: i64) {
+    loop {
+        sleep(CANCEL_POLL).await;
+        let row = client
+            .query_opt("SELECT status FROM engine.releases WHERE id = $1", &[&release_id])
+            .await;
+        if matches!(row, Ok(Some(row)) if row.get::<_, String>(0) == "cancelled") {
+            return;
+        }
+    }
+}
+
 /// Records a failure: the release is `failed` with the reason, the previous release keeps serving.
+/// A release that was cancelled meanwhile stays cancelled. Its repository token is deleted.
 async fn fail_release(client: &Client, release_id: i64, reason: &str) -> Result<(), String> {
     eprintln!("release {release_id} failed: {reason}");
     let line = format!("ERROR: {reason}\n");
     client
         .execute(
             "UPDATE engine.releases SET status = 'failed', error = $2, log = log || $3,
-                 finished_at = now() WHERE id = $1",
+                 finished_at = now() WHERE id = $1 AND status <> 'cancelled'",
             &[&release_id, &reason, &line],
         )
         .await
-        .map(|_| ())
-        .map_err(text)
+        .map_err(text)?;
+    store::drop_git_token(client, release_id).await.map_err(text)
 }
 
 /// Fetches and builds. `Ok(None)` means the build failed and was recorded; `Err` is a database
@@ -287,24 +319,35 @@ async fn build_phase<R: Runtime>(
     pending: &Pending,
 ) -> Result<Option<String>, String> {
     let _permit = ctx.builds.acquire().await.map_err(text)?;
-    set_status(ctx.client, pending.id, "building").await?;
-    let built =
-        logged(
+    if !claim_build(ctx.client, pending.id).await? {
+        return Ok(None); // cancelled while it waited for a slot
+    }
+    // Dropping the build kills its process group; the slot (`_permit`) is free as soon as this
+    // function returns.
+    let built = tokio::select! {
+        built = logged(
             ctx.client,
             pending.id,
             |log| async move { build(ctx, workload, pending, &log).await },
-        )
-        .await;
+        ) => built,
+        () = release_cancelled(ctx.client, pending.id) => {
+            eprintln!("release {} was cancelled, its build was stopped", pending.id);
+            return Ok(None);
+        }
+    };
     match built.map(|(image, _)| image) {
         Ok(image) => {
-            ctx.client
+            let kept = ctx
+                .client
                 .execute(
-                    "UPDATE engine.releases SET status = 'built', image = $2 WHERE id = $1",
+                    "UPDATE engine.releases SET status = 'built', image = $2
+                     WHERE id = $1 AND status = 'building'",
                     &[&pending.id, &image],
                 )
                 .await
                 .map_err(text)?;
-            Ok(Some(image))
+            // Cancelled in the last moment: the finished image is left to the image cleanup.
+            Ok((kept > 0).then_some(image))
         }
         Err(reason) => {
             fail_release(ctx.client, pending.id, &reason).await?;
@@ -319,7 +362,7 @@ async fn build<R: Runtime>(
     pending: &Pending,
     log: &Log,
 ) -> Result<(String, Strategy), String> {
-    let Some(Source::Git { url, git_ref }) = &workload.source else {
+    let Some(Source::Git { url, git_ref, base_directory, dockerfile }) = &workload.source else {
         return Err("only workloads with a git source can be built".into());
     };
     let dir = tempfile::Builder::new()
@@ -331,13 +374,10 @@ async fn build<R: Runtime>(
     tokio::fs::create_dir_all(&scratch).await.map_err(text)?;
 
     let requested = pending.source_ref.as_deref().or(git_ref.as_deref());
-    // A shadow release of a private repository carries a short-lived read token (never logged:
-    // the builder masks it in git's output).
-    let token = match pending.kind.as_str() {
-        "shadow" => store::git_token(ctx.client, pending.id).await.map_err(text)?,
-        _ => None,
-    };
-    let commit = builder::fetch_git_with_token(
+    // A release of a private repository carries a short-lived read token (never logged: the
+    // builder masks it in git's output).
+    let token = store::git_token(ctx.client, pending.id).await.map_err(text)?;
+    let fetched = builder::fetch_git_with_token(
         url,
         requested,
         &source,
@@ -345,7 +385,13 @@ async fn build<R: Runtime>(
         &ctx.config.tools,
         log,
     )
-    .await?;
+    .await;
+    // A customer build needs the token for the clone only. A shadow build may be stopped and
+    // queued again before it ends, so its token stays until the release is over.
+    if token.is_some() && pending.kind != "shadow" {
+        store::drop_git_token(ctx.client, pending.id).await.map_err(text)?;
+    }
+    let commit = fetched?;
     let _ = log.send(format!("commit {commit}"));
     ctx.client
         .execute(
@@ -362,8 +408,20 @@ async fn build<R: Runtime>(
         let names: Vec<&str> = secrets.iter().map(|(key, _)| key.as_str()).collect();
         let _ = log.send(format!("build variables: {}", names.join(", ")));
     }
-    let request =
-        Build { context: &source, tag: &tag, strategy, scratch: &scratch, secrets: &secrets };
+    let build_limits = &workload.spec.build;
+    let request = Build {
+        context: &source,
+        tag: &tag,
+        strategy,
+        scratch: &scratch,
+        secrets: &secrets,
+        options: BuildOptions {
+            base_directory: base_directory.as_deref(),
+            dockerfile: dockerfile.as_deref(),
+            memory_mb: build_limits.memory_mb,
+            cpus: build_limits.cpus,
+        },
+    };
     let built = builder::build(&request, &ctx.config.tools, log).await;
     // The cache grows with every build, successful or not.
     if let Err(error) =
@@ -587,6 +645,8 @@ async fn deploy_phase<R: Runtime>(
         health_path: health.path.clone(),
         timeout: Duration::from_secs(health.timeout_seconds),
         interval: Duration::from_millis(health.interval_ms),
+        retries: health.retries,
+        start_period: Duration::from_secs(health.start_period_secs),
     };
     let drain = Duration::from_secs(workload.spec.drain_seconds);
 
