@@ -4,7 +4,7 @@
 //! reload while the fetch runs in the background (see `coolify::get_now`, `traffic::get_now`).
 
 use super::host_routes::{RELOAD_WHILE_LOADING, coolify_data, coolify_notes, current};
-use super::pages::esc;
+use super::pages::{self, esc};
 use super::traffic::{self, Fetched as Traffic};
 use super::{Admin, Signed, failed, inventory, not_found, page};
 use axum::extract::{Extension, Path, Query, State};
@@ -68,6 +68,9 @@ pub async fn workloads(
 ) -> Result<Response, Response> {
     let client = admin.app.pool.get().await.map_err(failed)?;
     let list = store::list_workloads(&client).await.map_err(failed)?;
+    let shadow = store::list_shadow(&client, pages::SHADOW_ROWS, pages::SHADOW_LOG_CHARS)
+        .await
+        .map_err(failed)?;
     drop(client);
     let found = admin.coolify.get_now(false).await;
     let data = coolify_data(&found);
@@ -103,6 +106,7 @@ pub async fn workloads(
     let shown = inventory::apply(rows, &filter);
     let mut body = loading_body(&notes, matches!(found, super::coolify::Fetched::Loading));
     body.push_str(&inventory::workloads_page(&shown, &filter, now(), traffic.is_some()));
+    body.push_str(&pages::shadow_section(&shadow));
     Ok(page(&me, "workloads", "Workloads", &body))
 }
 

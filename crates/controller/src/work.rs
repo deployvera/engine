@@ -331,7 +331,21 @@ async fn build<R: Runtime>(
     tokio::fs::create_dir_all(&scratch).await.map_err(text)?;
 
     let requested = pending.source_ref.as_deref().or(git_ref.as_deref());
-    let commit = builder::fetch_git(url, requested, &source, &ctx.config.tools, log).await?;
+    // A shadow release of a private repository carries a short-lived read token (never logged:
+    // the builder masks it in git's output).
+    let token = match pending.kind.as_str() {
+        "shadow" => store::git_token(ctx.client, pending.id).await.map_err(text)?,
+        _ => None,
+    };
+    let commit = builder::fetch_git_with_token(
+        url,
+        requested,
+        &source,
+        token.as_deref(),
+        &ctx.config.tools,
+        log,
+    )
+    .await?;
     let _ = log.send(format!("commit {commit}"));
     ctx.client
         .execute(
@@ -370,6 +384,75 @@ fn shadow_must_yield(normal_queued: i64) -> bool {
     normal_queued > 0
 }
 
+/// Shadow builds run one at a time engine-wide.
+static ONE_SHADOW: Semaphore = Semaphore::const_new(1);
+
+/// Why a shadow build must not start now: a customer build is queued or building, or the host is
+/// loaded. Checked when the build would start; nothing waits or polls for it to clear.
+async fn shadow_skip_reason<R: Runtime>(ctx: &Ctx<'_, R>) -> Result<Option<&'static str>, String> {
+    let (queued, building) = normal_builds(ctx.client).await?;
+    if !shadow_may_start(queued, building) {
+        return Ok(Some("customer_build"));
+    }
+    let load = std::fs::read_to_string("/proc/loadavg")
+        .map(|text| crate::facts::parse_loadavg(&text)[0])
+        .unwrap_or(0.0); // no /proc (not Linux): not busy
+    Ok(host_loaded(load, ctx.config.policy.shadow_max_load).then_some("host_load"))
+}
+
+fn host_loaded(load: f64, max: f64) -> bool {
+    max > 0.0 && load > max
+}
+
+/// Ends a shadow release that was not started. The platform can queue it again.
+async fn skip_shadow(client: &Client, release_id: i64, reason: &str) -> Result<(), String> {
+    let stats = serde_json::json!({ "reason": reason });
+    let line = format!("skipped: {reason}; nothing was built\n");
+    client
+        .execute(
+            "UPDATE engine.releases SET status = 'skipped_busy', build_stats = $2, error = NULL,
+                 log = log || $3, finished_at = now() WHERE id = $1",
+            &[&release_id, &stats, &line],
+        )
+        .await
+        .map_err(text)?;
+    store::drop_git_token(client, release_id).await.map_err(text)
+}
+
+/// A short class for a failed build, for the comparison with the platform's result.
+fn error_class(reason: &str) -> &'static str {
+    if reason.contains("timed out") || reason.contains("took longer") {
+        "timeout"
+    } else if reason.contains("printed more than") {
+        "output_limit"
+    } else if reason.starts_with("git ") || reason.contains("repository") {
+        "clone"
+    } else if reason.starts_with("docker ") || reason.contains("railpack") {
+        "build"
+    } else {
+        "other"
+    }
+}
+
+/// A failed shadow build: the reason, its class and how long it ran, and the token is gone.
+async fn fail_shadow(
+    client: &Client,
+    release_id: i64,
+    reason: &str,
+    seconds: f64,
+) -> Result<(), String> {
+    fail_release(client, release_id, reason).await?;
+    let stats = serde_json::json!({ "seconds": seconds, "error_class": error_class(reason) });
+    client
+        .execute(
+            "UPDATE engine.releases SET build_stats = $2 WHERE id = $1",
+            &[&release_id, &stats],
+        )
+        .await
+        .map_err(text)?;
+    store::drop_git_token(client, release_id).await.map_err(text)
+}
+
 /// How many normal releases are queued and building.
 async fn normal_builds(client: &Client) -> Result<(i64, i64), String> {
     let row = client
@@ -405,16 +488,14 @@ async fn shadow_phase<R: Runtime>(
     workload: &Workload,
     pending: &Pending,
 ) -> Result<(), String> {
-    let (queued, building) = normal_builds(ctx.client).await?;
-    if !shadow_may_start(queued, building) {
-        // Back to the job loop, which runs a queued normal release of this workload first.
-        sleep(SHADOW_POLL).await;
-        return Ok(());
+    // One shadow build at a time, whatever `ENGINE_BUILD_CONCURRENCY` is.
+    let _only_shadow = ONE_SHADOW.acquire().await.map_err(text)?;
+    if let Some(reason) = shadow_skip_reason(ctx).await? {
+        return skip_shadow(ctx.client, pending.id, reason).await;
     }
     let _permit = ctx.builds.acquire().await.map_err(text)?;
-    let (queued, building) = normal_builds(ctx.client).await?; // it may have waited for the permit
-    if !shadow_may_start(queued, building) {
-        return Ok(());
+    if let Some(reason) = shadow_skip_reason(ctx).await? {
+        return skip_shadow(ctx.client, pending.id, reason).await; // it waited for the permit
     }
     set_status(ctx.client, pending.id, "building").await?;
     let started = Instant::now();
@@ -440,7 +521,7 @@ async fn shadow_phase<R: Runtime>(
     let seconds = started.elapsed().as_secs_f64();
     let (tag, strategy) = match built {
         Ok(built) => built,
-        Err(reason) => return fail_release(ctx.client, pending.id, &reason).await,
+        Err(reason) => return fail_shadow(ctx.client, pending.id, &reason, seconds).await,
     };
     let image_bytes = match ctx.runtime.image_size(&tag).await {
         Ok(bytes) => Some(bytes),
@@ -465,8 +546,8 @@ async fn shadow_phase<R: Runtime>(
             &[&pending.id, &stats],
         )
         .await
-        .map(|_| ())
-        .map_err(text)
+        .map_err(text)?;
+    store::drop_git_token(ctx.client, pending.id).await.map_err(text)
 }
 
 /// Starts the new container, waits for it, moves the route, retires the old containers.
@@ -710,7 +791,7 @@ async fn converge<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &str) -> Result<(),
 
 #[cfg(test)]
 mod tests {
-    use super::{shadow_may_start, shadow_must_yield};
+    use super::{error_class, host_loaded, shadow_may_start, shadow_must_yield};
 
     #[test]
     fn a_shadow_build_starts_only_on_an_idle_customer_queue() {
@@ -724,5 +805,25 @@ mod tests {
     fn a_running_shadow_build_yields_to_a_queued_customer_build_only() {
         assert!(!shadow_must_yield(0));
         assert!(shadow_must_yield(1));
+    }
+
+    #[test]
+    fn a_loaded_host_skips_shadow_builds_unless_the_check_is_off() {
+        assert!(host_loaded(3.0, 2.0));
+        assert!(!host_loaded(1.0, 2.0));
+        assert!(!host_loaded(99.0, 0.0));
+    }
+
+    #[test]
+    fn failures_get_a_short_class() {
+        assert_eq!(error_class("git clone failed: exit status: 128"), "clone");
+        assert_eq!(error_class("the repository host does not resolve"), "clone");
+        assert_eq!(error_class("docker buildx build failed: exit status: 1"), "build");
+        assert_eq!(error_class("the build took longer than 1800 s and was stopped"), "timeout");
+        assert_eq!(
+            error_class("docker buildx build printed more than 64 MiB and was stopped"),
+            "output_limit"
+        );
+        assert_eq!(error_class("disk full"), "other");
     }
 }

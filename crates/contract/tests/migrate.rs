@@ -34,6 +34,7 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
             "host_topology",
             "instances",
             "nodes",
+            "release_credentials",
             "releases",
             "routes",
             "schema_version",

@@ -295,6 +295,77 @@ pub fn log_tail(log: &str) -> (&str, bool) {
     (&log[start..], true)
 }
 
+/// Shadow builds shown on the Workloads page.
+pub const SHADOW_ROWS: i64 = 20;
+/// Characters of the log's end shown for a failed shadow build.
+pub const SHADOW_LOG_CHARS: i32 = 1500;
+
+fn number_cell(value: Option<f64>, scale: f64, digits: usize) -> String {
+    value.map_or_else(|| "-".to_owned(), |v| format!("{:.digits$}", v / scale))
+}
+
+/// The newest shadow builds: the engine's result next to what Coolify did with the same commit
+/// (`external`, sent by the platform). Read-only; a failed or skipped one carries its error class
+/// and the end of its log.
+pub fn shadow_section(rows: &[Release]) -> String {
+    let mut out = String::from("<h2>Shadow builds</h2>");
+    if rows.is_empty() {
+        out.push_str("<p>None yet.</p>");
+        return out;
+    }
+    out.push_str(
+        "<table><tr><th>When</th><th>Workload</th><th>Engine</th><th>Seconds</th>\
+         <th>Image MB</th><th>Strategy</th><th>Class</th><th>Coolify</th><th>Coolify s</th>\
+         <th>Same</th></tr>",
+    );
+    for row in rows {
+        let stats = row.build_stats.as_ref();
+        let text = |key: &str| stats.and_then(|v| v[key].as_str()).unwrap_or("-");
+        let seconds = stats.and_then(|v| v["seconds"].as_f64());
+        let bytes = stats.and_then(|v| v["image_bytes"].as_f64());
+        let outside = row.external.as_ref();
+        let outside_status = outside.and_then(|v| v["status"].as_str());
+        let outside_seconds = outside.and_then(|v| v["seconds"].as_f64());
+        let engine_ok = match row.status.as_str() {
+            "shadowed" => Some(true),
+            "failed" => Some(false),
+            _ => None,
+        };
+        let same = match (engine_ok, outside_status) {
+            (Some(engine), Some(status @ ("finished" | "failed"))) => {
+                if engine == (status == "finished") { "yes" } else { "NO" }
+            }
+            _ => "-",
+        };
+        let class = if row.status == "skipped_busy" { text("reason") } else { text("error_class") };
+        out.push_str(&format!(
+            "<tr><td>{when}</td><td><a href=\"/workloads/{w}/releases/{id}\">{w}</a></td>\
+             <td>{pill}</td><td>{secs}</td><td>{mb}</td><td>{strategy}</td><td>{class}</td>\
+             <td>{outside}</td><td>{outside_secs}</td><td>{same}</td></tr>",
+            when = esc(&row.created_at),
+            w = esc(&row.workload_id),
+            id = row.id,
+            pill = release_pill(&row.status),
+            secs = number_cell(seconds, 1.0, 1),
+            mb = number_cell(bytes, 1_048_576.0, 0),
+            strategy = esc(text("strategy")),
+            class = esc(class),
+            outside = esc(outside_status.unwrap_or("-")),
+            outside_secs = number_cell(outside_seconds, 1.0, 1),
+        ));
+        if row.status == "failed" {
+            let tail = row.log.as_deref().unwrap_or("");
+            out.push_str(&format!(
+                "<tr><td colspan=\"10\"><details><summary>{error}</summary><pre>{tail}</pre></details></td></tr>",
+                error = esc(row.error.as_deref().unwrap_or("failed")),
+                tail = esc(tail),
+            ));
+        }
+    }
+    out.push_str("</table>");
+    out
+}
+
 pub fn release(release: &Release) -> String {
     let (log, cut) = log_tail(release.log.as_deref().unwrap_or(""));
     let note = if cut { "<p>Only the last 200 KB of the log are shown.</p>" } else { "" };
@@ -338,6 +409,49 @@ mod tests {
             observed_generation: observed,
             current_release: current,
         }
+    }
+
+    fn shadow(status: &str, stats: Value, external: Option<Value>) -> Release {
+        Release {
+            id: 7,
+            workload_id: "app".into(),
+            status: status.into(),
+            source_ref: None,
+            image: None,
+            error: Some("git clone failed: <b>x</b>".into()),
+            created_at: "2026-12-21T10:00:00Z".into(),
+            finished_at: None,
+            kind: "shadow".into(),
+            external,
+            build_stats: Some(stats),
+            log: Some("last line <script>".into()),
+        }
+    }
+
+    #[test]
+    fn the_shadow_section_compares_both_builders_and_escapes_everything() {
+        assert!(shadow_section(&[]).contains("None yet"));
+        let rows = [
+            shadow(
+                "shadowed",
+                serde_json::json!({"seconds": 61.25, "image_bytes": 104857600, "strategy": "railpack"}),
+                Some(serde_json::json!({"status": "finished", "seconds": 90})),
+            ),
+            shadow(
+                "failed",
+                serde_json::json!({"seconds": 3.0, "error_class": "clone"}),
+                Some(serde_json::json!({"status": "finished", "seconds": 80})),
+            ),
+            shadow("skipped_busy", serde_json::json!({"reason": "host_load"}), None),
+        ];
+        let html = shadow_section(&rows);
+        assert!(
+            html.contains("61.2") && html.contains("<td>100</td>") && html.contains("railpack")
+        );
+        assert!(html.contains("<td>yes</td>") && html.contains("<td>NO</td>"));
+        assert!(html.contains("<td>clone</td>") && html.contains("<td>host_load</td>"));
+        assert!(!html.contains("<b>x</b>") && !html.contains("<script>"));
+        assert!(html.contains("&lt;script&gt;"));
     }
 
     #[test]

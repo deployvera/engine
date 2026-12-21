@@ -56,6 +56,17 @@ impl External {
     }
 }
 
+/// A repository read token. `Debug` never shows it, so no log line or error can.
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub struct Token(String);
+
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Token(***)")
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateBody {
@@ -63,6 +74,9 @@ pub struct CreateBody {
     #[serde(rename = "ref")]
     git_ref: Option<String>,
     external: Option<External>,
+    /// Read token for a private repository (https only), good for an hour; kept in
+    /// `engine.release_credentials`, never on the release and never returned.
+    git_token: Option<Token>,
 }
 
 /// Queues a shadow build of a git workload. Nothing about the workload changes: no replicas, no
@@ -84,13 +98,22 @@ pub async fn create(
         Some(Source::Image { .. }) => {
             return Err(ApiError::bad_request("shadow builds need a git source, not an image"));
         }
-        Some(Source::Git { .. }) => {}
+        Some(Source::Git { url, .. }) => {
+            if let Some(Token(token)) = &body.git_token {
+                builder::validate_git_token(token).map_err(ApiError::bad_request)?;
+                if !url.starts_with("https://") {
+                    return Err(ApiError::bad_request("a git token needs an https repository URL"));
+                }
+            }
+        }
     }
-    let queued = store::enqueue_shadow(
+    let token = body.git_token.as_ref().map(|Token(token)| token.as_str());
+    let queued = store::enqueue_shadow_with_token(
         &client,
         &id,
         body.git_ref.as_deref(),
         external.as_ref(),
+        token,
         max_queued(),
     )
     .await?;
@@ -189,7 +212,8 @@ pub async fn report(
              count(*) FILTER (WHERE comparable),
              count(*) FILTER (WHERE comparable AND agrees),
              percentile_cont(0.5) WITHIN GROUP (ORDER BY engine_seconds),
-             percentile_cont(0.5) WITHIN GROUP (ORDER BY external_seconds)
+             percentile_cont(0.5) WITHIN GROUP (ORDER BY external_seconds),
+             count(*) FILTER (WHERE status = 'skipped_busy')
          FROM (
              SELECT status,
                  status IN ('shadowed', 'failed')
@@ -210,7 +234,7 @@ pub async fn report(
                   THEN (build_stats->>'seconds')::float8 END,
              CASE WHEN jsonb_typeof(external->'seconds') = 'number'
                   THEN (external->>'seconds')::float8 END,
-             to_char(created_at AT TIME ZONE 'UTC', {TIME_FORMAT})
+             to_char(created_at AT TIME ZONE 'UTC', {TIME_FORMAT}), build_stats->>'error_class'
          FROM engine.releases
          WHERE kind = 'shadow' AND created_at >= {window}
            AND status IN ('shadowed', 'failed')
@@ -232,6 +256,7 @@ pub async fn report(
                 "external_seconds": row.get::<_, Option<f64>>(6),
                 "error": row.get::<_, Option<String>>(3),
                 "created_at": row.get::<_, String>(7),
+                "error_class": row.get::<_, Option<String>>(8),
             })
         })
         .collect();
@@ -240,6 +265,7 @@ pub async fn report(
         "total": row.get::<_, i64>(1),
         "engine": { "finished": row.get::<_, i64>(2), "failed": row.get::<_, i64>(3) },
         "pending": row.get::<_, i64>(4),
+        "skipped_busy": row.get::<_, i64>(9),
         "compared": compared,
         "parity": {
             "count": agreeing,

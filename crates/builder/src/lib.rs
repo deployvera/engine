@@ -119,12 +119,13 @@ pub fn validate_git_url(url: &str, allow_local: bool) -> Result<(), String> {
     }
     let allowed = url.starts_with("https://")
         || url.starts_with("http://")
-        || url.starts_with("ssh://")
         || (allow_local && url.starts_with("file://"));
     if allowed {
         Ok(())
     } else {
-        Err("repository URL must start with https://, http:// or ssh://".into())
+        // `ssh://` is not accepted: ssh would run with the controller's `HOME` and keys, and the
+        // connection cannot be pinned to the addresses that were checked (security review, 12).
+        Err("repository URL must start with https:// or http://".into())
     }
 }
 
@@ -344,18 +345,41 @@ fn git(args: &[&str]) -> Command {
 /// `git` for a network fetch: only the transports a repository URL may use, no redirects (a
 /// redirect from a public host to an internal one would skip the address check), and the
 /// connection pinned to the addresses that were checked.
-fn git_fetch(pins: &[String], allow_local: bool, args: &[&str]) -> Command {
+///
+/// A token reaches git only through the environment: a credential helper that echoes
+/// `$ENGINE_GIT_TOKEN`, so it is on no command line, in no URL and in no file git writes. git asks
+/// the helper only after the server answers 401, and redirects are off, so it goes to the one host
+/// of the URL.
+fn git_fetch(pins: &[String], allow_local: bool, token: Option<&str>, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     command.arg("-c").arg("protocol.allow=never");
-    for transport in ["https", "http", "ssh"] {
+    for transport in ["https", "http"] {
         command.arg("-c").arg(format!("protocol.{transport}.allow=always"));
     }
     if allow_local {
         command.arg("-c").arg("protocol.file.allow=always");
     }
     command.arg("-c").arg("http.followRedirects=false");
+    if let Some(token) = token {
+        // The first, empty helper clears any helper from the system or global git config.
+        command.arg("-c").arg("credential.helper=");
+        command.arg("-c").arg(TOKEN_HELPER);
+        command.env(TOKEN_ENV, token);
+    }
     command.args(pins).args(args).env("GIT_TERMINAL_PROMPT", "0");
     command
+}
+
+const TOKEN_ENV: &str = "ENGINE_GIT_TOKEN";
+/// `x-access-token` is the user name GitHub expects with an installation or user token.
+const TOKEN_HELPER: &str = "credential.helper=!f() { echo username=x-access-token; echo \"password=$ENGINE_GIT_TOKEN\"; }; f";
+
+/// A repository access token is one line of printable characters.
+pub fn validate_git_token(token: &str) -> Result<(), String> {
+    if token.is_empty() || token.len() > 512 || !token.chars().all(|c| c.is_ascii_graphic()) {
+        return Err("the git token must be 1 to 512 printable characters without spaces".into());
+    }
+    Ok(())
 }
 
 /// Fetches `url` at `git_ref` (default branch when `None`) into the empty directory `dest`, at
@@ -367,7 +391,27 @@ pub async fn fetch_git(
     tools: &Tools,
     log: &Log,
 ) -> Result<String, String> {
+    fetch_git_with_token(url, git_ref, dest, None, tools, log).await
+}
+
+/// [`fetch_git`] with a read token for a private repository (https URLs only). The token is
+/// masked in everything git prints and never stored.
+pub async fn fetch_git_with_token(
+    url: &str,
+    git_ref: Option<&str>,
+    dest: &Path,
+    token: Option<&str>,
+    tools: &Tools,
+    log: &Log,
+) -> Result<String, String> {
     validate_git_url(url, tools.allow_local_sources)?;
+    if let Some(token) = token {
+        validate_git_token(token)?;
+        if !url.starts_with("https://") {
+            return Err("a git token is only sent over https".into());
+        }
+    }
+    let masks: Vec<String> = token.map(str::to_owned).into_iter().collect();
     if let Some(git_ref) = git_ref {
         validate_ref(git_ref)?;
     }
@@ -380,9 +424,10 @@ pub async fn fetch_git(
             let fetch = git_fetch(
                 pins,
                 local,
+                token,
                 &["-C", dest_arg, "fetch", "--quiet", "--depth", "1", "--", url, commit],
             );
-            run(fetch, "git fetch", log, tools).await?;
+            run_masked(fetch, "git fetch", log, tools, &masks).await?;
             let checkout = git(&["-C", dest_arg, "checkout", "--quiet", "FETCH_HEAD"]);
             run(checkout, "git checkout", log, tools).await?;
         }
@@ -390,14 +435,19 @@ pub async fn fetch_git(
             let clone = git_fetch(
                 pins,
                 local,
+                token,
                 &["clone", "--quiet", "--depth", "1", "--branch", branch, "--", url, dest_arg],
             );
-            run(clone, "git clone", log, tools).await?;
+            run_masked(clone, "git clone", log, tools, &masks).await?;
         }
         None => {
-            let clone =
-                git_fetch(pins, local, &["clone", "--quiet", "--depth", "1", "--", url, dest_arg]);
-            run(clone, "git clone", log, tools).await?;
+            let clone = git_fetch(
+                pins,
+                local,
+                token,
+                &["clone", "--quiet", "--depth", "1", "--", url, dest_arg],
+            );
+            run_masked(clone, "git clone", log, tools, &masks).await?;
         }
     }
     let head = git(&["-C", dest_arg, "rev-parse", "HEAD"])
@@ -564,7 +614,7 @@ mod tests {
     #[test]
     fn git_urls_are_restricted_to_network_protocols() {
         assert!(validate_git_url("https://example.com/a/b.git", false).is_ok());
-        assert!(validate_git_url("ssh://git@example.com/a.git", false).is_ok());
+        assert!(validate_git_url("ssh://git@example.com/a.git", false).is_err());
         assert!(validate_git_url("file:///srv/repo", false).is_err());
         assert!(validate_git_url("file:///srv/repo", true).is_ok());
         assert!(validate_git_url("--upload-pack=touch /tmp/x", false).is_err());
@@ -695,6 +745,63 @@ mod tests {
         assert_eq!(secrets_hash(b"k", &a), secrets_hash(b"k", &b));
         assert_ne!(secrets_hash(b"k", &a), secrets_hash(b"k", &c));
         assert_eq!(secret_env_name("TOKEN"), "ENGINE_BUILD_SECRET_TOKEN");
+    }
+
+    const SECRET: &str = "ghs_testtokenvalue0123456789";
+
+    #[test]
+    fn a_git_token_is_in_the_environment_only_never_on_the_command_line() {
+        let with =
+            git_fetch(&[], false, Some(SECRET), &["clone", "--", "https://example.com/a.git"]);
+        let std = with.as_std();
+        assert!(std.get_args().all(|arg| !arg.to_string_lossy().contains(SECRET)));
+        let env: Vec<_> = std.get_envs().collect();
+        assert!(env.iter().any(|(key, value)| *key == TOKEN_ENV
+            && value.is_some_and(|value| value == SECRET)));
+        // The helper only names the variable; the system's own helpers are cleared first.
+        let args: Vec<String> =
+            std.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert!(args.iter().any(|arg| arg == "credential.helper="));
+        assert!(args.iter().any(|arg| arg == TOKEN_HELPER && arg.contains("$ENGINE_GIT_TOKEN")));
+        let without = git_fetch(&[], false, None, &["clone"]);
+        assert!(without.as_std().get_envs().all(|(key, _)| key != TOKEN_ENV));
+        assert!(args.iter().all(|arg| !arg.starts_with("protocol.ssh")));
+    }
+
+    #[tokio::test]
+    async fn a_git_token_is_masked_in_what_git_prints_and_never_in_the_error() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo \"fatal: bad credentials $ENGINE_GIT_TOKEN\" >&2; exit 128"]);
+        command.env(TOKEN_ENV, SECRET);
+        let (log, mut lines) = tokio::sync::mpsc::unbounded_channel();
+        let error = run_masked(command, "git clone", &log, &Tools::default(), &[SECRET.to_owned()])
+            .await
+            .unwrap_err();
+        drop(log);
+        let mut printed = String::new();
+        while let Some(line) = lines.recv().await {
+            printed.push_str(&line);
+        }
+        assert!(printed.contains("bad credentials ***"), "{printed}");
+        assert!(!printed.contains(SECRET) && !error.contains(SECRET));
+    }
+
+    #[tokio::test]
+    async fn a_git_token_is_refused_for_anything_but_https() {
+        let (log, _lines) = tokio::sync::mpsc::unbounded_channel();
+        let dest = tempfile::tempdir().unwrap();
+        for url in ["http://example.com/a.git", "file:///srv/repo"] {
+            let tools = Tools { allow_local_sources: true, ..Tools::default() };
+            let error = fetch_git_with_token(url, None, dest.path(), Some(SECRET), &tools, &log)
+                .await
+                .unwrap_err();
+            assert!(error.contains("only sent over https"), "{error}");
+            assert!(!error.contains(SECRET));
+        }
+        for bad in ["", "with space", "line\nbreak", &"x".repeat(513)] {
+            assert!(validate_git_token(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_git_token(SECRET).is_ok());
     }
 
     #[test]
