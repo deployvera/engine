@@ -1,0 +1,66 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Lets the reverse proxy, and only the reverse proxy, reach the engine's edge on the host.
+#
+# The host's INPUT policy is DROP (ufw), so a container on the proxy's network cannot reach
+# <network gateway>:<edge port> unless a rule says so. This script keeps one chain:
+#   ACCEPT  from the proxy container's address on that network to gateway:port
+#   DROP    everything else to gateway:port (the host itself included, by design)
+# and a jump to it at position 1 of INPUT. It is idempotent and safe to run any number of times.
+# Rerun it often (a timer does): the proxy's address changes when it restarts, and a ufw reload or
+# a reboot drops the jump. If the proxy container is not running there is no ACCEPT line, so the
+# port stays closed.
+#
+#   engine-edge-firewall          create or refresh the chain and the jump
+#   engine-edge-firewall remove   delete the jump and the chain
+#
+# Settings (environment, or the file /etc/engine/edge-firewall.env): PROXY_NETWORK (the docker
+# network the proxy is on), PROXY_CONTAINER, EDGE_PORT. Needs iptables, docker, root.
+set -eu
+CHAIN=DV_ENGINE_EDGE_IN
+conf=${EDGE_FIREWALL_ENV:-/etc/engine/edge-firewall.env}
+# shellcheck disable=SC1090
+[ ! -f "$conf" ] || { set -a; . "$conf"; set +a; }
+
+jump_off() { while iptables -C INPUT -j "$CHAIN" 2>/dev/null; do iptables -D INPUT -j "$CHAIN"; done; }
+
+if [ "${1:-}" = remove ]; then
+  jump_off
+  if iptables -nL "$CHAIN" >/dev/null 2>&1; then iptables -F "$CHAIN"; iptables -X "$CHAIN"; fi
+  echo "removed chain $CHAIN"
+  exit 0
+fi
+
+network=${PROXY_NETWORK:?set PROXY_NETWORK}
+proxy=${PROXY_CONTAINER:?set PROXY_CONTAINER}
+port=${EDGE_PORT:?set EDGE_PORT}
+case $port in '' | *[!0-9]*) echo "EDGE_PORT must be a number" >&2; exit 2 ;; esac
+ipv4='^[0-9]{1,3}(\.[0-9]{1,3}){3}$'
+
+gateway=$(docker network inspect "$network" --format '{{(index .IPAM.Config 0).Gateway}}')
+printf '%s' "$gateway" | grep -Eq "$ipv4" || { echo "no IPv4 gateway on $network" >&2; exit 1; }
+# Empty when the container is stopped or not on that network.
+ip=$(docker inspect --format "{{with index .NetworkSettings.Networks \"$network\"}}{{.IPAddress}}{{end}}" "$proxy" 2>/dev/null || true)
+accept=""
+if printf '%s' "$ip" | grep -Eq "$ipv4"; then
+  accept="-A $CHAIN -s $ip -d $gateway -p tcp --dport $port -j ACCEPT"
+else
+  echo "the proxy has no address on $network: the port stays closed" >&2
+fi
+
+# One atomic load: the chain never exists half filled.
+iptables-restore --noflush <<RULES
+*filter
+:$CHAIN - [0:0]
+-F $CHAIN
+$accept
+-A $CHAIN -d $gateway -p tcp --dport $port -j DROP
+COMMIT
+RULES
+
+# The jump belongs at position 1: anything ufw put before it could accept the traffic first.
+if [ "$(iptables -S INPUT | sed -n '2p')" != "-A INPUT -j $CHAIN" ]; then
+  jump_off
+  iptables -I INPUT 1 -j "$CHAIN"
+fi
+echo "ok: $CHAIN allows ${ip:-nobody} to $gateway:$port"

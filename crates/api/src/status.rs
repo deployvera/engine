@@ -25,9 +25,25 @@ fn heartbeat_check(row: Option<(f64, Value)>, max_silence: f64) -> Value {
     }
 }
 
+/// Docker health comes from the controller's heartbeat: only the controller has access to Docker
+/// (the API runs without the docker group, which is root-equivalent). A stale or missing
+/// heartbeat is the `controller` check's business; here it only means Docker is unknown.
+fn docker_check(controller: &Option<(f64, Value)>) -> Value {
+    match controller {
+        None => json!({ "ok": false, "error": "unknown: the controller has not reported" }),
+        Some((age, _)) if *age > CONTROLLER_MAX_SILENCE_SECS => {
+            json!({ "ok": false, "error": "unknown: the controller has gone silent" })
+        }
+        Some((_, detail)) => match detail["docker"].as_bool() {
+            Some(true) => json!({ "ok": true }),
+            Some(false) => json!({ "ok": false, "error": "the controller cannot reach Docker" }),
+            None => json!({ "ok": false, "error": "unknown: the controller does not report it" }),
+        },
+    }
+}
+
 pub async fn status(State(app): State<AppState>) -> (StatusCode, Json<Value>) {
-    let docker = json!({ "ok": app.docker.ping().await.is_ok() });
-    let mut checks = json!({ "docker": docker });
+    let mut checks = json!({ "docker": json!({ "ok": false, "error": "unknown: the database is unreachable" }) });
     let mut summary = Value::Null;
 
     match read(&app).await {
@@ -38,6 +54,7 @@ pub async fn status(State(app): State<AppState>) -> (StatusCode, Json<Value>) {
                 "version": schema,
                 "required": contract::SCHEMA_VERSION,
             });
+            checks["docker"] = docker_check(&controller);
             checks["controller"] = heartbeat_check(controller, CONTROLLER_MAX_SILENCE_SECS);
             checks["edge"] = heartbeat_check(edge, EDGE_MAX_SILENCE_SECS);
             summary = counts;
@@ -103,4 +120,31 @@ async fn read(app: &AppState) -> Result<(i32, Beat, Beat, Value), String> {
         },
     });
     Ok((counts.get(0), beat("controller"), beat("edge"), summary))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docker_health_is_what_the_controller_last_reported() {
+        let ok = docker_check(&Some((5.0, json!({ "jobs": 0, "docker": true }))));
+        assert_eq!(ok["ok"], json!(true));
+        let down = docker_check(&Some((5.0, json!({ "docker": false }))));
+        assert_eq!(down["ok"], json!(false));
+        assert!(down["error"].as_str().unwrap().contains("cannot reach Docker"));
+    }
+
+    #[test]
+    fn docker_health_is_unknown_without_a_fresh_report() {
+        for beat in [
+            None,
+            Some((CONTROLLER_MAX_SILENCE_SECS + 1.0, json!({ "docker": true }))),
+            Some((1.0, json!({ "jobs": 0 }))),
+        ] {
+            let check = docker_check(&beat);
+            assert_eq!(check["ok"], json!(false));
+            assert!(check["error"].as_str().unwrap().starts_with("unknown"));
+        }
+    }
 }

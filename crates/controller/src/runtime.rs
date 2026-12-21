@@ -115,6 +115,11 @@ pub trait Runtime {
     async fn inbound_connections(&self, _id: &str, _port: u16) -> Result<usize, String> {
         Err("this runtime cannot count connections".into())
     }
+    /// Does the container engine answer? Goes into the controller's heartbeat, so the API (which
+    /// has no Docker access) can report it.
+    async fn ping(&self) -> Result<(), String> {
+        Ok(())
+    }
     /// All managed containers, running or not.
     async fn list(&self) -> Result<Vec<Instance>, String>;
     /// Running and not restarted since it was started: a container that crashed and was restarted
@@ -412,6 +417,10 @@ impl Runtime for DockerRuntime {
             return Err(format!("pid {pid} has no listener on port {port}; not its container"));
         }
         Ok(found.established)
+    }
+
+    async fn ping(&self) -> Result<(), String> {
+        self.docker.ping().await.map(|_| ()).map_err(|error| error.to_string())
     }
 
     async fn list(&self) -> Result<Vec<Instance>, String> {

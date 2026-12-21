@@ -111,7 +111,7 @@ cd /root/engine-install/engine-*-x86_64-musl && sha256sum -c SHA256SUMS
 install -m 0755 engine-* /opt/engine/$VERSION/ && install -m 0644 SHA256SUMS BUILD-INFO /opt/engine/$VERSION/
 ln -sfn /opt/engine/$VERSION /opt/engine/current
 install -m 0755 /root/engine-install/railpack /usr/local/bin/railpack && railpack --version
-cd /root/engine-install/prod-demo/bin && install -m 0755 engine-stop engine-remove place-route /usr/local/sbin/
+cd /root/engine-install/prod-demo/bin && install -m 0755 engine-stop engine-remove place-route engine-edge-firewall /usr/local/sbin/
 ```
 
 **7. Configuration and secrets** (`root:root`, `0600`; systemd reads the file, no daemon needs to).
@@ -140,6 +140,8 @@ ENGINE_SHADOW_MAX_QUEUED=2
 EOF
 chown root:root /etc/engine/*.env; chmod 0600 /etc/engine/*.env
 echo "API token (once): $TOKEN"
+# Not secret; read by the firewall script of step 14.
+printf 'PROXY_NETWORK=%s\nPROXY_CONTAINER=%s\nEDGE_PORT=%s\n' "$PROXY_NETWORK" "$PROXY_CONTAINER" "$EDGE_PORT" > /etc/engine/edge-firewall.env
 ```
 
 `ENGINE_SLEEP` is **not** set; `ENGINE_ALLOW_LOCAL_SOURCES` is not set. Plain-text Postgres is
@@ -219,12 +221,29 @@ ss -ltnp | grep -E ':(5433|2019|18080|8081|'"$EDGE_PORT"') '       # exactly the
 systemd-cgtop -n 1 -b | grep -E 'engine|Control' | head
 ```
 
-**14. Can the proxy's network reach the edge?** (tests the host firewall without touching the proxy;
-any HTTP answer, even 404 or 502, is a pass; a timeout or refusal is a fail: stop.)
+**14. Firewall: let the proxy, and only the proxy, reach the edge.** The host's INPUT policy is DROP
+(ufw), so without a rule the proxy cannot reach `$GATEWAY:$EDGE_PORT` (found on the first run: the
+step that only tested the connection failed). `engine-edge-firewall` keeps a chain
+`DV_ENGINE_EDGE_IN` (ACCEPT from the proxy container's address on its network to that gateway
+address and port, DROP everything else to it) and a jump to it at position 1 of INPUT. It is
+idempotent. A timer reruns it 30 s after boot and every 2 minutes, because the proxy's address
+changes when it restarts and a ufw reload or a reboot drops the jump. Install it first, then test
+from inside the proxy:
 
 ```sh
-docker run --rm --network "$PROXY_NETWORK" busybox:musl wget -S -T 3 -O /dev/null http://$GATEWAY:$EDGE_PORT/ 2>&1 | head -n 3
+install -m 0644 /root/engine-install/prod-demo/systemd/engine-edge-firewall.service \
+  /root/engine-install/prod-demo/systemd/engine-edge-firewall.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl start engine-edge-firewall.service && systemctl enable --now engine-edge-firewall.timer
+iptables -S INPUT | sed -n 2p                  # -A INPUT -j DV_ENGINE_EDGE_IN
+iptables -S DV_ENGINE_EDGE_IN                  # one ACCEPT (the proxy's address), one DROP
+docker exec "$PROXY_CONTAINER" wget -S -T 3 -O /dev/null http://$GATEWAY:$EDGE_PORT/ 2>&1 | head -n 3
 ```
+
+Any HTTP answer from inside the proxy, even 404 or 502, is a pass; a timeout or refusal is a fail:
+stop. **The host itself can no longer reach `$GATEWAY:$EDGE_PORT`, by design** (so `curl` on the host
+times out; test through the proxy or from a container on its network). Only the proxy's address
+is let in: if the proxy container is stopped there is no ACCEPT line and the port stays closed.
 
 **15. Demo workloads, tested through the edge only** (no public route yet). The image demo has no
 public host at all. `<owner>` is the account of the two public demo repositories named in
@@ -282,12 +301,13 @@ off-site job only after its unit has been read. Then the restore drill of
 
 | Kind | What |
 |---|---|
-| Users, files | user `engine`; `/opt/engine/<version>/` and `current`; `/etc/engine/{engine.env,postgres.env}` (0600); `/var/lib/engine/{work,.docker}`; `/var/backups/engine` (empty until step 18); `/usr/local/bin/railpack`; `/usr/local/sbin/{engine-stop,engine-remove,place-route}`; `/root/engine-install` (delete after) |
-| systemd | `engine.slice`, `engine.target` (enabled), `engine-{controller,api,edge}.service` with drop-ins; nothing of the platform's units is edited |
+| Users, files | user `engine`; `/opt/engine/<version>/` and `current`; `/etc/engine/{engine.env,postgres.env}` (0600); `/var/lib/engine/{work,.docker}`; `/var/backups/engine` (empty until step 18); `/usr/local/bin/railpack`; `/usr/local/sbin/{engine-stop,engine-remove,place-route,engine-edge-firewall}`; `/etc/engine/edge-firewall.env`; `/root/engine-install` (delete after) |
+| systemd | `engine.slice`, `engine.target` (enabled), `engine-{controller,api,edge}.service` with drop-ins, `engine-edge-firewall.{service,timer}`; nothing of the platform's units is edited |
 | Docker | containers `engine-postgres`, `engine-caddy`, `buildx_buildkit_engine-build0`, and one per running demo; volumes `engine-pgdata` and the builder's state volume; images `postgres:18-trixie`, `caddy:2`, the BuildKit image, `busybox:musl`, the demos' images (`engine/*` tags and `traefik/whoami`); the builder `engine-build` (**the platform's own builder untouched**) |
 | Listening | `127.0.0.1:5433` (Postgres), `127.0.0.1:2019` (Caddy admin), `127.0.0.1:18080` (API), `<tailnet>:8081` (admin UI), `<proxy gateway>:8088` (edge), one `127.0.0.1:<ephemeral>` per running demo container. Nothing on a public address, nothing on 80/443, nothing on `127.0.0.1:8081` |
 | Reverse proxy | one file, `engine-demo.yaml`, in the proxy's dynamic directory; two per-host certificates through the existing resolver (two ACME orders) |
-| Not changed | the platform's database, Coolify, Traefik's own configuration, firewall, sysctl, cron, other timers, the proxy's networks |
+| Firewall | chain `DV_ENGINE_EDGE_IN` and one jump to it at position 1 of INPUT (iptables); nothing else in the firewall changes |
+| Not changed | the platform's database, Coolify, Traefik's own configuration, the rest of the firewall, sysctl, cron, other timers, the proxy's networks |
 
 ## Disk
 
@@ -311,16 +331,32 @@ might prune what the engine needs (step 4 asks).
 | Problem at | Undo |
 |---|---|
 | step 16 | `rm "$PROXY_DIR/engine-demo.yaml"` (`place-route` does this itself); the proxy reloads the directory, no restart |
-| anything after step 12 | `engine-stop` (daemons, workload containers, Caddy, Postgres, builder stopped; data kept); `engine-stop --remove-route` also removes the route file |
+| anything after step 12 | `engine-stop` (daemons, workload containers, Caddy, Postgres, builder stopped; data kept; the firewall chain, its jump, its timer and units removed, so a later start repeats step 14); `engine-stop --remove-route` also removes the route file |
 | steps 5 to 12 | `engine-remove` (everything above; the data volume and dumps stay), then `engine-remove --delete-data` only if the data is not wanted. Both touch only names of this document |
 | a bad Postgres minor | `scripts/backup.sh` first, then recreate `engine-postgres` from the previous digest on the same volume |
 
+## Measured on the server (first run, 2026-12-21; reported by the operator, not re-measured here)
+
+| What | Value |
+|---|---|
+| Build time | `demo-hello` (Railpack path) 2 min 17 s; `demo-mcp` (Dockerfile path) 52 s |
+| Idle memory | whoami 1.7 MB, hello 18 MB, mcp 22 MB, BuildKit container 278 MB, Caddy 12 MB, Postgres 37 MB |
+| Disk | `/var/lib/docker` at 74 % after the platform's own retention run |
+| Load | stayed around 2.5 during the whole run |
+
+BuildKit is the largest resident piece (278 MB, inside the builder's 2 GiB ceiling); the engine's
+three daemons were not part of this list.
+
 ## Not verified, said plainly
 
-- Nothing in Part B has been run. The unit files pass `systemd-analyze verify` (systemd 255 in a
-  container; the server has 249); `render-route` was run on good and bad input; `place-route`,
-  `engine-stop` and `engine-remove` were only syntax-checked: **rehearse them on a throw-away machine
-  before the first run** (prod-demo.md section 7 requires it).
+- Part B was run once by the operator (results above). What changed since is tested only as listed:
+  `place-route`'s `code()` has a stub-curl test (`deploy/prod-demo/tests/place-route-code.sh`, in
+  the gate's fmt step); `engine-edge-firewall` has a container test (`tests/edge-firewall.sh`,
+  manual, in a throw-away network namespace, iptables-nft) but was **not** compared with the script
+  the operator installed by hand on the server; the status check has unit and integration tests.
+- The unit files pass `systemd-analyze verify` (systemd 255 in a container; the server has 249).
+  `render-route` was run on good and bad input. `engine-stop` and `engine-remove` were only
+  syntax-checked: rehearse them on a throw-away machine before using them (prod-demo.md section 7).
 - `place-route` and `engine-stop` take the proxy container and directory from `PROXY_CONTAINER` and
   `PROXY_DIR` (values read in R5, kept out of this repository). Whether the container has a
   health check was not read: the guard accepts `healthy`, or `running` when there is none.

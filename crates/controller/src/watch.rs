@@ -60,6 +60,9 @@ impl<R: Runtime> Runtime for Watched<R> {
         let what = format!("reading the connections of {id}");
         watched(what, SLOW_CALL, self.0.inbound_connections(id, port)).await
     }
+    async fn ping(&self) -> Result<(), String> {
+        watched("docker ping", SLOW_CALL, self.0.ping()).await
+    }
     async fn list(&self) -> Result<Vec<Instance>, String> {
         watched("docker list of the managed containers", SLOW_CALL, self.0.list()).await
     }

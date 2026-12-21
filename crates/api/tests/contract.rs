@@ -469,18 +469,28 @@ async fn status_is_healthy_only_while_the_components_report() {
     let anonymous = api.http.get(format!("{}/v1/status", api.base)).send().await.unwrap();
     assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
 
-    for component in ["controller", "edge"] {
-        contract::store::heartbeat(&db, component, &json!({"routes": 3})).await.unwrap();
-    }
+    contract::store::heartbeat(&db, "controller", &json!({"jobs": 0, "docker": true}))
+        .await
+        .unwrap();
+    contract::store::heartbeat(&db, "edge", &json!({"routes": 3})).await.unwrap();
     let (status, body) = api.call("GET", "/v1/status", None).await;
-    for check in ["database", "schema", "controller", "edge"] {
+    for check in ["database", "schema", "docker", "controller", "edge"] {
         assert_eq!(body["checks"][check]["ok"], true, "{check}: {body}");
     }
     assert_eq!(body["checks"]["edge"]["detail"], json!({"routes": 3}));
     assert!(body["summary"]["releases"]["queued"].is_number(), "{body}");
-    if std::env::var("DOCKER_TESTS").is_ok() {
-        assert_eq!((status, &body["healthy"]), (StatusCode::OK, &json!(true)), "{body}");
-    }
+    // Docker health is the controller's word: the API itself never touches Docker here.
+    assert_eq!((status, &body["healthy"]), (StatusCode::OK, &json!(true)), "{body}");
+    contract::store::heartbeat(&db, "controller", &json!({"jobs": 0, "docker": false}))
+        .await
+        .unwrap();
+    let (status, body) = api.call("GET", "/v1/status", None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["checks"]["docker"]["ok"], false);
+    assert_eq!(body["checks"]["controller"]["ok"], true);
+    contract::store::heartbeat(&db, "controller", &json!({"jobs": 0, "docker": true}))
+        .await
+        .unwrap();
 
     // A controller that went quiet makes the engine unhealthy.
     db.execute(
@@ -494,6 +504,7 @@ async fn status_is_healthy_only_while_the_components_report() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["healthy"], false);
     assert_eq!(body["checks"]["controller"]["ok"], false);
+    assert_eq!(body["checks"]["docker"]["ok"], false, "stale heartbeat: docker is unknown");
     assert_eq!(body["checks"]["edge"]["ok"], true);
 
     // So does an edge that never reported.

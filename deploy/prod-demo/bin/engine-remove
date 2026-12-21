@@ -3,12 +3,12 @@
 # Removes the engine from this host. Deliberately separate from engine-stop. Keeps the database
 # volume and the dumps unless told otherwise.
 #   engine-remove [--delete-data]
-# Touches only: the route file, engine-* units and slice, the engine user, /opt/engine, /etc/engine,
+# Touches only: the route file, the edge firewall chain DV_ENGINE_EDGE_IN and its jump, engine-* units and slice, the engine user, /opt/engine, /etc/engine,
 # /var/lib/engine, containers named engine-* or labelled engine.managed, the engine-build builder,
 # images tagged engine/*. Never `docker system prune`, never a builder that is not named engine-*.
 set -eu
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
-"$(dirname "$0")/engine-stop" --remove-route
+"$(dirname "$0")/engine-stop" --remove-route   # also removes the edge firewall chain, jump and units
 systemctl disable engine.target 2>/dev/null || true
 rm -rf /etc/systemd/system/engine.slice /etc/systemd/system/engine.target \
   /etc/systemd/system/engine-controller.service.d /etc/systemd/system/engine-api.service.d \

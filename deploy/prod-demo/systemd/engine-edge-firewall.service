@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Refreshes the firewall chain that lets the reverse proxy reach the engine's edge
+# (bin/engine-edge-firewall). Started by the timer next to it; also runnable by hand.
+[Unit]
+Description=Firewall rule for the engine's edge (proxy to edge only)
+PartOf=engine.target
+After=docker.service network-online.target
+Wants=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/engine/edge-firewall.env
+ExecStart=/usr/local/sbin/engine-edge-firewall
+TimeoutStartSec=30
