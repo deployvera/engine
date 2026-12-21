@@ -126,6 +126,12 @@ fn source_json(proposal: &Proposal) -> serde_json::Value {
     if let Some(git_ref) = &proposal.git_ref {
         source["ref"] = git_ref.clone().into();
     }
+    if let Some(dir) = &proposal.base_directory {
+        source["base_directory"] = dir.clone().into();
+    }
+    if let Some(file) = &proposal.dockerfile {
+        source["dockerfile"] = file.clone().into();
+    }
     source
 }
 

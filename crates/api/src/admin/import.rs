@@ -36,6 +36,10 @@ pub struct Proposal {
     /// `dockerfile` or `railpack`.
     pub strategy: &'static str,
     pub port: Option<i32>,
+    /// `Source::Git.base_directory`: unset is the repository root.
+    pub base_directory: Option<String>,
+    /// `Source::Git.dockerfile`: unset is `Dockerfile` at the base directory.
+    pub dockerfile: Option<String>,
     /// SHA-256 of the mapped fields; a different one later means Coolify changed.
     pub hash: String,
     pub notes: Vec<String>,
@@ -52,9 +56,21 @@ fn no(code: &'static str, reason: impl Into<String>) -> Unsupported {
     Unsupported { code, reason: reason.into() }
 }
 
-fn hash_of(url: &str, git_ref: Option<&str>, strategy: &str, port: Option<i32>) -> String {
-    let text =
-        format!("{url}\n{}\n{strategy}\n{}", git_ref.unwrap_or(""), port.map_or(0, i32::from));
+fn hash_of(
+    url: &str,
+    git_ref: Option<&str>,
+    strategy: &str,
+    port: Option<i32>,
+    base: Option<&str>,
+    dockerfile: Option<&str>,
+) -> String {
+    let text = format!(
+        "{url}\n{}\n{strategy}\n{}\n{}\n{}",
+        git_ref.unwrap_or(""),
+        port.map_or(0, i32::from),
+        base.unwrap_or(""),
+        dockerfile.unwrap_or("")
+    );
     Sha256::digest(text.as_bytes()).iter().fold(String::with_capacity(64), |mut out, byte| {
         let _ = write!(out, "{byte:02x}");
         out
@@ -72,23 +88,27 @@ fn is_short_repo(text: &str) -> bool {
     text.split_once('/').is_some_and(|(owner, repo)| plain(owner) && plain(repo))
 }
 
-fn check_layout(item: &Item, strategy: &str) -> Result<(), Unsupported> {
+/// Coolify's base directory and Dockerfile location as the engine's `Source::Git` fields. The
+/// root (`/` or empty) and, for the dockerfile strategy, the default `/Dockerfile` stay unset; a
+/// value the contract validator (`builder::clean_relative_path`) refuses is unsupported with its
+/// message.
+fn layout(item: &Item, strategy: &str) -> Result<(Option<String>, Option<String>), Unsupported> {
     let plain = |key: &str| item.get(key).map_or("", |v| v.trim());
+    let check = |name: &str, value: &str| {
+        builder::clean_relative_path(value)
+            .map_err(|error| no("unsupported_path", format!("{name} {value:?}: {error}")))
+    };
     let base = plain("base_directory");
-    if !matches!(base, "" | "/") {
-        return Err(no(
-            "unsupported_layout",
-            format!("base directory {base:?}: the engine builds the repository root only"),
-        ));
-    }
+    let base = check("base_directory", base)?.map(|_| base.to_owned());
     let file = plain("dockerfile_location");
-    if strategy == "dockerfile" && !matches!(file, "" | "/Dockerfile" | "Dockerfile") {
-        return Err(no(
-            "unsupported_layout",
-            format!("Dockerfile at {file:?}: the engine reads ./Dockerfile only"),
-        ));
-    }
-    Ok(())
+    let dockerfile = if strategy == "dockerfile" && !file.is_empty() {
+        check("dockerfile_location", file)?
+            .filter(|clean| clean != "Dockerfile")
+            .map(|_| file.to_owned())
+    } else {
+        None
+    };
+    Ok((base, dockerfile))
 }
 
 /// The first of `ports_exposes` (`3000` or `3000,8080`) and a note when there was more or none.
@@ -136,7 +156,7 @@ pub fn propose(item: &Item, allow_local: bool) -> Result<Proposal, Unsupported> 
         }
         other => return Err(no("build_pack", format!("unknown build pack {other:?}"))),
     };
-    check_layout(item, strategy)?;
+    let (base_directory, dockerfile) = layout(item, strategy)?;
     let mut notes = Vec::new();
     let repo = item.get("git_repository").map_or("", |v| v.trim());
     let url = if is_short_repo(repo) {
@@ -155,8 +175,25 @@ pub fn propose(item: &Item, allow_local: bool) -> Result<Proposal, Unsupported> 
             .map_err(|_| no("git_ref", "the branch name is not accepted"))?;
     }
     let port = port_of(item, &mut notes);
-    let hash = hash_of(&url, git_ref.as_deref(), strategy, port);
-    Ok(Proposal { workload_id: id, url, git_ref, strategy, port, hash, notes })
+    let hash = hash_of(
+        &url,
+        git_ref.as_deref(),
+        strategy,
+        port,
+        base_directory.as_deref(),
+        dockerfile.as_deref(),
+    );
+    Ok(Proposal {
+        workload_id: id,
+        url,
+        git_ref,
+        strategy,
+        port,
+        base_directory,
+        dockerfile,
+        hash,
+        notes,
+    })
 }
 
 /// What `engine.coolify_import` holds for one resource.
@@ -311,7 +348,15 @@ fn state_pill(row: &Row) -> String {
 
 fn source_cell(proposal: &Proposal) -> String {
     let at = proposal.git_ref.as_deref().map_or(String::new(), |r| format!(" @ {}", esc(r)));
-    format!("<span class=\"mono\">{}</span>{at}", esc(&proposal.url))
+    let part = |label: &str, value: &Option<String>| {
+        value.as_ref().map_or(String::new(), |v| format!("<br>{label} {}", esc(v)))
+    };
+    format!(
+        "<span class=\"mono\">{}</span>{at}{}{}",
+        esc(&proposal.url),
+        part("dir", &proposal.base_directory),
+        part("Dockerfile", &proposal.dockerfile)
+    )
 }
 
 fn short(text: &str) -> String {
@@ -625,24 +670,49 @@ mod tests {
     }
 
     #[test]
-    fn a_layout_the_engine_cannot_build_is_unsupported_layout() {
-        assert_eq!(code(&[("base_directory", "/apps/web")]), "unsupported_layout");
-        assert_eq!(
-            code(&[("base_directory", "/apps/web"), ("build_pack", "dockerfile")]),
-            "unsupported_layout"
-        );
-        assert_eq!(
-            code(&[
+    fn base_directory_and_dockerfile_location_map_to_the_source_fields() {
+        let root = propose(&app(&[]), false).unwrap();
+        assert_eq!((root.base_directory, root.dockerfile), (None, None));
+        let nested = propose(&app(&[("base_directory", "/apps/web")]), false).unwrap();
+        assert_eq!(nested.base_directory.as_deref(), Some("/apps/web"));
+        let docker = propose(
+            &app(&[
                 ("build_pack", "dockerfile"),
-                ("dockerfile_location", "/docker/Dockerfile.prod")
+                ("base_directory", "/apps/web"),
+                ("dockerfile_location", "/docker/Dockerfile.prod"),
             ]),
-            "unsupported_layout"
+            false,
+        )
+        .unwrap();
+        assert_eq!(docker.dockerfile.as_deref(), Some("/docker/Dockerfile.prod"));
+        // The default Dockerfile and empty values stay unset; railpack ignores the location.
+        for (pack, file) in
+            [("dockerfile", "/Dockerfile"), ("dockerfile", ""), ("nixpacks", "/x/Dockerfile")]
+        {
+            let p = propose(&app(&[("build_pack", pack), ("dockerfile_location", file)]), false)
+                .unwrap();
+            assert_eq!(p.dockerfile, None, "{pack} {file}");
+        }
+        let blank = propose(&app(&[("base_directory", ""), ("dockerfile_location", "")]), false);
+        assert_eq!(blank.unwrap().base_directory, None);
+        let same = propose(&app(&[("base_directory", "/")]), false).unwrap();
+        assert_eq!(same.hash, root.hash);
+        assert_ne!(nested.hash, root.hash, "a directory change is detected");
+        assert_ne!(docker.hash, nested.hash);
+    }
+
+    #[test]
+    fn a_path_the_contract_refuses_is_unsupported_with_its_message() {
+        for (key, value) in [("base_directory", "/a/../b"), ("base_directory", "/a b")] {
+            let found = propose(&app(&[(key, value)]), false).unwrap_err();
+            assert_eq!(found.code, "unsupported_path");
+            assert!(found.reason.contains("without .."), "{}", found.reason);
+        }
+        let found = propose(
+            &app(&[("build_pack", "dockerfile"), ("dockerfile_location", "/../x/Dockerfile")]),
+            false,
         );
-        // The Dockerfile path only matters for the dockerfile strategy; empty values are defaults.
-        assert!(propose(&app(&[("dockerfile_location", "/x/Dockerfile")]), false).is_ok());
-        assert!(
-            propose(&app(&[("base_directory", ""), ("dockerfile_location", "")]), false).is_ok()
-        );
+        assert_eq!(found.unwrap_err().code, "unsupported_path");
     }
 
     #[test]

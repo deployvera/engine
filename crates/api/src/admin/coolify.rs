@@ -54,7 +54,7 @@ pub const APPLICATION: &Allowed = &[
     ("limits_memory", &["limits_memory"]),
     ("limits_cpus", &["limits_cpus"]),
     ("environment_id", &["environment_id"]),
-    // What the manual import maps (import.rs); layout fields decide "unsupported_layout".
+    // What the manual import maps (import.rs); layout fields become Source::Git base_directory and dockerfile.
     ("ports_exposes", &["ports_exposes"]),
     ("base_directory", &["base_directory"]),
     ("dockerfile_location", &["dockerfile_location"]),

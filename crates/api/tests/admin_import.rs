@@ -147,10 +147,16 @@ async fn the_import_is_a_dry_run_until_a_write_token_types_the_words_and_never_w
     let nonce =
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let uuid = |tag: char| format!("{}{nonce:x}", tag.to_string().repeat(6));
-    let (a, b, c, p, d) = (uuid('a'), uuid('b'), uuid('c'), uuid('p'), uuid('d'));
+    let (a, b, c, p, d, l) = (uuid('a'), uuid('b'), uuid('c'), uuid('p'), uuid('d'), uuid('l'));
     let apps: Apps = Arc::new(Mutex::new(vec![
         app(&a, "Shop <i>A</i>", 1, json!({})),
-        app(&b, "Layout B", 1, json!({"build_pack": "dockerfile", "base_directory": "/apps/x"})),
+        app(&b, "Layout B", 1, json!({"build_pack": "dockerfile", "base_directory": "/a/../x"})),
+        app(
+            &l,
+            "Nested L",
+            1,
+            json!({"build_pack": "dockerfile", "base_directory": "/apps/x", "dockerfile_location": "/docker/Dockerfile.prod"}),
+        ),
         app(&c, "Static C", 1, json!({"build_pack": "static"})),
         app(&p, "Platform P", 2, json!({})),
     ]));
@@ -185,13 +191,13 @@ async fn the_import_is_a_dry_run_until_a_write_token_types_the_words_and_never_w
     let (reader_name, writer_name) = (format!("ir{nonce:x}"), format!("iw{nonce:x}"));
     let reader = ui.session(&make(reader_name.clone(), json!(["read"])).await).await;
     let writer = ui.session(&make(writer_name.clone(), json!(["read", "write"])).await).await;
-    let ours = [a.as_str(), b.as_str(), c.as_str(), p.as_str()];
+    let ours = [a.as_str(), b.as_str(), c.as_str(), p.as_str(), l.as_str()];
 
     // The dry run: every application mapped, platform apart, databases listed, nothing created.
     let page = ui.page(&reader, "", "Not supported yet").await;
     assert!(page.contains("Shop &lt;i&gt;A&lt;/i&gt;") && !page.contains("<i>A</i>"));
     assert!(page.contains(&format!("cf-{a}")) && page.contains("railpack"));
-    assert!(page.contains("unsupported_layout") && page.contains("static:"));
+    assert!(page.contains("unsupported_path") && page.contains("static:"));
     assert!(page.contains("standalone-postgresql") && page.contains("Platform resources"));
     assert!(!page.contains("name=\"confirm\""), "a read-only session cannot import");
     let page = ui.page(&writer, "", "Not supported yet").await;
@@ -290,12 +296,23 @@ async fn the_import_is_a_dry_run_until_a_write_token_types_the_words_and_never_w
         ui.post(&writer, form(&csrf, "import+3", &[&b, &c, "nosuchapplication0000000"])).await;
     let skipped = skipped.text().await.unwrap();
     assert!(skipped.contains("0 created, 0 updated, 3 skipped"), "{skipped}");
-    assert!(skipped.contains("unsupported_layout") && skipped.contains("static"));
+    assert!(skipped.contains("unsupported_path") && skipped.contains("static"));
     assert_eq!(row_count(&db, &[b.as_str(), c.as_str()]).await, 0);
 
     // Platform resources are imported only when somebody ticks them.
     let platform = ui.post(&writer, form(&csrf, "import+1", &[&p])).await.text().await.unwrap();
     assert!(platform.contains("1 created"), "{platform}");
+
+    // A nested layout keeps its directory and Dockerfile in the source.
+    let nested = ui.post(&writer, form(&csrf, "import+1", &[&l])).await.text().await.unwrap();
+    assert!(nested.contains("1 created"), "{nested}");
+    let source: Value = db
+        .query_one("SELECT source FROM engine.workloads WHERE id = $1", &[&format!("cf-{l}")])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(source["base_directory"], "/apps/x");
+    assert_eq!(source["dockerfile"], "/docker/Dockerfile.prod");
 
     // Coolify changes: the page says so, the workload stays as it is until the operator imports.
     apps.lock().unwrap()[0]["ports_exposes"] = json!("8080");

@@ -303,10 +303,12 @@ scheduled: nothing happens unless the operator posts the form.
 - **Mapping.** `dockerfile` becomes strategy `dockerfile`; `nixpacks` and `railpack` become
   `railpack`. Unsupported, with a code and a reason on the page: `static`, `dockercompose`,
   `dockerimage` (an image workload would need registry credentials), an unknown build pack,
-  `unsupported_layout` (a base directory other than the root, or for `dockerfile` a Dockerfile other
-  than `./Dockerfile`: the engine builds the repository root only), `git_url` (not an `https://` URL;
+  `unsupported_path` (a base directory or Dockerfile location that `builder::clean_relative_path`
+  refuses; its message is shown), `git_url` (not an `https://` URL;
   ssh deploy keys are not supported; an `owner/repo` value is read as github.com and noted), `git_ref`,
-  `id`. The port is the first of `ports_exposes` (several or none are noted).
+  `id`. The port is the first of `ports_exposes` (several or none are noted). A base directory other
+  than `/` becomes `Source::Git.base_directory`; for `dockerfile`, a location other than
+  `/Dockerfile` becomes `Source::Git.dockerfile` (both are part of the hash).
 - **Import (`POST /import`).** Same session and CSRF layer as every post, a token with the `write`
   scope, and the typed words `import N`, N being the number of ticked rows (at most 100 per post,
   the form body is capped at 4 KiB). The server re-reads Coolify and decides per row again (the form
