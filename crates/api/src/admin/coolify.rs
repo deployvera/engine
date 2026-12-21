@@ -12,7 +12,7 @@
 //! Endpoints used (all `GET`, Bearer token): `/servers`, `/projects`, `/projects/{uuid}`,
 //! `/applications`, `/databases`, `/services`, `/databases/{uuid}/backups`, `/deployments`.
 
-use futures_util::future::join_all;
+use futures_util::StreamExt;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -24,6 +24,9 @@ const MIN_REFRESH: Duration = Duration::from_secs(5);
 /// After a failure the next page does not try again for this long (it would only wait 3 s again).
 const RETRY_AFTER: Duration = Duration::from_secs(10);
 const MAX_ITEMS: usize = 500;
+/// Project environments and backup executions change slowly and cost one request each.
+const DETAIL_FRESH: Duration = Duration::from_secs(600);
+const DETAIL_CONCURRENCY: usize = 4;
 
 pub type Item = BTreeMap<&'static str, String>;
 
@@ -192,6 +195,15 @@ pub enum Fetched {
     Failed(String, Option<Arc<Data>>),
 }
 
+/// A backup schedule with its executions.
+type Schedule = (Item, Vec<Item>);
+
+#[derive(Default)]
+struct Details {
+    projects: std::collections::HashMap<String, (Instant, Vec<Item>)>,
+    backups: std::collections::HashMap<String, (Instant, Vec<Schedule>)>,
+}
+
 #[derive(Default)]
 struct Cache {
     data: Option<(Instant, Arc<Data>)>,
@@ -203,6 +215,7 @@ pub struct Coolify {
     http: reqwest::Client,
     timeout: Duration,
     cache: Mutex<Cache>,
+    details: Mutex<Details>,
     flight: tokio::sync::Mutex<()>,
 }
 
@@ -218,8 +231,13 @@ impl Coolify {
             http,
             timeout,
             cache: Mutex::new(Cache::default()),
+            details: Mutex::new(Details::default()),
             flight: tokio::sync::Mutex::new(()),
         }
+    }
+
+    fn details(&self) -> std::sync::MutexGuard<'_, Details> {
+        self.details.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, Cache> {
@@ -260,36 +278,98 @@ impl Coolify {
             services: list(&services, SERVICE),
             ..Data::default()
         };
-        // The rest is a bonus: a failure leaves it empty instead of failing the page.
+        // The rest is a bonus: a failure or a timeout leaves it empty instead of failing the page.
+        // Details are slow (a project takes ~0.5 s, prod has ~120), so they come 4 at a time, are
+        // cached for 10 minutes apart from the lists, and keep filling the cache across page loads.
         let project_items = list(&projects, PROJECT);
-        let details = join_all(project_items.iter().map(|project| async move {
-            let uuid = project.get("uuid").cloned().unwrap_or_default();
-            self.json(config, &format!("/projects/{uuid}")).await.ok()
-        }))
-        .await;
-        for (item, detail) in project_items.into_iter().zip(details) {
-            let environments = detail
-                .as_ref()
-                .and_then(|d| d.get("environments"))
-                .map(|e| list(e, ENVIRONMENT))
-                .unwrap_or_default();
-            data.projects.push(Project { item, environments });
-        }
-        let backups = join_all(data.databases.iter().map(|db| async move {
-            let uuid = db.get("uuid").cloned().unwrap_or_default();
-            let raw = self.json(config, &format!("/databases/{uuid}/backups")).await.ok()?;
-            Some((uuid, raw))
-        }))
-        .await;
-        for (uuid, raw) in backups.into_iter().flatten() {
-            for schedule in raw.as_array().into_iter().flatten().take(20) {
-                let executions =
-                    schedule.get("executions").map(|e| list(e, EXECUTION)).unwrap_or_default();
-                data.backups.push(Backup {
-                    database: uuid.clone(),
-                    item: pick(schedule, BACKUP),
-                    executions,
-                });
+        let project_ids: Vec<String> =
+            project_items.iter().filter_map(|p| p.get("uuid").cloned()).collect();
+        let db_ids: Vec<String> =
+            data.databases.iter().filter_map(|d| d.get("uuid").cloned()).collect();
+        let stale = |at: &Instant| at.elapsed() >= DETAIL_FRESH;
+        let todo_projects: Vec<String> = project_ids
+            .iter()
+            .filter(|id| self.details().projects.get(*id).is_none_or(|(at, _)| stale(at)))
+            .cloned()
+            .collect();
+        let todo_dbs: Vec<String> = db_ids
+            .iter()
+            .filter(|id| self.details().backups.get(*id).is_none_or(|(at, _)| stale(at)))
+            .cloned()
+            .collect();
+        let fill = async {
+            futures_util::stream::iter(todo_projects)
+                .map(|uuid| async move {
+                    let found = self.json(config, &format!("/projects/{uuid}")).await.ok();
+                    (uuid, found)
+                })
+                .buffer_unordered(DETAIL_CONCURRENCY)
+                .for_each(|(uuid, found)| async move {
+                    if let Some(raw) = found {
+                        let envs = raw
+                            .get("environments")
+                            .map(|e| list(e, ENVIRONMENT))
+                            .unwrap_or_default();
+                        self.details().projects.insert(uuid, (Instant::now(), envs));
+                    }
+                })
+                .await;
+            futures_util::stream::iter(todo_dbs)
+                .map(|uuid| async move {
+                    let found = self.json(config, &format!("/databases/{uuid}/backups")).await.ok();
+                    (uuid, found)
+                })
+                .buffer_unordered(DETAIL_CONCURRENCY)
+                .for_each(|(uuid, found)| async move {
+                    if let Some(raw) = found {
+                        let schedules = raw
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .take(20)
+                            .map(|s| {
+                                (
+                                    pick(s, BACKUP),
+                                    s.get("executions")
+                                        .map(|e| list(e, EXECUTION))
+                                        .unwrap_or_default(),
+                                )
+                            })
+                            .collect();
+                        self.details().backups.insert(uuid, (Instant::now(), schedules));
+                    }
+                })
+                .await;
+        };
+        let _ = tokio::time::timeout(self.timeout, fill).await;
+        {
+            let details = self.details();
+            for item in project_items {
+                let environments = item
+                    .get("uuid")
+                    .and_then(|id| details.projects.get(id))
+                    .map(|(_, e)| e.clone())
+                    .unwrap_or_default();
+                data.projects.push(Project { item, environments });
+            }
+            // /databases already embeds `backup_configs` (no executions): the fallback when the
+            // /backups call has not answered yet.
+            for (db, raw) in data.databases.iter().zip(dbs.as_array().into_iter().flatten()) {
+                let Some(uuid) = db.get("uuid") else { continue };
+                let schedules = match details.backups.get(uuid) {
+                    Some((_, found)) => found.clone(),
+                    None => raw
+                        .get("backup_configs")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .take(20)
+                        .map(|s| (pick(s, BACKUP), Vec::new()))
+                        .collect(),
+                };
+                for (item, executions) in schedules {
+                    data.backups.push(Backup { database: uuid.clone(), item, executions });
+                }
             }
         }
         if let Ok(raw) = self.json(config, "/deployments").await {
@@ -494,5 +574,63 @@ mod tests {
         let (a, b, c) = tokio::join!(coolify.get(false), coolify.get(false), coolify.get(false));
         assert!(matches!((a, b, c), (Fetched::Ok(_), Fetched::Ok(_), Fetched::Ok(_))));
         assert_eq!(hits.load(Ordering::SeqCst), 8);
+    }
+
+    #[tokio::test]
+    async fn details_come_four_at_a_time_and_are_cached_for_ten_minutes() {
+        let (now, peak, detail_hits) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let track = {
+            let (now, peak, hits) = (now.clone(), peak.clone(), detail_hits.clone());
+            move |body: Value| {
+                let (now, peak, hits) = (now.clone(), peak.clone(), hits.clone());
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    peak.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    Json(body)
+                }
+            }
+        };
+        let projects: Vec<Value> =
+            (0..30).map(|i| serde_json::json!({"uuid": format!("p{i}"), "name": "x"})).collect();
+        let dbs: Vec<Value> = (0..12).map(|i| serde_json::json!({"uuid": format!("d{i}"), "backup_configs": [{"uuid": "s", "enabled": true}]})).collect();
+        let (t1, t2) = (track.clone(), track);
+        let app = Router::new()
+            .route("/api/v1/servers", get(|| async { Json(serde_json::json!([])) }))
+            .route("/api/v1/applications", get(|| async { Json(serde_json::json!([])) }))
+            .route("/api/v1/services", get(|| async { Json(serde_json::json!([])) }))
+            .route("/api/v1/deployments", get(|| async { Json(serde_json::json!([])) }))
+            .route("/api/v1/projects", get(move || async move { Json(Value::Array(projects)) }))
+            .route("/api/v1/databases", get(move || async move { Json(Value::Array(dbs)) }))
+            .route(
+                "/api/v1/projects/{id}",
+                get(move || {
+                    t1(serde_json::json!({"environments": [{"id": 1, "name": "production"}]}))
+                }),
+            )
+            .route(
+                "/api/v1/databases/{id}/backups",
+                get(move || {
+                    t2(serde_json::json!([{"uuid": "s", "enabled": true, "executions": []}]))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let coolify = client(&url, Duration::from_secs(10));
+        let Fetched::Ok(data) = coolify.get(false).await else { panic!("expected data") };
+        assert_eq!(detail_hits.load(Ordering::SeqCst), 42);
+        assert!(peak.load(Ordering::SeqCst) <= 4, "peak {}", peak.load(Ordering::SeqCst));
+        assert_eq!(data.projects[29].environments[0]["name"], "production");
+        assert_eq!(data.backups.len(), 12);
+        // A forced refresh re-reads the lists only; the details are younger than 10 minutes.
+        tokio::time::sleep(MIN_REFRESH + Duration::from_millis(50)).await;
+        coolify.get(true).await;
+        assert_eq!(detail_hits.load(Ordering::SeqCst), 42);
     }
 }

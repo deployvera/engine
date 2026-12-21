@@ -59,12 +59,17 @@ fn status_of(item: &Item) -> &str {
     item.get("status").map_or("", String::as_str)
 }
 
+/// Coolify statuses look like `running:healthy`; only the part before the colon is the state.
+fn state_of(status: &str) -> &str {
+    status.split(':').next().unwrap_or("")
+}
+
 fn is_running(status: &str) -> bool {
-    status.starts_with("running")
+    state_of(status) == "running"
 }
 
 fn is_stopped(status: &str) -> bool {
-    status.starts_with("exited") || status.starts_with("stopped")
+    matches!(state_of(status), "exited" | "stopped")
 }
 
 fn find(severity: Severity, resource: String, link: String, text: String) -> Finding {
