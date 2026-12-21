@@ -7,6 +7,9 @@
 //! - `ENGINE_API_LISTEN`: listen address (default `127.0.0.1:8080`). The API has no TLS of its
 //!   own: put it behind the edge or keep it on a private network. `0.0.0.0`, `::` and public
 //!   addresses are refused at start-up.
+//! - `ENGINE_API_PRIVATE_LISTEN`: optional second API listener on a private address (for example
+//!   the Docker bridge gateway `10.0.1.1:18080`) that accepts `shadow`-scoped tokens only. Needs a
+//!   host firewall rule (`docs/operations.md`, section 12). Unset: no such listener.
 //! - `ENGINE_NODE_MEMORY_MB` (default: host memory minus `ENGINE_NODE_MEMORY_RESERVE_MB`, 1024),
 //!   `ENGINE_NODE_CPUS` (default: this machine's CPUs) times `ENGINE_NODE_CPU_OVERCOMMIT` (4):
 //!   what the running workloads' limits may add up to; a change beyond it answers 409.
@@ -36,6 +39,14 @@ async fn serve() -> Result<(), String> {
     let listen = std::env::var("ENGINE_API_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
     // Refused before anything is opened: the management API must never listen on every interface.
     contract::bind::checked_listen("ENGINE_API_LISTEN", &listen, contract::bind::Reach::Private)?;
+    let private = match std::env::var("ENGINE_API_PRIVATE_LISTEN") {
+        Ok(value) => Some(contract::bind::checked_listen(
+            "ENGINE_API_PRIVATE_LISTEN",
+            &value,
+            contract::bind::Reach::Private,
+        )?),
+        Err(_) => None,
+    };
     let allow_local = std::env::var("ENGINE_ALLOW_LOCAL_SOURCES").as_deref() == Ok("true");
 
     // Checked before anything is opened, so a bad address stops the daemon at start-up.
@@ -82,6 +93,18 @@ async fn serve() -> Result<(), String> {
         tokio::spawn(async move {
             if let Err(error) = axum::serve(listener, router).await {
                 eprintln!("admin UI stopped: {error}");
+            }
+        });
+    }
+    if let Some(address) = private {
+        let listener = tokio::net::TcpListener::bind(address)
+            .await
+            .map_err(|error| format!("cannot listen on {address} (private API): {error}"))?;
+        eprintln!("private API (shadow tokens only) listening on {address}");
+        let router = api::private_router(state.clone());
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, router).await {
+                eprintln!("private API stopped: {error}");
             }
         });
     }

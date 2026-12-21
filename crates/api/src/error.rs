@@ -29,6 +29,14 @@ impl ApiError {
         Self::new(StatusCode::FORBIDDEN, "Forbidden", format!("this token lacks the {scope} scope"))
     }
 
+    pub fn forbidden_because(detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "Forbidden", detail)
+    }
+
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+
     pub fn not_found(what: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, "Not found", what)
     }

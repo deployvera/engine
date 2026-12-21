@@ -43,7 +43,7 @@ pub async fn create(
     for name in &body.scopes {
         let scope = Scope::parse(name).ok_or_else(|| {
             ApiError::bad_request(format!(
-                "unknown scope {name:?}; use read, deploy, write or admin"
+                "unknown scope {name:?}; use read, deploy, write, admin or shadow"
             ))
         })?;
         if !scopes.contains(&scope.name()) {
@@ -52,6 +52,9 @@ pub async fn create(
     }
     if scopes.is_empty() {
         return Err(ApiError::bad_request("at least one scope is required"));
+    }
+    if scopes.contains(&"shadow") && scopes.len() > 1 {
+        return Err(ApiError::bad_request("the shadow scope cannot be combined with others"));
     }
 
     let token = new_token()?;

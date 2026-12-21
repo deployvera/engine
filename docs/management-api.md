@@ -76,7 +76,28 @@ private network or behind the edge).
 **Scopes.** `read` (every `GET` except tokens and audit), `deploy` (deploy, restart, rollback,
 stop, start, queue a shadow build), `write` (create, change, delete workloads; replace environment variables), `admin`
 (tokens, audit, and everything else). They are independent except that `admin` includes all; a
-token for the panel's API would carry `read`, `deploy` and `write`, not `admin`. The token in
+token for the panel's API would carry `read`, `deploy` and `write`, not `admin`.
+
+**The `shadow` scope** is for the platform's shadow-build token and must be the token's only scope
+(creating a token that combines it with another scope answers 400). It replaces the table above
+with an allow-list; anything else answers 403 (`application/problem+json`, audited like every
+refusal): `POST /v1/workloads` (body must have an `id` starting `shadow-`, `replicas` exactly 0,
+no `hosts`, and a git `source` with an https URL; 403 otherwise), `GET`, `PATCH` (only `source`, git with
+an https URL, and `spec`) and `DELETE` of `/v1/workloads/{id}`, `GET .../releases` and
+`.../releases/{release}`, `POST .../shadow-builds`, `GET /v1/shadow/report` and `GET /v1/info`. The
+workload in the path must be a *shadow workload*: id starting `shadow-`, `replicas` 0, no hosts and
+an https git source (no schema marker: the condition is checked on every request, so a workload an
+administrator gives a host or a replica leaves the token's reach at once; treat the `shadow-`
+prefix as reserved). No environment, logs, deploy, start, restart, rollback, token, audit or
+non-shadow workload access, not even reading. The report is the one exception to "own workloads
+only": it covers every shadow build engine-wide (see `security-review.md`).
+
+**Private listener.** `ENGINE_API_PRIVATE_LISTEN` (optional, a loopback or private address such as
+the Docker bridge gateway `10.0.1.1:18080`) serves the same API on a second socket for callers in
+containers. Requests arriving there are accepted for `shadow`-only tokens; every other token,
+`ENGINE_API_TOKEN` included, gets 403. `ENGINE_API_LISTEN` is unchanged and keeps serving every
+token. A host firewall must limit who reaches the private address ([operations.md](operations.md),
+section 12). The token in
 `ENGINE_API_TOKEN` is the bootstrap administrator (actor `bootstrap`): use it to create the first
 scoped tokens, then keep it as a break-glass key.
 
