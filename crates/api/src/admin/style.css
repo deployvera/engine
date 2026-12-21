@@ -35,7 +35,7 @@ pre{background:var(--panel);border:1px solid var(--line);border-radius:12px;padd
 .login{max-width:360px;margin:14vh auto 0;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:24px}
 .login p{margin:10px 0}
 .login button{background:var(--lime);color:var(--ink);border-color:var(--lime);font-weight:600;width:100%}
-.board{position:relative;overflow:auto;height:calc(100vh - 150px);min-height:360px;border:1px solid var(--line);border-radius:14px;background-color:var(--panel);background-image:radial-gradient(#2c2c33 1px,transparent 1px);background-size:22px 22px;background-attachment:local}
+.board{position:relative;overflow:hidden;height:calc(100vh - 150px);min-height:360px;touch-action:none;border:1px solid var(--line);border-radius:14px;background-color:var(--panel);background-image:radial-gradient(#2c2c33 1px,transparent 1px);background-size:22px 22px;background-attachment:local}
 .board.pan{cursor:grab}.board.drag{cursor:grabbing;user-select:none}
 .plane{position:relative}
 .plane svg{position:absolute;left:0;top:0;pointer-events:none}
@@ -73,8 +73,8 @@ form.act{display:inline-flex;gap:6px;margin:0 12px 10px 0}form.act input[name=co
 .zoomctl button{min-width:30px;height:28px;padding:0 8px;border:0;border-radius:7px;background:transparent;color:var(--text,#e8e8ea);font:inherit;font-size:13px;cursor:pointer}
 .zoomctl button:hover{background:#26262c}
 .zoomctl .zv{min-width:52px;font-variant-numeric:tabular-nums}
-.bar{display:inline-block;width:160px;height:8px;background:#1b1b20;border-radius:4px;vertical-align:middle}
-.bar i{display:block;height:100%;background:var(--lime);border-radius:4px}
+.hbar{display:inline-block;width:160px;height:8px;background:#1b1b20;border-radius:4px;vertical-align:middle}
+.hbar i{display:block;height:100%;background:var(--lime);border-radius:4px}
 .tabs a.on{color:var(--lime)}
 .gsearch{margin-right:auto}.gsearch input{width:280px}
 
@@ -104,3 +104,22 @@ form.act{display:inline-flex;gap:6px;margin:0 12px 10px 0}form.act input[name=co
 .cvpanel[hidden]{display:none}.ph{display:flex;justify-content:space-between;align-items:center}.px{background:none;border:0;color:var(--mute);font-size:18px;cursor:pointer}
 .pr{display:flex;gap:8px;align-items:center;font-size:12px;flex-wrap:wrap}.lk{text-align:left;background:none;border:0;color:var(--lime);cursor:pointer;padding:0}.open{align-self:flex-start;margin-top:6px}
 .cvctl{right:auto;width:auto;top:auto}
+
+/* Pages with a pan/zoom board fill exactly the window: the board takes what the top bar and the
+   filter bar leave, and everything moves inside it. A tiny window falls back to scrolling main. */
+body:has(.zoomwrap,.cv){overflow:hidden}
+body:has(.zoomwrap,.cv) .shell{height:100vh;height:100dvh;min-height:0}
+body:has(.zoomwrap,.cv) .side{position:static;height:auto}
+body:has(.zoomwrap,.cv) .col{min-height:0}
+body:has(.zoomwrap,.cv) main{flex:1;min-height:0;display:flex;flex-direction:column;overflow:auto;padding:16px 24px}
+body:has(.zoomwrap,.cv) main>h1{margin:0 0 10px;font-size:20px}
+body:has(.zoomwrap,.cv) main>*{flex:none}
+body:has(.zoomwrap,.cv) .bar{margin-bottom:10px}
+.zoomwrap{display:flex;flex-direction:column}
+body:has(.zoomwrap,.cv) main>.zoomwrap,body:has(.zoomwrap,.cv) main>.cv.on{flex:1 1 auto;min-height:360px}
+.zoomwrap>.board{flex:1;height:auto;min-height:0}
+.cv.on{display:flex;flex-direction:column}
+.cv.on>.cvview{flex:1;height:auto;min-height:0}
+.board.cam{cursor:grab;user-select:none}.board.cam.drag,.board.cam.drag *{cursor:grabbing!important}
+.board.cam>.cols{position:absolute;left:0;top:0;transform-origin:0 0;box-sizing:border-box}
+.board.cam .node{user-select:text}
