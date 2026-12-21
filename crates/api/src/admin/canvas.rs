@@ -3,8 +3,8 @@
 //! server builds the nodes and links (from the engine's workloads, the Coolify cache, the host
 //! snapshot, the owner cache and the traffic report) and sends them as JSON; `topology.js` lays
 //! them out and draws them. Zones are customers, groups inside a zone are Coolify
-//! project / environment. Links are derived: edge -> application with a domain (drawn on hover
-//! only, there would be a hundred of them) and application -> database of the same environment.
+//! project / environment. Links are derived: edge -> application with a domain. There is no application -> database
+//! wire without recorded evidence.
 //! Without the script the page shows the same data as a plain list. Every text is escaped when it
 //! is drawn (`textContent` in the script, `esc` in the list), and the JSON never contains an
 //! `<` (so it cannot close its own script element).
@@ -44,6 +44,7 @@ pub struct Filter {
 }
 
 const UNKNOWN: &str = "unknown";
+const PLATFORM: &str = "platform";
 
 fn engine_status(entry: &Entry) -> &'static str {
     if entry.asleep {
@@ -97,8 +98,6 @@ pub fn build(input: &Input, filter: &Filter) -> Value {
         }
     }
     let mut routes = 0usize;
-    let mut env_apps: HashMap<String, Vec<String>> = HashMap::new();
-    let mut env_dbs: HashMap<String, Vec<String>> = HashMap::new();
     let mut domain_apps: Vec<String> = Vec::new();
     if let Some(data) = input.data {
         let kinds = [
@@ -133,6 +132,12 @@ pub fn build(input: &Input, filter: &Filter) -> Value {
                     (true, false) => env.clone(),
                     _ => format!("{project} / {env}"),
                 };
+                // Our own resources live in the Coolify project named DeployVera; the owner lookup has no marker.
+                let customer = if customer == UNKNOWN && project == "DeployVera" {
+                    PLATFORM.to_owned()
+                } else {
+                    customer
+                };
                 customers.insert(customer.clone());
                 if !project.is_empty() {
                     projects.insert(project.clone());
@@ -161,10 +166,6 @@ pub fn build(input: &Input, filter: &Filter) -> Value {
                 if kind != "database" && !urls.is_empty() {
                     routes += urls.len();
                     domain_apps.push(uuid.clone());
-                }
-                if let Some(env_id) = item.get("environment_id") {
-                    let map = if kind == "database" { &mut env_dbs } else { &mut env_apps };
-                    map.entry(env_id.clone()).or_default().push(uuid.clone());
                 }
                 let children: Vec<Value> = input
                     .snapshot
@@ -201,20 +202,8 @@ pub fn build(input: &Input, filter: &Filter) -> Value {
             }
         }
     }
-    let present: BTreeSet<String> =
-        nodes.iter().filter_map(|n| n["id"].as_str().map(str::to_owned)).collect();
-    let zone_of: HashMap<&str, &str> =
-        nodes.iter().filter_map(|n| Some((n["id"].as_str()?, n["zone"].as_str()?))).collect();
-    for (env, apps) in &env_apps {
-        for app in apps.iter().filter(|a| present.contains(*a)) {
-            for db in env_dbs.get(env).into_iter().flatten().filter(|d| present.contains(*d)) {
-                // Never across customers: an environment id is only a hint of "belongs together".
-                if zone_of.get(app.as_str()) == zone_of.get(db.as_str()) {
-                    links.push(json!({"id": format!("{app}>{db}"), "source": app, "target": db}));
-                }
-            }
-        }
-    }
+    // No app -> database wires: the same Coolify environment proves nothing. Until the owner lookup
+    // returns recorded links (deployment_managed_resources / database_connections) there are none.
     let mut ordered_zones: Vec<Value> = Vec::new();
     if filter.customer.is_empty() && filter.project.is_empty() {
         nodes.push(json!({
@@ -320,6 +309,10 @@ pub fn page(value: &Value, filter: &Filter) -> String {
          <button type=\"button\" data-z=\"reset\" class=\"zv\" aria-label=\"Reset zoom to 100%\">100%</button>\
          <button type=\"button\" data-z=\"in\" aria-label=\"Zoom in\">+</button>\
          <button type=\"button\" data-z=\"fit\" aria-label=\"Fit to screen\">fit</button>\
+         <button type=\"button\" data-z=\"v-edge\" class=\"on\">Edge</button>\
+         <button type=\"button\" data-z=\"v-zones\">Customers</button>\
+         <button type=\"button\" data-z=\"links\" class=\"on\" aria-label=\"Show or hide the links\">links</button>\
+         <button type=\"button\" data-z=\"layout\" aria-label=\"Reset the layout\">reset layout</button>\
          <button type=\"button\" data-z=\"refresh\" aria-label=\"Load the latest data\">\u{21bb}</button></div>\
          <aside class=\"cvpanel\" id=\"cvpanel\" hidden></aside></div></div>\
          {}<script type=\"application/json\" id=\"cv-data\">{}</script>\
@@ -428,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn zones_are_customers_with_derived_links_and_container_children() {
+    fn zones_are_customers_with_derived_links_without_guessed_db_wires_and_container_children() {
         let v = run(&Filter::default());
         let ids: Vec<&str> =
             v["zones"].as_array().unwrap().iter().map(|z| z["id"].as_str().unwrap()).collect();
@@ -439,8 +432,8 @@ mod tests {
         let links: Vec<&str> =
             v["links"].as_array().unwrap().iter().map(|l| l["id"].as_str().unwrap()).collect();
         assert!(
-            links.contains(&format!("{A}>{D}").as_str()),
-            "app -> database of the same environment"
+            !links.contains(&format!("{A}>{D}").as_str()),
+            "same environment, no evidence -> no edge"
         );
         assert!(links.contains(&format!("edge>{A}").as_str()), "edge -> app with a domain");
         assert_eq!(

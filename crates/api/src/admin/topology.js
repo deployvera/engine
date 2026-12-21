@@ -13,12 +13,15 @@
   var zoomLabel = root.querySelector('.zv');
   root.classList.add('on');
 
-  var CARD_W = 260, STRIDE = 308, GAP = 24, ZONE_GAP = 72, GROUP_GAP = 32, PER_ROW = 3, MAX_Z = 2, MIN_Z = 0.25;
+  var CARD_W = 260, STRIDE = 308, GAP = 24, ZONE_GAP = 72, GROUP_GAP = 32, PER_ROW = 2, MAX_ROWS = 6, COL_H = 900, MAX_Z = 2, MIN_Z = 0.25;
   var data = JSON.parse(dataEl.textContent);
   var cam = { x: 40, y: 40, z: 1 };
-  var storeKey = 'engine-canvas-view:' + location.pathname;
-  var selected = null, hovered = null, query = '';
-  var rects = {}, nodesById = {}, edgeEls = [];
+  var storeBase = 'engine-canvas-view:' + location.pathname, storeKey = storeBase;
+  var modeKey = 'engine-canvas-mode', mode = 'edge';
+  var selected = null, hovered = null, query = '', touched = false, linksOn = true;
+  var nodesById = {}, edgeDefs = [], els = { cards: {}, zones: {}, groups: {} }, cur = { rel: {}, zpos: {} }, geo = null, bounds = { x: 0, y: 0, w: 0, h: 0 };
+  var posKey = 'engine-canvas-pos:' + location.pathname, linksKey = 'engine-canvas-links';
+  var savedPos = {};
 
   function el(tag, cls, text) {
     var e = document.createElement(tag);
@@ -66,7 +69,9 @@
       }
       (comp.length > 1 ? comps : singles).push(comp);
     });
-    var pos = {}, y = 0, maxX = 0;
+    // Columns of at most MAX_ROWS cards (and about COL_H high), so a group is roughly square.
+    var pos = {}, y = 0, maxX = 0, maxY = 0, xOff = 0, colW = 0, rows = 0, inset = STRIDE - CARD_W;
+    function wrap() { maxY = Math.max(maxY, y); xOff += colW + inset; colW = 0; y = 0; rows = 0; }
     comps.forEach(function (comp) {
       var level = {};
       comp.forEach(function (n) { level[n.id] = 0; });
@@ -79,70 +84,127 @@
         });
         if (!changed) break;
       }
-      var cols = {};
+      var cols = {}, lv, compH = 0, depth = 0;
       comp.forEach(function (n) { (cols[level[n.id]] = cols[level[n.id]] || []).push(n); });
-      var compH = 0;
-      Object.keys(cols).forEach(function (lv) {
-        var cy = y;
-        cols[lv].forEach(function (n) {
-          pos[n.id] = { x: lv * STRIDE, y: cy };
-          cy += n.h + GAP;
-          maxX = Math.max(maxX, lv * STRIDE + CARD_W);
-        });
-        compH = Math.max(compH, cy - y);
+      Object.keys(cols).forEach(function (k) {
+        var hh = 0;
+        cols[k].forEach(function (n) { hh += n.h + GAP; });
+        compH = Math.max(compH, hh); depth = Math.max(depth, +k + 1);
       });
-      y += compH;
+      var compW = depth * STRIDE - inset;
+      if (y > 0 && y + compH > COL_H) wrap();
+      Object.keys(cols).forEach(function (k) {
+        var cy = y;
+        cols[k].forEach(function (n) { pos[n.id] = { x: xOff + k * STRIDE, y: cy }; cy += n.h + GAP; });
+      });
+      maxX = Math.max(maxX, xOff + compW); colW = Math.max(colW, compW); y += compH; rows += 1;
     });
     var flat = [].concat.apply([], singles).sort(function (a, b) {
       return (ORDER[a.type] || 0) - (ORDER[b.type] || 0) || a.name.localeCompare(b.name);
     });
-    for (i = 0; i < flat.length; i += PER_ROW) {
-      var row = flat.slice(i, i + PER_ROW), rh = 0;
-      row.forEach(function (n, j) {
-        pos[n.id] = { x: j * STRIDE, y: y };
-        rh = Math.max(rh, n.h);
-        maxX = Math.max(maxX, j * STRIDE + CARD_W);
-      });
-      y += rh + GAP;
-    }
-    return { pos: pos, w: maxX, h: Math.max(0, y - GAP) };
-  }
-  function layout() {
-    var byZone = {};
-    data.nodes.forEach(function (n) { n.h = cardHeight(n); (byZone[n.zone] = byZone[n.zone] || []).push(n); });
-    var zy = 0, out = { zones: [], groups: [], cards: {}, w: 0, h: 0 };
-    data.zones.forEach(function (z) {
-      var nodes = byZone[z.id] || [];
-      if (!nodes.length) return;
-      var groups = {};
-      nodes.forEach(function (n) { (groups[n.context || ''] = groups[n.context || ''] || []).push(n); });
-      var names = Object.keys(groups).sort();
-      var x = 16, rowTop = 56, rowH = 0, col = 0, zoneW = 0, last = 0;
-      names.forEach(function (g) {
-        var lay = layoutGroup(groups[g], data.links);
-        var gw = lay.w + 32, gh = lay.h + 64;
-        if (col === PER_ROW) { x = 16; rowTop += rowH + GROUP_GAP; rowH = 0; col = 0; }
-        out.groups.push({ name: g, x: x, y: zy + rowTop, w: gw, h: gh });
-        groups[g].forEach(function (n) {
-          out.cards[n.id] = { x: x + 16 + lay.pos[n.id].x, y: zy + rowTop + 48 + lay.pos[n.id].y, w: CARD_W, h: n.h };
-        });
-        x += gw + GROUP_GAP; rowH = Math.max(rowH, gh); col++;
-        zoneW = Math.max(zoneW, x - GROUP_GAP + 16); last = rowTop + rowH;
-      });
-      var zh = last + 16;
-      out.zones.push({ z: z, x: 0, y: zy, w: Math.max(zoneW, 512), h: zh });
-      zy += zh + ZONE_GAP; out.w = Math.max(out.w, zoneW);
+    if (comps.length && flat.length) wrap();
+    flat.forEach(function (n) {
+      if (y > 0 && (rows >= MAX_ROWS || y + n.h > COL_H)) wrap();
+      pos[n.id] = { x: xOff, y: y };
+      y += n.h + GAP; rows += 1; colW = Math.max(colW, CARD_W); maxX = Math.max(maxX, xOff + CARD_W);
     });
-    out.h = Math.max(0, zy - ZONE_GAP);
-    return out;
+    maxY = Math.max(maxY, y);
+    return { pos: pos, w: maxX, h: Math.max(0, maxY - GAP) };
+  }
+  var ZONE_MIN_W = 340, ENTRY_Y = 20, MAX_SAVED = 1000, LIM = 100000;
+  function sizeOf(n) { return { w: CARD_W, h: n.h }; }
+
+  // ---- layout: cards inside zones, zones packed into the board's aspect ratio ----
+  function nodesByZone() {
+    var by = {};
+    data.nodes.forEach(function (n) { n.h = n.h || cardHeight(n); (by[n.zone] = by[n.zone] || []).push(n); });
+    return by;
+  }
+  function hdr(name) { return name ? 48 : 8; }
+  function autoZone(nodes) {
+    var groups = {};
+    nodes.forEach(function (n) { (groups[n.context || ''] = groups[n.context || ''] || []).push(n); });
+    var rel = {}, x = 16, rowTop = 56, rowH = 0, col = 0;
+    Object.keys(groups).sort().forEach(function (g) {
+      var lay = layoutGroup(groups[g], data.links), gw = lay.w + 32, gh = lay.h + hdr(g) + 16;
+      if (col === PER_ROW) { x = 16; rowTop += rowH + GROUP_GAP; rowH = 0; col = 0; }
+      groups[g].forEach(function (n) { rel[n.id] = { x: x + 16 + lay.pos[n.id].x, y: rowTop + hdr(g) + lay.pos[n.id].y }; });
+      x += gw + GROUP_GAP; rowH = Math.max(rowH, gh); col++;
+    });
+    return rel;
+  }
+  // The boxes follow the cards: a group is its cards plus a margin, a zone is its groups.
+  function geometry() {
+    var g = { zones: {}, cards: {} };
+    var by = nodesByZone();
+    data.zones.forEach(function (z) {
+      var nodes = by[z.id]; if (!nodes || !nodes.length) return;
+      var zp = cur.zpos[z.id] || { x: 0, y: 0 }, groups = {}, w = ZONE_MIN_W, h = 0;
+      nodes.forEach(function (n) {
+        var r = cur.rel[n.id], k = n.context || '';
+        var b = groups[k] = groups[k] || { name: k, x0: 1e9, y0: 1e9, x1: -1e9, y1: -1e9 };
+        b.x0 = Math.min(b.x0, r.x); b.y0 = Math.min(b.y0, r.y); b.x1 = Math.max(b.x1, r.x + CARD_W); b.y1 = Math.max(b.y1, r.y + n.h);
+        g.cards[n.id] = { x: zp.x + r.x, y: zp.y + r.y, w: CARD_W, h: n.h };
+      });
+      var list = Object.keys(groups).map(function (k) {
+        var b = groups[k], top = hdr(b.name);
+        var box = { name: b.name, x: b.x0 - 16, y: b.y0 - top, w: b.x1 - b.x0 + 32, h: b.y1 - b.y0 + top + 16 };
+        w = Math.max(w, box.x + box.w + 16); h = Math.max(h, box.y + box.h + 16);
+        box.x += zp.x; box.y += zp.y; return box;
+      });
+      g.zones[z.id] = { z: z, x: zp.x, y: zp.y, w: w, h: h, groups: list };
+    });
+    return g;
+  }
+  function pack(sizes) {
+    // Shelf packing: edge and engine first (top-left), then by height, "unknown" last; the shelf
+    // width is the one whose overall shape is closest to the board's.
+    var list = sizes.slice().sort(function (a, b) {
+      var fa = a.id === 'edge' ? 0 : a.id === 'engine' ? 1 : a.id === 'c:unknown' ? 4 : 2;
+      var fb = b.id === 'edge' ? 0 : b.id === 'engine' ? 1 : b.id === 'c:unknown' ? 4 : 2;
+      return fa - fb || (fa === 2 ? b.h - a.h : 0);
+    });
+    if (!list.length) return {};
+    var maxW = 0, sumW = 0;
+    list.forEach(function (s) { maxW = Math.max(maxW, s.w); sumW += s.w + ZONE_GAP; });
+    var aspect = Math.max(0.3, view.clientWidth / Math.max(1, view.clientHeight));
+    function run(limit) {
+      var pos = {}, x = 0, y = 0, rowH = 0, W = 0;
+      list.forEach(function (s) {
+        if (x > 0 && x + s.w > limit) { x = 0; y += rowH + ZONE_GAP; rowH = 0; }
+        pos[s.id] = { x: x, y: y }; x += s.w + ZONE_GAP; rowH = Math.max(rowH, s.h); W = Math.max(W, x - ZONE_GAP);
+      });
+      return { pos: pos, W: W, H: y + rowH };
+    }
+    var best = null;
+    for (var i = 0; i <= 30; i++) {
+      var r = run(maxW * Math.pow(Math.max(1, sumW / maxW), i / 30));
+      r.score = Math.abs(Math.log(r.W / Math.max(1, r.H)) - Math.log(aspect));
+      if (!best || r.score < best.score - 1e-9) best = r;
+    }
+    return best.pos;
+  }
+  function relayout() {
+    var by = nodesByZone(), sizes = [];
+    cur.rel = {}; cur.zpos = {};
+    data.zones.forEach(function (z) {
+      var nodes = by[z.id]; if (!nodes || !nodes.length) return;
+      var auto = autoZone(nodes);
+      nodes.forEach(function (n) { cur.rel[n.id] = savedPos[n.id] || auto[n.id]; });
+    });
+    var g = geometry();
+    Object.keys(g.zones).forEach(function (id) { sizes.push({ id: id, w: g.zones[id].w, h: g.zones[id].h }); });
+    var spots = pack(sizes);
+    Object.keys(spots).forEach(function (id) { cur.zpos[id] = savedPos['z:' + id] || spots[id]; });
   }
 
   // ---- drawing ----
+  var NS = 'http://www.w3.org/2000/svg', svg = null;
   function dot(status) { return el('span', 'dot ' + tone(status)); }
-  function card(n, box) {
+  function card(n) {
     var c = el('div', 'card ' + n.type);
     c.dataset.id = n.id; c.tabIndex = 0; c.setAttribute('role', 'button');
-    c.style.left = box.x + 'px'; c.style.top = box.y + 'px'; c.style.width = box.w + 'px';
+    c.style.width = CARD_W + 'px';
     var head = el('div', 'c1');
     var ic = el('span', 'ico', n.type === 'database' ? 'DB' : n.type === 'service' ? 'SV' : n.type === 'edge' ? 'ED' : n.type === 'engine' ? 'EN' : n.type === 'container' ? 'CT' : 'AP');
     var nm = el('span', 'nm'); nm.appendChild(el('span', 't', n.name)); nm.appendChild(el('span', 's', n.subtitle || ''));
@@ -175,73 +237,154 @@
     else { s = [a.x + a.w / 2, a.y]; t = [b.x + b.w / 2, b.y + b.h]; var o4 = Math.max(40, (s[1] - t[1]) / 2); c1 = [s[0], s[1] - o4]; c2 = [t[0], t[1] + o4]; }
     return 'M' + s + 'C' + c1 + ' ' + c2 + ' ' + t;
   }
-  var NS = 'http://www.w3.org/2000/svg';
-  function render() {
+  function addPath(nodes, geom) {
+    var p = document.createElementNS(NS, 'path');
+    p.setAttribute('class', 'edge'); svg.appendChild(p);
+    edgeDefs.push({ p: p, nodes: nodes, geom: geom });
+  }
+  function build() {
     while (world.firstChild) world.removeChild(world.firstChild);
-    nodesById = {}; edgeEls = [];
-    data.nodes.forEach(function (n) { nodesById[n.id] = n; });
-    var L = layout();
-    rects = L.cards;
-    var svg = document.createElementNS(NS, 'svg');
+    nodesById = {}; edgeDefs = []; els = { cards: {}, zones: {}, groups: {} };
+    data.nodes.forEach(function (n) { nodesById[n.id] = n; n.h = 0; });
+    svg = document.createElementNS(NS, 'svg');
     svg.setAttribute('width', 1); svg.setAttribute('height', 1); svg.setAttribute('class', 'edges');
     world.appendChild(svg);
-    L.zones.forEach(function (zb) {
-      var d = el('div', 'zone'); d.style.cssText = 'left:' + zb.x + 'px;top:' + zb.y + 'px;width:' + zb.w + 'px;height:' + zb.h + 'px';
-      var hd = el('div', 'zh');
-      var nm = zb.z.link ? el('a', 'zn', zb.z.name) : el('span', 'zn', zb.z.name);
-      if (zb.z.link) nm.href = zb.z.link;
-      hd.appendChild(nm); hd.appendChild(el('span', 'meta', zb.z.sub || ''));
+    var zonesHere = {};
+    data.nodes.forEach(function (n) { zonesHere[n.zone] = true; });
+    data.zones.forEach(function (z) {
+      if (!zonesHere[z.id]) return;
+      var d = el('div', 'zone'); d.dataset.zone = z.id;
+      var hd = el('div', 'zh'); hd.dataset.zone = z.id;
+      var nm = z.link ? el('a', 'zn', z.name) : el('span', 'zn', z.name);
+      if (z.link) nm.href = z.link;
+      hd.appendChild(nm); hd.appendChild(el('span', 'meta', z.sub || ''));
       var counts = {};
-      data.nodes.forEach(function (n) { if (n.zone === zb.z.id && n.type !== 'edge') counts[tone(n.status)] = (counts[tone(n.status)] || 0) + 1; });
+      data.nodes.forEach(function (n) { if (n.zone === z.id && n.type !== 'edge') counts[tone(n.status)] = (counts[tone(n.status)] || 0) + 1; });
       var cs = el('span', 'zc');
       ['ok', 'busy', 'warn', 'bad', 'idle'].forEach(function (k) { if (counts[k]) { cs.appendChild(el('span', 'dot ' + k)); cs.appendChild(document.createTextNode(counts[k] + ' ')); } });
-      hd.appendChild(cs); d.appendChild(hd); world.appendChild(d);
-    });
-    L.groups.forEach(function (g) {
-      if (!g.name) return;
-      var d = el('div', 'grp'); d.style.cssText = 'left:' + g.x + 'px;top:' + g.y + 'px;width:' + g.w + 'px;height:' + g.h + 'px';
-      d.appendChild(el('div', 'gh', g.name)); world.appendChild(d);
-    });
-    data.links.forEach(function (l) {
-      var a = rects[l.source], b = rects[l.target];
-      if (!a || !b) return;
-      var p = document.createElementNS(NS, 'path');
-      p.setAttribute('d', edgePath(a, b)); p.setAttribute('class', 'edge' + (l.lazy ? ' lazy' : ''));
-      svg.appendChild(p); edgeEls.push({ p: p, l: l });
+      hd.appendChild(cs); d.appendChild(hd); world.appendChild(d); els.zones[z.id] = d;
     });
     data.nodes.forEach(function (n) {
-      if (!rects[n.id]) return;
-      var c = card(n, rects[n.id]);
+      var c = card(n); c.style.visibility = 'hidden';
       if (selected === n.id) c.classList.add('sel');
-      world.appendChild(c);
+      world.appendChild(c); els.cards[n.id] = c;
     });
-    // measured heights differ a little from the computed ones: relayout once with them.
-    var changed = false;
-    world.querySelectorAll('.card').forEach(function (c) {
-      var n = nodesById[c.dataset.id];
-      if (n && Math.abs(c.offsetHeight - n.h) > 2) { measured[n.id] = c.offsetHeight; changed = true; }
+    // Real heights, measured once the cards are in the page.
+    data.nodes.forEach(function (n) { n.h = els.cards[n.id].offsetHeight || cardHeight(n); els.cards[n.id].style.visibility = ''; });
+    // Edges: application -> database of the same environment; edge -> applications through one
+    // trunk per zone (into the zone's entry port, then fanning out inside it).
+    var perZone = {};
+    data.links.forEach(function (l) {
+      if (!nodesById[l.source] || !nodesById[l.target]) return;
+      if (!l.lazy) { addPath([l.source, l.target], function () { return geo.cards[l.source] && geo.cards[l.target] ? edgePath(geo.cards[l.source], geo.cards[l.target]) : ''; }); return; }
+      var zone = nodesById[l.target].zone;
+      (perZone[zone] = perZone[zone] || []).push(l);
     });
-    world.__bounds = { w: L.w, h: L.h };
-    if (changed && !render.again) { render.again = true; render(); render.again = false; return; }
-    applyHighlight(); drawEdges();
+    var trunks = [];
+    Object.keys(perZone).forEach(function (zid) {
+      var ls = perZone[zid], src = ls[0].source;
+      var port = function () { var z = geo.zones[zid]; return z ? { x: z.x, y: z.y + ENTRY_Y - 1, w: 0, h: 2 } : null; };
+      trunks.push({ zid: zid, src: src });
+      ls.forEach(function (l) {
+        addPath([src, l.target], function () { var p = port(); return p && geo.cards[l.target] ? edgePath(p, geo.cards[l.target]) : ''; });
+      });
+    });
+    if (trunks.length) {
+      // One path for every trunk: overlapping parts are painted once, so they never add up to a bright wall.
+      var all = [trunks[0].src].concat(Object.keys(perZone).reduce(function (a, z) { return a.concat(perZone[z].map(function (l) { return l.target; })); }, []));
+      addPath(all, function () { return trunks.map(function (tr) { return trunkPath(tr); }).join(''); });
+    }
   }
-  function related(id) { return function (l) { return l.source === id || l.target === id; }; }
+  // Orthogonal route in the empty gutters: out of the edge card to the spine left of the grid, down the
+  // spine, along the gutter above the zone, down the gutter beside it, into its top-left port.
+  function trunkPath(tr) {
+    var ec = geo.cards[tr.src], ez = geo.zones[nodesById[tr.src].zone], z = geo.zones[tr.zid];
+    if (!ec || !ez || !z) return '';
+    var sx = ez.x - 36, gy = z.y - 36, gx = z.x - 36, ey = ec.y + ec.h / 2;
+    var pts = [[ec.x, ey], [sx, ey], [sx, gy], [gx, gy], [gx, z.y + ENTRY_Y], [z.x, z.y + ENTRY_Y]];
+    return roundedPath(pts, 14);
+  }
+  function roundedPath(pts, r) {
+    var q = [pts[0]];
+    pts.slice(1).forEach(function (p) { var l = q[q.length - 1]; if (p[0] !== l[0] || p[1] !== l[1]) q.push(p); });
+    var d = 'M' + q[0];
+    for (var i = 1; i < q.length - 1; i++) {
+      var a = q[i - 1], b = q[i], c = q[i + 1];
+      var l1 = Math.hypot(b[0] - a[0], b[1] - a[1]), l2 = Math.hypot(c[0] - b[0], c[1] - b[1]), k = Math.min(r, l1 / 2, l2 / 2);
+      var p1 = [b[0] + (a[0] - b[0]) * k / l1, b[1] + (a[1] - b[1]) * k / l1], p2 = [b[0] + (c[0] - b[0]) * k / l2, b[1] + (c[1] - b[1]) * k / l2];
+      d += 'L' + p1 + 'Q' + b + ' ' + p2;
+    }
+    return d + 'L' + q[q.length - 1];
+  }
+  function boxEl(map, key, cls) {
+    if (!map[key]) { map[key] = el('div', cls); world.insertBefore(map[key], world.querySelector('.card')); }
+    return map[key];
+  }
+  function reposition() {
+    if (mode === 'edge') { treeLayout(); repositionTree(); return; }
+    geo = geometry();
+    var x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+    Object.keys(geo.zones).forEach(function (id) {
+      var zb = geo.zones[id], d = els.zones[id];
+      d.style.cssText = 'left:' + zb.x + 'px;top:' + zb.y + 'px;width:' + zb.w + 'px;height:' + zb.h + 'px';
+      x0 = Math.min(x0, zb.x); y0 = Math.min(y0, zb.y); x1 = Math.max(x1, zb.x + zb.w); y1 = Math.max(y1, zb.y + zb.h);
+      zb.groups.forEach(function (g) {
+        if (!g.name) return;
+        var e = boxEl(els.groups, id + '|' + g.name, 'grp');
+        e.style.cssText = 'left:' + g.x + 'px;top:' + g.y + 'px;width:' + g.w + 'px;height:' + g.h + 'px';
+        if (!e.firstChild) e.appendChild(el('div', 'gh', g.name));
+      });
+    });
+    Object.keys(geo.cards).forEach(function (id) {
+      var r = geo.cards[id], c = els.cards[id];
+      c.style.left = r.x + 'px'; c.style.top = r.y + 'px';
+    });
+    bounds = x0 > x1 ? { x: 0, y: 0, w: 0, h: 0 } : { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+    edgeDefs.forEach(function (e) { e.p.setAttribute('d', e.geom()); });
+    drawEdges(); applyHighlight();
+  }
   function drawEdges() {
     var focus = hovered || selected;
-    edgeEls.forEach(function (e) {
-      var rel = focus && related(focus)(e.l);
-      e.p.classList.toggle('hot', !!rel);
+    edgeDefs.forEach(function (e) {
+      var rel = !!focus && e.nodes.indexOf(focus) >= 0;
+      e.p.classList.toggle('hot', rel);
       e.p.classList.toggle('fade', !!focus && !rel);
-      e.p.classList.toggle('show', !!rel && e.l.lazy);
     });
   }
+  function related(id) { return function (l) { return l.source === id || l.target === id; }; }
   function applyHighlight() {
     var q = query.trim().toLowerCase();
-    world.querySelectorAll('.card').forEach(function (c) {
-      var n = nodesById[c.dataset.id];
-      var hay = (n.name + ' ' + (n.urls || []).join(' ') + ' ' + (n.owner || '') + ' ' + (n.subtitle || '') + ' ' + (n.context || '')).toLowerCase();
-      c.classList.toggle('dim', !!q && hay.indexOf(q) < 0);
+    Object.keys(els.cards).forEach(function (id) {
+      var n = nodesById[id]; if (!n) return;
+      var hay = ((n.name || '') + ' ' + (n.urls || []).join(' ') + ' ' + (n.owner || '') + ' ' + (n.subtitle || '') + ' ' + (n.context || '')).toLowerCase();
+      els.cards[id].classList.toggle('dim', !!q && hay.indexOf(q) < 0);
     });
+  }
+  function rebuild() { if (mode === 'edge') { buildTree(); repositionTree(); return; } build(); relayout(); reposition(); }
+
+  // ---- saved positions (browser only: nothing here is ever sent anywhere) ----
+  function loadPos() {
+    var out = {};
+    try {
+      var v = JSON.parse(localStorage.getItem(posKey));
+      Object.keys(v || {}).slice(0, MAX_SAVED).forEach(function (k) {
+        var p = v[k];
+        if (p && isFinite(p.x) && isFinite(p.y)) out[k] = { x: Math.max(-LIM, Math.min(LIM, p.x)), y: Math.max(-LIM, Math.min(LIM, p.y)) };
+      });
+    } catch (e) { /* nothing saved */ }
+    return out;
+  }
+  function savePos() {
+    clearTimeout(savePos.t);
+    savePos.t = setTimeout(function () {
+      var keys = Object.keys(savedPos);
+      keys.slice(0, Math.max(0, keys.length - MAX_SAVED)).forEach(function (k) { delete savedPos[k]; });
+      try { localStorage.setItem(posKey, JSON.stringify(savedPos)); } catch (e) { /* private mode */ }
+    }, 300);
+  }
+  function resetLayout() {
+    savedPos = {}; try { localStorage.removeItem(posKey); } catch (e) { /* none */ }
+    touched = false; if (mode !== 'edge') relayout(); reposition(); fit(0.35);
   }
 
   // ---- camera ----
@@ -252,10 +395,10 @@
     if (zoomLabel) zoomLabel.textContent = Math.round(cam.z * 100) + '%';
     clearTimeout(apply.t); apply.t = setTimeout(save, 300);
   }
-  function save() { try { localStorage.setItem(storeKey, JSON.stringify(cam)); } catch (e) { /* private mode */ } }
+  function save() { if (!touched) return; try { localStorage.setItem(storeKey, JSON.stringify(cam)); } catch (e) { /* private mode */ } }
   function clamp(z) { return Math.min(MAX_Z, Math.max(MIN_Z, z)); }
   function zoomAt(px, py, z) {
-    z = clamp(z);
+    touched = true; z = clamp(z);
     cam.x = px - (px - cam.x) * (z / cam.z); cam.y = py - (py - cam.y) * (z / cam.z); cam.z = z; apply();
   }
   function zoomBy(f) { zoomAt(view.clientWidth / 2, view.clientHeight / 2, cam.z * f); }
@@ -268,12 +411,13 @@
     cam.y = box.h * z <= h ? pad + (h - box.h * z) / 2 - box.y * z : pad - box.y * z;
     apply();
   }
-  function fit(min) { var b = world.__bounds || { w: 0, h: 0 }; fitTo({ x: 0, y: 0, w: b.w, h: b.h }, min); }
+  function fit(min) { fitTo(bounds, min); }
   function fitMatches() {
     var q = query.trim().toLowerCase(); if (!q) return fit(0.25);
     var x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9, any = false;
-    world.querySelectorAll('.card:not(.dim)').forEach(function (c) {
-      var r = rects[c.dataset.id]; if (!r) return; any = true;
+    Object.keys(els.cards).forEach(function (id) {
+      if (els.cards[id].classList.contains('dim')) return;
+      var r = geo.cards[id]; if (!r) return; any = true;
       x0 = Math.min(x0, r.x); y0 = Math.min(y0, r.y); x1 = Math.max(x1, r.x + r.w); y1 = Math.max(y1, r.y + r.h);
     });
     if (any) fitTo({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, 0.25);
@@ -284,6 +428,123 @@
       if (v && isFinite(v.x) && isFinite(v.y) && v.z >= MIN_Z && v.z <= MAX_Z) { cam = v; return true; }
     } catch (e) { /* none saved */ }
     return false;
+  }
+  function offscreen() {
+    var m = 40;
+    return cam.x + (bounds.x + bounds.w) * cam.z < m || cam.y + (bounds.y + bounds.h) * cam.z < m
+      || cam.x + bounds.x * cam.z > view.clientWidth - m || cam.y + bounds.y * cam.z > view.clientHeight - m;
+  }
+
+  // ---- Edge view: a two-sided tree, Edge in the middle, customers left and right of it ----
+  var MW = 230, MH = 38, CW = 220, CH = 46, EW = 200, TGAP = 4, BGAP = 8, EXPAND_AT = 6;
+  var expanded = {}, tree = null;
+  function money(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n); }
+  function mini(n, cls, title, sub, req, status) {
+    var c = el('div', 'card mini ' + cls);
+    c.dataset.id = n; c.tabIndex = 0; c.setAttribute('role', 'button');
+    var r1 = el('div', 'c1');
+    if (status !== undefined) r1.appendChild(dot(status));
+    r1.appendChild(el('span', 't', title));
+    if (req !== undefined && req !== null && req !== '') r1.appendChild(el('span', 'rq', money(req)));
+    c.appendChild(r1);
+    c.appendChild(el('div', 'url mono', sub || ''));
+    return c;
+  }
+  function planTree() {
+    var byZone = {};
+    data.nodes.forEach(function (n) { (byZone[n.zone] = byZone[n.zone] || []).push(n); });
+    var domain = {};
+    data.links.forEach(function (l) { if (l.lazy) domain[l.target] = true; });
+    var list = [];
+    data.zones.forEach(function (z) {
+      if (z.id === 'edge' || !byZone[z.id]) return;
+      var nodes = byZone[z.id], req = 0, apps = 0;
+      nodes.forEach(function (n) { if (n.req) req += n.req; if (n.type !== 'database') apps++; });
+      var unk = z.id === 'c:unknown';
+      list.push({ z: z, id: 'cust:' + z.id, nodes: nodes, req: req, apps: apps, unk: unk, domain: domain });
+    });
+    list.sort(function (a, b) { return (a.unk - b.unk) || (b.req - a.req) || a.z.name.localeCompare(b.z.name); });
+    return list;
+  }
+  function buildTree() {
+    while (world.firstChild) world.removeChild(world.firstChild);
+    nodesById = {}; edgeDefs = []; els = { cards: {}, zones: {}, groups: {} };
+    data.nodes.forEach(function (n) { nodesById[n.id] = n; });
+    svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('width', 1); svg.setAttribute('height', 1); svg.setAttribute('class', 'edges');
+    world.appendChild(svg);
+    var edgeNode = data.nodes.filter(function (n) { return n.type === 'edge'; })[0];
+    var list = planTree(), maxReq = 1;
+    list.forEach(function (c) { maxReq = Math.max(maxReq, c.req); });
+    tree = { edge: edgeNode, custs: list };
+    if (edgeNode) {
+      var e = mini('edge', 'edge', 'Edge', edgeNode.subtitle, edgeNode.req, 'running');
+      e.style.width = EW + 'px'; world.appendChild(e); els.cards.edge = e;
+    }
+    list.forEach(function (c) {
+      var open = !!expanded[c.id] || c.nodes.length <= EXPAND_AT;
+      c.open = open; c.items = open ? c.nodes : [];
+      var pseudo = { id: c.id, type: 'customer', name: c.z.name, subtitle: c.z.sub, status: '', req: c.req, link: c.z.link, zone: c.z.id, context: '' };
+      nodesById[c.id] = pseudo;
+      var sub = c.apps + ' apps' + (c.nodes.length > c.apps ? ' · ' + (c.nodes.length - c.apps) + ' db' : '') + (c.open ? '' : ' · +' + c.nodes.length);
+      var d = mini(c.id, 'customer', c.z.name, (c.z.sub ? c.z.sub + ' · ' : '') + sub, c.req);
+      d.style.width = CW + 'px'; world.appendChild(d); els.cards[c.id] = d;
+      var ids = c.items.map(function (n) { return n.id; });
+      if (edgeNode) {
+        var w = 1 + 3 * Math.log(1 + c.req) / Math.log(1 + maxReq);
+        addPath(['edge', c.id].concat(ids), function () { return geo.cards.edge && geo.cards[c.id] ? edgePath(geo.cards.edge, geo.cards[c.id]) : ''; });
+        var p = edgeDefs[edgeDefs.length - 1].p;
+        p.style.setProperty('--w', w.toFixed(2) + 'px'); p.style.setProperty('--a', (0.12 + 0.3 * w / 4).toFixed(2));
+      }
+      c.items.forEach(function (n) {
+        var m = mini(n.id, n.type, n.name, (n.urls && n.urls[0] ? n.urls[0].replace(/^https?:\/\//, '') : n.subtitle) || '', n.req, n.status);
+        m.style.width = MW + 'px'; world.appendChild(m); els.cards[n.id] = m;
+        addPath([c.id, n.id], function () { return geo.cards[c.id] && geo.cards[n.id] ? edgePath(geo.cards[c.id], geo.cards[n.id]) : ''; });
+        if (!c.domain[n.id]) edgeDefs[edgeDefs.length - 1].p.classList.add('stub');
+      });
+    });
+    treeLayout();
+  }
+  // Rank 0 (the busiest) lands nearest the middle, alternating below and above; ranks alternate sides.
+  function treeLayout() {
+    geo = { zones: {}, cards: {} };
+    var sides = [[], []];
+    tree.custs.forEach(function (c, i) { sides[i % 2].push(c); });
+    var x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    if (tree.edge) geo.cards.edge = { x: -EW / 2, y: -MH / 2, w: EW, h: MH };
+    sides.forEach(function (cs, si) {
+      var s = si === 0 ? 1 : -1, order = [];
+      cs.forEach(function (c, i) { if (i % 2 === 0) order.push(c); else order.unshift(c); });
+      var total = 0;
+      order.forEach(function (c) { c.bh = Math.max(CH, c.items.length * (MH + TGAP) - TGAP); total += c.bh + BGAP; });
+      var y = -(total - BGAP) / 2;
+      var cx = s > 0 ? EW / 2 + 110 : -(EW / 2 + 110) - CW, ix = s > 0 ? cx + CW + 80 : cx - 80 - MW;
+      order.forEach(function (c) {
+        geo.cards[c.id] = { x: cx, y: y + (c.bh - CH) / 2, w: CW, h: CH };
+        var iy = y + (c.bh - (c.items.length * (MH + TGAP) - TGAP)) / 2;
+        c.items.forEach(function (n, k) { geo.cards[n.id] = { x: ix, y: iy + k * (MH + TGAP), w: MW, h: MH }; });
+        y += c.bh + BGAP;
+      });
+    });
+    Object.keys(geo.cards).forEach(function (id) {
+      var r = geo.cards[id]; x0 = Math.min(x0, r.x); y0 = Math.min(y0, r.y); x1 = Math.max(x1, r.x + r.w); y1 = Math.max(y1, r.y + r.h);
+    });
+    bounds = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+  }
+  function repositionTree() {
+    Object.keys(geo.cards).forEach(function (id) {
+      var r = geo.cards[id], c = els.cards[id]; if (c) { c.style.left = r.x + 'px'; c.style.top = r.y + 'px'; }
+    });
+    edgeDefs.forEach(function (e) { e.p.setAttribute('d', e.geom()); });
+    drawEdges(); applyHighlight();
+  }
+  function setMode(m) {
+    if (m === mode) return;
+    mode = m; try { localStorage.setItem(modeKey, m); } catch (e) { /* private mode */ }
+    root.querySelectorAll('[data-z^="v-"]').forEach(function (b) { b.classList.toggle('on', b.dataset.z === 'v-' + m); });
+    storeKey = storeBase + (m === 'edge' ? ':edge' : '');
+    touched = false; select(null); rebuild();
+    if (loadCam() && !offscreen()) { touched = true; apply(); } else fit(m === 'edge' ? 0.25 : 0.35);
   }
 
   // ---- panel ----
@@ -310,7 +571,8 @@
       panel.appendChild(el('div', 'meta', 'Containers'));
       n.children.forEach(function (k) { var r = el('div', 'pr'); r.appendChild(dot(k.status)); r.appendChild(el('span', 'mono', k.name)); panel.appendChild(r); });
     }
-    var rel = data.links.filter(related(id));
+    var rel = data.links.filter(related(id)).filter(function (l) { return l.source !== 'edge' || n.type === 'application' || n.type === 'service'; });
+    if (n.type === 'database' && !rel.length) panel.appendChild(el('div', 'meta', 'Connected apps: none recorded'));
     if (rel.length) {
       panel.appendChild(el('div', 'meta', 'Links'));
       rel.forEach(function (l) {
@@ -322,31 +584,39 @@
   }
 
   // ---- input ----
-  var pointers = {}, pan = null, lastTap = null, pinch = null;
+  var pointers = {}, pan = null, arm = null, lastTap = null, pinch = null;
   function inCard(t) { return t.closest && t.closest('.card, .zh, .gh, a, button, input, select'); }
   view.addEventListener('pointerdown', function (e) {
     pointers[e.pointerId] = { x: e.clientX, y: e.clientY };
     var ids = Object.keys(pointers);
     if (ids.length === 2) {
       var a = pointers[ids[0]], b = pointers[ids[1]];
-      pinch = { d: Math.hypot(a.x - b.x, a.y - b.y), z: cam.z }; pan = null; return;
+      pinch = { d: Math.hypot(a.x - b.x, a.y - b.y), z: cam.z }; pan = null; arm = null; return;
     }
+    if (e.button === 1) {
+      pan = { id: e.pointerId, sx: e.clientX, sy: e.clientY, cx: cam.x, cy: cam.y, moved: false };
+      e.preventDefault(); try { view.setPointerCapture(e.pointerId); } catch (err) { /* synthetic */ } return;
+    }
+    if (e.button !== 0) return;
     var card = e.target.closest && e.target.closest('.card');
+    var head = e.target.closest && e.target.closest('.zh');
     if (card && !e.target.closest('a')) {
       var t = Date.now();
       if (lastTap && lastTap.id === card.dataset.id && t - lastTap.t < 400 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 6) {
         var n = nodesById[card.dataset.id]; if (n && n.link) location.assign(n.link);
       }
       lastTap = { id: card.dataset.id, t: t, x: e.clientX, y: e.clientY };
-      pan = { id: e.pointerId, sx: e.clientX, sy: e.clientY, cx: cam.x, cy: cam.y, moved: false, card: card.dataset.id, passive: e.button !== 1 };
-      if (e.button !== 1) { return; }
-    }
-    if (e.button === 1 || (e.button === 0 && !inCard(e.target))) {
+      var r = cur.rel[card.dataset.id] || { x: 0, y: 0 };
+      arm = { id: e.pointerId, kind: 'card', key: card.dataset.id, sx: e.clientX, sy: e.clientY, ox: r.x, oy: r.y, moved: false };
+    } else if (head && !e.target.closest('a')) {
+      var zp = cur.zpos[head.dataset.zone] || { x: 0, y: 0 };
+      arm = { id: e.pointerId, kind: 'zone', key: head.dataset.zone, sx: e.clientX, sy: e.clientY, ox: zp.x, oy: zp.y, moved: false };
+    } else if (!inCard(e.target)) {
       pan = { id: e.pointerId, sx: e.clientX, sy: e.clientY, cx: cam.x, cy: cam.y, moved: false };
-      if (e.button === 1) e.preventDefault();
-      try { view.setPointerCapture(e.pointerId); } catch (err) { /* synthetic event */ }
+      try { view.setPointerCapture(e.pointerId); } catch (err) { /* synthetic */ }
     }
   });
+  function lim(v) { return Math.max(-LIM, Math.min(LIM, Math.round(v))); }
   view.addEventListener('pointermove', function (e) {
     if (pointers[e.pointerId]) pointers[e.pointerId] = { x: e.clientX, y: e.clientY };
     var ids = Object.keys(pointers);
@@ -354,26 +624,50 @@
       var a = pointers[ids[0]], b = pointers[ids[1]], r = view.getBoundingClientRect();
       zoomAt((a.x + b.x) / 2 - r.left, (a.y + b.y) / 2 - r.top, pinch.z * Math.hypot(a.x - b.x, a.y - b.y) / pinch.d); return;
     }
-    if (!pan || pan.id !== e.pointerId || pan.passive) return;
-    var dx = e.clientX - pan.sx, dy = e.clientY - pan.sy;
-    if (!pan.moved && Math.hypot(dx, dy) < 4) return;
-    pan.moved = true; view.classList.add('panning'); cam.x = pan.cx + dx; cam.y = pan.cy + dy; apply();
+    if (arm && arm.id === e.pointerId) {
+      var dx = e.clientX - arm.sx, dy = e.clientY - arm.sy;
+      if (!arm.moved && Math.hypot(dx, dy) < 4) return;
+      if (mode === 'edge' && !arm.moved) { pan = { id: arm.id, sx: arm.sx, sy: arm.sy, cx: cam.x, cy: cam.y, moved: false }; arm = null; try { view.setPointerCapture(e.pointerId); } catch (err) { /* synthetic */ } return; }
+      if (!arm.moved) { arm.moved = true; touched = true; view.classList.add('panning'); try { view.setPointerCapture(e.pointerId); } catch (err) { /* synthetic */ } }
+      var wx = dx / cam.z, wy = dy / cam.z;
+      if (arm.kind === 'card') {
+        // stays inside its zone: never left of / above the zone's padding, the zone box grows instead
+        cur.rel[arm.key] = { x: lim(Math.max(16, arm.ox + wx)), y: lim(Math.max(56, arm.oy + wy)) };
+        savedPos[arm.key] = cur.rel[arm.key];
+        els.cards[arm.key].classList.add('dragging');
+      } else {
+        cur.zpos[arm.key] = { x: lim(arm.ox + wx), y: lim(arm.oy + wy) };
+        savedPos['z:' + arm.key] = cur.zpos[arm.key];
+      }
+      reposition(); return;
+    }
+    if (!pan || pan.id !== e.pointerId) return;
+    var px = e.clientX - pan.sx, py = e.clientY - pan.sy;
+    if (!pan.moved && Math.hypot(px, py) < 4) return;
+    pan.moved = true; touched = true; view.classList.add('panning'); cam.x = pan.cx + px; cam.y = pan.cy + py; apply();
   });
   function up(e) {
     delete pointers[e.pointerId]; pinch = null;
+    if (arm && arm.id === e.pointerId) {
+      view.classList.remove('panning');
+      if (arm.moved) { savePos(); var c = els.cards[arm.key]; if (c) c.classList.remove('dragging'); }
+      else if (arm.kind === 'card') { select(arm.key); var cn = nodesById[arm.key]; if (cn && cn.type === 'customer') { var cc = tree.custs.filter(function (c) { return c.id === arm.key; })[0]; if (cc && cc.nodes.length > EXPAND_AT) { expanded[arm.key] = !cc.open; rebuild(); select(arm.key); } } }
+      else select(null);
+      arm = null; return;
+    }
     if (!pan || pan.id !== e.pointerId) return;
     view.classList.remove('panning');
-    if (!pan.moved) { if (pan.card) select(pan.card); else select(null); }
+    if (!pan.moved) select(null);
     pan = null;
   }
   view.addEventListener('pointerup', up); view.addEventListener('pointercancel', up);
   view.addEventListener('auxclick', function (e) { if (e.button === 1) e.preventDefault(); });
   view.addEventListener('wheel', function (e) {
-    e.preventDefault();
+    e.preventDefault(); touched = true;
     if (e.ctrlKey || e.metaKey) {
       var r = view.getBoundingClientRect();
       zoomAt(e.clientX - r.left, e.clientY - r.top, cam.z * Math.exp(-e.deltaY * 0.01));
-    } else { cam.x -= e.deltaX; cam.y -= e.deltaY; apply(); }
+    } else { cam.x -= e.shiftKey && !e.deltaX ? e.deltaY : e.deltaX; cam.y -= e.shiftKey && !e.deltaX ? 0 : e.deltaY; apply(); }
   }, { passive: false });
   world.addEventListener('mouseover', function (e) {
     var c = e.target.closest && e.target.closest('.card'); var id = c ? c.dataset.id : null;
@@ -387,12 +681,19 @@
     else if (e.key === '-' || e.key === '_') { e.preventDefault(); zoomBy(1 / 1.2); }
     else if (e.key === '0') { e.preventDefault(); zoomAt(view.clientWidth / 2, view.clientHeight / 2, 1); }
   });
+  function setLinks(on) {
+    linksOn = on; root.classList.toggle('nolinks', !on);
+    var b = root.querySelector('[data-z="links"]'); if (b) b.classList.toggle('on', on);
+    try { localStorage.setItem(linksKey, on ? '1' : '0'); } catch (e) { /* private mode */ }
+  }
   root.querySelectorAll('[data-z]').forEach(function (b) {
     b.addEventListener('click', function () {
       var k = b.dataset.z;
       if (k === 'in') zoomBy(1.2); else if (k === 'out') zoomBy(1 / 1.2);
       else if (k === 'reset') zoomAt(view.clientWidth / 2, view.clientHeight / 2, 1);
       else if (k === 'fit') fit(0.25); else if (k === 'refresh') refresh();
+      else if (k === 'v-edge') setMode('edge'); else if (k === 'v-zones') setMode('zones');
+      else if (k === 'links') setLinks(!linksOn); else if (k === 'layout') resetLayout();
     });
   });
   var search = document.getElementById('cvq');
@@ -404,29 +705,39 @@
   // ---- live ----
   var busy = false;
   function refresh() {
-    if (busy || document.visibilityState !== 'visible') return;
+    if (busy || document.visibilityState !== 'visible' || arm) return;
     busy = true;
     fetch('/canvas.json' + location.search, { credentials: 'same-origin', headers: { Accept: 'application/json' } })
       .then(function (r) { return r.ok ? r.json() : Promise.reject(); })
-      .then(function (d) { data = d; render(); if (selected) select(nodesById[selected] ? selected : null); })
+      .then(function (d) {
+        data = d; rebuild();
+        if (selected) select(nodesById[selected] ? selected : null);
+        if (!touched) fit(mode === 'edge' ? 0.25 : 0.35);
+      })
       .catch(function () { /* keep what is drawn */ })
       .then(function () { busy = false; });
   }
   setInterval(refresh, 30000);
   document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') setTimeout(refresh, 300); });
 
-  // A resize keeps the camera unless it would leave the whole board off-screen.
+  // A resize re-packs the zones (their shape follows the board's) unless the person has moved
+  // things; the camera is kept unless it would leave the whole board off-screen.
   var resizeTimer;
   window.addEventListener('resize', function () {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(function () {
-      var b = world.__bounds || { w: 0, h: 0 }, m = 40;
-      var off = cam.x + b.w * cam.z < m || cam.y + b.h * cam.z < m || cam.x > view.clientWidth - m || cam.y > view.clientHeight - m;
-      if (off) fit(0.6);
+      if (!touched) { if (mode !== 'edge') relayout(); reposition(); fit(0.35); } else if (offscreen()) fit(0.35);
     }, 150);
   });
 
-  render();
-  if (loadCam()) apply(); else fit(0.6);
-  window.addEventListener('pagehide', save);
+  try { mode = new URLSearchParams(location.search).get('view') || localStorage.getItem(modeKey) || 'edge'; } catch (e) { /* default */ }
+  if (mode !== 'zones') mode = 'edge';
+  storeKey = storeBase + (mode === 'edge' ? ':edge' : '');
+  root.querySelectorAll('[data-z^="v-"]').forEach(function (b) { b.classList.toggle('on', b.dataset.z === 'v-' + mode); });
+  savedPos = loadPos();
+  try { linksOn = localStorage.getItem(linksKey) !== '0'; } catch (e) { /* default on */ }
+  setLinks(linksOn);
+  rebuild();
+  if (loadCam() && !offscreen()) { touched = true; apply(); } else fit(mode === 'edge' ? 0.25 : 0.35);
+  window.addEventListener('pagehide', function () { save(); try { localStorage.setItem(posKey, JSON.stringify(savedPos)); } catch (e) { /* private mode */ } });
 })();

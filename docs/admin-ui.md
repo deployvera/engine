@@ -304,10 +304,16 @@ while the tab is visible and on focus); `/static/topology.js` lays them out and 
 through `textContent`. Zones are customers (`unknown` for resources the owner lookup does not know); inside a
 zone, groups are Coolify project / environment. Cards show name, status, first domain, owner, requests 24 h
 and the containers of the resource. Links are derived, never edited: application to the databases of the same
-environment and customer, and edge to every application with a domain (drawn only for the hovered or selected
-card; there are about a hundred). Camera: one world element with `translate/scale`, left-drag on empty space and
+environment and customer, and edge to every application with a domain. All links are drawn by default (thin,
+muted, 1.25 px whatever the zoom); the hovered or selected card lights its own links and fades the rest. The
+edge-to-application links share one trunk per zone (edge to the zone's top-left port, then a fan inside the
+zone). A `links` button hides them (`localStorage` `engine-canvas-links`). Zones are packed in a 2D grid whose
+shape follows the board (shelf packing, widest-fit by aspect ratio; edge and engine first, `unknown` last) and
+sized by their content. Cards and whole zones (by the header) can be dragged (4 px threshold, any zoom, a card
+stays in its zone); positions live only in the browser (`localStorage` `engine-canvas-pos:<path>`, 300 ms
+debounce, at most 1000 entries) and `reset layout` clears them. Nothing is sent to the server or Coolify. Camera: one world element with `translate/scale`, left-drag on empty space and
 middle-drag pan (4 px threshold), the wheel pans, ctrl/cmd+wheel and pinch zoom around the cursor, 25-200 %,
-buttons and ctrl/cmd +/-/0 step 1.2, fit uses 48 px padding (at least 60 % on first load); the camera is kept
+buttons and ctrl/cmd +/-/0 step 1.2, fit uses 48 px padding (at least 35 % on first load); the camera is kept
 in `localStorage` `engine-canvas-view:<path>`. Clicking a card selects it and opens a side panel (details,
 domains as links, owner, traffic, links, Open); a quick double click opens the detail page; Esc closes. Filters
 `?customer=` and `?project=` and a highlight box (Enter fits the matches). Without script the same data is a
