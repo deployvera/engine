@@ -354,3 +354,83 @@ async fn dropping_a_build_stops_the_running_step_in_buildkit() {
     let inspect = Command::new("docker").args(["image", "inspect", tag]).output().unwrap();
     assert!(!inspect.status.success(), "a dropped build must not leave an image");
 }
+
+#[tokio::test]
+async fn a_build_variable_named_like_a_host_setting_still_reaches_the_build_step() {
+    if !enabled("RAILPACK_TESTS") {
+        return;
+    }
+    // The name is a secret of the plan although `railpack prepare` gets it with an empty value
+    // (a Go runtime setting; a proxy name would break npm inside the build); the build step must still see the real value.
+    let package = "{\"name\":\"app\",\"version\":\"1.0.0\",\"scripts\":{\"build\":\"node -e \\\"process.exit(process.env.GODEBUG === 'on-s3cr3t' ? 0 : 1)\\\"\",\"start\":\"node server.js\"}}\n";
+    let server = "require('http').createServer((_, res) => res.end('ok')).listen(process.env.PORT || 3000);\n";
+    let repo = repository(&[("package.json", package), ("server.js", server)]);
+    let source = tempfile::tempdir().unwrap();
+    fetch(repo.path(), None, source.path()).await.unwrap();
+    let tag = "engine-test/railpack-host-name:1";
+    let secrets = vec![("GODEBUG".to_owned(), "on-s3cr3t".to_owned())];
+    let scratch = tempfile::tempdir().unwrap();
+    let (log, _lines) = unbounded_channel();
+    let request = Build {
+        context: source.path(),
+        tag,
+        strategy: None,
+        scratch: scratch.path(),
+        secrets: &secrets,
+    };
+    build(&request, &Tools::default(), &log).await.unwrap();
+    remove_image(tag);
+}
+
+#[tokio::test]
+async fn a_symlink_out_of_the_source_stops_the_build_before_anything_reads_it() {
+    let repo = repository(&[("Dockerfile", "FROM scratch\n")]);
+    let source = tempfile::tempdir().unwrap();
+    fetch(repo.path(), None, source.path()).await.unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", source.path().join("package.json")).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let (log, _lines) = unbounded_channel();
+    let request = Build {
+        context: source.path(),
+        tag: "engine-test/never-built:1",
+        strategy: None,
+        scratch: scratch.path(),
+        secrets: &[],
+    };
+    let error = build(&request, &Tools::default(), &log).await.unwrap_err();
+    assert!(error.contains("package.json") && error.contains("outside the source"), "{error}");
+    assert!(!error.contains("root:"), "file content must never reach the error: {error}");
+}
+
+#[tokio::test]
+async fn cloning_from_a_private_address_is_refused_and_a_public_repository_still_clones() {
+    for url in
+        ["http://127.0.0.1:9/x.git", "https://169.254.169.254/x.git", "https://localhost/x.git"]
+    {
+        let dest = tempfile::tempdir().unwrap();
+        let (log, _lines) = unbounded_channel();
+        let error = fetch_git(url, None, dest.path(), &Tools::default(), &log).await.unwrap_err();
+        assert!(
+            error.contains("private or reserved") || error.contains("does not resolve"),
+            "{url}: {error}"
+        );
+        assert!(std::fs::read_dir(dest.path()).unwrap().next().is_none(), "git ran for {url}");
+    }
+    // Needs the network: our own public sample repository, through the pinned connection.
+    if !enabled("NETWORK_TESTS") {
+        return;
+    }
+    let dest = tempfile::tempdir().unwrap();
+    let (log, _lines) = unbounded_channel();
+    let commit = fetch_git(
+        "https://github.com/deployvera/hello-deployvera",
+        None,
+        dest.path(),
+        &Tools::default(),
+        &log,
+    )
+    .await
+    .unwrap();
+    assert_eq!(commit.len(), 40);
+    assert!(dest.path().join("package.json").is_file());
+}

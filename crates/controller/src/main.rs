@@ -8,6 +8,10 @@
 //! - `ENGINE_BUILD_CONCURRENCY`: builds at the same time (default 1).
 //! - `ENGINE_RESYNC_SECONDS`: safety-net re-evaluation interval (default 30).
 //! - `ENGINE_BUILD_TIMEOUT_SECONDS`: limit for one build step (default 1200).
+//! - `ENGINE_BUILD_TOTAL_TIMEOUT_SECONDS`: limit for a whole build, prepare and image build together
+//!   (default 1800).
+//! - `ENGINE_BUILD_OUTPUT_MB`: most output one build program may print before it is stopped
+//!   (default 64).
 //! - `ENGINE_BUILDER`: name of a `docker buildx` builder to build on (see docs/operations.md).
 //! - `ENGINE_RAILPACK_BIN`, `ENGINE_RAILPACK_FRONTEND`: Railpack binary and BuildKit frontend image.
 //! - `ENGINE_DEFAULT_MEMORY_MB` (512), `ENGINE_PIDS_LIMIT` (512): limits of a container whose
