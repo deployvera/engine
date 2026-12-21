@@ -138,6 +138,19 @@ impl Edge {
     }
 }
 
+/// How a workload learns the visitor's IP address.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientIpMode {
+    /// The edge connects to the container itself: the peer address is the host, the visitor's
+    /// address is in `X-Forwarded-For` (the only value, the edge overwrites what the client sent).
+    #[default]
+    Header,
+    /// The edge hands the request to a local transparent hop that connects to the container
+    /// from the visitor's address, so `getpeername` shows it (docs/management-api.md).
+    Transparent,
+}
+
 /// `nixpacks` is accepted from clients that still send it and stored as `railpack`: Nixpacks
 /// builds are converted to Railpack (what a client reads back is what really builds).
 fn strategy_from_input<'de, D: serde::Deserializer<'de>>(
@@ -176,6 +189,9 @@ pub struct Spec {
     pub build: BuildLimits,
     /// Per-workload edge options: `X-Robots-Tag` and basic authentication.
     pub edge: Edge,
+    /// `header` (default) or `transparent`: whether the container sees the visitor's IP as the
+    /// peer address of the connection (IPv4 visitors; needs the host step in docs/prod-install.md).
+    pub client_ip_mode: ClientIpMode,
 }
 
 impl Default for Spec {
@@ -189,6 +205,7 @@ impl Default for Spec {
             user: None,
             build: BuildLimits::default(),
             edge: Edge::default(),
+            client_ip_mode: ClientIpMode::default(),
         }
     }
 }
@@ -706,5 +723,21 @@ mod tests {
         assert!(serde_json::from_str::<Spec>(plain).unwrap().validate().is_err());
         assert!(serde_json::from_str::<Spec>(r#"{"edge":{"password":"x"}}"#).is_err());
         assert!(!Spec::default().edge.noindex && Spec::default().edge.basic_auth.is_none());
+    }
+
+    #[test]
+    fn client_ip_mode_defaults_to_header_and_rejects_other_values() {
+        assert_eq!(Spec::default().client_ip_mode, ClientIpMode::Header);
+        let spec: Spec = serde_json::from_str(r#"{"client_ip_mode":"transparent"}"#).unwrap();
+        assert_eq!(spec.client_ip_mode, ClientIpMode::Transparent);
+        assert!(spec.validate().is_ok());
+        assert_eq!(serde_json::to_value(&spec).unwrap()["client_ip_mode"], "transparent");
+        assert_eq!(
+            serde_json::from_str::<Spec>("{}").unwrap().client_ip_mode,
+            ClientIpMode::Header
+        );
+        for bad in [r#"{"client_ip_mode":"proxy_protocol"}"#, r#"{"client_ip_mode":"Header"}"#] {
+            assert!(serde_json::from_str::<Spec>(bad).is_err(), "{bad}");
+        }
     }
 }

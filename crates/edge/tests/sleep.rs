@@ -222,7 +222,9 @@ async fn an_idle_app_sleeps_and_a_request_wakes_it() {
             automatic_https: false,
             on_demand_ask: None,
             internal_ca: false,
+            hop: None,
         },
+        hop: None,
         resync: Duration::from_secs(1),
     };
     let edge_waker = waker.clone();

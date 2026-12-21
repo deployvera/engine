@@ -238,6 +238,7 @@ pub fn workload(workload: &Workload, env: &[(String, EnvScope)], releases: &[Rel
         ("CPU limit", optional(spec.limits.cpus.map(|cpus| cpus.to_string()))),
         ("Drain (s)", spec.drain_seconds.to_string()),
         ("Read-only root", spec.read_only.to_string()),
+        ("Client IP", format!("{:?}", spec.client_ip_mode).to_lowercase()),
         ("User", optional(spec.user.clone())),
         ("Hosts", optional(Some(workload.hosts.join(", ")).filter(|hosts| !hosts.is_empty()))),
     ];

@@ -25,6 +25,7 @@ fn options() -> Options {
         automatic_https: false,
         on_demand_ask: None,
         internal_ca: false,
+        hop: None,
     }
 }
 

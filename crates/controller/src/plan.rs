@@ -3,6 +3,7 @@
 //! Pure functions over snapshots, so every rule is unit-tested without Postgres or Docker.
 
 use crate::runtime::Instance;
+use contract::model::ClientIpMode;
 use std::collections::{HashMap, HashSet};
 
 /// What the planner needs to know about a workload.
@@ -17,6 +18,8 @@ pub struct WorkloadView {
     pub current_release: Option<i64>,
     /// Status of the newest release, if any.
     pub latest_release: Option<String>,
+    /// Decides which address of a container the routes carry.
+    pub client_ip_mode: ClientIpMode,
 }
 
 /// A route the controller wrote.
@@ -63,7 +66,7 @@ pub fn desired_upstreams(workload: &WorkloadView, instances: &[Instance]) -> Vec
     let mut upstreams: Vec<String> = running
         .iter()
         .filter(|instance| Some(instance.release) == release)
-        .filter_map(|instance| instance.upstream())
+        .filter_map(|instance| instance.route_upstream(workload.client_ip_mode))
         .collect();
     upstreams.sort();
     upstreams
@@ -148,6 +151,7 @@ mod tests {
             observed_generation: 3,
             current_release: Some(1),
             latest_release: Some("live".into()),
+            client_ip_mode: ClientIpMode::Header,
         }
     }
 
@@ -158,6 +162,7 @@ mod tests {
             release,
             running,
             host_port: Some(port),
+            address: Some(format!("10.1.0.{}:3000", port % 200)),
         }
     }
 
@@ -265,5 +270,27 @@ mod tests {
             &[route("app", "127.0.0.1:40001")],
         );
         assert_eq!(found, [Action::Converge("app".into())]);
+    }
+
+    #[test]
+    fn a_transparent_workload_is_routed_to_the_container_address_not_the_loopback_port() {
+        let running = [instance("app", 1, true, 40_001)];
+        let header = workload("app");
+        let transparent =
+            WorkloadView { client_ip_mode: ClientIpMode::Transparent, ..workload("app") };
+        assert_eq!(desired_upstreams(&header, &running), ["127.0.0.1:40001"]);
+        assert_eq!(desired_upstreams(&transparent, &running), ["10.1.0.1:3000"]);
+        // a container without an address on the network keeps the loopback upstream: the edge
+        // refuses it for a transparent route (503), the planner does not see "no container"
+        let unaddressed = [Instance { address: None, ..running[0].clone() }];
+        assert_eq!(desired_upstreams(&transparent, &unaddressed), ["127.0.0.1:40001"]);
+
+        // switching the mode changes what the routes must say, so the workload converges
+        let routed = [route("app", "127.0.0.1:40001")];
+        assert!(actions(&[header], &[], &running, &routed).is_empty());
+        assert_eq!(
+            actions(&[transparent], &[], &running, &routed),
+            [Action::Converge("app".into())]
+        );
     }
 }
