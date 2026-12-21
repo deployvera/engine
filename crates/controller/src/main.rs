@@ -12,6 +12,8 @@
 //!   (default 1800).
 //! - `ENGINE_BUILD_OUTPUT_MB`: most output one build program may print before it is stopped
 //!   (default 64).
+//! - `ENGINE_BUILD_SECRET_KEY` (16+ characters): key of the HMAC behind the `secrets-hash` build
+//!   argument. Unset: a random key is generated once into `<ENGINE_WORK_DIR>/secrets-hmac.key`.
 //! - `ENGINE_BUILDER`: name of a `docker buildx` builder to build on (see docs/operations.md).
 //! - `ENGINE_RAILPACK_BIN`, `ENGINE_RAILPACK_FRONTEND`: Railpack binary and BuildKit frontend image.
 //! - `ENGINE_DEFAULT_MEMORY_MB` (512), `ENGINE_PIDS_LIMIT` (512): limits of a container whose
