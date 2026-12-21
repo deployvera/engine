@@ -5,7 +5,8 @@
 //! - `ENGINE_DATABASE_URL` (required): Postgres holding the engine schema.
 //! - `ENGINE_API_TOKEN` (required, at least 16 characters): bearer token every `/v1` call needs.
 //! - `ENGINE_API_LISTEN`: listen address (default `127.0.0.1:8080`). The API has no TLS of its
-//!   own: put it behind the edge or keep it on a private network.
+//!   own: put it behind the edge or keep it on a private network. `0.0.0.0`, `::` and public
+//!   addresses are refused at start-up.
 //! - `ENGINE_NODE_MEMORY_MB` (default: host memory minus `ENGINE_NODE_MEMORY_RESERVE_MB`, 1024),
 //!   `ENGINE_NODE_CPUS` (default: this machine's CPUs) times `ENGINE_NODE_CPU_OVERCOMMIT` (4):
 //!   what the running workloads' limits may add up to; a change beyond it answers 409.
@@ -33,6 +34,8 @@ async fn serve() -> Result<(), String> {
         std::env::var("ENGINE_DATABASE_URL").map_err(|_| "ENGINE_DATABASE_URL is not set")?;
     let token = std::env::var("ENGINE_API_TOKEN").map_err(|_| "ENGINE_API_TOKEN is not set")?;
     let listen = std::env::var("ENGINE_API_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
+    // Refused before anything is opened: the management API must never listen on every interface.
+    contract::bind::checked_listen("ENGINE_API_LISTEN", &listen, contract::bind::Reach::Private)?;
     let allow_local = std::env::var("ENGINE_ALLOW_LOCAL_SOURCES").as_deref() == Ok("true");
 
     // Checked before anything is opened, so a bad address stops the daemon at start-up.
