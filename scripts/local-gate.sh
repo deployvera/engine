@@ -205,6 +205,8 @@ for step in $steps; do
   done
 done
 docker cp gate-runner:/tmp/idle-memory.json "$logs/idle-memory.json" 2>/dev/null || true
+# The release step's static binaries (a directory with SHA256SUMS and BUILD-INFO), for the install.
+[ "${steps#*release}" = "$steps" ] || docker cp gate-runner-amd64:/tmp/gate-dist "$logs/dist" 2>/dev/null || true
 
 echo; echo "ref ${sha:0:12}$dirty   logs: $logs"
 printf '%-14s %-5s %7s  %s\n' STEP RESULT TIME NOTE
