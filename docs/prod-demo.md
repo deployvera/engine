@@ -122,6 +122,11 @@ Everything of the engine lives under one name, so that it can be found and remov
   `ENGINE_EDGE_AUTO_HTTPS=false`, `ENGINE_EDGE_ON_DEMAND=false`, `ENGINE_BUILDER=engine-build`,
   `ENGINE_BUILD_CACHE_MB=2048`, `ENGINE_KEEP_IMAGES=2`, `ENGINE_ADMIN_LISTEN=<tailnet address>:8081`,
   `ENGINE_SHADOW_MAX_QUEUED=2`. `ENGINE_ALLOW_LOCAL_SOURCES` stays unset.
+  **`ENGINE_BUILDER=engine-build` is required, not optional:** the claims that a customer build
+  stops a shadow build and that BuildKit then really stops its running step were proven only on a
+  `docker-container` builder (the step vanished 46 ms after its client was killed, local gate, arm64).
+  Without `ENGINE_BUILDER` the engine builds on Docker's own BuildKit, which is **unproven** for that
+  and cannot be limited apart from the Docker daemon; do not run the demo that way.
 - Worst-case budget, to compare with R3: daemons 768 MiB ceiling (about 30 MiB idle), Postgres 256,
   Caddy 128, builder 2048, three demos 768: **about 4 GiB at the ceiling, under 1 GiB idle**, of the
   roughly 13 GiB available. Disk: images and cache are capped (cache 2 GiB, two images per

@@ -16,6 +16,7 @@ pub mod plan;
 pub mod runtime;
 pub mod sleep;
 pub mod swap;
+pub mod watch;
 pub mod work;
 
 use config::Config;
@@ -29,6 +30,7 @@ use std::pin::Pin;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::time::{Instant, sleep};
+use watch::{SLOW_CALL, watched};
 use work::Ctx;
 
 /// Arbitrary constant: only one controller may hold it.
@@ -88,10 +90,15 @@ pub async fn run_with<R: Runtime>(
     // LISTEN is active before the first read, so no change can fall between the two.
     loop {
         if Instant::now() >= next_housekeeping {
-            work::housekeeping(&ctx).await;
+            watched("housekeeping", SLOW_CALL, work::housekeeping(&ctx)).await;
             next_housekeeping = Instant::now() + config.policy.housekeeping;
         }
-        let snapshot = work::snapshot(&client, runtime).await?;
+        let snapshot = watched(
+            "reading the desired and observed state",
+            SLOW_CALL,
+            work::snapshot(&client, runtime),
+        )
+        .await?;
         if Instant::now() >= next_heartbeat {
             let detail = serde_json::json!({ "jobs": in_flight.len() });
             if let Err(error) = contract::store::heartbeat(&client, "controller", &detail).await {
@@ -102,7 +109,13 @@ pub async fn run_with<R: Runtime>(
         cooling.retain(|_, until| *until > Instant::now());
         let mut skip: HashSet<String> = busy.iter().chain(cooling.keys()).cloned().collect();
         if let Some(settings) = sleeping {
-            match sleep::pass(&client, settings, &snapshot, &busy).await {
+            match watched(
+                "the sleep pass",
+                SLOW_CALL,
+                sleep::pass(&client, settings, &snapshot, &busy),
+            )
+            .await
+            {
                 Ok(found) => {
                     skip.extend(found.skip);
                     for step in found.steps {

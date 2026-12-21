@@ -7,6 +7,7 @@ use crate::config::Config;
 use crate::plan::{self, RouteView, WorkloadView};
 use crate::runtime::{ContainerSpec, Instance, Runtime};
 use crate::swap::{Plan, retire, start_and_wait};
+use crate::watch::watched;
 use builder::{Build, Log, Strategy};
 use contract::model::{Source, Workload};
 use contract::store;
@@ -196,16 +197,23 @@ async fn process<R: Runtime>(
     let Some(workload) = store::get_workload(ctx.client, workload_id).await.map_err(text)? else {
         return Ok(()); // deleted; its releases went with it
     };
+    let stuck = ctx.config.policy.stuck_after;
+    let of = format!("release {} of {workload_id}", pending.id);
     if pending.kind == "shadow" {
-        return shadow_phase(ctx, &workload, &pending).await;
+        let what = format!("{of} in state building (shadow build)");
+        return watched(what, stuck, shadow_phase(ctx, &workload, &pending)).await;
     }
     if pending.status == "queued" {
-        match build_phase(ctx, &workload, &pending).await? {
+        // This includes the wait for a free build slot.
+        let what = format!("{of} in state queued/building (waiting for a build slot or building)");
+        match watched(what, stuck, build_phase(ctx, &workload, &pending)).await? {
             Some(image) => pending.image = Some(image),
             None => return Ok(()),
         }
     }
-    deploy_phase(ctx, &workload, &pending).await
+    let what =
+        format!("{of} in state built/deploying (starting the container and its health check)");
+    watched(what, stuck, deploy_phase(ctx, &workload, &pending)).await
 }
 
 /// Appends the lines of `rx` to the release's log, a batch at a time.
