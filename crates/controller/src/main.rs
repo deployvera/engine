@@ -58,6 +58,8 @@ async fn main() {
                     eprintln!("controller stopped: {error}");
                 }
             }
+            // Never ends; lives and dies with the converge loop (same thread, own connection).
+            () = controller::host::run(&config.database_url) => {}
             _ = tokio::signal::ctrl_c() => return,
         }
         tokio::time::sleep(RESTART_DELAY).await;

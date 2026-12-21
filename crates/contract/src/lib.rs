@@ -4,6 +4,7 @@
 //! The tables are documented in `docs/schema.md`. This crate ships the numbered SQL files,
 //! applies them (`migrate`) and lets components refuse to run against an older schema (`check`).
 
+pub mod host;
 pub mod model;
 pub mod store;
 mod tls;
@@ -14,7 +15,7 @@ use tokio_postgres::{Client, Error};
 
 /// Schema version this build of the engine expects. Newer schemas are accepted: within one
 /// contract version changes are additive.
-pub const SCHEMA_VERSION: i32 = 8;
+pub const SCHEMA_VERSION: i32 = 9;
 
 /// Channel that fires on every change of `engine.routes`.
 pub const ROUTES_CHANNEL: &str = "engine_routes";
@@ -37,6 +38,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (6, include_str!("../schema/0006_shadow.sql")),
     (7, include_str!("../schema/0007_sleep.sql")),
     (8, include_str!("../schema/0008_open_releases_index.sql")),
+    (9, include_str!("../schema/0009_host.sql")),
 ];
 
 /// Arbitrary constant: serializes concurrent `migrate` calls.

@@ -21,6 +21,8 @@ version are additive (new tables, new nullable or defaulted columns).
 | `engine.api_tokens` | Management API tokens: SHA-256 of the token, scopes, usage, revocation (contract 3) | API | API |
 | `engine.audit_log` | One row per state-changing or refused API call; no request bodies (contract 3) | API | API |
 | `engine.workload_env` | Environment variables of a workload; `scope` says runtime, build or both (contract 2, scope in 4) | client | controller |
+| `engine.host_topology` | One row: the controller's sanitized snapshot of every container on the host (jsonb), `collected_at`, and `wanted_until` (set by the API while an admin Host page is open; the controller collects only then) (contract 9) | controller (snapshot), API (`wanted_until`) | API |
+| `engine.container_actions` | The operator's start/stop/restart requests: container, action, token name, `status` (`pending`, `running`, `done`, `failed`, `refused`), detail; never deleted (contract 9) | API (inserts), controller (executes) | API |
 | `engine.heartbeats` | One row per long-running component (`controller`, `edge`): when it last finished a pass and a few facts (contract 5) | controller, edge | API (`/v1/status`) |
 
 Contract 7 (scale to zero, off unless the components run with `ENGINE_SLEEP=true`, see
@@ -30,6 +32,12 @@ edge routes the hosts to the waker) and `last_active_at` (edge and waker: last r
 
 Contract 8 adds one partial index, `releases_open_idx` on `engine.releases (status)` for the four
 states a release is in flight (`queued`, `building`, `built`, `deploying`); no column changes.
+
+Contract 9 (host topology and container actions, see [admin-ui.md](admin-ui.md)) adds the two tables
+`engine.host_topology` and `engine.container_actions` and the channel `engine_host` (an action was
+queued, or an admin page started looking). It is purely additive: binaries built for contract 8
+keep working against a version 9 database (`check` accepts newer schemas) and ignore the tables.
+Migrate before starting the new API and controller.
 
 One writer per table keeps reasoning simple. `instances` has no foreign key to `nodes` on
 purpose: an agent may report before its node is registered.

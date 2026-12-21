@@ -12,13 +12,7 @@ pub const LOG_TAIL_BYTES: usize = 200 * 1024;
 /// Rows of release history on a workload page.
 pub const RELEASE_ROWS: i64 = 50;
 
-const STYLE: &str = "body{font:14px/1.45 system-ui,sans-serif;margin:0;color:#222}\
-nav{display:flex;gap:1rem;align-items:center;padding:.6rem 1rem;background:#eee}\
-nav span{margin-left:auto;display:flex;gap:.6rem;align-items:center}\
-main{padding:1rem}table{border-collapse:collapse}\
-td,th{border-bottom:1px solid #ddd;padding:.25rem .8rem;text-align:left;vertical-align:top}\
-pre{background:#f6f6f6;padding:.8rem;overflow:auto;white-space:pre-wrap;word-break:break-all}\
-.bad{color:#b00020;font-weight:bold}.ok{color:#1b7f3b}form{margin:0}";
+const STYLE: &str = include_str!("style.css");
 
 /// HTML-escapes text for element content and quoted attribute values.
 pub fn esc(text: &str) -> String {
@@ -41,6 +35,8 @@ pub fn esc(text: &str) -> String {
 pub struct Viewer<'a> {
     pub name: &'a str,
     pub csrf: &'a str,
+    /// Sidebar entry to highlight: `canvas`, `status`, `workloads` or `host`.
+    pub active: &'a str,
 }
 
 /// The hidden field every form of a signed-in page carries. The token is hex, escaped anyway.
@@ -48,23 +44,61 @@ pub fn csrf_field(csrf: &str) -> String {
     format!("<input type=\"hidden\" name=\"csrf\" value=\"{}\">", esc(csrf))
 }
 
-/// A whole page. `body` is HTML already built with [`esc`]; `viewer` is set on signed-in pages.
+/// A whole page. `body` is HTML already built with [`esc`]; `viewer` is set on signed-in pages
+/// (sidebar and top bar), the sign-in page is a bare card.
 pub fn layout(title: &str, viewer: Option<Viewer>, body: &str) -> String {
-    let nav = viewer.map_or_else(String::new, |viewer| {
-        format!(
-            "<nav><a href=\"/\">Status</a><a href=\"/workloads\">Workloads</a><span>{}\
-             <form method=\"post\" action=\"/logout\">{}<button>Sign out</button></form></span></nav>",
-            esc(viewer.name),
-            csrf_field(viewer.csrf)
-        )
-    });
     let title = esc(title);
-    format!(
+    let head = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <title>{title} - engine</title><style>{STYLE}</style></head>\
-         <body>{nav}<main><h1>{title}</h1>{body}</main></body></html>"
+         <title>{title} - engine</title><style>{STYLE}</style></head>"
+    );
+    let Some(viewer) = viewer else {
+        return format!(
+            "{head}<body><main class=\"login\"><h1>{title}</h1>{body}</main></body></html>"
+        );
+    };
+    let link = |key: &str, href: &str, label: &str| {
+        let on = if viewer.active == key { " class=\"on\"" } else { "" };
+        format!("<a href=\"{href}\"{on}>{label}</a>")
+    };
+    format!(
+        "{head}<body><div class=\"shell\"><aside class=\"side\"><div class=\"brand\"><span class=\"logo\"></span>engine</div>\
+         <nav>{}{}{}{}</nav></aside><div class=\"col\"><header class=\"top\">\
+         <span class=\"who\">{}</span><form method=\"post\" action=\"/logout\">{}\
+         <button>Sign out</button></form></header><main><h1>{title}</h1>{body}</main></div></div></body></html>",
+        link("status", "/status", "Status"),
+        link("canvas", "/", "Canvas"),
+        link("workloads", "/workloads", "Workloads"),
+        link("host", "/host", "Host"),
+        esc(viewer.name),
+        csrf_field(viewer.csrf)
     )
+}
+
+/// A status pill; `class` is one of `ok`, `warn`, `bad`, `mute`, `label` is escaped here.
+pub fn pill(class: &str, label: &str) -> String {
+    format!("<span class=\"pill {class}\">{}</span>", esc(label))
+}
+
+/// Pill colour of a workload's derived [`state`].
+pub fn state_pill(workload: &Workload) -> &'static str {
+    match state(workload).as_str() {
+        "live" => "ok",
+        "stopped" => "mute",
+        _ => "warn",
+    }
+}
+
+/// A release status as a pill: live is green, failures red, superseded grey, anything in flight amber.
+pub fn release_pill(status: &str) -> String {
+    let class = match status {
+        "live" | "succeeded" | "ready" => "ok",
+        "superseded" | "cancelled" => "mute",
+        s if s.contains("fail") || s.contains("error") => "bad",
+        _ => "warn",
+    };
+    pill(class, status)
 }
 
 pub fn login_form(refused: bool) -> String {
@@ -84,17 +118,17 @@ pub fn status(report: &Value) -> String {
     };
     let healthy = report["healthy"] == Value::Bool(true);
     let mut out = if healthy {
-        "<p class=\"ok\">Healthy</p>".to_owned()
+        "<p><span class=\"pill ok\">Healthy</span></p>".to_owned()
     } else {
-        "<p class=\"bad\">Not healthy</p>".to_owned()
+        "<p><span class=\"pill bad\">Not healthy</span></p>".to_owned()
     };
     out.push_str("<table><tr><th>Component</th><th>State</th><th>Detail</th></tr>");
     for name in ["database", "schema", "docker", "controller", "edge"] {
         let check = &report["checks"][name];
         let state = if check["ok"] == Value::Bool(true) {
-            "<span class=\"ok\">ok</span>"
+            "<span class=\"pill ok\">ok</span>"
         } else {
-            "<span class=\"bad\">DOWN</span>"
+            "<span class=\"pill bad\">DOWN</span>"
         };
         let detail = match (check["error"].as_str(), check["age_seconds"].as_f64()) {
             (Some(error), _) => error.to_owned(),
@@ -153,9 +187,9 @@ pub fn workloads(list: &[Workload]) -> String {
             .current_release
             .map_or_else(|| "-".to_owned(), |n| release_link(&workload.id, n));
         out.push_str(&format!(
-            "<tr><td><a href=\"/workloads/{0}\">{0}</a></td><td>{1}</td><td>{2}</td><td>{3}</td></tr>",
+            "<tr><td><a class=\"mono\" href=\"/workloads/{0}\">{0}</a></td><td>{1}</td><td class=\"mono\">{2}</td><td>{3}</td></tr>",
             esc(&workload.id),
-            esc(&state(workload)),
+            pill(state_pill(workload), &state(workload)),
             esc(&workload.hosts.join(", ")),
             release,
         ));
@@ -188,7 +222,6 @@ pub fn workload(workload: &Workload, env: &[(String, EnvScope)], releases: &[Rel
     let spec = &workload.spec;
     let optional = |value: Option<String>| value.unwrap_or_else(|| "-".to_owned());
     let rows = [
-        ("State", state(workload)),
         ("Source", source_line(workload.source.as_ref())),
         ("Image", optional(Some(workload.image.clone()).filter(|image| !image.is_empty()))),
         ("Port", optional(workload.port.map(|port| port.to_string()))),
@@ -213,7 +246,10 @@ pub fn workload(workload: &Workload, env: &[(String, EnvScope)], releases: &[Rel
         ("User", optional(spec.user.clone())),
         ("Hosts", optional(Some(workload.hosts.join(", ")).filter(|hosts| !hosts.is_empty()))),
     ];
-    let mut out = String::from("<table>");
+    let mut out = format!(
+        "<table><tr><th>State</th><td>{}</td></tr>",
+        pill(state_pill(workload), &state(workload))
+    );
     for (label, value) in rows {
         out.push_str(&format!("<tr><th>{label}</th><td>{}</td></tr>", esc(&value)));
     }
@@ -240,7 +276,7 @@ pub fn workload(workload: &Workload, env: &[(String, EnvScope)], releases: &[Rel
             out.push_str(&format!(
                 "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
                 release_link(&workload.id, release.id),
-                esc(&release.status),
+                release_pill(&release.status),
                 esc(release.source_ref.as_deref().unwrap_or("-")),
                 esc(release.image.as_deref().unwrap_or("-")),
                 esc(&release.created_at),
@@ -280,7 +316,7 @@ pub fn release(release: &Release) -> String {
          <tr><th>Finished</th><td>{finished}</td></tr>{error}</table>\
          <h2>Log</h2>{note}<pre>{log}</pre>",
         id = esc(&release.workload_id),
-        status = esc(&release.status),
+        status = release_pill(&release.status),
         source = esc(release.source_ref.as_deref().unwrap_or("-")),
         image = esc(release.image.as_deref().unwrap_or("-")),
         created = esc(&release.created_at),
@@ -321,14 +357,14 @@ mod tests {
 
     #[test]
     fn layout_escapes_the_title_and_the_signed_in_name() {
-        let page = layout("<b>", Some(Viewer { name: "<i>", csrf: "c" }), "");
+        let page = layout("<b>", Some(Viewer { name: "<i>", csrf: "c", active: "canvas" }), "");
         assert!(!page.contains("<b>") && !page.contains("<i>"));
         assert!(page.contains("&lt;b&gt;") && page.contains("&lt;i&gt;"));
     }
 
     #[test]
     fn the_sign_out_form_carries_the_csrf_token() {
-        let page = layout("t", Some(Viewer { name: "n", csrf: "abc\"123" }), "");
+        let page = layout("t", Some(Viewer { name: "n", csrf: "abc\"123", active: "status" }), "");
         assert!(page.contains("<input type=\"hidden\" name=\"csrf\" value=\"abc&quot;123\">"));
         assert!(!layout("t", None, "").contains("csrf"));
     }

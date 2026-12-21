@@ -11,6 +11,10 @@
 //! every request that changes anything must carry the session's CSRF token (`require_csrf`).
 //! Design: `docs/admin-ui.md`.
 
+mod canvas;
+mod host;
+mod host_routes;
+mod owners;
 mod pages;
 mod session;
 mod throttle;
@@ -21,8 +25,8 @@ use axum::body::Body;
 use axum::extract::connect_info::IntoMakeServiceWithConnectInfo;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, Path, Request, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, COOKIE, HOST, ORIGIN, REFERRER_POLICY, RETRY_AFTER,
-    SET_COOKIE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, ORIGIN, REFERRER_POLICY,
+    RETRY_AFTER, SET_COOKIE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -45,18 +49,32 @@ const CLEAR_COOKIE: &str = "engine_admin=; HttpOnly; SameSite=Strict; Path=/; Ma
 /// Forms are tiny; the CSRF layer reads at most this much of a body.
 const FORM_LIMIT: usize = 4096;
 
-const CONTENT_SECURITY: &str =
-    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'";
+const CONTENT_SECURITY: &str = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; \
+     form-action 'self'; frame-ancestors 'none'";
+
+/// The one script (drag to pan the Canvas), served from this listener behind the login.
+/// The owner lookup never holds a page longer than this.
+const OWNER_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+const CANVAS_JS: &str = include_str!("canvas.js");
 
 /// What `ENGINE_ADMIN_LISTEN` and `ENGINE_ADMIN_ALLOWED_HOSTS` say, already checked.
 pub struct Settings {
     listen: SocketAddr,
     hosts: Vec<String>,
+    owners: Option<owners::Config>,
 }
 
 impl Settings {
     pub fn listen(&self) -> SocketAddr {
         self.listen
+    }
+
+    /// Turns the on-demand owner lookup on (`DEPLOYVERA_OWNER_LOOKUP_URL` and `_TOKEN`); without
+    /// it the Host pages say "sahibi bilinmiyor" and the engine contacts nobody.
+    pub fn with_owner_lookup(mut self, url: &str, token: &str) -> Result<Self, String> {
+        self.owners = Some(owners::Config::new(url, token)?);
+        Ok(self)
     }
 }
 
@@ -90,7 +108,7 @@ pub fn settings(listen: &str, allowed_hosts: Option<&str>) -> Result<Settings, S
         }
         hosts.push(entry.to_ascii_lowercase());
     }
-    Ok(Settings { listen, hosts })
+    Ok(Settings { listen, hosts, owners: None })
 }
 
 #[derive(Clone)]
@@ -99,6 +117,7 @@ struct Admin {
     hosts: Arc<[String]>,
     sessions: Arc<Mutex<Sessions>>,
     throttle: Arc<Mutex<Throttle>>,
+    owners: Arc<owners::Owners>,
 }
 
 /// A std mutex, never held across an await point.
@@ -149,9 +168,16 @@ pub fn router(
         hosts: settings.hosts.clone().into(),
         sessions: Arc::new(Mutex::new(Sessions::default())),
         throttle: Arc::new(Mutex::new(Throttle::default())),
+        owners: Arc::new(owners::Owners::new(settings.owners.clone(), OWNER_LOOKUP_TIMEOUT)),
     };
     let signed_in = Router::new()
-        .route("/", get(index))
+        .route("/", get(canvas_page))
+        .route("/status", get(index))
+        .route("/static/canvas.js", get(canvas_js))
+        .route("/host", get(host_routes::host_page))
+        .route("/host.json", get(host_routes::host_json))
+        .route("/host/c/{id}", get(host_routes::container_page))
+        .route("/host/actions", get(host_routes::actions_page).post(host_routes::post_action))
         .route("/workloads", get(workloads))
         .route("/workloads/{id}", get(workload))
         .route("/workloads/{id}/releases/{release}", get(release))
@@ -277,16 +303,16 @@ fn failed(cause: impl Display) -> Response {
     server_error()
 }
 
-fn viewer(me: &Signed) -> pages::Viewer<'_> {
-    pages::Viewer { name: &me.actor.name, csrf: &me.csrf }
+fn viewer<'a>(me: &'a Signed, active: &'a str) -> pages::Viewer<'a> {
+    pages::Viewer { name: &me.actor.name, csrf: &me.csrf, active }
 }
 
-fn page(me: &Signed, title: &str, body: &str) -> Response {
-    Html(pages::layout(title, Some(viewer(me)), body)).into_response()
+fn page(me: &Signed, active: &str, title: &str, body: &str) -> Response {
+    Html(pages::layout(title, Some(viewer(me, active)), body)).into_response()
 }
 
 fn not_found(me: &Signed) -> Response {
-    let body = pages::layout("Not found", Some(viewer(me)), "<p>There is nothing here.</p>");
+    let body = pages::layout("Not found", Some(viewer(me, "")), "<p>There is nothing here.</p>");
     (StatusCode::NOT_FOUND, Html(body)).into_response()
 }
 
@@ -382,7 +408,39 @@ async fn logout(State(admin): State<Admin>, Extension(me): Extension<Signed>) ->
 
 async fn index(State(admin): State<Admin>, Extension(me): Extension<Signed>) -> Response {
     let (_, axum::Json(report)) = crate::status::status(State(admin.app)).await;
-    page(&me, "Status", &pages::status(&report))
+    page(&me, "status", "Status", &pages::status(&report))
+}
+
+async fn canvas_js() -> Response {
+    ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], CANVAS_JS).into_response()
+}
+
+/// The landing page: every workload with its newest release, and the sleep flag, from the same
+/// store calls the other pages use (one `list_releases` per workload, limit 1).
+async fn canvas_page(
+    State(admin): State<Admin>,
+    Extension(me): Extension<Signed>,
+) -> Result<Response, Response> {
+    let client = admin.app.pool.get().await.map_err(failed)?;
+    let list = store::list_workloads(&client).await.map_err(failed)?;
+    let asleep: std::collections::HashSet<String> = store::sleep_states(&client)
+        .await
+        .map_err(failed)?
+        .into_iter()
+        .filter(|s| s.asleep)
+        .map(|s| s.id)
+        .collect();
+    let mut entries = Vec::with_capacity(list.len());
+    for workload in list {
+        let latest = store::list_releases(&client, &workload.id, 1)
+            .await
+            .map_err(failed)?
+            .into_iter()
+            .next();
+        let asleep = asleep.contains(&workload.id);
+        entries.push(canvas::Entry { workload, latest, asleep });
+    }
+    Ok(page(&me, "canvas", "Canvas", &canvas::canvas(&entries)))
 }
 
 async fn workloads(
@@ -391,7 +449,7 @@ async fn workloads(
 ) -> Result<Response, Response> {
     let client = admin.app.pool.get().await.map_err(failed)?;
     let list = store::list_workloads(&client).await.map_err(failed)?;
-    Ok(page(&me, "Workloads", &pages::workloads(&list)))
+    Ok(page(&me, "workloads", "Workloads", &pages::workloads(&list)))
 }
 
 async fn workload(
@@ -405,7 +463,7 @@ async fn workload(
     };
     let env = store::env_entries(&client, &id).await.map_err(failed)?;
     let releases = store::list_releases(&client, &id, pages::RELEASE_ROWS).await.map_err(failed)?;
-    Ok(page(&me, &found.id, &pages::workload(&found, &env, &releases)))
+    Ok(page(&me, "workloads", &found.id, &pages::workload(&found, &env, &releases)))
 }
 
 async fn release(
@@ -417,7 +475,7 @@ async fn release(
     let Some(found) = store::get_release(&client, &id, number).await.map_err(failed)? else {
         return Ok(not_found(&me));
     };
-    Ok(page(&me, &format!("Release {number}"), &pages::release(&found)))
+    Ok(page(&me, "workloads", &format!("Release {number}"), &pages::release(&found)))
 }
 
 #[cfg(test)]
