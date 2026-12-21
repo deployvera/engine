@@ -70,7 +70,7 @@ fn cookie_pair(response: &Response) -> String {
 
 /// Starts the public API (to set data up) and the admin UI on loopback ports.
 async fn start(url: &str) -> (String, Ui) {
-    let state = api::AppState::new(url, TOKEN, true).unwrap();
+    let state = api::AppState::new(url, TOKEN, true).unwrap().with_node_capacity(None, None);
     let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let public_base = format!("http://{}", public.local_addr().unwrap());
     let router = api::router(state.clone());

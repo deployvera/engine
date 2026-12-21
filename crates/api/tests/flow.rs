@@ -103,7 +103,7 @@ async fn deploys_updates_rolls_back_and_cleans_up_through_the_api() {
     let mut db = contract::connect(&url).await.unwrap();
     contract::migrate(&mut db).await.unwrap();
 
-    let state = api::AppState::new(&url, TOKEN, true).unwrap();
+    let state = api::AppState::new(&url, TOKEN, true).unwrap().with_node_capacity(None, None);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api =
         Api { base: format!("http://{}", listener.local_addr().unwrap()), http: Client::new() };
