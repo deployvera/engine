@@ -52,3 +52,12 @@ Kurucunun cevapları (2026-12-20): aynı sunucu; şimdilik ayrı derleme sunucus
 Üretim sunucusuna ya da müşteri verisine dokunan her aşama (gölge derlemeyi başlatmak, her geçiş,
 veritabanı taşımaları, Coolify'ı durdurmak) işletmecinin açık onayını bekler.
 
+
+## Elle içe aktarma (sözleşme 12)
+
+Yönetim arayüzündeki **İçe aktar** sayfası (`/import`, ayrıntı: [../admin-ui.md](../admin-ui.md)) Coolify
+uygulama tanımlarını motorda iş yükü olarak kopyalar: önce kuru çalıştırma, sonra `write` kapsamlı
+jeton, CSRF ve yazılı onay (`import N`) ile içe aktarma. Oluşan iş yükü 0 kopya ve alan adsız durur
+(alan adları geçişe kadar Coolify'da kalır), ortam değişkenlerinin yalnız adları kaydedilir, değerleri
+kopyalanmaz. Coolify'da hiçbir şey değişmez, zamanlanmış ya da otomatik bir iş yoktur. Veritabanları
+ve Coolify servisleri henüz desteklenmez (nedeni sayfada yazar).

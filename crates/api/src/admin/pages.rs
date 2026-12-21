@@ -76,7 +76,7 @@ pub fn layout(title: &str, viewer: Option<Viewer>, body: &str) -> String {
     };
     format!(
         "{head}<body><div class=\"shell\"><aside class=\"side\"><div class=\"brand\"><span class=\"logo\"></span>engine</div>\
-         <nav>{}{}{}{}{}{}{}{}{}</nav></aside><div class=\"col\"><header class=\"top\">\
+         <nav>{}{}{}{}{}{}{}{}{}{}</nav></aside><div class=\"col\"><header class=\"top\">\
          <form method=\"get\" action=\"/search\" class=\"find gsearch\"><input name=\"q\" type=\"search\" maxlength=\"80\" placeholder=\"search customer, domain, app\" aria-label=\"Search\"></form><span class=\"who\">{}</span><form method=\"post\" action=\"/logout\">{}\
          <button>Sign out</button></form></header><main><h1>{title}</h1>{body}</main></div></div></body></html>",
         link("status", "/status", "Status"),
@@ -88,6 +88,7 @@ pub fn layout(title: &str, viewer: Option<Viewer>, body: &str) -> String {
         link("access", "/access", "Erişim"),
         link("coolify", "/coolify", "Coolify"),
         link("verify", "/verify", "Doğrulama"),
+        link("import", "/import", "İçe aktar"),
         esc(viewer.name),
         csrf_field(viewer.csrf)
     )
