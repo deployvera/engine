@@ -108,6 +108,23 @@ the planner looks at, rollback targets, the newest-N windows of image and log re
 deploy history. Queued shadow releases are never replaced by newer ones (each is a data point), and
 a normal release of the same workload is built before a queued shadow one.
 
+## Stateless git apps (no schema change)
+
+Everything below is stored in the existing `workloads.source` and `workloads.spec` JSON, and read
+back by older binaries as unknown-field errors only if they parse a workload written with them
+(deploy the engine before writing these fields):
+
+- `source` (git): `base_directory`, `dockerfile`.
+- `spec`: `health.retries`, `health.start_period_secs`, `build {memory_mb, cpus}`,
+  `edge {noindex, basic_auth {username, password_hash}}`; `strategy` `nixpacks` is stored as
+  `railpack`.
+- A release queued with a repository token (`POST .../deploy`) uses `engine.release_credentials`
+  like a shadow build, and the controller deletes the row as soon as the clone is done. A release
+  can end as `cancelled` through `POST .../cancel` (the status already existed); the controller
+  watches it and stops the build.
+- The edge joins `engine.routes` with `engine.workloads` on `workload_id` and reads
+  `spec -> 'edge'`; hand-written routes have none.
+
 ## Isolation and retention (controller behaviour, no schema change)
 
 Every container the controller starts gets the same hardening: all capabilities dropped except

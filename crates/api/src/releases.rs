@@ -44,6 +44,29 @@ pub async fn show(
         .ok_or_else(|| ApiError::not_found(format!("no release {release} of {id:?}")))
 }
 
+/// Stops a queued or building release (deploy scope). The build process group is killed by the
+/// controller within a second or two; the slot is free as soon as it is. Calling it again on a
+/// cancelled release answers the same way; a finished or already deploying release is a conflict.
+pub async fn cancel(
+    State(app): State<AppState>,
+    Path((id, release)): Path<(String, i64)>,
+) -> Result<Json<Release>, ApiError> {
+    let client = app.pool.get().await?;
+    if let Some(cancelled) = store::cancel_release(&client, &id, release).await? {
+        return Ok(Json(cancelled));
+    }
+    let current = store::get_release(&client, &id, release)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("no release {release} of {id:?}")))?;
+    match (current.kind.as_str(), current.status.as_str()) {
+        ("normal", "cancelled") => Ok(Json(current)),
+        ("normal", status) => Err(ApiError::conflict(format!(
+            "release {release} is {status}: only a queued or building release can be cancelled"
+        ))),
+        _ => Err(ApiError::conflict("a shadow build cannot be cancelled")),
+    }
+}
+
 /// A plain string is a runtime variable; the object form sets the scope.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]

@@ -52,9 +52,11 @@ async fn spawn_upstream() -> u16 {
 /// changes nothing).
 fn routes(count: usize, generation: usize, upstream: &str) -> Vec<Route> {
     (0..count)
-        .map(|n| Route {
-            host: format!("h{n}-g{}.reload-test.example", if n == 0 { generation } else { 0 }),
-            upstreams: vec![upstream.to_owned()],
+        .map(|n| {
+            Route::new(
+                &format!("h{n}-g{}.reload-test.example", if n == 0 { generation } else { 0 }),
+                &[upstream],
+            )
         })
         .collect()
 }
@@ -78,10 +80,7 @@ async fn reloads_stay_fast_and_do_not_drop_traffic() {
 
     // Traffic to a stable route while the table is reloaded again and again.
     let mut table = routes(1000, 0, &upstream);
-    table.push(Route {
-        host: "stable.reload-test.example".into(),
-        upstreams: vec![upstream.clone()],
-    });
+    table.push(Route::new("stable.reload-test.example", &[upstream.as_str()]));
     load(&http, &admin, &table).await;
     let running = Arc::new(AtomicBool::new(true));
     let (ok, failed) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
@@ -111,10 +110,7 @@ async fn reloads_stay_fast_and_do_not_drop_traffic() {
     };
     for generation in 1..=20 {
         let mut table = routes(1000, generation, &upstream);
-        table.push(Route {
-            host: "stable.reload-test.example".into(),
-            upstreams: vec![upstream.clone()],
-        });
+        table.push(Route::new("stable.reload-test.example", &[upstream.as_str()]));
         load(&http, &admin, &table).await;
     }
     running.store(false, Ordering::Relaxed);

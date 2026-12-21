@@ -121,16 +121,18 @@ pub fn required_scope(method: &Method, path: &str) -> Scope {
         {
             Scope::Deploy
         }
+        ["v1", "workloads", _, "releases", _, "cancel"] if method == Method::POST => Scope::Deploy,
         ["v1", "workloads", ..] => Scope::Write,
         _ => Scope::Admin,
     }
 }
 
-/// The workload a path is about, for the audit log.
+/// The workload a path is about, for the audit log. Admin UI paths (`/workloads/{id}/...`) count
+/// too, so one query finds what the API and the console did to a workload.
 fn workload_of(path: &str) -> Option<&str> {
     let mut segments = path.trim_matches('/').split('/');
     match (segments.next(), segments.next(), segments.next()) {
-        (Some("v1"), Some("workloads"), Some(id)) => Some(id),
+        (Some("v1"), Some("workloads"), Some(id)) | (Some("workloads"), Some(id), _) => Some(id),
         _ => None,
     }
 }
@@ -249,6 +251,10 @@ mod tests {
         assert_eq!(required_scope(&post, "/v1/workloads/a/deploy"), Scope::Deploy);
         assert_eq!(required_scope(&post, "/v1/workloads/a/rollback"), Scope::Deploy);
         assert_eq!(required_scope(&post, "/v1/workloads/a/shadow-builds"), Scope::Deploy);
+        assert_eq!(required_scope(&post, "/v1/workloads/a/releases/3/cancel"), Scope::Deploy);
+        assert_eq!(required_scope(&get, "/v1/workloads/a/releases/3/cancel"), Scope::Read);
+        assert_eq!(required_scope(&Method::PUT, "/v1/workloads/a/releases/3/cancel"), Scope::Write);
+        assert_eq!(required_scope(&post, "/v1/workloads/a/releases/3"), Scope::Write);
         assert_eq!(required_scope(&get, "/v1/shadow/report"), Scope::Read);
         assert_eq!(required_scope(&post, "/v1/shadow/report"), Scope::Admin);
         assert_eq!(required_scope(&post, "/v1/workloads/a/shadow-builds/1"), Scope::Write);
@@ -289,6 +295,8 @@ mod tests {
         assert_eq!(workload_of("/v1/workloads/app-1/deploy"), Some("app-1"));
         assert_eq!(workload_of("/v1/workloads"), None);
         assert_eq!(workload_of("/v1/tokens/4"), None);
+        assert_eq!(workload_of("/workloads/app-1/actions/stop"), Some("app-1"));
+        assert_eq!(workload_of("/workloads"), None);
     }
 
     #[test]

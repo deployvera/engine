@@ -5,6 +5,7 @@
 use crate::AppState;
 use crate::access::{Actor, Scope};
 use crate::error::ApiError;
+use crate::shadow::Token;
 use crate::workloads::{admit_start, check_image, load};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -22,6 +23,10 @@ pub struct DeployBody {
     git_ref: Option<String>,
     /// Image to deploy instead of the configured one (image sources).
     image: Option<String>,
+    /// Read token for a private repository (https only), good for an hour. Kept in
+    /// `engine.release_credentials` until the clone is done, never on the release, never
+    /// returned or logged.
+    git_token: Option<Token>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -51,18 +56,27 @@ pub async fn deploy(
     admit_start(&app, &client, &workload).await?;
     let release = match &workload.source {
         None => return Err(ApiError::conflict("the workload has no source to deploy")),
-        Some(Source::Git { .. }) => {
+        Some(Source::Git { url, .. }) => {
             if body.image.is_some() {
                 return Err(ApiError::bad_request("image can only be set for image sources"));
             }
             if let Some(git_ref) = &body.git_ref {
                 builder::validate_ref(git_ref).map_err(ApiError::bad_request)?;
             }
-            store::enqueue_build(&client, &id, body.git_ref.as_deref()).await?
+            if let Some(token) = &body.git_token {
+                builder::validate_git_token(token.as_str()).map_err(ApiError::bad_request)?;
+                if !url.starts_with("https://") {
+                    return Err(ApiError::bad_request("a git token needs an https repository URL"));
+                }
+            }
+            let token = body.git_token.as_ref().map(Token::as_str);
+            store::enqueue_build_with_token(&client, &id, body.git_ref.as_deref(), token).await?
         }
         Some(Source::Image { image }) => {
-            if body.git_ref.is_some() {
-                return Err(ApiError::bad_request("ref can only be set for git sources"));
+            if body.git_ref.is_some() || body.git_token.is_some() {
+                return Err(ApiError::bad_request(
+                    "ref and git_token can only be set for git sources",
+                ));
             }
             // Running a different image than the configured one is a change of the workload.
             if body.image.is_some() && !actor.allows(Scope::Write) {

@@ -25,10 +25,34 @@ pub struct Config {
     pub resync: Duration,
 }
 
-/// Reads all routes from the database.
+/// Reads all routes from the database, each with the edge options of the workload that owns it.
 pub async fn load_routes(client: &Client) -> Result<Vec<Route>, tokio_postgres::Error> {
-    let rows = client.query("SELECT host, upstreams FROM engine.routes", &[]).await?;
-    Ok(rows.iter().map(|row| Route { host: row.get(0), upstreams: row.get(1) }).collect())
+    let rows = client
+        .query(
+            "SELECT r.host, r.upstreams, w.spec -> 'edge'
+             FROM engine.routes r LEFT JOIN engine.workloads w ON w.id = r.workload_id",
+            &[],
+        )
+        .await?;
+    Ok(rows.iter().map(|row| route_of(row.get(0), row.get(1), row.get(2))).collect())
+}
+
+/// A route with its `spec.edge`. Options that cannot be read leave the route without upstreams, so
+/// it is skipped: a route that should ask for a password is never served without one.
+fn route_of(host: String, upstreams: Vec<String>, edge: Option<serde_json::Value>) -> Route {
+    let edge = match edge.filter(|edge| !edge.is_null()) {
+        None => Ok(Default::default()),
+        Some(edge) => serde_json::from_value(edge),
+    };
+    match edge {
+        Ok(edge) => Route { host, upstreams, edge },
+        Err(error) => {
+            eprintln!(
+                "the edge options of {host} cannot be read, the route is not served: {error}"
+            );
+            Route { host, upstreams: Vec::new(), edge: Default::default() }
+        }
+    }
 }
 
 /// Rebuilds the Caddy configuration from the database and loads it. Returns the number of
@@ -135,8 +159,7 @@ mod tests {
 
     #[test]
     fn scale_to_zero_off_leaves_the_caddy_document_exactly_as_rendered() {
-        let routes =
-            [Route { host: "a.example.com".into(), upstreams: vec!["10.0.0.1:80".into()] }];
+        let routes = [Route::new("a.example.com", &["10.0.0.1:80"])];
         let (plain, _) = caddy::render(&routes, &options());
         assert!(plain["apps"]["http"].get("metrics").is_none());
         assert!(!plain.to_string().contains("9124"));
@@ -149,5 +172,23 @@ mod tests {
         );
         with_counters["apps"]["http"].as_object_mut().unwrap().remove("metrics");
         assert_eq!(with_counters.to_string(), plain.to_string());
+    }
+
+    #[test]
+    fn unreadable_edge_options_make_the_route_unservable() {
+        let route = route_of(
+            "a.example.com".into(),
+            vec!["10.0.0.1:80".into()],
+            Some(serde_json::json!({ "basic_auth": { "username": "u" } })),
+        );
+        assert!(route.upstreams.is_empty() && !caddy::is_valid(&route));
+        let plain = route_of("a.example.com".into(), vec!["10.0.0.1:80".into()], None);
+        assert!(caddy::is_valid(&plain) && plain.edge == Default::default());
+        let null = route_of(
+            "a.example.com".into(),
+            vec!["10.0.0.1:80".into()],
+            Some(serde_json::Value::Null),
+        );
+        assert!(caddy::is_valid(&null));
     }
 }

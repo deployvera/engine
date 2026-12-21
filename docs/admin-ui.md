@@ -1,6 +1,6 @@
 # Admin UI (slice 3h)
 
-Design, 2026-12-20; the read-only skeleton is built. The operator wants the operational views of Coolify,
+Design, 2026-12-20; the read-only skeleton is built, and the operator console for engine workloads (hand-triggered create, edit, deploy, restart, stop, start, rollback, delete, environment variables and live logs) was added on top (see "Operator console"). The operator wants the operational views of Coolify,
 reproduced for the engine: servers, applications, deployments, logs. It is for the operator
 only and is **never reachable from the public internet**.
 
@@ -20,13 +20,13 @@ only and is **never reachable from the public internet**.
   VPN's DNS); otherwise 421 (DNS rebinding). An `Origin` header, when present, must be
   `http://` plus one of those values; otherwise 403 (another site's form posting here).
 - Every response carries `Content-Security-Policy: default-src 'none'; script-src 'self';
-  style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`,
+  style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; connect-src 'self'`, `X-Content-Type-Options: nosniff`,
   `Referrer-Policy: same-origin` (not `no-referrer`: that makes browsers send `Origin: null` on POSTs), `Cache-Control: no-store` and `X-Frame-Options: DENY`. The pages
   have no inline script, no external resource and no image. The one script is
   `/static/canvas.js` (same origin, behind the login, `text/javascript`), a progressive
   enhancement that lets the Canvas board be panned by dragging; every page works without it.
   Before this change the policy was `default-src 'none'; style-src 'unsafe-inline'; form-action
-  'self'; frame-ancestors 'none'` (only `script-src 'self'` was added).
+  'self'; frame-ancestors 'none'` (`script-src 'self'` and, for the live log stream, `connect-src 'self'` were added).
 
 ## Signing in
 
@@ -114,10 +114,57 @@ without a session is still redirected to the sign-in page.
   variable **names and scopes only, never values**, release list; credentials in a repository URL
   are dropped), `/workloads/{id}/releases/{n}` (status, error and the last 200 KB of the build log,
   escaped).
-- Still to come, in the order of the operator's daily work: servers, live logs, the shadow
-  report ([migration.md](migration.md) section 4), and the import verification report. Actions
-  (deploy, restart, rollback) go through the management API's rules and its audit log when they
-  arrive, under the rule below.
+- Operator console for engine workloads: see [below](#operator-console-engine-workloads).
+  Still to come: the shadow report ([migration.md](migration.md) section 4) and the import
+  verification report.
+
+## Operator console (engine workloads)
+
+Everything here is done **by hand**: each action is one click on a button of a page, nothing is
+scheduled and nothing runs by itself. The handlers (`admin/ops_routes.rs`) call the same internal
+functions as the `/v1` endpoints (`workloads::create`, `workloads::update`, `workloads::remove`,
+`lifecycle::*`, `releases::env_replace`, `logs::container_logs`), so validation, host-conflict and
+node-admission rules exist once. The forms (`admin/workload_form.rs`) only turn text fields into
+the JSON those functions take and refuse what is not even a number.
+
+| Where | What it does | Scope |
+|---|---|---|
+| `/workloads/new` | Create form: id, git URL + branch/tag/commit or image, build strategy, port, hosts, replicas (0 or 1). `POST /v1/workloads`. | `write` |
+| `/workloads/{id}/edit` | Edit form, prefilled: source, strategy, port, hosts. Sends only the fields that differ (`PATCH`); the rest of the spec is kept. Replicas are the start/stop buttons. A source URL shown without credentials is not re-sent unless changed. | `write` |
+| Deploy (optional ref) / Restart / Start | `lifecycle::deploy`, `restart`, `start`. | `deploy` |
+| Stop / Roll back (pick a release) | `lifecycle::stop`, `rollback`; **type the workload id**. | `deploy` |
+| Delete | `workloads::remove`; **type the workload id**. | `write` |
+| Environment | Names and scopes are listed, **values are never rendered**. "Save variable" adds or replaces one (write-only password input), "Remove variable" drops one (**type the id**). Both read the stored variables inside the handler, change one, and call `env_replace`, so the others are kept; values live only in that request's memory. | `write` |
+| `/workloads/{id}/logs` | The last 200 lines as text; `/static/logs.js` replaces them with the server-sent event stream `/workloads/{id}/logs/stream` (the `/v1` follow path, same origin). Without a script the page still shows the tail. | `read` |
+
+**Rules, enforced by the server (`admin/ops.rs::check`), not by what a page shows:**
+
+1. Every mutating action is a `POST` on the signed-in router, so the session and the CSRF layer
+   cover it (a missing or wrong `csrf` is a 403 before any handler runs).
+2. The session's token scopes decide: deploy actions need `deploy`, create, edit, environment and
+   delete need `write`, `admin` includes all. A read-only session sees the pages **without the
+   buttons**, and a hand-made POST gets 403 with the reason.
+3. A workload whose id starts with `shadow-` belongs to the shadow-build automation: its page is
+   read-only and **every** mutating action on it is a 403 for everybody, `admin` included, checked
+   before scope and confirmation (also when creating one by hand).
+4. Destructive actions (stop, roll back, delete, environment remove, and an edit that changes
+   hosts) need the workload id typed exactly, in a field next to the button; otherwise 400. This
+   works without JavaScript.
+5. Every outcome is a row of the audit log with the session's token name as actor: success (303,
+   delete 200), the API's refusals (400, 404, 409, ...) and the console's own (403 scope or
+   shadow, 400 missing confirmation). Paths are `/workloads/{id}/actions/{action}`,
+   `/workloads/{id}/edit`, `/workloads/{id}/create`, `/workloads/{id}/env/set/{NAME}` and
+   `/workloads/{id}/env/remove/{NAME}`; the `workload_id` column is filled from them. A variable's
+   name is audited, its value never is, and a response or error never echoes one.
+6. After a success the browser is redirected to the workload page with `?done=<code>`; only a fixed
+   list of codes has text, anything else shows nothing.
+
+Limits: forms are capped at 4096 bytes by the listener, so a variable value is at most about
+3.5 KB here (the API takes 16 KiB). Setting or removing a variable is read-modify-write, not atomic;
+with one operator that is fine. The log stream is checked at connect time only: it does not end
+when the session expires, only when the browser closes it or the slow-client cut-off of the `/v1`
+path applies. The CSP gained `connect-src 'self'` for the log stream (and nothing else: still no
+inline script, no external host).
 
 ## Host: live topology and container actions (contract 9)
 
