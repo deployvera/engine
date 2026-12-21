@@ -23,6 +23,7 @@ version are additive (new tables, new nullable or defaulted columns).
 | `engine.workload_env` | Environment variables of a workload; `scope` says runtime, build or both (contract 2, scope in 4) | client | controller |
 | `engine.host_topology` | One row: the controller's sanitized snapshot of every container on the host (jsonb), `collected_at`, and `wanted_until` (set by the API while an admin Host page is open; the controller collects only then) (contract 9) | controller (snapshot), API (`wanted_until`) | API |
 | `engine.container_actions` | The operator's start/stop/restart requests: container, action, token name, `status` (`pending`, `running`, `done`, `failed`, `refused`), detail; never deleted (contract 9) | API (inserts), controller (executes) | API |
+| `engine.release_credentials` | A repository read token for one shadow release, clear text, at most an hour, deleted when the release ends (contract 11) | API | controller |
 | `engine.heartbeats` | One row per long-running component (`controller`, `edge`): when it last finished a pass and a few facts (contract 5) | controller, edge | API (`/v1/status`) |
 
 Contract 7 (scale to zero, off unless the components run with `ENGINE_SLEEP=true`, see
@@ -42,6 +43,13 @@ Migrate before starting the new API and controller.
 Contract 10 loosens two CHECK constraints of `engine.container_actions` (`container_id` may be
 `host`; `action` may also be `prune-builder` or `prune-images`) and adds a `facts` object to the
 `host_topology` snapshot JSON. Binaries of version 9 never write such rows.
+
+Contract 11 (shadow builds on private repositories, see [migration.md](migration.md) section 4)
+adds the table `engine.release_credentials` (`release_id`, `git_token`, `expires_at`; written by the
+API with the request, read and deleted by the controller; one hour at most) and the release status
+`skipped_busy` for shadow releases (never started because a customer build was queued or building,
+or the host load was above `ENGINE_SHADOW_MAX_LOAD`). Binaries of version 10 keep working against
+a version 11 database. Rollback notes are in the header of `0011_shadow_compare.sql`.
 
 One writer per table keeps reasoning simple. `instances` has no foreign key to `nodes` on
 purpose: an agent may report before its node is registered.

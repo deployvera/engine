@@ -175,8 +175,10 @@ Coolify builds, as fast, before anything moves.
   builds, every project built at least three times; build-success parity of at least 99% with every
   disagreement explained; median build time not slower than Coolify's; the measured overhead
   inside the resource budget.
-- Open design question for 3f: how the engine gets read access to private repositories (the same deploy
-  keys Coolify holds, or a separate read-only key per project).
+- Read access to private repositories (decided for 3f): a read token per release, https only, minted
+  by the platform for the one repository and passed with the shadow-build request; the engine keeps
+  it for an hour at most and never writes it to a release, log or error. No deploy key or ssh
+  identity lives on the engine host ([security-review.md](security-review.md), finding 12).
 
 **Implemented in the engine (schema v6):**
 
@@ -191,24 +193,33 @@ Coolify builds, as fast, before anything moves.
 - `GET /v1/shadow/report?since=` (read scope): totals, parity of the engine's result with the
   platform's, median seconds on both sides and the list of disagreements (error cut to 300 characters;
   no variables, no logs).
-- Customer builds come first. A shadow build starts only while no normal release is queued or
-  building; while it runs, the controller looks every 5 seconds, and when a normal release is
-  queued it stops the shadow build (it kills the build client; BuildKit is expected to cancel a build whose client went away, as it does after the build timeout, but a leftover step is not ruled out and ends with the build cache cleanup) and queues it
-  again, so the customer build waits at most those 5 seconds. The shadow build restarts from the
-  beginning later, and its recorded time covers only the run that finished. Under steady customer
-  traffic shadow builds can starve; that is accepted (the queue cap answers 429) and shows in the
-  report as `pending`. A CPU weight was not used: builds share one permit (concurrency one), so a
+- Customer builds come first, and shadow builds run one at a time. A shadow build that would start
+  while a normal release is queued or building, or while the host's one-minute load is above
+  `ENGINE_SHADOW_MAX_LOAD` (default 70% of the CPUs), is not started: it ends as `skipped_busy` with
+  the reason in `build_stats`, and the platform may queue it again. Nothing waits for the host to
+  quiet down. While a shadow build runs, the controller looks every 5 seconds (a poll that exists only
+  while one runs), and when a normal release is queued it stops the shadow build (it kills the build
+  client; BuildKit is expected to cancel a build whose client went away, as it does after the build
+  timeout, but a leftover step is not ruled out and ends with the build cache cleanup) and queues it
+  again, so the customer build waits at most those 5 seconds; the stopped build is then skipped if the
+  customer build is still there. Under steady customer traffic most shadow builds are skipped; that
+  is the intended cost control, and the report counts them (`skipped_busy`) instead of mixing them
+  into the parity numbers. A CPU weight was not used: builds share one permit (concurrency one), so a
   weight between a shadow and a customer build would never apply, and per-build CPU limits in
   `docker buildx build` (`--resource cpu-shares=...`) exist only in newer buildx with a BuildKit
   that supports per-step limits, cover only `RUN` steps and not fetching, planning or export.
+- Private repositories (schema v11): `POST .../shadow-builds` takes `git_token`; see
+  [management-api.md](management-api.md). A failed shadow build records an `error_class`.
+- The admin **Workloads** page lists the last 20 finished shadow builds: engine result, seconds, image
+  size, strategy, error class or skip reason, and Coolify's result and seconds from `external`, with
+  a "Same" column that says whether both builders agreed; a failed build opens to its error and the
+  last 1500 characters of its log.
 - `GET /v1/status` counts normal releases only; `summary.releases.shadow_queued` shows the shadow queue.
 
 **Not implemented yet:**
 
 - The hook in `api` (the platform side): sending a shadow build for every Coolify build, passing
   Coolify's result and time, and the setting that turns it off.
-- Read access to private repositories: until it is decided, only workloads whose repository the
-  engine can clone anonymously can be shadow-built.
 - The shadow workload per project (its creation and the copy of build-scope variables) and the
   deletion of the copied variables after seven days.
 - The exit-criteria evaluation (14 days, 100 builds, three per project): the report gives the raw

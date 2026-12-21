@@ -188,6 +188,9 @@ pub async fn enqueue_build(
 /// Arbitrary constant: serializes the shadow queue's count-then-insert across connections.
 const SHADOW_QUEUE_LOCK: i64 = 0x7368_6164_6f77;
 
+/// How long a repository token stays readable.
+const GIT_TOKEN_TTL: &str = "1 hour";
+
 /// Queues a shadow build: built and measured, never started. `None` when `max_queued` shadow
 /// builds are already queued or building. The count and the insert run in one transaction under
 /// a transaction-scoped advisory lock (two statements: under READ COMMITTED the second sees what
@@ -197,6 +200,19 @@ pub async fn enqueue_shadow(
     workload_id: &str,
     git_ref: Option<&str>,
     external: Option<&serde_json::Value>,
+    max_queued: i64,
+) -> Result<Option<Release>, Error> {
+    enqueue_shadow_with_token(client, workload_id, git_ref, external, None, max_queued).await
+}
+
+/// [`enqueue_shadow`] for a private repository: `git_token` is kept for an hour in
+/// `engine.release_credentials`, not on the release.
+pub async fn enqueue_shadow_with_token(
+    client: &Client,
+    workload_id: &str,
+    git_ref: Option<&str>,
+    external: Option<&serde_json::Value>,
+    git_token: Option<&str>,
     max_queued: i64,
 ) -> Result<Option<Release>, Error> {
     let sql = format!(
@@ -209,7 +225,19 @@ pub async fn enqueue_shadow(
     client.batch_execute("BEGIN").await?;
     let result = async {
         client.execute("SELECT pg_advisory_xact_lock($1)", &[&SHADOW_QUEUE_LOCK]).await?;
-        client.query_opt(&sql, &[&workload_id, &git_ref, &external, &max_queued]).await
+        let row = client.query_opt(&sql, &[&workload_id, &git_ref, &external, &max_queued]).await?;
+        if let (Some(row), Some(token)) = (&row, git_token) {
+            let id: i64 = row.get("id");
+            client
+                .execute("DELETE FROM engine.release_credentials WHERE expires_at < now()", &[])
+                .await?;
+            let insert = format!(
+                "INSERT INTO engine.release_credentials (release_id, git_token, expires_at)
+                 VALUES ($1, $2, now() + interval '{GIT_TOKEN_TTL}')"
+            );
+            client.execute(&insert, &[&id, &token]).await?;
+        }
+        Ok::<_, tokio_postgres::Error>(row)
     }
     .await;
     match result {
@@ -223,6 +251,42 @@ pub async fn enqueue_shadow(
             Err(error.into())
         }
     }
+}
+
+/// The repository token of a release, if one was given and has not expired.
+pub async fn git_token(client: &Client, release_id: i64) -> Result<Option<String>, Error> {
+    let row = client
+        .query_opt(
+            "SELECT git_token FROM engine.release_credentials
+             WHERE release_id = $1 AND expires_at > now()",
+            &[&release_id],
+        )
+        .await?;
+    Ok(row.map(|row| row.get(0)))
+}
+
+/// Deletes the repository token of a release (it ended, or was skipped).
+pub async fn drop_git_token(client: &Client, release_id: i64) -> Result<(), Error> {
+    client
+        .execute("DELETE FROM engine.release_credentials WHERE release_id = $1", &[&release_id])
+        .await?;
+    Ok(())
+}
+
+/// The newest shadow releases that are over (built, failed, cancelled or skipped), newest first,
+/// each with the last `log_tail_chars` characters of its log.
+pub async fn list_shadow(
+    client: &Client,
+    limit: i64,
+    log_tail_chars: i32,
+) -> Result<Vec<Release>, Error> {
+    let sql = format!(
+        "SELECT {RELEASE_COLUMNS}, right(log, $2) AS log_tail FROM engine.releases
+         WHERE kind = 'shadow' AND status NOT IN ('queued', 'building')
+         ORDER BY id DESC LIMIT $1"
+    );
+    let rows = client.query(&sql, &[&limit, &log_tail_chars]).await?;
+    Ok(rows.iter().map(|row| to_release(row, Some(row.get::<_, String>("log_tail")))).collect())
 }
 
 /// Queues a release of an image that already exists (an image source, a restart, a rollback).

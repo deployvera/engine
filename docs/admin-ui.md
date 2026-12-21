@@ -110,7 +110,7 @@ without a session is still redirected to the sign-in page.
   the board scrolls inside its frame, and `canvas.js` adds drag-to-pan. It reads
   `list_workloads`, `sleep_states` and one `list_releases(limit 1)` per workload; the browser calls
   nothing), `/status` (the `/v1/status` data: component health and the summary), `/workloads`
-  (id, state, hosts, current release), `/workloads/{id}` (spec summary, hosts, environment
+  (id, state, hosts, current release; below the table the last 20 shadow builds with the engine's and Coolify's results side by side, read-only), `/workloads/{id}` (spec summary, hosts, environment
   variable **names and scopes only, never values**, release list; credentials in a repository URL
   are dropped), `/workloads/{id}/releases/{n}` (status, error and the last 200 KB of the build log,
   escaped).

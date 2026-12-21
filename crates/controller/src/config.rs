@@ -22,6 +22,9 @@ pub struct Policy {
     /// A release job that has not finished after this long is reported once in the log
     /// (`ENGINE_STUCK_MINUTES`); nothing is cancelled.
     pub stuck_after: Duration,
+    /// A shadow build is skipped (`skipped_busy`) while the host's one-minute load average is above
+    /// this (`ENGINE_SHADOW_MAX_LOAD`); 0 turns the check off. Default: 70% of the CPUs.
+    pub shadow_max_load: f64,
 }
 
 impl Default for Policy {
@@ -35,6 +38,7 @@ impl Default for Policy {
             build_cache_mb: 5_120,
             housekeeping: Duration::from_secs(3600),
             stuck_after: Duration::from_secs(10 * 60),
+            shadow_max_load: 0.0,
         }
     }
 }
@@ -50,6 +54,20 @@ pub struct Config {
     pub resync: Duration,
     pub tools: Tools,
     pub policy: Policy,
+}
+
+fn shadow_max_load() -> Result<f64, String> {
+    match std::env::var("ENGINE_SHADOW_MAX_LOAD") {
+        Ok(value) => value
+            .parse::<f64>()
+            .ok()
+            .filter(|load| load.is_finite() && *load >= 0.0)
+            .ok_or_else(|| "ENGINE_SHADOW_MAX_LOAD must be a number of 0 or more".to_owned()),
+        Err(_) => {
+            let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+            Ok(cpus as f64 * 0.7)
+        }
+    }
 }
 
 fn number(name: &str, default: u64) -> Result<u64, String> {
@@ -94,6 +112,7 @@ impl Config {
             build_cache_mb: number("ENGINE_BUILD_CACHE_MB", defaults.build_cache_mb)?,
             housekeeping: defaults.housekeeping,
             stuck_after: Duration::from_secs(number("ENGINE_STUCK_MINUTES", 10)?.max(1) * 60),
+            shadow_max_load: shadow_max_load()?,
         };
         Ok(Self {
             database_url,
