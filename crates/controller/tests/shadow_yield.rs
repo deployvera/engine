@@ -87,7 +87,12 @@ async fn a_running_shadow_build_gives_way_to_a_customer_build() {
     git(repo.path(), &["init", "--quiet", "-b", "main"]);
     commit(repo.path(), SLOW_BUILD);
     let spec = Spec {
-        health: Health { path: "/".into(), timeout_seconds: 60, interval_ms: 200 },
+        health: Health {
+            path: "/".into(),
+            timeout_seconds: 60,
+            interval_ms: 200,
+            ..Health::default()
+        },
         drain_seconds: 0,
         ..Spec::default()
     };
@@ -98,6 +103,8 @@ async fn a_running_shadow_build_gives_way_to_a_customer_build() {
             source: Some(Source::Git {
                 url: format!("file://{}", repo.path().display()),
                 git_ref: Some("main".into()),
+                base_directory: None,
+                dockerfile: None,
             }),
             port: Some(8080),
             hosts: vec![format!("{id}.example.test")],

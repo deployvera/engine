@@ -86,9 +86,19 @@ fn check_hosts(hosts: Vec<String>) -> Result<Vec<String>, ApiError> {
 
 fn check_source(source: &Source, allow_local: bool) -> Result<(), ApiError> {
     match source {
-        Source::Git { url, git_ref } => {
+        Source::Git { url, git_ref, base_directory, dockerfile } => {
             builder::validate_git_url(url, allow_local).map_err(ApiError::bad_request)?;
-            git_ref.as_deref().map_or(Ok(()), builder::validate_ref).map_err(ApiError::bad_request)
+            git_ref
+                .as_deref()
+                .map_or(Ok(()), builder::validate_ref)
+                .map_err(ApiError::bad_request)?;
+            for (name, path) in [("base_directory", base_directory), ("dockerfile", dockerfile)] {
+                if let Some(path) = path {
+                    builder::clean_relative_path(path)
+                        .map_err(|error| ApiError::bad_request(format!("{name}: {error}")))?;
+                }
+            }
+            Ok(())
         }
         Source::Image { image } => check_image(image),
     }

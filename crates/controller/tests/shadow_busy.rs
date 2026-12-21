@@ -47,7 +47,15 @@ async fn a_busy_host_skips_shadow_builds_and_a_token_never_leaves_its_row() {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let (id, busy) = (format!("t{nonce:x}"), format!("b{nonce:x}"));
     for (workload, source) in [
-        (&id, Some(Source::Git { url: "https://127.0.0.1:9/private.git".into(), git_ref: None })),
+        (
+            &id,
+            Some(Source::Git {
+                url: "https://127.0.0.1:9/private.git".into(),
+                git_ref: None,
+                base_directory: None,
+                dockerfile: None,
+            }),
+        ),
         (&busy, None),
     ] {
         let new = NewWorkload {

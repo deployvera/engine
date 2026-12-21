@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! What the API accepts for stateless git apps: base directory and Dockerfile, `nixpacks`, health
+//! and build limits, edge options, a repository token on a deploy, and cancelling a release
+//! (`ENGINE_TEST_DATABASE_URL`; CI sets it).
+
+use reqwest::{Client, StatusCode};
+use serde_json::{Value, json};
+
+const TOKEN: &str = "deploy-options-key-0123456789";
+const GIT_TOKEN: &str = "ghs_deploytokensecret0123456789";
+const HASH: &str = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy";
+
+async fn call(base: &str, method: &str, path: &str, body: Option<Value>) -> (StatusCode, String) {
+    let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+    let mut request = Client::new().request(method, format!("{base}{path}")).bearer_auth(TOKEN);
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request.send().await.unwrap();
+    (response.status(), response.text().await.unwrap())
+}
+
+#[tokio::test]
+async fn git_app_options_are_validated_stored_and_a_release_can_be_cancelled() {
+    let Ok(url) = std::env::var("ENGINE_TEST_DATABASE_URL") else {
+        eprintln!("ENGINE_TEST_DATABASE_URL not set, skipped");
+        return;
+    };
+    let mut db = contract::connect(&url).await.unwrap();
+    contract::migrate(&mut db).await.unwrap();
+    let state = api::AppState::new(&url, TOKEN, true).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, api::router(state)).await.unwrap() });
+    let nonce =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let (id, plain, image) = (format!("g{nonce:x}"), format!("p{nonce:x}"), format!("i{nonce:x}"));
+
+    // Source paths: Coolify's own values are fine; anything that could leave the repository is not.
+    let create = |id: &str, source: Value, spec: Value| json!({"id": id, "port": 8080, "source": source, "spec": spec, "replicas": 0});
+    let git = |extra: Value| {
+        let mut source = json!({"kind": "git", "url": "https://example.com/a.git"});
+        source.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        source
+    };
+    for bad in [
+        json!({"base_directory": "../x"}),
+        json!({"base_directory": "/a/../../b"}),
+        json!({"base_directory": "a//b"}),
+        json!({"dockerfile": "/etc/passwd/../../x"}),
+        json!({"dockerfile": "..\\x"}),
+        json!({"dockerfile": ".git/config"}),
+        json!({"base_directory": "a b"}),
+        json!({"unknown": "x"}),
+    ] {
+        let body = create(&id, git(bad.clone()), json!({}));
+        let (status, text) = call(&base, "POST", "/v1/workloads", Some(body)).await;
+        assert!(status.is_client_error(), "{bad}: {status} {text}");
+    }
+    let spec = json!({
+        "strategy": "nixpacks",
+        "health": {"path": "/up", "retries": 5, "start_period_secs": 30},
+        "build": {"memory_mb": 2048, "cpus": 2.0},
+        "edge": {"noindex": true, "basic_auth": {"username": "admin", "password_hash": HASH}},
+    });
+    let body = create(&id, git(json!({"base_directory": "/", "dockerfile": "/Dockerfile"})), spec);
+    let (status, text) = call(&base, "POST", "/v1/workloads", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let shown: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(shown["spec"]["strategy"], "railpack", "nixpacks is stored and shown as railpack");
+    assert_eq!(shown["spec"]["health"]["retries"], 5);
+    assert_eq!(shown["spec"]["build"]["memory_mb"], 2048);
+    assert_eq!(shown["source"]["dockerfile"], "/Dockerfile");
+
+    // Spec values out of range, a plain password, a plain-http repository with a token.
+    for bad in [
+        json!({"health": {"retries": 101}}),
+        json!({"health": {"start_period_secs": 601}}),
+        json!({"build": {"memory_mb": 1}}),
+        json!({"build": {"cpus": 1000.0}}),
+        json!({"edge": {"basic_auth": {"username": "admin", "password_hash": "secret"}}}),
+        json!({"edge": {"basic_auth": {"username": "a:b", "password_hash": HASH}}}),
+        json!({"strategy": "buildpacks"}),
+    ] {
+        let (status, text) =
+            call(&base, "PATCH", &format!("/v1/workloads/{id}"), Some(json!({"spec": bad}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {text}");
+    }
+    let http = json!({"kind": "git", "url": "http://example.com/a.git"});
+    let (status, _) =
+        call(&base, "POST", "/v1/workloads", Some(create(&plain, http, json!({})))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let image_source = json!({"kind": "image", "image": "busybox:1"});
+    let (status, _) =
+        call(&base, "POST", "/v1/workloads", Some(create(&image, image_source, json!({})))).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // A token: https git sources only, one printable word.
+    let deploy = |id: &str| format!("/v1/workloads/{id}/deploy");
+    for (workload, token) in
+        [(&plain, GIT_TOKEN), (&image, GIT_TOKEN), (&id, ""), (&id, "has space"), (&id, "a\nb")]
+    {
+        let (status, text) =
+            call(&base, "POST", &deploy(workload), Some(json!({"git_token": token}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{workload} {token:?}: {text}");
+        assert!(!text.contains(GIT_TOKEN));
+    }
+    let (status, text) =
+        call(&base, "POST", &deploy(&id), Some(json!({"git_token": GIT_TOKEN}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{text}");
+    assert!(!text.contains(GIT_TOKEN));
+    let release = serde_json::from_str::<Value>(&text).unwrap()["id"].as_i64().unwrap();
+    let stored: i64 = db
+        .query_one(
+            "SELECT count(*) FROM engine.release_credentials WHERE release_id = $1",
+            &[&release],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(stored, 1);
+    for what in [
+        format!("/v1/workloads/{id}"),
+        format!("/v1/workloads/{id}/releases"),
+        format!("/v1/workloads/{id}/releases/{release}"),
+        format!("/v1/audit?workload={id}&limit=50"),
+    ] {
+        let (status, text) = call(&base, "GET", &what, None).await;
+        assert_eq!(status, StatusCode::OK, "{what}");
+        assert!(!text.contains(GIT_TOKEN), "{what} shows the token");
+    }
+    let leaked: i64 = db
+        .query_one(
+            "SELECT (SELECT count(*) FROM engine.releases WHERE row(releases.*)::text LIKE '%' || $1 || '%')
+                  + (SELECT count(*) FROM engine.audit_log WHERE row(audit_log.*)::text LIKE '%' || $1 || '%')
+                  + (SELECT count(*) FROM engine.workloads WHERE row(workloads.*)::text LIKE '%' || $1 || '%')",
+            &[&GIT_TOKEN],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(leaked, 0);
+
+    // Cancel: a queued release stops, its token goes, and asking again answers the same.
+    let cancel = format!("/v1/workloads/{id}/releases/{release}/cancel");
+    let (status, text) = call(&base, "POST", &cancel, None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["status"], "cancelled");
+    let (status, text) = call(&base, "POST", &cancel, None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["status"], "cancelled");
+    let stored: i64 = db
+        .query_one(
+            "SELECT count(*) FROM engine.release_credentials WHERE release_id = $1",
+            &[&release],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(stored, 0, "the token outlived the cancelled release");
+    // Not found, another workload's release, a release that already deployed or is a shadow build.
+    let (status, _) =
+        call(&base, "POST", &format!("/v1/workloads/{id}/releases/999999999/cancel"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) =
+        call(&base, "POST", &format!("/v1/workloads/{plain}/releases/{release}/cancel"), None)
+            .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    for (state, kind) in [("deploying", "normal"), ("live", "normal"), ("queued", "shadow")] {
+        let other = db
+            .query_one(
+                "INSERT INTO engine.releases (workload_id, status, kind) VALUES ($1, $2, $3)
+                 RETURNING id",
+                &[&id, &state, &kind],
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0);
+        let (status, text) =
+            call(&base, "POST", &format!("/v1/workloads/{id}/releases/{other}/cancel"), None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{state} {kind}: {text}");
+        db.execute("DELETE FROM engine.releases WHERE id = $1", &[&other]).await.unwrap();
+    }
+    // A building release is cancelled too (the controller then stops the build).
+    let building = db
+        .query_one(
+            "INSERT INTO engine.releases (workload_id, status) VALUES ($1, 'building') RETURNING id",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0);
+    let (status, text) =
+        call(&base, "POST", &format!("/v1/workloads/{id}/releases/{building}/cancel"), None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+
+    for workload in [&id, &plain, &image] {
+        let (status, _) = call(&base, "DELETE", &format!("/v1/workloads/{workload}"), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+}

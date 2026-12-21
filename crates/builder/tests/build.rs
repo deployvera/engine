@@ -2,7 +2,7 @@
 //! Needs `git`; the image builds need Docker (`DOCKER_TESTS=1`) and, for Railpack, the
 //! `railpack` binary (`RAILPACK_TESTS=1`). CI sets all of them.
 
-use builder::{Build, Strategy, Tools, build, fetch_git};
+use builder::{Build, BuildOptions, Strategy, Tools, build, fetch_git};
 use std::path::Path;
 use std::process::Command;
 use tokio::sync::mpsc::unbounded_channel;
@@ -92,6 +92,7 @@ async fn builds_a_dockerfile_into_a_local_image() {
         strategy: None,
         scratch: scratch.path(),
         secrets: &[],
+        options: BuildOptions::default(),
     };
     let used = build(&request, &Tools::default(), &log).await.unwrap();
     assert_eq!(used, Strategy::Dockerfile);
@@ -119,6 +120,7 @@ async fn a_failing_dockerfile_build_reports_an_error() {
         strategy: None,
         scratch: scratch.path(),
         secrets: &[],
+        options: BuildOptions::default(),
     };
     let error = build(&request, &Tools::default(), &log).await.unwrap_err();
     assert!(error.contains("docker buildx build failed"), "{error}");
@@ -145,6 +147,7 @@ async fn builds_a_node_app_without_a_dockerfile_through_railpack() {
         strategy: None,
         scratch: scratch.path(),
         secrets: &[],
+        options: BuildOptions::default(),
     };
     let used = build(&request, &Tools::default(), &log).await.unwrap();
     assert_eq!(used, Strategy::Railpack);
@@ -176,6 +179,7 @@ async fn a_dockerfile_build_receives_secrets_and_the_log_never_shows_them() {
         strategy: None,
         scratch: scratch.path(),
         secrets: &secrets,
+        options: BuildOptions::default(),
     };
     build(&request, &Tools::default(), &log).await.unwrap();
     drop(log);
@@ -216,6 +220,7 @@ async fn a_railpack_build_step_sees_the_build_variables() {
         strategy: None,
         scratch: scratch.path(),
         secrets: &[],
+        options: BuildOptions::default(),
     };
     assert!(build(&without, &Tools::default(), &log).await.is_err());
 
@@ -228,6 +233,7 @@ async fn a_railpack_build_step_sees_the_build_variables() {
         strategy: None,
         scratch: scratch.path(),
         secrets: &secrets,
+        options: BuildOptions::default(),
     };
     build(&with, &Tools::default(), &log).await.unwrap();
     remove_image(tag);
@@ -264,6 +270,7 @@ async fn a_build_on_a_resource_limited_builder_loads_the_image_and_keeps_secrets
         strategy: None,
         scratch: scratch.path(),
         secrets: &secrets,
+        options: BuildOptions::default(),
     };
     build(&request, &tools, &log).await.unwrap();
     drop(log);
@@ -318,6 +325,7 @@ async fn dropping_a_build_stops_the_running_step_in_buildkit() {
         strategy: None,
         scratch: scratch.path(),
         secrets: &[],
+        options: BuildOptions::default(),
     };
 
     let began = std::time::Instant::now();
@@ -377,6 +385,7 @@ async fn a_build_variable_named_like_a_host_setting_still_reaches_the_build_step
         strategy: None,
         scratch: scratch.path(),
         secrets: &secrets,
+        options: BuildOptions::default(),
     };
     build(&request, &Tools::default(), &log).await.unwrap();
     remove_image(tag);
@@ -396,6 +405,7 @@ async fn a_symlink_out_of_the_source_stops_the_build_before_anything_reads_it() 
         strategy: None,
         scratch: scratch.path(),
         secrets: &[],
+        options: BuildOptions::default(),
     };
     let error = build(&request, &Tools::default(), &log).await.unwrap_err();
     assert!(error.contains("package.json") && error.contains("outside the source"), "{error}");
@@ -433,4 +443,40 @@ async fn cloning_from_a_private_address_is_refused_and_a_public_repository_still
     .unwrap();
     assert_eq!(commit.len(), 40);
     assert!(dest.path().join("package.json").is_file());
+}
+
+#[tokio::test]
+async fn builds_a_subdirectory_with_a_named_dockerfile() {
+    if !enabled("DOCKER_TESTS") {
+        return;
+    }
+    // The root has a Dockerfile that would fail; only the base directory's one is right.
+    let repo = repository(&[("Dockerfile", "FROM busybox\nRUN exit 9\n")]);
+    std::fs::create_dir_all(repo.path().join("apps/web")).unwrap();
+    std::fs::write(repo.path().join("apps/web/prod.Dockerfile"), "FROM busybox\nCOPY marker /m\n")
+        .unwrap();
+    std::fs::write(repo.path().join("apps/web/marker"), "inside").unwrap();
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "--quiet", "-m", "subdir"]);
+    let source = tempfile::tempdir().unwrap();
+    fetch(repo.path(), None, source.path()).await.unwrap();
+
+    let scratch = tempfile::tempdir().unwrap();
+    let tag = "engine-test/subdir-build:1";
+    let (log, _lines) = unbounded_channel();
+    let request = Build {
+        context: source.path(),
+        tag,
+        strategy: None,
+        scratch: scratch.path(),
+        secrets: &[],
+        options: BuildOptions {
+            base_directory: Some("/apps/web"),
+            dockerfile: Some("/prod.Dockerfile"),
+            ..BuildOptions::default()
+        },
+    };
+    let used = build(&request, &Tools::default(), &log).await.unwrap();
+    assert_eq!(used, Strategy::Dockerfile);
+    remove_image(tag);
 }
