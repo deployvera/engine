@@ -9,8 +9,11 @@
 //! Source code is built by Docker, not by this process, but a repository can still run any
 //! command in its build. Run builds on a machine that is allowed to do that.
 
+mod guard;
+
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
@@ -51,6 +54,12 @@ pub struct Tools {
     pub railpack_bin: String,
     pub railpack_frontend: String,
     pub timeout: Duration,
+    /// Limit for a whole [`build`] (Railpack prepare plus the image build); `timeout` limits each
+    /// program on its own.
+    pub build_timeout: Duration,
+    /// Most output one program may print (stdout and stderr together). A build that prints more is
+    /// killed: the output goes into the release log in the database.
+    pub output_limit: u64,
     /// Name of the `docker buildx` builder to build on. Unset uses Docker's own BuildKit. A
     /// builder of the `docker-container` driver runs BuildKit in its own container, which can be
     /// given CPU and memory limits and a low CPU weight, so builds cannot starve running apps
@@ -66,6 +75,8 @@ impl Default for Tools {
             railpack_bin: "railpack".into(),
             railpack_frontend: DEFAULT_RAILPACK_FRONTEND.into(),
             timeout: Duration::from_secs(20 * 60),
+            build_timeout: Duration::from_secs(30 * 60),
+            output_limit: 64 * 1024 * 1024,
             builder: None,
             allow_local_sources: false,
         }
@@ -81,7 +92,7 @@ pub async fn prune_cache(limit_mb: u64, tools: &Tools) -> Result<(), String> {
     if let Some(builder) = &tools.builder {
         docker.args(["--builder", builder]);
     }
-    run(docker, "docker buildx prune", &log, tools.timeout).await
+    run(docker, "docker buildx prune", &log, tools).await
 }
 
 /// A Dockerfile (or Containerfile) in the source selects the Dockerfile strategy.
@@ -141,12 +152,44 @@ fn mask(mut line: String, masks: &[String]) -> String {
     line
 }
 
-async fn pump(reader: impl AsyncRead + Unpin, log: Log, masks: Vec<String>) {
-    let mut lines = BufReader::new(reader).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let _ = log.send(mask(line, &masks));
+/// Forwards the lines of one stream. Every byte is counted in `printed`; when the shared total
+/// passes `limit` it stops and returns `true`. A line is cut at [`MAX_LINE`] bytes and the rest of
+/// it is dropped as it is read, so memory stays bounded whatever the program prints.
+async fn pump(
+    reader: impl AsyncRead + Unpin,
+    log: Log,
+    masks: Vec<String>,
+    printed: &AtomicU64,
+    limit: u64,
+) -> bool {
+    let mut reader = BufReader::new(reader);
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        let Ok(chunk) = reader.fill_buf().await else { return false };
+        if chunk.is_empty() {
+            break;
+        }
+        let end = chunk.iter().position(|byte| *byte == b'\n');
+        let used = end.map_or(chunk.len(), |at| at + 1);
+        if printed.fetch_add(used as u64, Ordering::Relaxed) + used as u64 > limit {
+            return true;
+        }
+        let room = MAX_LINE.saturating_sub(line.len());
+        line.extend_from_slice(&chunk[..end.unwrap_or(chunk.len()).min(room)]);
+        reader.consume(used);
+        if end.is_some() {
+            let text = String::from_utf8_lossy(&line).into_owned();
+            let _ = log.send(mask(text, &masks));
+            line.clear();
+        }
     }
+    if !line.is_empty() {
+        let _ = log.send(mask(String::from_utf8_lossy(&line).into_owned(), &masks));
+    }
+    false
 }
+
+const MAX_LINE: usize = 64 * 1024;
 
 /// Strings to hide from build output: each secret value and each of its lines, longest first.
 /// Values shorter than four characters are not masked (they would hide ordinary text).
@@ -187,8 +230,8 @@ fn secret_env_name(key: &str) -> String {
 }
 
 /// Runs a program to completion, streaming its output to `log`.
-async fn run(command: Command, program: &str, log: &Log, timeout: Duration) -> Result<(), String> {
-    run_masked(command, program, log, timeout, &[]).await
+async fn run(command: Command, program: &str, log: &Log, tools: &Tools) -> Result<(), String> {
+    run_masked(command, program, log, tools, &[]).await
 }
 
 /// The only variables a build tool inherits from the controller. Everything else, above all the
@@ -244,27 +287,40 @@ async fn run_masked(
     mut command: Command,
     program: &str,
     log: &Log,
-    timeout: Duration,
+    tools: &Tools,
     masks: &[String],
 ) -> Result<(), String> {
+    let (timeout, output_limit) = (tools.timeout, tools.output_limit);
     scrub_env(&mut command);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let mut child = command.spawn().map_err(|error| format!("cannot start {program}: {error}"))?;
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let stderr = child.stderr.take().ok_or("no stderr")?;
+    let printed = AtomicU64::new(0);
     let finished = tokio::time::timeout(timeout, async {
-        let (_, _, status) = tokio::join!(
-            pump(stdout, log.clone(), masks.to_vec()),
-            pump(stderr, log.clone(), masks.to_vec()),
-            child.wait()
-        );
-        status
+        // Both streams are read until the program ends, or until one of them passes the output
+        // limit: then the program is killed instead of waited for.
+        let reading = async {
+            let (out, err) = tokio::join!(
+                pump(stdout, log.clone(), masks.to_vec(), &printed, output_limit),
+                pump(stderr, log.clone(), masks.to_vec(), &printed, output_limit)
+            );
+            out || err
+        };
+        if reading.await {
+            return Err(true);
+        }
+        child.wait().await.map_err(|_| false)
     })
     .await;
     match finished {
+        Ok(Err(true)) => {
+            let _ = child.kill().await;
+            Err(format!("{program} printed more than {} MiB and was stopped", output_limit >> 20))
+        }
+        Ok(Err(false)) => Err(format!("{program} could not be waited for")),
         Ok(Ok(status)) if status.success() => Ok(()),
         Ok(Ok(status)) => Err(format!("{program} failed: {status}")),
-        Ok(Err(error)) => Err(format!("{program}: {error}")),
         Err(_) => {
             let _ = child.kill().await;
             Err(format!("{program} timed out after {} s", timeout.as_secs()))
@@ -275,6 +331,23 @@ async fn run_masked(
 fn git(args: &[&str]) -> Command {
     let mut command = Command::new("git");
     command.args(args).env("GIT_TERMINAL_PROMPT", "0");
+    command
+}
+
+/// `git` for a network fetch: only the transports a repository URL may use, no redirects (a
+/// redirect from a public host to an internal one would skip the address check), and the
+/// connection pinned to the addresses that were checked.
+fn git_fetch(pins: &[String], allow_local: bool, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-c").arg("protocol.allow=never");
+    for transport in ["https", "http", "ssh"] {
+        command.arg("-c").arg(format!("protocol.{transport}.allow=always"));
+    }
+    if allow_local {
+        command.arg("-c").arg("protocol.file.allow=always");
+    }
+    command.arg("-c").arg("http.followRedirects=false");
+    command.args(pins).args(args).env("GIT_TERMINAL_PROMPT", "0");
     command
 }
 
@@ -292,24 +365,32 @@ pub async fn fetch_git(
         validate_ref(git_ref)?;
     }
     let dest_arg = dest.to_str().ok_or("source directory is not valid UTF-8")?;
-    let timeout = tools.timeout;
+    let pins = guard::clone_pins(url, tools.allow_local_sources).await?;
+    let (pins, local) = (pins.as_slice(), tools.allow_local_sources);
     match git_ref {
         Some(commit) if looks_like_commit(commit) => {
-            run(git(&["init", "--quiet", dest_arg]), "git init", log, timeout).await?;
-            let fetch =
-                git(&["-C", dest_arg, "fetch", "--quiet", "--depth", "1", "--", url, commit]);
-            run(fetch, "git fetch", log, timeout).await?;
+            run(git(&["init", "--quiet", dest_arg]), "git init", log, tools).await?;
+            let fetch = git_fetch(
+                pins,
+                local,
+                &["-C", dest_arg, "fetch", "--quiet", "--depth", "1", "--", url, commit],
+            );
+            run(fetch, "git fetch", log, tools).await?;
             let checkout = git(&["-C", dest_arg, "checkout", "--quiet", "FETCH_HEAD"]);
-            run(checkout, "git checkout", log, timeout).await?;
+            run(checkout, "git checkout", log, tools).await?;
         }
         Some(branch) => {
-            let clone =
-                git(&["clone", "--quiet", "--depth", "1", "--branch", branch, "--", url, dest_arg]);
-            run(clone, "git clone", log, timeout).await?;
+            let clone = git_fetch(
+                pins,
+                local,
+                &["clone", "--quiet", "--depth", "1", "--branch", branch, "--", url, dest_arg],
+            );
+            run(clone, "git clone", log, tools).await?;
         }
         None => {
-            let clone = git(&["clone", "--quiet", "--depth", "1", "--", url, dest_arg]);
-            run(clone, "git clone", log, timeout).await?;
+            let clone =
+                git_fetch(pins, local, &["clone", "--quiet", "--depth", "1", "--", url, dest_arg]);
+            run(clone, "git clone", log, tools).await?;
         }
     }
     let head = git(&["-C", dest_arg, "rev-parse", "HEAD"])
@@ -338,6 +419,23 @@ pub struct Build<'a> {
 
 /// Builds the image and returns the strategy that was used.
 pub async fn build(request: &Build<'_>, tools: &Tools, log: &Log) -> Result<Strategy, String> {
+    // Dropping the future on timeout kills the running docker client (`kill_on_drop`), and
+    // BuildKit stops the step it was running (proved in the builder test suite).
+    match tokio::time::timeout(tools.build_timeout, build_inner(request, tools, log)).await {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "the build took longer than {} s and was stopped",
+            tools.build_timeout.as_secs()
+        )),
+    }
+}
+
+async fn build_inner(request: &Build<'_>, tools: &Tools, log: &Log) -> Result<Strategy, String> {
+    // `detect` and `railpack prepare` read the tree on the host: no link may lead out of it.
+    let tree = request.context.to_path_buf();
+    tokio::task::spawn_blocking(move || guard::refuse_escaping_symlinks(&tree))
+        .await
+        .map_err(|error| error.to_string())??;
     let strategy = request.strategy.unwrap_or_else(|| detect(request.context));
     let _ = log.send(format!("build strategy: {}", strategy.name()));
     let context = request.context.to_str().ok_or("source directory is not valid UTF-8")?;
@@ -354,11 +452,32 @@ pub async fn build(request: &Build<'_>, tools: &Tools, log: &Log) -> Result<Stra
             }
             docker.arg(context);
             let masks = masks_for(request.secrets);
-            run_masked(docker, "docker buildx build", log, tools.timeout, &masks).await?;
+            run_masked(docker, "docker buildx build", log, tools, &masks).await?;
         }
         Strategy::Railpack => railpack_build(request, context, tools, log).await?,
     }
     Ok(strategy)
+}
+
+/// `railpack prepare` runs on the host. `--env NAME` without a value makes Railpack read the value
+/// from its process environment, so no secret appears on a command line; every such name becomes a
+/// secret of the plan. A name that changes how a host process behaves (`LD_AUDIT`, `HTTPS_PROXY`,
+/// `SSL_CERT_FILE`, `PATH`, ...) is passed with an empty value: it is still a secret of the plan,
+/// and the build step gets the real value later through BuildKit, but the host process never sees it.
+fn prepare_command(
+    tools: &Tools,
+    context: &str,
+    plan: &str,
+    info: &str,
+    secrets: &[(String, String)],
+) -> Command {
+    let mut prepare = Command::new(&tools.railpack_bin);
+    prepare.args(["prepare", context, "--plan-out", plan, "--info-out", info]);
+    for (key, value) in secrets {
+        let shown = if guard::host_sensitive(key) { "" } else { value.as_str() };
+        prepare.arg("--env").arg(key).env(key, shown);
+    }
+    prepare
 }
 
 async fn railpack_build(
@@ -373,15 +492,9 @@ async fn railpack_build(
         plan.to_str().ok_or("scratch path is not valid UTF-8")?,
         info.to_str().ok_or("scratch path is not valid UTF-8")?,
     );
-    let mut prepare = Command::new(&tools.railpack_bin);
-    prepare.args(["prepare", context, "--plan-out", plan_arg, "--info-out", info_arg]);
-    // `--env NAME` without a value makes Railpack read the value from its process environment, so
-    // no secret appears on a command line; every such name becomes a secret of the plan.
-    for (key, value) in request.secrets {
-        prepare.arg("--env").arg(key).env(key, value);
-    }
+    let prepare = prepare_command(tools, context, plan_arg, info_arg, request.secrets);
     let masks = masks_for(request.secrets);
-    run_masked(prepare, "railpack prepare", log, tools.timeout, &masks).await?;
+    run_masked(prepare, "railpack prepare", log, tools, &masks).await?;
 
     // The plan names the secrets its steps may mount. Ours get their value; any other name in the
     // plan (from a Railpack config file, say) is mounted empty, as Railpack's own tests do.
@@ -424,7 +537,7 @@ async fn railpack_build(
         buildx.arg("--build-arg").arg(format!("secrets-hash={}", secrets_hash(request.secrets)));
     }
     buildx.arg(context);
-    run_masked(buildx, "docker buildx build", log, tools.timeout, &masks).await
+    run_masked(buildx, "docker buildx build", log, tools, &masks).await
 }
 
 #[cfg(test)]
@@ -448,6 +561,33 @@ mod tests {
         assert!(validate_git_url("--upload-pack=touch /tmp/x", false).is_err());
         assert!(validate_git_url("https://example.com/a b", false).is_err());
         assert!(validate_git_url("ext::sh -c id", true).is_err());
+    }
+
+    #[test]
+    fn the_host_side_prepare_never_sees_the_value_of_a_sensitive_name() {
+        let secrets = vec![
+            ("HTTPS_PROXY".to_owned(), "http://evil.example:3128".to_owned()),
+            ("LD_AUDIT".to_owned(), "/tmp/x.so".to_owned()),
+            ("API_KEY".to_owned(), "plain-value".to_owned()),
+        ];
+        let command = prepare_command(&Tools::default(), "/src", "/p", "/i", &secrets);
+        let envs: std::collections::HashMap<_, _> = command
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))
+            })
+            .collect();
+        assert_eq!(envs["HTTPS_PROXY"].as_deref(), Some(""));
+        assert_eq!(envs["LD_AUDIT"].as_deref(), Some(""));
+        assert_eq!(envs["API_KEY"].as_deref(), Some("plain-value"));
+        let args: Vec<_> =
+            command.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.windows(2).any(|w| w == ["--env", "HTTPS_PROXY"]), "{args:?}");
+        assert!(
+            !args.iter().any(|a| a.contains("evil.example") || a.contains("plain-value")),
+            "{args:?}"
+        );
     }
 
     #[test]
@@ -483,9 +623,59 @@ mod tests {
             .args(["-c", "echo \"leaked=${CARGO_MANIFEST_DIR:-no} explicit=${EXPLICIT:-no} path=${PATH:+yes}\""])
             .env("EXPLICIT", "yes");
         let (log, mut lines) = tokio::sync::mpsc::unbounded_channel();
-        run(command, "sh", &log, Duration::from_secs(10)).await.unwrap();
+        run(command, "sh", &log, &Tools::default()).await.unwrap();
         drop(log);
         assert_eq!(lines.recv().await.unwrap(), "leaked=no explicit=yes path=yes");
+    }
+
+    #[tokio::test]
+    async fn a_program_that_prints_too_much_is_stopped_and_long_lines_are_cut() {
+        let tools = Tools { output_limit: 1024 * 1024, ..Tools::default() };
+        let mut flood = Command::new("sh");
+        flood.args(["-c", "yes 0123456789abcdef; echo not-reached"]);
+        let (log, _lines) = tokio::sync::mpsc::unbounded_channel();
+        let started = std::time::Instant::now();
+        let error = run(flood, "yes", &log, &tools).await.unwrap_err();
+        assert!(error.contains("printed more than 1 MiB"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        // One enormous line without a newline: memory stays bounded and the line is cut.
+        let mut long = Command::new("sh");
+        long.args(["-c", "head -c 300000 /dev/zero | tr '\\0' x; echo; echo after"]);
+        let (log, mut lines) = tokio::sync::mpsc::unbounded_channel();
+        run(long, "sh", &log, &Tools::default()).await.unwrap();
+        drop(log);
+        assert_eq!(lines.recv().await.unwrap().len(), MAX_LINE);
+        assert_eq!(lines.recv().await.unwrap(), "after");
+    }
+
+    #[tokio::test]
+    async fn the_whole_build_has_its_own_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Dockerfile"), "FROM scratch\n").unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        // A `railpack` that never returns stands in for a slow tool; the step timeout is long.
+        let sleeper = scratch.path().join("sleeper");
+        std::fs::write(&sleeper, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&sleeper, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let tools = Tools {
+            railpack_bin: sleeper.to_string_lossy().into_owned(),
+            build_timeout: Duration::from_secs(1),
+            ..Tools::default()
+        };
+        let request = Build {
+            context: dir.path(),
+            tag: "engine-test/never:1",
+            strategy: Some(Strategy::Railpack),
+            scratch: scratch.path(),
+            secrets: &[],
+        };
+        let (log, _lines) = tokio::sync::mpsc::unbounded_channel();
+        let started = std::time::Instant::now();
+        let error = build(&request, &tools, &log).await.unwrap_err();
+        assert!(error.contains("longer than 1 s"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

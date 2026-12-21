@@ -16,7 +16,7 @@ export ENGINE_TEST_CADDY_ADMIN_URL=http://127.0.0.1:2019
 export ENGINE_TEST_TLS_DATABASE_URL="postgres://postgres:postgres@localhost:5433/postgres?sslmode=require"
 export ENGINE_TEST_TLS_CA_FILE=$tls/ca.crt ENGINE_TEST_OTHER_CA_FILE=$tls/other.crt
 export ENGINE_DATABASE_CA_FILE=$tls/ca.crt
-export ENGINE_TEST_BUILDER=gate-engine-test DOCKER_TESTS=1 RAILPACK_TESTS=1
+export ENGINE_TEST_BUILDER=gate-engine-test DOCKER_TESTS=1 RAILPACK_TESTS=1 NETWORK_TESTS=1
 scratch=/tmp/gate-scratch
 
 prepare() {

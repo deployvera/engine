@@ -73,6 +73,11 @@ impl Config {
             railpack_frontend: std::env::var("ENGINE_RAILPACK_FRONTEND")
                 .unwrap_or_else(|_| DEFAULT_RAILPACK_FRONTEND.into()),
             timeout: Duration::from_secs(number("ENGINE_BUILD_TIMEOUT_SECONDS", 20 * 60)?),
+            build_timeout: Duration::from_secs(number(
+                "ENGINE_BUILD_TOTAL_TIMEOUT_SECONDS",
+                30 * 60,
+            )?),
+            output_limit: number("ENGINE_BUILD_OUTPUT_MB", 64)?.saturating_mul(1024 * 1024),
             builder: std::env::var("ENGINE_BUILDER").ok().filter(|name| !name.is_empty()),
             allow_local_sources: std::env::var("ENGINE_ALLOW_LOCAL_SOURCES").as_deref()
                 == Ok("true"),
