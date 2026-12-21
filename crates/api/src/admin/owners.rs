@@ -54,6 +54,23 @@ impl Config {
     }
 }
 
+impl Config {
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// The sibling endpoint of the same API, for example `/traffic` next to `/owners`: the URL
+    /// with its last path segment (which must be `/owners`) replaced, and the same token.
+    pub fn sibling(&self, name: &str) -> Option<Self> {
+        let base = self.url.trim_end_matches('/').strip_suffix("/owners")?;
+        Some(Self { url: format!("{base}/{name}"), token: self.token.clone() })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Owner {
     pub kind: String,
@@ -254,6 +271,23 @@ impl Owners {
         let (known, _) = self.split(&wanted, Instant::now());
         let owners = known.into_iter().filter_map(|(uuid, owner)| Some((uuid, owner?))).collect();
         Resolved { owners, status }
+    }
+}
+
+#[cfg(test)]
+mod sibling_tests {
+    use super::*;
+
+    #[test]
+    fn the_traffic_endpoint_sits_next_to_the_owner_lookup() {
+        let config =
+            Config::new("http://127.0.0.1:18000/internal/engine/owners", "0123456789abcdef")
+                .unwrap();
+        let traffic = config.sibling("traffic").unwrap();
+        assert_eq!(traffic.url, "http://127.0.0.1:18000/internal/engine/traffic");
+        assert_eq!(traffic.token, config.token);
+        let odd = Config::new("http://127.0.0.1:1/other", "0123456789abcdef").unwrap();
+        assert!(odd.sibling("traffic").is_none());
     }
 }
 

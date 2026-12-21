@@ -1,10 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! The Canvas page: the system as cards on a dotted board, laid out in three fixed columns
-//! (Edge, Workloads, latest Release) and joined by SVG curves. Built on the server from rows the
-//! other pages already read; the browser fetches nothing. Every text goes through `pages::esc`.
+//! The Canvas page: the data of the system as a Coolify-style board, strictly read-only. The
+//! server builds the nodes and links (from the engine's workloads, the Coolify cache, the host
+//! snapshot, the owner cache and the traffic report) and sends them as JSON; `topology.js` lays
+//! them out and draws them. Zones are customers, groups inside a zone are Coolify
+//! project / environment. Links are derived: edge -> application with a domain (drawn on hover
+//! only, there would be a hundred of them) and application -> database of the same environment.
+//! Without the script the page shows the same data as a plain list. Every text is escaped when it
+//! is drawn (`textContent` in the script, `esc` in the list), and the JSON never contains an
+//! `<` (so it cannot close its own script element).
 
-use super::pages::{esc, pill, release_pill, state, state_pill};
+use super::coolify::Data;
+use super::customers::domain_link;
+use super::owners::Owner;
+use super::pages::{esc, state};
+use super::traffic::Report;
+use contract::host::Snapshot;
 use contract::model::{Release, Workload};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write;
 
 /// One workload with what the board shows next to it.
 pub struct Entry {
@@ -14,171 +28,455 @@ pub struct Entry {
     pub asleep: bool,
 }
 
-const PAD: i32 = 32;
-const TOP: i32 = 36;
-const EDGE_X: i32 = PAD;
-const EDGE_W: i32 = 220;
-const EDGE_H: i32 = 96;
-const WL_X: i32 = 340;
-const WL_W: i32 = 290;
-const REL_X: i32 = 730;
-const REL_W: i32 = 240;
-const CARD_H: i32 = 96;
-const GAP: i32 = 24;
-const WIDTH: i32 = REL_X + REL_W + PAD;
-
-fn wire(x1: i32, y1: i32, x2: i32, y2: i32, live: bool) -> String {
-    let mid = (x1 + x2) / 2;
-    let class = if live { "wire live" } else { "wire" };
-    format!(
-        "<path class=\"{class}\" d=\"M{x1} {y1}C{mid} {y1} {mid} {y2} {x2} {y2}\"/>\
-         <circle class=\"dot\" cx=\"{x1}\" cy=\"{y1}\" r=\"3\"/><circle class=\"dot\" cx=\"{x2}\" cy=\"{y2}\" r=\"3\"/>"
-    )
+pub struct Input<'a> {
+    pub entries: &'a [Entry],
+    pub data: Option<&'a Data>,
+    pub snapshot: &'a Snapshot,
+    pub owners: &'a HashMap<String, Owner>,
+    pub day: Option<&'a Report>,
+    pub week: Option<&'a Report>,
 }
 
-fn place(x: i32, y: i32, w: i32, h: i32) -> String {
-    format!("left:{x}px;top:{y}px;width:{w}px;height:{h}px")
+#[derive(Debug, Clone, Default)]
+pub struct Filter {
+    pub customer: String,
+    pub project: String,
 }
 
-fn workload_card(entry: &Entry, y: i32) -> String {
-    let w = &entry.workload;
-    let (label, class) =
-        if entry.asleep { ("asleep".to_owned(), "mute") } else { (state(w), state_pill(w)) };
-    let host = match w.hosts.as_slice() {
-        [] => "no host".to_owned(),
-        [one] => one.clone(),
-        [first, rest @ ..] => format!("{first} +{}", rest.len()),
-    };
-    let replicas =
-        if w.replicas == 1 { "1 replica".to_owned() } else { format!("{} replicas", w.replicas) };
-    let current =
-        w.current_release.map_or_else(|| "no live release".to_owned(), |n| format!("live #{n}"));
-    format!(
-        "<a class=\"node wl\" href=\"/workloads/{id}\" style=\"{pos}\">\
-         <span class=\"row\"><span class=\"t mono\" title=\"{id}\">{id}</span>{pill}</span>\
-         <span class=\"sub mono\" title=\"{host}\">{host}</span>\
-         <span class=\"meta\">{replicas} &middot; {current}</span></a>",
-        id = esc(&w.id),
-        pos = place(WL_X, y, WL_W, CARD_H),
-        pill = pill(class, &label),
-        host = esc(&host),
-        replicas = esc(&replicas),
-        current = esc(&current),
-    )
-}
+const UNKNOWN: &str = "unknown";
 
-fn release_card(workload: &str, release: &Release, y: i32) -> String {
-    let when = release.finished_at.as_deref().unwrap_or(&release.created_at);
-    let source = release.source_ref.as_deref().or(release.image.as_deref()).unwrap_or("-");
-    format!(
-        "<a class=\"node rel\" href=\"/workloads/{wl}/releases/{n}\" style=\"{pos}\">\
-         <span class=\"row\"><span class=\"t mono\">release #{n}</span>{pill}</span>\
-         <span class=\"sub mono\" title=\"{source}\">{source}</span>\
-         <span class=\"meta\">{when}</span></a>",
-        wl = esc(workload),
-        n = release.id,
-        pos = place(REL_X, y, REL_W, CARD_H),
-        pill = release_pill(&release.status),
-        source = esc(source),
-        when = esc(when),
-    )
-}
-
-/// The board, as HTML for the page body. Deterministic: one row per workload in the order given.
-pub fn canvas(entries: &[Entry]) -> String {
-    if entries.is_empty() {
-        return "<p>No workloads.</p>".to_owned();
+fn engine_status(entry: &Entry) -> &'static str {
+    if entry.asleep {
+        return "idle";
     }
-    let rows = i32::try_from(entries.len()).unwrap_or(i32::MAX / (CARD_H + GAP) - 1);
-    let height = TOP + rows * (CARD_H + GAP) + PAD - GAP;
-    let edge_y = (TOP + (height - TOP - PAD - EDGE_H) / 2).max(TOP);
-    let edge_cy = edge_y + EDGE_H / 2;
-    let routes: usize = entries.iter().map(|e| e.workload.hosts.len()).sum();
-    let mut wires = String::new();
-    let mut cards = format!(
-        "<div class=\"node edge\" style=\"{}\"><span class=\"t\">Edge</span>\
-         <span class=\"sub\">{routes} routes</span><span class=\"meta\">{} workloads</span></div>",
-        place(EDGE_X, edge_y, EDGE_W, EDGE_H),
-        entries.len(),
-    );
-    for (i, entry) in entries.iter().enumerate() {
-        let y = TOP + i32::try_from(i).unwrap_or(0) * (CARD_H + GAP);
-        let cy = y + CARD_H / 2;
-        wires.push_str(&wire(
-            EDGE_X + EDGE_W,
-            edge_cy,
-            WL_X,
-            cy,
-            entry.workload.current_release.is_some(),
-        ));
-        cards.push_str(&workload_card(entry, y));
-        if let Some(release) = &entry.latest {
-            wires.push_str(&wire(WL_X + WL_W, cy, REL_X, cy, false));
-            cards.push_str(&release_card(&entry.workload.id, release, y));
+    match state(&entry.workload).as_str() {
+        "live" => "running:healthy",
+        "stopped" => "exited",
+        _ => "starting",
+    }
+}
+
+fn first_domains(item: &super::coolify::Item) -> Vec<String> {
+    item.get("fqdn")
+        .map(|f| f.split(',').map(str::trim).filter(|d| !d.is_empty()).map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+/// Nodes, links, zones and the lists for the two filters, as JSON.
+pub fn build(input: &Input, filter: &Filter) -> Value {
+    let mut zones: BTreeMap<String, (String, String, Option<String>)> = BTreeMap::new();
+    let mut nodes: Vec<Value> = Vec::new();
+    let mut links: Vec<Value> = Vec::new();
+    let mut customers = BTreeSet::new();
+    let mut projects = BTreeSet::new();
+    let mut envs: HashMap<String, (String, String)> = HashMap::new();
+    if let Some(data) = input.data {
+        for project in &data.projects {
+            let pname = project.item.get("name").cloned().unwrap_or_default();
+            for env in &project.environments {
+                if let Some(id) = env.get("id") {
+                    envs.insert(
+                        id.clone(),
+                        (pname.clone(), env.get("name").cloned().unwrap_or_default()),
+                    );
+                }
+            }
         }
     }
-    let board = format!(
-        "<div class=\"board\"><div class=\"plane\" style=\"width:{WIDTH}px;height:{height}px\">\
-         <svg width=\"{WIDTH}\" height=\"{height}\" viewBox=\"0 0 {WIDTH} {height}\" aria-hidden=\"true\">{wires}</svg>\
-         <span class=\"cap\" style=\"left:{EDGE_X}px\">Edge</span>\
-         <span class=\"cap\" style=\"left:{WL_X}px\">Workloads</span>\
-         <span class=\"cap\" style=\"left:{REL_X}px\">Latest release</span>{cards}</div></div>"
-    );
-    format!("{}<script src=\"/static/canvas.js\" defer></script>", super::pages::zoomable(&board))
+    let stat = |report: Option<&Report>, uuid: &str| {
+        report.map(|r| r.traffic.get(uuid).map_or(0, |s| s.requests))
+    };
+    // A database nobody owns belongs to the customer of the applications in its environment.
+    let mut env_customer: HashMap<String, String> = HashMap::new();
+    if let Some(data) = input.data {
+        for item in data.applications.iter().chain(&data.services) {
+            let owner = item.get("uuid").and_then(|u| input.owners.get(u));
+            if let (Some(owner), Some(env)) = (owner, item.get("environment_id")) {
+                env_customer.entry(env.clone()).or_insert_with(|| owner.customer.clone());
+            }
+        }
+    }
+    let mut routes = 0usize;
+    let mut env_apps: HashMap<String, Vec<String>> = HashMap::new();
+    let mut env_dbs: HashMap<String, Vec<String>> = HashMap::new();
+    let mut domain_apps: Vec<String> = Vec::new();
+    if let Some(data) = input.data {
+        let kinds = [
+            ("application", &data.applications),
+            ("service", &data.services),
+            ("database", &data.databases),
+        ];
+        for (kind, items) in kinds {
+            for item in items {
+                let Some(uuid) = item.get("uuid") else { continue };
+                let owner = input.owners.get(uuid);
+                let customer = owner
+                    .map(|o| o.customer.clone())
+                    .or_else(|| {
+                        (kind == "database")
+                            .then(|| {
+                                item.get("environment_id")
+                                    .and_then(|e| env_customer.get(e))
+                                    .cloned()
+                            })
+                            .flatten()
+                    })
+                    .unwrap_or_else(|| UNKNOWN.to_owned());
+                let (project, env) = item
+                    .get("environment_id")
+                    .and_then(|id| envs.get(id))
+                    .cloned()
+                    .unwrap_or_default();
+                let context = match (project.is_empty(), env.is_empty()) {
+                    (true, true) => String::new(),
+                    (false, true) => project.clone(),
+                    (true, false) => env.clone(),
+                    _ => format!("{project} / {env}"),
+                };
+                customers.insert(customer.clone());
+                if !project.is_empty() {
+                    projects.insert(project.clone());
+                }
+                if (!filter.customer.is_empty() && filter.customer != customer)
+                    || (!filter.project.is_empty() && filter.project != project)
+                {
+                    continue;
+                }
+                let sub = owner.map_or(String::new(), |o| {
+                    [o.email.as_str(), o.plan.as_str()]
+                        .iter()
+                        .filter(|s| !s.is_empty())
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join(" \u{b7} ")
+                });
+                zones.entry(format!("c:{customer}")).or_insert_with(|| {
+                    (
+                        customer.clone(),
+                        sub,
+                        (customer != UNKNOWN).then(|| format!("/customers/{customer}")),
+                    )
+                });
+                let urls = first_domains(item);
+                if kind != "database" && !urls.is_empty() {
+                    routes += urls.len();
+                    domain_apps.push(uuid.clone());
+                }
+                if let Some(env_id) = item.get("environment_id") {
+                    let map = if kind == "database" { &mut env_dbs } else { &mut env_apps };
+                    map.entry(env_id.clone()).or_default().push(uuid.clone());
+                }
+                let children: Vec<Value> = input
+                    .snapshot
+                    .containers
+                    .iter()
+                    .filter(|c| c.resource_uuid.as_deref() == Some(uuid.as_str()))
+                    .map(|c| {
+                        let health = c.health.as_deref().filter(|h| !h.is_empty());
+                        json!({"name": c.name, "type": "container",
+                               "status": health.map_or(c.state.clone(), |h| format!("{}:{h}", c.state))})
+                    })
+                    .collect();
+                let subtitle = match kind {
+                    "application" => [item.get("build_pack"), item.get("git_branch")]
+                        .iter()
+                        .filter_map(|v| v.map(String::as_str))
+                        .collect::<Vec<_>>()
+                        .join(" \u{b7} "),
+                    "database" => item.get("type").cloned().unwrap_or_default(),
+                    _ => item.get("description").cloned().unwrap_or_else(|| "Service".to_owned()),
+                };
+                let web = kind != "database";
+                nodes.push(json!({
+                    "id": uuid, "type": kind, "name": item.get("name").unwrap_or(uuid),
+                    "status": item.get("status").cloned().unwrap_or_default(),
+                    "zone": format!("c:{customer}"), "context": context, "project": project,
+                    "subtitle": subtitle, "urls": urls, "children": children,
+                    "link": format!("/workloads/coolify/{uuid}"),
+                    "owner": if customer == UNKNOWN { String::new() } else { customer.clone() },
+                    "req": if web { stat(input.day, uuid) } else { None },
+                    "req7": if web { stat(input.week, uuid) } else { None },
+                    "err": if web { input.day.map(|r| r.traffic.get(uuid).map_or(0, |s| s.s5xx)) } else { None },
+                }));
+            }
+        }
+    }
+    let present: BTreeSet<String> =
+        nodes.iter().filter_map(|n| n["id"].as_str().map(str::to_owned)).collect();
+    let zone_of: HashMap<&str, &str> =
+        nodes.iter().filter_map(|n| Some((n["id"].as_str()?, n["zone"].as_str()?))).collect();
+    for (env, apps) in &env_apps {
+        for app in apps.iter().filter(|a| present.contains(*a)) {
+            for db in env_dbs.get(env).into_iter().flatten().filter(|d| present.contains(*d)) {
+                // Never across customers: an environment id is only a hint of "belongs together".
+                if zone_of.get(app.as_str()) == zone_of.get(db.as_str()) {
+                    links.push(json!({"id": format!("{app}>{db}"), "source": app, "target": db}));
+                }
+            }
+        }
+    }
+    let mut ordered_zones: Vec<Value> = Vec::new();
+    if filter.customer.is_empty() && filter.project.is_empty() {
+        nodes.push(json!({
+            "id": "edge", "type": "edge", "name": "Edge", "status": "running", "zone": "edge",
+            "subtitle": format!("{routes} routes \u{b7} coolify-proxy"), "urls": [], "children": [],
+            "req": input.day.map(|r| r.totals.requests), "link": "/access",
+        }));
+        ordered_zones.push(json!({"id": "edge", "name": "Edge", "sub": "", "link": "/access"}));
+        for app in &domain_apps {
+            links.push(
+                json!({"id": format!("edge>{app}"), "source": "edge", "target": app, "lazy": true}),
+            );
+        }
+        for entry in input.entries {
+            let w = &entry.workload;
+            let release = entry
+                .latest
+                .as_ref()
+                .map_or("no release".to_owned(), |r| format!("release #{} {}", r.id, r.status));
+            nodes.push(json!({
+                "id": format!("engine:{}", w.id), "type": "engine", "name": w.id,
+                "status": engine_status(entry), "zone": "engine", "subtitle": release,
+                "urls": w.hosts.iter().map(|h| format!("https://{h}")).collect::<Vec<_>>(),
+                "children": [], "link": format!("/workloads/{}", w.id),
+            }));
+        }
+        if !input.entries.is_empty() {
+            ordered_zones
+                .push(json!({"id": "engine", "name": "Engine", "sub": "our own workloads"}));
+        }
+    }
+    let mut named: Vec<_> = zones.into_iter().collect();
+    named.sort_by_key(|(id, (name, ..))| (name == UNKNOWN, id.clone()));
+    for (id, (name, sub, link)) in named {
+        ordered_zones.push(json!({"id": id, "name": name, "sub": sub, "link": link}));
+    }
+    json!({
+        "zones": ordered_zones, "nodes": nodes, "links": links,
+        "customers": customers, "projects": projects,
+    })
+}
+
+/// The JSON as it goes into `<script type="application/json">`: no `<` survives.
+pub fn script_json(value: &Value) -> String {
+    value.to_string().replace('<', "\\u003c")
+}
+
+fn option(value: &str, label: &str, current: &str) -> String {
+    format!(
+        "<option value=\"{0}\"{1}>{2}</option>",
+        esc(value),
+        if value == current { " selected" } else { "" },
+        esc(label)
+    )
+}
+
+fn select(name: &str, all: &str, items: &Value, current: &str) -> String {
+    let mut out = format!("<select name=\"{name}\">{}", option("", all, current));
+    for item in items.as_array().into_iter().flatten().filter_map(Value::as_str) {
+        out.push_str(&option(item, item, current));
+    }
+    out.push_str("</select>");
+    out
+}
+
+/// A plain list of the same data, shown only when the script does not run.
+fn fallback(value: &Value) -> String {
+    let mut out = String::from("<div class=\"cvlist\">");
+    for zone in value["zones"].as_array().into_iter().flatten() {
+        let id = zone["id"].as_str().unwrap_or("");
+        let _ = write!(out, "<h2>{}</h2><ul>", esc(zone["name"].as_str().unwrap_or("")));
+        for n in value["nodes"].as_array().into_iter().flatten().filter(|n| n["zone"] == id) {
+            let domain = n["urls"]
+                .as_array()
+                .and_then(|u| u.first())
+                .and_then(Value::as_str)
+                .map(domain_link)
+                .unwrap_or_default();
+            let _ = write!(
+                out,
+                "<li><a href=\"{}\">{}</a> {} {} {}</li>",
+                esc(n["link"].as_str().unwrap_or("#")),
+                esc(n["name"].as_str().unwrap_or("")),
+                esc(n["type"].as_str().unwrap_or("")),
+                esc(n["status"].as_str().unwrap_or("")),
+                domain,
+            );
+        }
+        out.push_str("</ul>");
+    }
+    out.push_str("</div>");
+    out
+}
+
+/// The page body: filters, the board shell, the data block and the list for no-script browsers.
+pub fn page(value: &Value, filter: &Filter) -> String {
+    format!(
+        "<div class=\"cv\" id=\"cv\"><form method=\"get\" action=\"/\" class=\"find cvbar\">{}{}\
+         <input id=\"cvq\" type=\"search\" maxlength=\"80\" placeholder=\"highlight domain, name, customer\" autocomplete=\"off\">\
+         <button>Filter</button></form>\
+         <div class=\"cvview\" id=\"cvview\"><div class=\"cvworld\" id=\"cvworld\"></div>\
+         <div class=\"zoomctl cvctl\"><button type=\"button\" data-z=\"out\" aria-label=\"Zoom out\">\u{2212}</button>\
+         <button type=\"button\" data-z=\"reset\" class=\"zv\" aria-label=\"Reset zoom to 100%\">100%</button>\
+         <button type=\"button\" data-z=\"in\" aria-label=\"Zoom in\">+</button>\
+         <button type=\"button\" data-z=\"fit\" aria-label=\"Fit to screen\">fit</button>\
+         <button type=\"button\" data-z=\"refresh\" aria-label=\"Load the latest data\">\u{21bb}</button></div>\
+         <aside class=\"cvpanel\" id=\"cvpanel\" hidden></aside></div></div>\
+         {}<script type=\"application/json\" id=\"cv-data\">{}</script>\
+         <script src=\"/static/topology.js\" defer></script>",
+        select("customer", "all customers", &value["customers"], &filter.customer),
+        select("project", "all projects", &value["projects"], &filter.project),
+        fallback(value),
+        script_json(value),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::admin::coolify::{APPLICATION, DATABASE, ENVIRONMENT, Project, pick};
+    use contract::host::{Container, Kind};
     use contract::model::Spec;
 
-    fn entry(id: &str, host: &str, current: Option<i64>) -> Entry {
-        let workload = Workload {
-            id: id.into(),
-            image: String::new(),
-            replicas: 1,
-            node_id: None,
-            port: None,
-            hosts: vec![host.into()],
-            spec: Spec::default(),
-            source: None,
-            generation: 1,
-            observed_generation: 1,
-            current_release: current,
+    const A: &str = "aaaaaaaaaaaaaaaaaaaa1111";
+    const D: &str = "bbbbbbbbbbbbbbbbbbbb2222";
+
+    fn data() -> Data {
+        Data {
+            projects: vec![Project {
+                item: pick(
+                    &json!({"uuid": "p1", "name": "Shop</script>"}),
+                    super::super::coolify::PROJECT,
+                ),
+                environments: vec![pick(&json!({"id": 7, "name": "production"}), ENVIRONMENT)],
+            }],
+            applications: vec![pick(
+                &json!({"uuid": A, "name": "shop", "fqdn": "https://shop.example.com", "status": "running:healthy", "environment_id": 7, "build_pack": "nixpacks", "git_branch": "main"}),
+                APPLICATION,
+            )],
+            databases: vec![pick(
+                &json!({"uuid": D, "name": "db", "type": "postgres", "status": "running:healthy", "environment_id": 7}),
+                DATABASE,
+            )],
+            ..Data::default()
+        }
+    }
+
+    fn workload() -> Entry {
+        Entry {
+            workload: Workload {
+                id: "demo".into(),
+                image: String::new(),
+                replicas: 1,
+                node_id: None,
+                port: None,
+                hosts: vec!["demo.test".into()],
+                spec: Spec::default(),
+                source: None,
+                generation: 1,
+                observed_generation: 1,
+                current_release: Some(1),
+            },
+            latest: None,
+            asleep: false,
+        }
+    }
+
+    fn run(filter: &Filter) -> Value {
+        let c = Container {
+            id: "0123456789ab".into(),
+            name: format!("{A}-1"),
+            image: "i".into(),
+            kind: Kind::CoolifyApp,
+            resource_uuid: Some(A.into()),
+            networks: vec![],
+            ports: vec![],
+            state: "running".into(),
+            health: Some("healthy".into()),
+            restarts: 0,
+            status: String::new(),
+            started_at: None,
+            cpu_percent: None,
+            mem_bytes: None,
+            mem_limit: None,
         };
-        let latest = current.map(|n| Release {
-            id: n,
-            workload_id: id.into(),
-            status: "live".into(),
-            source_ref: Some("main".into()),
-            image: None,
-            error: None,
-            created_at: "2026-12-21".into(),
-            finished_at: None,
-            kind: "normal".into(),
-            log: None,
-            external: None,
-            build_stats: None,
-        });
-        Entry { workload, latest, asleep: false }
+        let snapshot = Snapshot { containers: vec![c], facts: None, detail_age_secs: None };
+        let owners = HashMap::from([(
+            A.to_owned(),
+            Owner {
+                kind: "app".into(),
+                customer: "DV-1".into(),
+                email: "a@example.com".into(),
+                service_label: None,
+                plan: "pro".into(),
+                project: "p".into(),
+            },
+        )]);
+        let d = data();
+        let entries = [workload()];
+        build(
+            &Input {
+                entries: &entries,
+                data: Some(&d),
+                snapshot: &snapshot,
+                owners: &owners,
+                day: None,
+                week: None,
+            },
+            filter,
+        )
     }
 
     #[test]
-    fn one_card_per_workload_and_release_with_links_and_wires() {
-        let html = canvas(&[entry("a", "a.test", Some(3)), entry("b", "b.test", None)]);
-        assert!(html.contains("href=\"/workloads/a\"") && html.contains("href=\"/workloads/b\""));
-        assert!(html.contains("href=\"/workloads/a/releases/3\""));
-        assert!(html.contains("2 routes"));
-        // edge->a, a->release, edge->b
-        assert_eq!(html.matches("<path").count(), 3);
-        assert!(!html.contains("<script>"), "no inline script");
+    fn zones_are_customers_with_derived_links_and_container_children() {
+        let v = run(&Filter::default());
+        let ids: Vec<&str> =
+            v["zones"].as_array().unwrap().iter().map(|z| z["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["edge", "engine", "c:DV-1"]);
+        let app = v["nodes"].as_array().unwrap().iter().find(|n| n["id"] == A).unwrap();
+        assert_eq!(app["context"], "Shop</script> / production");
+        assert_eq!(app["children"][0]["status"], "running:healthy");
+        let links: Vec<&str> =
+            v["links"].as_array().unwrap().iter().map(|l| l["id"].as_str().unwrap()).collect();
+        assert!(
+            links.contains(&format!("{A}>{D}").as_str()),
+            "app -> database of the same environment"
+        );
+        assert!(links.contains(&format!("edge>{A}").as_str()), "edge -> app with a domain");
+        assert_eq!(
+            v["nodes"].as_array().unwrap().iter().find(|n| n["id"] == "edge").unwrap()["subtitle"],
+            "1 routes \u{b7} coolify-proxy"
+        );
     }
 
     #[test]
-    fn names_are_escaped_and_an_empty_board_says_so() {
-        let html = canvas(&[entry("<img src=x>", "\"><b>", Some(1))]);
-        assert!(!html.contains("<img") && !html.contains("<b>"));
-        assert!(html.contains("&lt;img src=x&gt;"));
-        assert_eq!(canvas(&[]), "<p>No workloads.</p>");
+    fn filters_focus_a_customer_or_a_project() {
+        let v = run(&Filter { customer: "DV-1".into(), project: String::new() });
+        assert!(
+            v["nodes"].as_array().unwrap().iter().all(|n| n["zone"] == "c:DV-1"),
+            "only that customer: {v}"
+        );
+        let none = run(&Filter { customer: String::new(), project: "nothing".into() });
+        assert!(none["nodes"].as_array().unwrap().is_empty());
+        assert_eq!(v["customers"], json!(["DV-1"]), "the lists stay complete for the dropdowns");
+    }
+
+    #[test]
+    fn the_page_cannot_be_broken_out_of_and_has_a_list_without_script() {
+        let v = run(&Filter::default());
+        let html = page(&v, &Filter::default());
+        let block =
+            html.split("id=\"cv-data\">").nth(1).unwrap().split("</script>").next().unwrap();
+        assert!(!block.contains('<') && block.contains("\\u003c/script>"));
+        assert!(
+            html.contains("class=\"cvlist\"")
+                && html.contains("href=\"/workloads/coolify/")
+                && html.contains("href=\"/workloads/demo\"")
+        );
+        assert!(html.contains("src=\"/static/topology.js\"") && !html.contains("<script>"));
+        assert!(
+            !html.contains("<form method=\"post\""),
+            "read-only: no forms that change anything"
+        );
     }
 }

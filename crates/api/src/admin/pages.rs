@@ -76,14 +76,16 @@ pub fn layout(title: &str, viewer: Option<Viewer>, body: &str) -> String {
     };
     format!(
         "{head}<body><div class=\"shell\"><aside class=\"side\"><div class=\"brand\"><span class=\"logo\"></span>engine</div>\
-         <nav>{}{}{}{}{}{}{}</nav></aside><div class=\"col\"><header class=\"top\">\
-         <span class=\"who\">{}</span><form method=\"post\" action=\"/logout\">{}\
+         <nav>{}{}{}{}{}{}{}{}{}</nav></aside><div class=\"col\"><header class=\"top\">\
+         <form method=\"get\" action=\"/search\" class=\"find gsearch\"><input name=\"q\" type=\"search\" maxlength=\"80\" placeholder=\"search customer, domain, app\" aria-label=\"Search\"></form><span class=\"who\">{}</span><form method=\"post\" action=\"/logout\">{}\
          <button>Sign out</button></form></header><main><h1>{title}</h1>{body}</main></div></div></body></html>",
         link("status", "/status", "Status"),
         link("canvas", "/", "Canvas"),
         link("workloads", "/workloads", "Workloads"),
+        link("customers", "/customers", "Customers"),
         link("host", "/host", "Host"),
         link("server", "/server", "Sunucu"),
+        link("access", "/access", "Erişim"),
         link("coolify", "/coolify", "Coolify"),
         link("verify", "/verify", "Doğrulama"),
         esc(viewer.name),
@@ -190,29 +192,6 @@ fn release_link(workload: &str, release: i64) -> String {
     format!("<a href=\"/workloads/{0}/releases/{1}\">{1}</a>", esc(workload), release)
 }
 
-pub fn workloads(list: &[Workload]) -> String {
-    if list.is_empty() {
-        return "<p>No workloads.</p>".to_owned();
-    }
-    let mut out = String::from(
-        "<table><tr><th>Id</th><th>State</th><th>Hosts</th><th>Current release</th></tr>",
-    );
-    for workload in list {
-        let release = workload
-            .current_release
-            .map_or_else(|| "-".to_owned(), |n| release_link(&workload.id, n));
-        out.push_str(&format!(
-            "<tr><td><a class=\"mono\" href=\"/workloads/{0}\">{0}</a></td><td>{1}</td><td class=\"mono\">{2}</td><td>{3}</td></tr>",
-            esc(&workload.id),
-            pill(state_pill(workload), &state(workload)),
-            esc(&workload.hosts.join(", ")),
-            release,
-        ));
-    }
-    out.push_str("</table>");
-    out
-}
-
 /// A URL or image reference without credentials (`user:password@` in front of the host).
 pub fn without_userinfo(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else { return url.to_owned() };
@@ -222,7 +201,7 @@ pub fn without_userinfo(url: &str) -> String {
     format!("{scheme}://{host}{tail}")
 }
 
-fn source_line(source: Option<&Source>) -> String {
+pub fn source_line(source: Option<&Source>) -> String {
     match source {
         None => "none".to_owned(),
         Some(Source::Git { url, git_ref }) => {
