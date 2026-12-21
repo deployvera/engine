@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 const COLLECT_EVERY: Duration = Duration::from_secs(5);
+const FACTS_EVERY: Duration = Duration::from_secs(60);
 /// Nobody is looking: only queued actions can wake the loop; this is the safety net.
 const IDLE_TICK: Duration = Duration::from_secs(60);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
@@ -174,7 +175,7 @@ pub async fn collect(docker: &Docker) -> Result<Snapshot, String> {
         }
     }
     containers.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(Snapshot { containers })
+    Ok(Snapshot { containers, facts: None })
 }
 
 /// Why this container may not be touched, judged from what Docker says now (name and labels), not
@@ -191,12 +192,23 @@ pub fn refusal(name: &str, labels: Option<&HashMap<String, String>>) -> Option<&
 }
 
 enum Outcome {
-    Done(&'static str),
+    Done(String),
     Failed(String),
     Refused(String),
 }
 
 async fn execute(docker: &Docker, row: &host::ActionRow) -> Outcome {
+    // Defense in depth: a maintenance action must name the host and a container action a container.
+    let maintenance = host::is_maintenance(&row.action);
+    if maintenance != (row.container_id == host::MAINTENANCE_TARGET) {
+        return Outcome::Refused("the action does not match its target".into());
+    }
+    if maintenance {
+        return match crate::facts::maintenance(&row.action).await {
+            Ok(line) => Outcome::Done(line),
+            Err(error) => Outcome::Failed(capped(&error, 200)),
+        };
+    }
     let info =
         match docker.inspect_container(&row.container_id, None::<InspectContainerOptions>).await {
             Ok(info) => info,
@@ -226,7 +238,7 @@ async fn execute(docker: &Docker, row: &host::ActionRow) -> Outcome {
         other => return Outcome::Failed(format!("unknown action {other:?}")),
     };
     match result {
-        Ok(done) => Outcome::Done(done),
+        Ok(done) => Outcome::Done(done.to_owned()),
         Err(error) => Outcome::Failed(capped(&error.to_string(), 200)),
     }
 }
@@ -236,7 +248,7 @@ async fn run_actions(client: &tokio_postgres::Client, docker: &Docker) -> Result
         host::claim_actions(client, ACTIONS_PER_PASS).await.map_err(|error| error.to_string())?;
     for row in rows {
         let (status, detail) = match execute(docker, &row).await {
-            Outcome::Done(text) => ("done", text.to_owned()),
+            Outcome::Done(text) => ("done", text),
             Outcome::Failed(text) => ("failed", text),
             Outcome::Refused(text) => ("refused", text),
         };
@@ -257,14 +269,22 @@ async fn session(database_url: &str) -> Result<(), String> {
         .await
         .map_err(|error| error.to_string())?;
     host::fail_stale_actions(&client).await.map_err(|error| error.to_string())?;
+    let mut facts: Option<(tokio::time::Instant, host::Facts)> = None;
     loop {
         run_actions(&client, &docker).await?;
         let looked_at = host::wanted(&client).await.map_err(|error| error.to_string())?;
         if looked_at {
+            // Host facts are slower and cost process spawns: once a minute, not every 5 seconds.
+            if facts.as_ref().is_none_or(|(at, _)| at.elapsed() >= FACTS_EVERY) {
+                facts = Some((tokio::time::Instant::now(), crate::facts::collect().await));
+            }
             match collect(&docker).await {
-                Ok(snapshot) => host::snapshot_put(&client, &snapshot)
-                    .await
-                    .map_err(|error| error.to_string())?,
+                Ok(mut snapshot) => {
+                    snapshot.facts = facts.as_ref().map(|(_, found)| found.clone());
+                    host::snapshot_put(&client, &snapshot)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
                 Err(error) => eprintln!("host snapshot failed: {error}"),
             }
         }

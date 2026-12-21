@@ -67,6 +67,62 @@ pub struct Container {
 pub struct Snapshot {
     #[serde(default)]
     pub containers: Vec<Container>,
+    /// The host itself, refreshed about once a minute by the controller.
+    #[serde(default)]
+    pub facts: Option<Facts>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Disk {
+    pub mount: String,
+    pub size: u64,
+    pub used: u64,
+}
+
+/// One row of `docker system df`, as Docker prints it ("1.2GB (35%)").
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct DfRow {
+    pub kind: String,
+    pub count: String,
+    pub size: String,
+    pub reclaimable: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Unit {
+    pub name: String,
+    /// `active`, `inactive`, `failed`, ... or `unknown` when systemd could not be asked.
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Facts {
+    pub hostname: String,
+    pub kernel: String,
+    pub uptime_secs: u64,
+    pub load: [f64; 3],
+    pub cpus: u32,
+    pub mem_total: u64,
+    pub mem_available: u64,
+    pub swap_total: u64,
+    pub swap_free: u64,
+    pub disks: Vec<Disk>,
+    pub docker_version: String,
+    pub docker_df: Vec<DfRow>,
+    pub units: Vec<Unit>,
+    /// Age of the newest file in `ENGINE_BACKUP_DIR`, when the controller knows that directory.
+    pub backup_age_secs: Option<u64>,
+}
+
+/// `container_id` of a maintenance request: it names the host, not a container.
+pub const MAINTENANCE_TARGET: &str = "host";
+/// `docker builder prune` for cache older than 24 hours, and `docker image prune` (dangling only).
+pub const MAINTENANCE: [&str; 2] = ["prune-builder", "prune-images"];
+/// What the operator types to confirm a maintenance action.
+pub const CONFIRM_WORD: &str = "onayla";
+
+pub fn is_maintenance(action: &str) -> bool {
+    MAINTENANCE.contains(&action)
 }
 
 /// A Coolify resource uuid: 20 to 32 of `a-z0-9`, at least one letter.

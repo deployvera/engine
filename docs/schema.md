@@ -39,6 +39,10 @@ queued, or an admin page started looking). It is purely additive: binaries built
 keep working against a version 9 database (`check` accepts newer schemas) and ignore the tables.
 Migrate before starting the new API and controller.
 
+Contract 10 loosens two CHECK constraints of `engine.container_actions` (`container_id` may be
+`host`; `action` may also be `prune-builder` or `prune-images`) and adds a `facts` object to the
+`host_topology` snapshot JSON. Binaries of version 9 never write such rows.
+
 One writer per table keeps reasoning simple. `instances` has no foreign key to `nodes` on
 purpose: an agent may report before its node is registered.
 

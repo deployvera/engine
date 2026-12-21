@@ -12,6 +12,7 @@
 //! jobs are futures polled together, not threads.
 
 pub mod config;
+pub mod facts;
 pub mod host;
 pub mod plan;
 pub mod runtime;
