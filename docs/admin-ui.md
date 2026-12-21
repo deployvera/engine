@@ -19,10 +19,14 @@ only and is **never reachable from the public internet**.
   `ENGINE_ADMIN_ALLOWED_HOSTS`, comma separated `name:port` values, for example a name on the
   VPN's DNS); otherwise 421 (DNS rebinding). An `Origin` header, when present, must be
   `http://` plus one of those values; otherwise 403 (another site's form posting here).
-- Every response carries `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline';
-  form-action 'self'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`,
+- Every response carries `Content-Security-Policy: default-src 'none'; script-src 'self';
+  style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`,
   `Referrer-Policy: same-origin` (not `no-referrer`: that makes browsers send `Origin: null` on POSTs), `Cache-Control: no-store` and `X-Frame-Options: DENY`. The pages
-  have no script, no external resource and no image.
+  have no inline script, no external resource and no image. The one script is
+  `/static/canvas.js` (same origin, behind the login, `text/javascript`), a progressive
+  enhancement that lets the Canvas board be panned by dragging; every page works without it.
+  Before this change the policy was `default-src 'none'; style-src 'unsafe-inline'; form-action
+  'self'; frame-ancestors 'none'` (only `script-src 'self'` was added).
 
 ## Signing in
 
@@ -93,7 +97,19 @@ without a session is still redirected to the sign-in page.
   piece of text that did not come from a literal goes through one escape function. Nothing
   resident beyond the listener. Its memory is measured against [bench.md](bench.md) in the change
   that adds it.
-- Built (read-only): `/` (the `/v1/status` data: component health and the summary), `/workloads`
+- Look: one dark theme in `admin/style.css` (system font stack, local monospace stack, no external
+  fonts or CDNs; DeployVera lime `#C6F35C` only for the logo mark, the active sidebar entry, hover
+  borders and the sign-in button). Signed-in pages have a left sidebar (Status, Canvas, Workloads)
+  and a top bar with the token name and Sign out; states are pills (green live, amber converging,
+  grey stopped/asleep, red failed).
+- Built (read-only): `/` (**Canvas**, the landing page after sign-in: a dotted-grid board, built
+  on the server as HTML cards over an inline SVG of connectors. Columns: Edge (route count = the
+  hosts of all workloads), one card per workload (id, first host, state pill, replicas, live
+  release, `asleep` from the sleep state) and its newest release with its status. Cards link to
+  the workload and release pages. Layout is fixed arithmetic (one row per workload, 992 px wide),
+  the board scrolls inside its frame, and `canvas.js` adds drag-to-pan. It reads
+  `list_workloads`, `sleep_states` and one `list_releases(limit 1)` per workload; the browser calls
+  nothing), `/status` (the `/v1/status` data: component health and the summary), `/workloads`
   (id, state, hosts, current release), `/workloads/{id}` (spec summary, hosts, environment
   variable **names and scopes only, never values**, release list; credentials in a repository URL
   are dropped), `/workloads/{id}/releases/{n}` (status, error and the last 200 KB of the build log,

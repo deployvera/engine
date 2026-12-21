@@ -155,7 +155,15 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
     let anonymous = ui.get("/", None).await;
     assert_eq!(anonymous.status(), StatusCode::SEE_OTHER);
     assert_eq!(anonymous.headers()["location"], "/login");
-    for path in ["/v1/status", "/v1/info", "/healthz", "/workloads", "/workloads/x"] {
+    for path in [
+        "/v1/status",
+        "/v1/info",
+        "/healthz",
+        "/workloads",
+        "/workloads/x",
+        "/status",
+        "/static/canvas.js",
+    ] {
         let response = ui.get(path, None).await;
         assert!(
             response.status() == StatusCode::NOT_FOUND
@@ -168,7 +176,7 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
     assert_eq!(ui.get("/v1/status", None).await.status(), StatusCode::NOT_FOUND);
     // ... and the public listener has no admin page.
     let public_http = Client::new();
-    for path in ["/login", "/workloads"] {
+    for path in ["/login", "/workloads", "/static/canvas.js"] {
         let response = public_http.get(format!("{public}{path}")).send().await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path} on the public listener");
     }
@@ -178,7 +186,7 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
         let h = response.headers();
         assert_eq!(
             h["content-security-policy"],
-            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"
+            "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"
         );
         assert_eq!(h["x-content-type-options"], "nosniff");
         assert_eq!(h["referrer-policy"], "same-origin");
@@ -270,8 +278,9 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
     // The pages render, escape what is not theirs, and show no secret.
     let mut pages = Vec::new();
     for path in [
-        "/".to_owned(),
+        "/status".to_owned(),
         "/workloads".to_owned(),
+        "/".to_owned(),
         format!("/workloads/{id}"),
         format!("/workloads/{id}/releases/{number}"),
     ] {
@@ -280,12 +289,18 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
         assert!(response.headers()["content-type"].to_str().unwrap().starts_with("text/html"));
         pages.push((path, response.text().await.unwrap()));
     }
-    let [(_, status_page), (_, list_page), (_, workload_page), (_, release_page)] = &pages[..]
+    let [(_, status_page), (_, list_page), (_, canvas_page), (_, workload_page), (_, release_page)] =
+        &pages[..]
     else {
         unreachable!()
     };
     assert!(status_page.contains("controller") && status_page.contains("Summary"));
     assert!(list_page.contains(&format!("href=\"/workloads/{id}\"")));
+    // The Canvas is the landing page: a node per workload and its release, linked, no inline script.
+    assert!(canvas_page.contains(&format!("href=\"/workloads/{id}\" style=")));
+    assert!(canvas_page.contains(&format!("href=\"/workloads/{id}/releases/{number}\"")));
+    assert!(canvas_page.contains("<svg") && canvas_page.contains("src=\"/static/canvas.js\""));
+    assert!(!canvas_page.contains("<script>"));
     assert!(workload_page.contains("API_KEY") && workload_page.contains("NPM_TOKEN"));
     assert!(workload_page.contains("<td>build</td>") && workload_page.contains("<td>runtime</td>"));
     assert!(workload_page.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "source url escaped");
@@ -298,6 +313,13 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
         }
     }
     assert!(workload_page.contains("ref-&lt;script&gt;"), "release source ref escaped");
+    let script = ui.get("/static/canvas.js", Some(&cookie)).await;
+    assert_eq!(script.status(), StatusCode::OK);
+    assert_eq!(script.headers()["content-type"], "text/javascript; charset=utf-8");
+    assert_eq!(script.headers()["x-content-type-options"], "nosniff");
+    assert!(
+        script.headers()["content-security-policy"].to_str().unwrap().contains("script-src 'self'")
+    );
     assert_eq!(
         ui.get("/workloads/no-such-workload", Some(&cookie)).await.status(),
         StatusCode::NOT_FOUND
