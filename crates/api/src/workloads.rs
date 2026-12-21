@@ -2,7 +2,7 @@
 //! Workload CRUD and the validation of what clients send.
 
 use crate::AppState;
-use crate::access::{Actor, SHADOW_PREFIX};
+use crate::access::{Actor, RUNTIME_PREFIX, RuntimeOnly, SHADOW_PREFIX};
 use crate::admission::Footprint;
 use crate::error::ApiError;
 use axum::extract::{Path, State};
@@ -82,6 +82,16 @@ fn check_hosts(hosts: Vec<String>) -> Result<Vec<String>, ApiError> {
     hosts.sort();
     hosts.dedup();
     Ok(hosts)
+}
+
+/// `edge.noindex_hosts` may only name hosts the workload really has.
+fn check_noindex_hosts(spec: &Spec, hosts: &[String]) -> Result<(), ApiError> {
+    match spec.edge.noindex_hosts.iter().find(|host| !hosts.contains(host)) {
+        Some(host) => Err(ApiError::bad_request(format!(
+            "edge.noindex_hosts: {host:?} is not one of the workload's hosts"
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn check_source(source: &Source, allow_local: bool) -> Result<(), ApiError> {
@@ -188,9 +198,16 @@ pub(crate) async fn load(client: &Client, id: &str) -> Result<Workload, ApiError
         .ok_or_else(|| ApiError::not_found(format!("no workload {id:?}")))
 }
 
-pub async fn list(State(app): State<AppState>) -> Result<Json<Vec<Workload>>, ApiError> {
+pub async fn list(
+    State(app): State<AppState>,
+    runtime: Option<Extension<RuntimeOnly>>,
+) -> Result<Json<Vec<Workload>>, ApiError> {
     let client = app.pool.get().await?;
-    Ok(Json(store::list_workloads(&client).await?))
+    let mut workloads = store::list_workloads(&client).await?;
+    if runtime.is_some() {
+        workloads.retain(|workload| workload.id.starts_with(RUNTIME_PREFIX));
+    }
+    Ok(Json(workloads))
 }
 
 pub async fn show(
@@ -228,8 +245,14 @@ fn check_shadow_source(source: Option<&Source>) -> Result<(), ApiError> {
 pub async fn create(
     State(app): State<AppState>,
     Extension(actor): Extension<Actor>,
+    runtime: Option<Extension<RuntimeOnly>>,
     Json(body): Json<CreateBody>,
 ) -> Result<(StatusCode, Json<Workload>), ApiError> {
+    if runtime.is_some() && !body.id.starts_with(RUNTIME_PREFIX) {
+        return Err(ApiError::forbidden_because(
+            "this token may only create workloads named dv-*".to_owned(),
+        ));
+    }
     if actor.is_shadow() {
         check_shadow_create(&body)?;
     }
@@ -245,6 +268,7 @@ pub async fn create(
         check_source(source, app.allow_local_sources)?;
     }
     let hosts = check_hosts(body.hosts)?;
+    check_noindex_hosts(&body.spec, &hosts)?;
 
     let client = app.pool.get().await?;
     ensure_hosts_free(&client, &body.id, &hosts).await?;
@@ -301,6 +325,13 @@ pub async fn update(
     let client = app.pool.get().await?;
     if let Some(hosts) = &hosts {
         ensure_hosts_free(&client, &id, hosts).await?;
+    }
+    if body.spec.is_some() || hosts.is_some() {
+        let current = load(&client, &id).await?;
+        check_noindex_hosts(
+            body.spec.as_ref().unwrap_or(&current.spec),
+            hosts.as_ref().unwrap_or(&current.hosts),
+        )?;
     }
     let _room = app.admission_lock.lock().await;
     if body.spec.is_some() || body.replicas.is_some() {

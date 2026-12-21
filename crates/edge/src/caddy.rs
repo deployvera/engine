@@ -84,7 +84,7 @@ pub fn render(routes: &[Route], options: &Options) -> (Value, Vec<String>) {
                 route.upstreams.iter().map(|dial| json!({ "dial": dial })).collect();
             // Headers first, so that the 401 of the authentication carries them too.
             let mut handle: Vec<Value> = Vec::new();
-            if route.edge.noindex {
+            if route.edge.hides(&route.host) {
                 handle.push(json!({
                     "handler": "headers",
                     "response": { "set": { "X-Robots-Tag": ["noindex, nofollow"] } }
@@ -381,6 +381,29 @@ mod tests {
         let provider = &locked.unwrap()["handle"][0]["providers"]["http_basic"];
         assert_eq!(provider["accounts"], json!([{ "username": "admin", "password": HASH }]));
         assert_eq!(provider["hash"], json!({ "algorithm": "bcrypt" }));
+    }
+
+    #[test]
+    fn noindex_hosts_hide_only_the_listed_hosts_of_a_workload() {
+        let mut routes = [
+            with_edge("a.apps.example.com", false, false),
+            with_edge("shop.example.com", false, false),
+        ];
+        for route in &mut routes {
+            route.edge.noindex_hosts = vec!["a.apps.example.com".into()];
+        }
+        let (document, skipped) = render(&routes, &options());
+        assert!(skipped.is_empty());
+        assert_eq!(handlers(&document, "a.apps.example.com"), ["headers", "reverse_proxy"]);
+        assert_eq!(handlers(&document, "shop.example.com"), ["reverse_proxy"]);
+        // `noindex: true` still covers every host.
+        routes[1].edge.noindex = true;
+        let (document, _) = render(&routes, &options());
+        assert_eq!(handlers(&document, "shop.example.com"), ["headers", "reverse_proxy"]);
+        // A bad entry leaves the route unserved rather than silently indexable.
+        routes[0].edge.noindex_hosts = vec!["not a host".into()];
+        let (_, skipped) = render(&routes, &options());
+        assert_eq!(skipped, ["a.apps.example.com"]);
     }
 
     #[test]

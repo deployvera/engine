@@ -68,11 +68,46 @@ impl Actor {
     pub fn is_shadow(&self) -> bool {
         self.scopes == [Scope::Shadow]
     }
+
+    /// True for a token with at least one of `read`, `deploy`, `write` and nothing else (no
+    /// `admin`, no `shadow`): the DeployVera API's runtime token. On the private listener it is
+    /// confined to [`RUNTIME_PREFIX`] workloads by [`runtime_gate`].
+    pub fn is_runtime(&self) -> bool {
+        let plain = |scope: &Scope| matches!(scope, Scope::Read | Scope::Deploy | Scope::Write);
+        !self.scopes.is_empty() && self.scopes.iter().all(plain)
+    }
 }
 
-/// Marks requests that arrived on `ENGINE_API_PRIVATE_LISTEN`, where only shadow tokens pass.
+/// Marks requests that arrived on `ENGINE_API_PRIVATE_LISTEN`, where only shadow tokens and
+/// runtime tokens (see [`Actor::is_runtime`]) pass.
 #[derive(Debug, Clone, Copy)]
 pub struct PrivateListener;
+
+/// Set on a request from a runtime token on the private listener: list answers are filtered to
+/// [`RUNTIME_PREFIX`] workloads and create accepts only such ids.
+#[derive(Debug, Clone, Copy)]
+pub struct RuntimeOnly;
+
+/// The DeployVera API names its customer workloads `dv-` + 12 hex; a runtime token on the private
+/// listener can reach nothing else.
+pub const RUNTIME_PREFIX: &str = "dv-";
+
+/// Extra check for a runtime token on the private listener, on top of the scope table: every
+/// route naming a workload must name a `dv-*` one (403 otherwise, whether or not it exists), and
+/// the shadow report, which aggregates over all workloads, is closed. Collection routes
+/// (`GET`/`POST /v1/workloads`) are checked by the handlers.
+fn runtime_gate(path: &str) -> Result<(), ApiError> {
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    match segments.as_slice() {
+        ["v1", "workloads", id, ..] if !id.starts_with(RUNTIME_PREFIX) => {
+            Err(ApiError::forbidden_because("this token may only act on dv-* workloads"))
+        }
+        ["v1", "shadow", ..] => {
+            Err(ApiError::forbidden_because("this token cannot read the shadow report"))
+        }
+        _ => Ok(()),
+    }
+}
 
 /// Workload ids a shadow token may touch start with this.
 pub const SHADOW_PREFIX: &str = "shadow-";
@@ -210,11 +245,12 @@ pub async fn authorize(State(app): State<AppState>, mut request: Request, next: 
     };
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
-    // The private listener is for the platform's shadow token only, so a leaked admin token is
-    // useless from a container.
-    if request.extensions().get::<PrivateListener>().is_some() && !actor.is_shadow() {
+    // The private listener is for the platform's shadow and runtime tokens only, so a leaked admin
+    // token is useless from a container.
+    let private = request.extensions().get::<PrivateListener>().is_some();
+    if private && !actor.is_shadow() && !actor.is_runtime() {
         record(&app, &actor.name, &method, &path, 403).await;
-        return ApiError::forbidden_because("this listener accepts shadow tokens only")
+        return ApiError::forbidden_because("this listener accepts shadow and runtime tokens only")
             .into_response();
     }
     if actor.is_shadow() {
@@ -227,6 +263,13 @@ pub async fn authorize(State(app): State<AppState>, mut request: Request, next: 
         if !actor.allows(needed) {
             record(&app, &actor.name, &method, &path, 403).await;
             return ApiError::forbidden(needed.name()).into_response();
+        }
+        if private {
+            if let Err(error) = runtime_gate(&path) {
+                record(&app, &actor.name, &method, &path, 403).await;
+                return error.into_response();
+            }
+            request.extensions_mut().insert(RuntimeOnly);
         }
     }
     request.extensions_mut().insert(actor.clone());
@@ -288,6 +331,34 @@ mod tests {
         // The scope table never asks for it: only admin "has" it, and admin is not a shadow actor.
         assert!(!actor(vec![Scope::Read, Scope::Deploy, Scope::Write]).allows(Scope::Shadow));
         assert_eq!(Scope::parse("shadow"), Some(Scope::Shadow));
+    }
+
+    #[test]
+    fn a_runtime_actor_has_plain_scopes_only() {
+        let actor = |scopes| Actor { name: "r".into(), scopes };
+        assert!(actor(vec![Scope::Read]).is_runtime());
+        assert!(actor(vec![Scope::Read, Scope::Deploy, Scope::Write]).is_runtime());
+        assert!(!actor(vec![]).is_runtime());
+        assert!(!actor(vec![Scope::Admin]).is_runtime());
+        assert!(!actor(vec![Scope::Read, Scope::Admin]).is_runtime());
+        assert!(!actor(vec![Scope::Shadow]).is_runtime());
+        assert!(!actor(vec![Scope::Shadow, Scope::Read]).is_runtime());
+    }
+
+    #[test]
+    fn the_runtime_gate_lets_dv_workloads_through_and_nothing_named_otherwise() {
+        for ok in ["/v1/info", "/v1/status", "/v1/workloads", "/v1/workloads/dv-0123456789ab/env"] {
+            assert!(runtime_gate(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "/v1/workloads/demo-hello",
+            "/v1/workloads/shadow-a/releases",
+            "/v1/workloads/cf-x/logs",
+            "/v1/workloads/xdv-1",
+            "/v1/shadow/report",
+        ] {
+            assert!(runtime_gate(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
