@@ -49,7 +49,23 @@ for _ in $(seq 1 240); do
   sleep 2
 done
 if [ "$live" -ne "$count" ]; then
-  tail -n 40 "$dir"/*.log; echo "only $live of $count workloads went live"; exit 1
+  tail -n 40 "$dir"/*.log
+  # What the stuck workloads look like: the newest release of each, by status, and the log and
+  # error of the first one that is not live (a hung deploy and a failed one look the same above).
+  echo "==> newest release of each workload, by status"
+  i=1; : > "$dir/stuck.txt"
+  while [ "$i" -le "$count" ]; do
+    call "$api/v1/workloads/idle-$i/releases" | jq -r --arg id "idle-$i" \
+      'if any(.[]; .status == "live") then "live" else ((.[0].status // "none") + "\t" + $id) end' >> "$dir/stuck.txt"
+    i=$((i + 1))
+  done
+  cut -f1 "$dir/stuck.txt" | sort | uniq -c
+  first=$(awk -F'\t' '$1 != "live" {print $2; exit}' "$dir/stuck.txt")
+  [ -z "$first" ] || call "$api/v1/workloads/$first/releases" | jq -c '.[0] | {status, error, log: (.log // "" | .[-600:])}'
+  echo "==> host"; uptime; docker ps -q | wc -l | sed 's/^/containers running: /'
+  echo "==> controller threads and open files"
+  grep -E '^(Threads|VmRSS)' "/proc/$controller/status"; ls "/proc/$controller/fd" | wc -l | sed 's/^/open fds: /'
+  echo "only $live of $count workloads went live"; exit 1
 fi
 
 sleep "$settle"
