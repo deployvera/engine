@@ -231,7 +231,7 @@ control characters removed; `user:password@` removed from `fqdn` and `git_reposi
 |---|---|
 | server | uuid, name, ip, description, is_reachable, is_usable |
 | project / environment | uuid, name, description / id, name |
-| application | uuid, name, fqdn, git_repository, git_branch, build_pack, status, limits_memory, limits_cpus, environment_id |
+| application | uuid, name, fqdn, git_repository, git_branch, build_pack, status, limits_memory, limits_cpus, environment_id, ports_exposes, base_directory, dockerfile_location (the last three are read for the import) |
 | database | uuid, name, type (or database_type), status, is_public, public_port, image, environment_id |
 | service | uuid, name, status, description, environment_id |
 | backup schedule / execution | uuid, enabled, frequency, database_backup_retention_amount_locally / status, size, created_at, finished_at |
@@ -239,6 +239,42 @@ control characters removed; `user:password@` removed from `fqdn` and `git_reposi
 
 Applications, databases and services link to their Host cards by uuid (`/host/c/{id}`), and a
 container's page links back with `/coolify?q=<uuid>`.
+
+**İçe aktar / Import from Coolify** (`/import`, contract 12) copies Coolify *application
+definitions* into engine workloads by hand, so projects can be cut over one at a time later. It is
+not `engine-import` ([migration.md](migration.md), which reads a dump for release history); it uses
+the same read-only Coolify token and the same owner lookup as the pages above, and it is never
+scheduled: nothing happens unless the operator posts the form.
+
+- **Dry run (`GET /import`).** Every Coolify application with the workload it would become: id
+  `cf-<coolify uuid>`, git URL and branch, strategy, port, owner (from the owner lookup), project
+  and environment, and its state: not imported, imported and up to date, **Coolify changed** since
+  (the stored `spec_hash` differs from the hash of what Coolify says now), or imported and no longer
+  mappable. Nothing is written. Databases and Coolify services are listed as "not supported yet"
+  with the reason; the Coolify project `DeployVera` (the platform itself) is listed apart and never
+  ticked by default.
+- **Mapping.** `dockerfile` becomes strategy `dockerfile`; `nixpacks` and `railpack` become
+  `railpack`. Unsupported, with a code and a reason on the page: `static`, `dockercompose`,
+  `dockerimage` (an image workload would need registry credentials), an unknown build pack,
+  `unsupported_layout` (a base directory other than the root, or for `dockerfile` a Dockerfile other
+  than `./Dockerfile`: the engine builds the repository root only), `git_url` (not an `https://` URL;
+  ssh deploy keys are not supported; an `owner/repo` value is read as github.com and noted), `git_ref`,
+  `id`. The port is the first of `ports_exposes` (several or none are noted).
+- **Import (`POST /import`).** Same session and CSRF layer as every post, a token with the `write`
+  scope, and the typed words `import N`, N being the number of ticked rows (at most 100 per post,
+  the form body is capped at 4 KiB). The server re-reads Coolify and decides per row again (the form
+  is not trusted): a created workload has **0 replicas and no hosts** (Coolify keeps the domains;
+  the host moves at cutover), a git source, the strategy and the port. The **names** of the
+  application's variables (`GET /applications/{uuid}/envs`, only the `key` field is read) go into
+  `engine.coolify_import.env_names`; **values are never read or copied**, and no `workload_env` row
+  is written. The workload and its mapping row are one SQL statement. Posting a row again is a
+  no-op; a row whose Coolify data changed is **updated only when ticked and posted**: source, port
+  and strategy, bumping `generation`; replicas, hosts and the rest of the spec stay. Every post is
+  audited (`POST /import` with the status); refusals write nothing.
+- **Coolify is only read.** The client has one request site, a `GET`; a unit test refuses any other
+  verb in its source and the integration test records every request a mock Coolify receives.
+  Endpoint shapes, `ports_exposes`, `base_directory`, `dockerfile_location` and `/applications/{uuid}/envs`
+  included, are from memory of Coolify's API and **unverified against a live Coolify**.
 
 **Doğrulama** (`/verify`) compares Coolify with the host, on demand, and only reports (no fixing).
 Rules, each with a severity, the resource, a link and one line: Coolify says running but no

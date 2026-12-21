@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Handlers of the manual "Import from Coolify" page. `GET /import` is a dry run (nothing is
+//! written anywhere). `POST /import` is on the signed-in router, so the session and the CSRF
+//! layer cover it; on top of that it needs the `write` scope and the typed words `import N`.
+//! Coolify is only ever read (`GET`); the engine side is one statement per row that creates the
+//! workload (0 replicas, no hosts) and its `engine.coolify_import` row together, or updates a
+//! changed one (source, port, strategy only). Nothing here runs by itself.
+
+use super::coolify::{self, Fetched};
+use super::host_routes::{LOADING, RELOAD_WHILE_LOADING, coolify_data, coolify_notes};
+use super::import::{self, Done, Mapping, Outcome, Plan, Proposal, State};
+use super::owners::Lookup;
+use super::{Admin, Signed, failed, page, pages, viewer};
+use crate::access::{Scope, record};
+use axum::body::Bytes;
+use axum::extract::{Extension, Query, State as AxumState};
+use axum::http::{Method, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use contract::model::{Spec, valid_env_key};
+use serde::Deserialize;
+use std::collections::HashMap;
+use tokio_postgres::Client;
+use tokio_postgres::error::SqlState;
+
+const MAX_ENV_NAMES: usize = 500;
+const PATH: &str = "/import";
+
+#[derive(Deserialize)]
+pub struct ImportQuery {
+    refresh: Option<String>,
+}
+
+async fn mappings(client: &Client) -> Result<HashMap<String, Mapping>, tokio_postgres::Error> {
+    let rows = client
+        .query(
+            "SELECT i.coolify_uuid, i.workload_id, i.spec_hash, i.env_names, i.imported_at::text,
+                    i.imported_by, w.replicas > 0 OR cardinality(w.hosts) > 0
+             FROM engine.coolify_import i JOIN engine.workloads w ON w.id = i.workload_id",
+            &[],
+        )
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let mapping = Mapping {
+                workload_id: row.get(1),
+                spec_hash: row.get(2),
+                env_names: row.get(3),
+                imported_at: row.get(4),
+                imported_by: row.get(5),
+                serving: row.get(6),
+            };
+            (row.get(0), mapping)
+        })
+        .collect())
+}
+
+/// `Display` of a Postgres error says only "db error"; the log needs the server's message.
+fn db_failed(error: tokio_postgres::Error) -> Response {
+    failed(format!("{error}: {:?}", error.as_db_error().map(|e| (e.code().code(), e.message()))))
+}
+
+fn refused(me: &Signed, status: StatusCode, why: &str) -> Response {
+    let body = format!(
+        "<p><a href=\"{PATH}\">&larr; Import</a></p><p class=\"bad\">{}</p>",
+        pages::esc(why)
+    );
+    (status, Html(pages::layout("Refused", Some(viewer(me, "import")), &body))).into_response()
+}
+
+/// The dry run: what every Coolify application would become, nothing created.
+pub async fn import_page(
+    AxumState(admin): AxumState<Admin>,
+    Extension(me): Extension<Signed>,
+    Query(query): Query<ImportQuery>,
+) -> Result<Response, Response> {
+    let found = admin.coolify.get_now(query.refresh.as_deref() == Some("1")).await;
+    let Some(data) = coolify_data(&found) else {
+        let mut html: String = coolify_notes(&found)
+            .iter()
+            .map(|n| format!("<p class=\"note\">{}</p>", pages::esc(n)))
+            .collect();
+        if matches!(found, Fetched::Loading) {
+            html.push_str(RELOAD_WHILE_LOADING);
+        }
+        return Ok(page(&me, "import", "Import from Coolify", &html));
+    };
+    let mut notes = coolify_notes(&found);
+    let uuids: Vec<String> =
+        data.applications.iter().filter_map(|item| item.get("uuid").cloned()).collect();
+    let resolved = admin.owners.resolve(&uuids).await;
+    match resolved.status {
+        Lookup::Disabled => {
+            notes.push("Owners unknown: the owner lookup is not configured.".into())
+        }
+        Lookup::Failed => notes.push("Owners unknown: sahip bilgisi alınamadı.".into()),
+        Lookup::Ok => {}
+    }
+    let known = {
+        let client = admin.app.pool.get().await.map_err(failed)?;
+        mappings(&client).await.map_err(db_failed)?
+    };
+    let plan = import::plan(&data, &resolved.owners, &known, admin.app.allow_local_sources);
+    let body = import::page(&plan, &me.csrf, me.actor.allows(Scope::Write), &notes);
+    Ok(page(&me, "import", "Import from Coolify", &body))
+}
+
+/// The names (never values) of an application's variables; `Err` is a short reason for the page.
+async fn env_names(admin: &Admin, uuid: &str) -> Result<Vec<String>, String> {
+    let raw = admin.coolify.get_json(&format!("/applications/{uuid}/envs")).await?;
+    let mut names: Vec<String> = raw
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|one| coolify::pick(one, coolify::ENV_NAME).remove("key"))
+        .filter(|key| valid_env_key(key))
+        .collect();
+    names.sort();
+    names.dedup();
+    names.truncate(MAX_ENV_NAMES);
+    Ok(names)
+}
+
+fn source_json(proposal: &Proposal) -> serde_json::Value {
+    let mut source = serde_json::json!({"kind": "git", "url": proposal.url});
+    if let Some(git_ref) = &proposal.git_ref {
+        source["ref"] = git_ref.clone().into();
+    }
+    source
+}
+
+/// A new workload (0 replicas, no hosts) and its mapping row in one statement.
+async fn create(
+    client: &Client,
+    uuid: &str,
+    proposal: &Proposal,
+    names: &[String],
+    by: &str,
+) -> Result<(), tokio_postgres::Error> {
+    let spec = serde_json::to_value(Spec {
+        strategy: Some(proposal.strategy.to_owned()),
+        ..Spec::default()
+    })
+    .unwrap_or_default();
+    client
+        .execute(
+            "WITH w AS (
+                 INSERT INTO engine.workloads (id, image, replicas, port, hosts, spec, source)
+                 VALUES ($1, '', 0, $2, '{}', $3, $4) RETURNING id)
+             INSERT INTO engine.coolify_import
+                 (coolify_uuid, kind, workload_id, spec_hash, env_names, imported_by)
+             SELECT $5, 'application', id, $6, $7, $8 FROM w",
+            &[
+                &proposal.workload_id,
+                &proposal.port,
+                &spec,
+                &source_json(proposal),
+                &uuid,
+                &proposal.hash,
+                &names,
+                &by,
+            ],
+        )
+        .await
+        .map(|_| ())
+}
+
+/// Source, port and strategy of a changed row; replicas, hosts and the rest of the spec stay.
+async fn update(
+    client: &Client,
+    proposal: &Proposal,
+    names: &[String],
+    by: &str,
+) -> Result<bool, tokio_postgres::Error> {
+    let changed = client
+        .execute(
+            "WITH w AS (
+                 UPDATE engine.workloads SET port = $2,
+                     spec = jsonb_set(spec, '{strategy}', to_jsonb($3::text)), source = $4,
+                     generation = generation + 1, updated_at = now()
+                 WHERE id = $1 RETURNING id)
+             UPDATE engine.coolify_import SET spec_hash = $5, env_names = $6,
+                 imported_at = now(), imported_by = $7
+             WHERE workload_id IN (SELECT id FROM w)",
+            &[
+                &proposal.workload_id,
+                &proposal.port,
+                &proposal.strategy,
+                &source_json(proposal),
+                &proposal.hash,
+                &names,
+                &by,
+            ],
+        )
+        .await?;
+    Ok(changed > 0)
+}
+
+async fn import_one(admin: &Admin, client: &Client, row: &import::Row<'_>, by: &str) -> Done {
+    let name = row.item.get("name").cloned().unwrap_or_default();
+    let uuid = row.uuid().to_owned();
+    let mut done = Done {
+        uuid: uuid.clone(),
+        name,
+        workload_id: String::new(),
+        outcome: Outcome::Created,
+        note: String::new(),
+    };
+    let proposal = match &row.outcome {
+        Ok(proposal) => proposal,
+        Err(why) => {
+            done.outcome = Outcome::Skipped(format!("{}: {}", why.code, why.reason));
+            return done;
+        }
+    };
+    done.workload_id.clone_from(&proposal.workload_id);
+    if !row.actionable() {
+        done.outcome = Outcome::Skipped("already imported and unchanged".into());
+        return done;
+    }
+    let names = match env_names(admin, &uuid).await {
+        Ok(names) => names,
+        Err(error) => {
+            done.note = format!("variable names could not be read ({error})");
+            Vec::new()
+        }
+    };
+    let result = if row.state() == State::Changed {
+        match update(client, proposal, &names, by).await {
+            Ok(true) => Ok(Outcome::Updated),
+            Ok(false) => Ok(Outcome::Failed("the workload is gone".into())),
+            Err(error) => Err(error),
+        }
+    } else {
+        create(client, &uuid, proposal, &names, by).await.map(|()| Outcome::Created)
+    };
+    done.outcome = match result {
+        Ok(outcome) => outcome,
+        Err(error) if error.code() == Some(&SqlState::UNIQUE_VIOLATION) => {
+            Outcome::Skipped("a workload with this id (or an import of it) already exists".into())
+        }
+        Err(error) => {
+            eprintln!("admin UI: import of {uuid} failed: {error}");
+            Outcome::Failed("database error, see the engine-api log".into())
+        }
+    };
+    done
+}
+
+/// A refusal: nothing was written, the audit log says who asked and what status they got.
+async fn deny(
+    admin: &Admin,
+    me: &Signed,
+    status: StatusCode,
+    why: &str,
+) -> Result<Response, Response> {
+    record(&admin.app, &me.actor.name, &Method::POST, PATH, status.as_u16()).await;
+    Ok(refused(me, status, why))
+}
+
+/// Creates (or updates, when Coolify changed) the ticked rows. Refusals write nothing.
+pub async fn import_post(
+    AxumState(admin): AxumState<Admin>,
+    Extension(me): Extension<Signed>,
+    body: Bytes,
+) -> Result<Response, Response> {
+    if !me.actor.allows(Scope::Write) {
+        return deny(
+            &admin,
+            &me,
+            StatusCode::FORBIDDEN,
+            "importing needs a token with the write scope",
+        )
+        .await;
+    }
+    let (confirm, uuids) = import::parse_form(&body);
+    if uuids.is_empty() {
+        return deny(&admin, &me, StatusCode::BAD_REQUEST, "no row is ticked").await;
+    }
+    if uuids.len() > import::MAX_PER_IMPORT {
+        let why = format!("at most {} rows per import", import::MAX_PER_IMPORT);
+        return deny(&admin, &me, StatusCode::BAD_REQUEST, &why).await;
+    }
+    let expected = format!("import {}", uuids.len());
+    if confirm.trim() != expected {
+        return deny(&admin, &me, StatusCode::BAD_REQUEST, &format!("type {expected} to confirm"))
+            .await;
+    }
+    let found = admin.coolify.get_now(true).await;
+    let Some(data) = coolify_data(&found) else {
+        let why = if matches!(found, Fetched::Loading) {
+            LOADING.to_owned()
+        } else {
+            coolify_notes(&found).join(" ")
+        };
+        return deny(&admin, &me, StatusCode::SERVICE_UNAVAILABLE, &why).await;
+    };
+    let client = admin.app.pool.get().await.map_err(failed)?;
+    let known = mappings(&client).await.map_err(db_failed)?;
+    let no_owners = HashMap::new();
+    let plan: Plan = import::plan(&data, &no_owners, &known, admin.app.allow_local_sources);
+    let mut done = Vec::with_capacity(uuids.len());
+    for uuid in &uuids {
+        let Some(row) = plan.apps.iter().find(|row| row.uuid() == uuid) else {
+            let skipped = Outcome::Skipped("not an application in Coolify (any more)".into());
+            let shown: String = uuid.chars().take(40).collect();
+            done.push(Done {
+                uuid: shown.clone(),
+                name: shown,
+                workload_id: String::new(),
+                outcome: skipped,
+                note: String::new(),
+            });
+            continue;
+        };
+        done.push(import_one(&admin, &client, row, &me.actor.name).await);
+    }
+    record(&admin.app, &me.actor.name, &Method::POST, PATH, 200).await;
+    Ok(page(&me, "import", "Import from Coolify", &import::result_page(&done)))
+}

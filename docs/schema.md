@@ -24,6 +24,7 @@ version are additive (new tables, new nullable or defaulted columns).
 | `engine.host_topology` | One row: the controller's sanitized snapshot of every container on the host (jsonb), `collected_at`, and `wanted_until` (set by the API while an admin Host page is open; the controller collects only then) (contract 9) | controller (snapshot), API (`wanted_until`) | API |
 | `engine.container_actions` | The operator's start/stop/restart requests: container, action, token name, `status` (`pending`, `running`, `done`, `failed`, `refused`), detail; never deleted (contract 9) | API (inserts), controller (executes) | API |
 | `engine.release_credentials` | A repository read token for one shadow release, clear text, at most an hour, deleted when the release ends (contract 11) | API | controller |
+| `engine.coolify_import` | Which Coolify resource the operator copied into which workload: `coolify_uuid`, `kind`, `workload_id` (deleted with the workload), `spec_hash` of the mapped fields, variable *names* only, `imported_at`, `imported_by` (contract 12) | API (admin UI import) | API |
 | `engine.heartbeats` | One row per long-running component (`controller`, `edge`): when it last finished a pass and a few facts (contract 5) | controller, edge | API (`/v1/status`) |
 
 Contract 7 (scale to zero, off unless the components run with `ENGINE_SLEEP=true`, see
@@ -50,6 +51,14 @@ API with the request, read and deleted by the controller; one hour at most) and 
 `skipped_busy` for shadow releases (never started because a customer build was queued or building,
 or the host load was above `ENGINE_SHADOW_MAX_LOAD`). Binaries of version 10 keep working against
 a version 11 database. Rollback notes are in the header of `0011_shadow_compare.sql`.
+
+Contract 12 (manual import from Coolify, see [admin-ui.md](admin-ui.md)) adds the table
+`engine.coolify_import`: `coolify_uuid` (primary key), `kind`, `workload_id` (unique, foreign key to
+`engine.workloads` with `ON DELETE CASCADE`), `spec_hash` (SHA-256 of the mapped git URL, ref,
+strategy and port; a different hash later means Coolify changed), `env_names` (variable names, never
+values), `imported_at`, `imported_by`. Purely additive: binaries of version 11 keep working against
+a version 12 database and ignore it. Migrate before starting the new API. Rollback notes are in the
+header of `0012_coolify_import.sql`.
 
 One writer per table keeps reasoning simple. `instances` has no foreign key to `nodes` on
 purpose: an agent may report before its node is registered.

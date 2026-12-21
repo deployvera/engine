@@ -54,7 +54,13 @@ pub const APPLICATION: &Allowed = &[
     ("limits_memory", &["limits_memory"]),
     ("limits_cpus", &["limits_cpus"]),
     ("environment_id", &["environment_id"]),
+    // What the manual import maps (import.rs); layout fields decide "unsupported_layout".
+    ("ports_exposes", &["ports_exposes"]),
+    ("base_directory", &["base_directory"]),
+    ("dockerfile_location", &["dockerfile_location"]),
 ];
+/// The one field the import reads of an environment variable: its name, never its value.
+pub const ENV_NAME: &Allowed = &[("key", &["key"])];
 pub const DATABASE: &Allowed = &[
     ("uuid", &["uuid"]),
     ("name", &["name"]),
@@ -267,6 +273,15 @@ impl Coolify {
             ));
         }
         response.json().await.map_err(|_| "Coolify sent something that is not JSON".to_owned())
+    }
+
+    /// One more `GET` for the manual import (an application's variable names). Same token,
+    /// timeout and redirect rules as every other call; the caller allow-lists what it keeps.
+    pub async fn get_json(&self, path: &str) -> Result<Value, String> {
+        let Some(config) = &self.config else {
+            return Err("Coolify is not configured".to_owned());
+        };
+        self.json(config, path).await
     }
 
     async fn fetch_all(&self, config: &Config) -> Result<Data, String> {
@@ -538,6 +553,18 @@ mod tests {
 
     fn client(url: &str, timeout: Duration) -> Arc<Coolify> {
         Arc::new(Coolify::new(Some(Config::new(url, TOKEN).unwrap()), timeout))
+    }
+
+    /// The client never changes anything in Coolify: its source (outside this test module) has no
+    /// verb but GET, and its only request site is the `.get(format!(` of `json`.
+    #[test]
+    fn the_client_only_issues_get_requests() {
+        let source = include_str!("coolify.rs");
+        let code = source.split("#[cfg(test)]\nmod tests").next().unwrap();
+        for verb in [".post(", ".put(", ".patch(", ".delete(", ".request(", ".head(", "Method::"] {
+            assert!(!code.contains(verb), "coolify.rs must not use {verb}");
+        }
+        assert_eq!(code.matches(".get(format!(").count(), 1, "one request site, a GET");
     }
 
     #[test]

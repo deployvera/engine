@@ -122,6 +122,11 @@ have history. Record the numbers here. No connection to the production database 
 
 ### Step 3: import tool
 
+A first, manual part exists already: the admin UI's **Import from Coolify** page
+([admin-ui.md](admin-ui.md)) copies application definitions (not history, logs, variables' values
+or domains) into inert workloads (0 replicas, no hosts) so the operator can cut over project by
+project. The `engine-import` tool below remains the plan for release history and logs.
+
 An `engine-import` binary that reads an **export file** (a SQL dump or CSV of the chosen tables),
 never a live Coolify connection, and writes through the engine's store functions:
 

@@ -17,6 +17,8 @@ mod coolify_view;
 mod customers;
 mod host;
 mod host_routes;
+mod import;
+mod import_routes;
 mod inventory;
 mod inventory_routes;
 mod owners;
@@ -221,6 +223,7 @@ pub fn router(
         .route("/host.json", get(host_routes::host_json))
         .route("/host/c/{id}", get(host_routes::container_page))
         .route("/host/actions", get(host_routes::actions_page).post(host_routes::post_action))
+        .route("/import", get(import_routes::import_page).post(import_routes::import_post))
         .route("/workloads", get(inventory_routes::workloads))
         .route("/workloads/coolify/{uuid}", get(inventory_routes::coolify_detail))
         .route("/access", get(inventory_routes::access))
