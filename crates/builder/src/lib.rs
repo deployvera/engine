@@ -65,6 +65,10 @@ pub struct Tools {
     /// given CPU and memory limits and a low CPU weight, so builds cannot starve running apps
     /// ([docs/operations.md](../../docs/operations.md)). The seam to a separate build host.
     pub builder: Option<String>,
+    /// Memory (MiB) and CPUs of a build when the workload sets none (`ENGINE_BUILD_MEMORY_MB`,
+    /// `ENGINE_BUILD_CPUS`). Both unset: builds run on `builder` as it is.
+    pub default_memory_mb: Option<u64>,
+    pub default_cpus: Option<f64>,
     /// Accept `file://` repositories; for tests and local trials only.
     pub allow_local_sources: bool,
     /// Key of the HMAC that turns the build secrets into the `secrets-hash` build argument. The
@@ -81,6 +85,8 @@ impl Default for Tools {
             build_timeout: Duration::from_secs(30 * 60),
             output_limit: 64 * 1024 * 1024,
             builder: None,
+            default_memory_mb: None,
+            default_cpus: None,
             allow_local_sources: false,
             secrets_key: Vec::new(),
         }
@@ -141,6 +147,29 @@ pub fn validate_ref(git_ref: &str) -> Result<(), String> {
         return Err("git ref contains characters that are not allowed".into());
     }
     Ok(())
+}
+
+/// A path inside the repository (or inside the base directory) as a client writes it, Coolify
+/// style: `/` or empty is the root, a leading `/` means "from the root" and never the host's root.
+/// Returns the path without leading or trailing slash, `None` for the root. Refused: `..` and `.`
+/// segments, empty segments (`a//b`), backslashes, anything but letters, digits and `._@+-/`, and
+/// more than 255 bytes. Symbolic links are judged later, on the checked-out tree.
+pub fn clean_relative_path(path: &str) -> Result<Option<String>, String> {
+    let refuse =
+        || Err("path must be relative to the repository, without .. or special characters".into());
+    if path.len() > 255 || !path.chars().all(|c| c.is_ascii_alphanumeric() || "._@+-/".contains(c))
+    {
+        return refuse();
+    }
+    let trimmed = path.strip_prefix('/').unwrap_or(path);
+    let trimmed = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.split('/').any(|part| matches!(part, "" | "." | ".." | ".git")) {
+        return refuse();
+    }
+    Ok(Some(trimmed.to_owned()))
 }
 
 fn looks_like_commit(git_ref: &str) -> bool {
@@ -300,8 +329,15 @@ async fn run_masked(
 ) -> Result<(), String> {
     let (timeout, output_limit) = (tools.timeout, tools.output_limit);
     scrub_env(&mut command);
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    // Own process group, so that a stopped build takes what the program started with it.
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .process_group(0);
     let mut child = command.spawn().map_err(|error| format!("cannot start {program}: {error}"))?;
+    let mut group = GroupKill(child.id());
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let stderr = child.stderr.take().ok_or("no stderr")?;
     let printed = AtomicU64::new(0);
@@ -323,16 +359,43 @@ async fn run_masked(
     .await;
     match finished {
         Ok(Err(true)) => {
+            group.kill();
             let _ = child.kill().await;
             Err(format!("{program} printed more than {} MiB and was stopped", output_limit >> 20))
         }
         Ok(Err(false)) => Err(format!("{program} could not be waited for")),
-        Ok(Ok(status)) if status.success() => Ok(()),
-        Ok(Ok(status)) => Err(format!("{program} failed: {status}")),
+        Ok(Ok(status)) => {
+            group.0 = None; // reaped: its process group id may be reused
+            if status.success() { Ok(()) } else { Err(format!("{program} failed: {status}")) }
+        }
         Err(_) => {
+            group.kill();
             let _ = child.kill().await;
             Err(format!("{program} timed out after {} s", timeout.as_secs()))
         }
+    }
+}
+
+/// Kills the process group of a program when dropped while the program is still running (the
+/// build was cancelled, timed out or printed too much). `kill_on_drop` only reaches the program
+/// itself, not the processes it started. `kill(1)` is used because this workspace has no `unsafe`.
+struct GroupKill(Option<u32>);
+
+impl GroupKill {
+    fn kill(&mut self) {
+        if let Some(pid) = self.0.take() {
+            let _ = std::process::Command::new("kill")
+                .args(["-s", "KILL", "--", &format!("-{pid}")])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        self.kill();
     }
 }
 
@@ -350,7 +413,12 @@ fn git(args: &[&str]) -> Command {
 /// `$ENGINE_GIT_TOKEN`, so it is on no command line, in no URL and in no file git writes. git asks
 /// the helper only after the server answers 401, and redirects are off, so it goes to the one host
 /// of the URL.
-fn git_fetch(pins: &[String], allow_local: bool, token: Option<&str>, args: &[&str]) -> Command {
+fn git_fetch(
+    pins: &[String],
+    allow_local: bool,
+    token: Option<(&str, &str)>,
+    args: &[&str],
+) -> Command {
     let mut command = Command::new("git");
     command.arg("-c").arg("protocol.allow=never");
     for transport in ["https", "http"] {
@@ -360,19 +428,34 @@ fn git_fetch(pins: &[String], allow_local: bool, token: Option<&str>, args: &[&s
         command.arg("-c").arg("protocol.file.allow=always");
     }
     command.arg("-c").arg("http.followRedirects=false");
-    if let Some(token) = token {
+    if let Some((user, token)) = token {
         // The first, empty helper clears any helper from the system or global git config.
         command.arg("-c").arg("credential.helper=");
         command.arg("-c").arg(TOKEN_HELPER);
-        command.env(TOKEN_ENV, token);
+        command.env(TOKEN_USER_ENV, user).env(TOKEN_ENV, token);
     }
     command.args(pins).args(args).env("GIT_TERMINAL_PROMPT", "0");
     command
 }
 
 const TOKEN_ENV: &str = "ENGINE_GIT_TOKEN";
-/// `x-access-token` is the user name GitHub expects with an installation or user token.
-const TOKEN_HELPER: &str = "credential.helper=!f() { echo username=x-access-token; echo \"password=$ENGINE_GIT_TOKEN\"; }; f";
+const TOKEN_USER_ENV: &str = "ENGINE_GIT_USER";
+const TOKEN_HELPER: &str = "credential.helper=!f() { echo \"username=$ENGINE_GIT_USER\"; echo \"password=$ENGINE_GIT_TOKEN\"; }; f";
+
+/// The user name a forge expects next to an access token, by the host of the https URL: GitHub
+/// `x-access-token` (installation and user tokens), GitLab `oauth2`, Gitea, Forgejo and Codeberg
+/// `token`. Any other host gets `x-access-token`, which Gitea-like forges also accept.
+pub fn git_token_user(url: &str) -> &'static str {
+    let host =
+        guard::host_and_port(url).map(|(host, _)| host.to_ascii_lowercase()).unwrap_or_default();
+    if host.contains("gitlab") {
+        "oauth2"
+    } else if ["gitea", "forgejo", "codeberg"].iter().any(|name| host.contains(name)) {
+        "token"
+    } else {
+        "x-access-token"
+    }
+}
 
 /// A repository access token is one line of printable characters.
 pub fn validate_git_token(token: &str) -> Result<(), String> {
@@ -418,6 +501,7 @@ pub async fn fetch_git_with_token(
     let dest_arg = dest.to_str().ok_or("source directory is not valid UTF-8")?;
     let pins = guard::clone_pins(url, tools.allow_local_sources).await?;
     let (pins, local) = (pins.as_slice(), tools.allow_local_sources);
+    let token = token.map(|token| (git_token_user(url), token));
     match git_ref {
         Some(commit) if looks_like_commit(commit) => {
             run(git(&["init", "--quiet", dest_arg]), "git init", log, tools).await?;
@@ -472,6 +556,21 @@ pub struct Build<'a> {
     /// build arguments or image environment, never appear on a command line, and are masked in the
     /// build output.
     pub secrets: &'a [(String, String)],
+    pub options: BuildOptions<'a>,
+}
+
+/// What a git workload adds to a build: where in the repository it lives and what the build may
+/// use. All of it comes from the workload's spec; `Default` is "the whole repository, no limits
+/// beyond the builder's".
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BuildOptions<'a> {
+    /// Subdirectory that is the build context (`None`, empty or `/`: the repository root).
+    pub base_directory: Option<&'a str>,
+    /// Dockerfile relative to the base directory. Selects the Dockerfile strategy when
+    /// `strategy` is `None`.
+    pub dockerfile: Option<&'a str>,
+    pub memory_mb: Option<u64>,
+    pub cpus: Option<f64>,
 }
 
 /// Builds the image and returns the strategy that was used.
@@ -493,15 +592,37 @@ async fn build_inner(request: &Build<'_>, tools: &Tools, log: &Log) -> Result<St
     tokio::task::spawn_blocking(move || guard::refuse_escaping_symlinks(&tree))
         .await
         .map_err(|error| error.to_string())??;
-    let strategy = request.strategy.unwrap_or_else(|| detect(request.context));
+    // The base directory and the Dockerfile are resolved on the checked-out tree: whatever links
+    // it holds, the real path must stay under the repository (resp. the base directory).
+    let options = request.options;
+    let base_dir = match options.base_directory.map(clean_relative_path).transpose()?.flatten() {
+        Some(relative) => guard::resolve_inside(request.context, &relative, false)?,
+        None => request.context.to_path_buf(),
+    };
+    let dockerfile = match options.dockerfile.map(clean_relative_path).transpose()?.flatten() {
+        Some(relative) => Some(guard::resolve_inside(&base_dir, &relative, true)?),
+        None => None,
+    };
+    let strategy = request.strategy.unwrap_or_else(|| match dockerfile {
+        Some(_) => Strategy::Dockerfile,
+        None => detect(&base_dir),
+    });
     let _ = log.send(format!("build strategy: {}", strategy.name()));
-    let context = request.context.to_str().ok_or("source directory is not valid UTF-8")?;
+    if dockerfile.is_some() && strategy != Strategy::Dockerfile {
+        let _ = log.send("the Dockerfile path is not used by the Railpack strategy".to_owned());
+    }
+    let context = base_dir.to_str().ok_or("source directory is not valid UTF-8")?;
+    let builder = limited_builder(&options, tools, log).await?;
+    let builder = builder.as_deref().or(tools.builder.as_deref());
     match strategy {
         Strategy::Dockerfile => {
             let mut docker = Command::new("docker");
             docker.args(["buildx", "build", "--progress=plain", "--load", "-t", request.tag]);
-            if let Some(builder) = &tools.builder {
+            if let Some(builder) = builder {
                 docker.args(["--builder", builder]);
+            }
+            if let Some(file) = &dockerfile {
+                docker.arg("-f").arg(file);
             }
             for (key, value) in request.secrets {
                 let carrier = secret_env_name(key);
@@ -511,9 +632,75 @@ async fn build_inner(request: &Build<'_>, tools: &Tools, log: &Log) -> Result<St
             let masks = masks_for(request.secrets);
             run_masked(docker, "docker buildx build", log, tools, &masks).await?;
         }
-        Strategy::Railpack => railpack_build(request, context, tools, log).await?,
+        Strategy::Railpack => railpack_build(request, context, builder, tools, log).await?,
     }
     Ok(strategy)
+}
+
+/// The BuildKit builder that carries the limits of this build: the workload's own, else the
+/// engine's defaults. `None` when there are none (the configured builder is used as it is). One
+/// `docker-container` builder per limit pair, created on first use and reused, so its build cache
+/// survives (BuildKit has no per-build limit; the builder's container is what is limited).
+async fn limited_builder(
+    options: &BuildOptions<'_>,
+    tools: &Tools,
+    log: &Log,
+) -> Result<Option<String>, String> {
+    let memory_mb = options.memory_mb.or(tools.default_memory_mb);
+    let cpus = options.cpus.or(tools.default_cpus);
+    if memory_mb.is_none() && cpus.is_none() {
+        return Ok(None);
+    }
+    let name = limited_builder_name(memory_mb, cpus);
+    let mut inspect = Command::new("docker");
+    inspect.args(["buildx", "inspect", &name]);
+    let (quiet, _unused) = tokio::sync::mpsc::unbounded_channel();
+    if run(inspect, "docker buildx inspect", &quiet, tools).await.is_err() {
+        let _ = log.send(format!("creating the build builder {name}"));
+        let mut create = Command::new("docker");
+        create.args(limited_builder_create_args(&name, memory_mb, cpus));
+        // A parallel build may have created it in the meantime: look again before failing.
+        if let Err(error) = run(create, "docker buildx create", log, tools).await {
+            let mut again = Command::new("docker");
+            again.args(["buildx", "inspect", &name]);
+            run(again, "docker buildx inspect", &quiet, tools).await.map_err(|_| error)?;
+        }
+    }
+    Ok(Some(name))
+}
+
+/// `engine-build-<MiB>m-<millicpus>c`, 0 for "not limited".
+fn limited_builder_name(memory_mb: Option<u64>, cpus: Option<f64>) -> String {
+    format!("engine-build-{}m-{}c", memory_mb.unwrap_or(0), cpu_millis(cpus).unwrap_or(0))
+}
+
+fn cpu_millis(cpus: Option<f64>) -> Option<u64> {
+    cpus.filter(|cpus| cpus.is_finite() && *cpus > 0.0).map(|cpus| (cpus * 1000.0).round() as u64)
+}
+
+fn limited_builder_create_args(
+    name: &str,
+    memory_mb: Option<u64>,
+    cpus: Option<f64>,
+) -> Vec<String> {
+    let mut options: Vec<String> = Vec::new();
+    if let Some(mb) = memory_mb {
+        options.push(format!("memory={mb}m"));
+    }
+    if let Some(millis) = cpu_millis(cpus) {
+        // The CFS period is 100 ms: a quota of `millis * 100` microseconds is `millis / 1000` CPUs.
+        options.push("cpu-period=100000".to_owned());
+        options.push(format!("cpu-quota={}", (millis * 100).max(1000)));
+    }
+    let mut args: Vec<String> =
+        ["buildx", "create", "--name", name, "--driver", "docker-container"]
+            .map(String::from)
+            .into();
+    if !options.is_empty() {
+        args.push("--driver-opt".to_owned());
+        args.push(options.join(","));
+    }
+    args
 }
 
 /// `railpack prepare` runs on the host. `--env NAME` without a value makes Railpack read the value
@@ -540,6 +727,7 @@ fn prepare_command(
 async fn railpack_build(
     request: &Build<'_>,
     context: &str,
+    builder: Option<&str>,
     tools: &Tools,
     log: &Log,
 ) -> Result<(), String> {
@@ -568,7 +756,7 @@ async fn railpack_build(
         .unwrap_or_default();
 
     let mut buildx = Command::new("docker");
-    if let Some(builder) = &tools.builder {
+    if let Some(builder) = builder {
         buildx.args(["buildx", "--builder", builder]);
     } else {
         buildx.arg("buildx");
@@ -729,6 +917,7 @@ mod tests {
             strategy: Some(Strategy::Railpack),
             scratch: scratch.path(),
             secrets: &[],
+            options: BuildOptions::default(),
         };
         let (log, _lines) = tokio::sync::mpsc::unbounded_channel();
         let started = std::time::Instant::now();
@@ -751,13 +940,19 @@ mod tests {
 
     #[test]
     fn a_git_token_is_in_the_environment_only_never_on_the_command_line() {
-        let with =
-            git_fetch(&[], false, Some(SECRET), &["clone", "--", "https://example.com/a.git"]);
+        let with = git_fetch(
+            &[],
+            false,
+            Some(("x-access-token", SECRET)),
+            &["clone", "--", "https://example.com/a.git"],
+        );
         let std = with.as_std();
         assert!(std.get_args().all(|arg| !arg.to_string_lossy().contains(SECRET)));
         let env: Vec<_> = std.get_envs().collect();
         assert!(env.iter().any(|(key, value)| *key == TOKEN_ENV
             && value.is_some_and(|value| value == SECRET)));
+        assert!(env.iter().any(|(key, value)| *key == TOKEN_USER_ENV
+            && value.is_some_and(|value| value == "x-access-token")));
         // The helper only names the variable; the system's own helpers are cleared first.
         let args: Vec<String> =
             std.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
@@ -820,7 +1015,174 @@ mod tests {
     #[test]
     fn strategies_parse_by_name() {
         assert_eq!(Strategy::parse("railpack"), Some(Strategy::Railpack));
-        assert_eq!(Strategy::parse("nixpacks"), None);
+        assert_eq!(Strategy::parse("nixpacks"), None, "the spec maps it to railpack before this");
         assert_eq!(Strategy::Dockerfile.name(), "dockerfile");
+    }
+
+    #[test]
+    fn relative_paths_are_normalised_and_cannot_leave_the_repository() {
+        let clean = |path| clean_relative_path(path).unwrap();
+        // Coolify's defaults: the root, and a Dockerfile named from the root.
+        assert_eq!(clean("/"), None);
+        assert_eq!(clean(""), None);
+        assert_eq!(clean("/Dockerfile"), Some("Dockerfile".into()));
+        assert_eq!(clean("apps/web"), Some("apps/web".into()));
+        assert_eq!(clean("/apps/web/"), Some("apps/web".into()));
+        assert_eq!(clean("docker/Dockerfile.prod"), Some("docker/Dockerfile.prod".into()));
+        for bad in [
+            "..",
+            "../x",
+            "a/../b",
+            "a/..",
+            "/..",
+            "//etc/passwd",
+            "a//b",
+            "./a",
+            "a/./b",
+            "/a/b//",
+            "\\x",
+            "a\\b",
+            "a b",
+            "a\nb",
+            "a\0b",
+            "~/x",
+            "$HOME",
+            "a;b",
+            ".git",
+            "x/.git/config",
+            &"a/".repeat(200),
+        ] {
+            assert!(clean_relative_path(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_base_directory_and_dockerfile_are_resolved_under_the_checkout() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("Dockerfile"), "FROM scratch\n").unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("apps/web")).unwrap();
+        std::fs::write(repo.path().join("apps/web/Dockerfile.prod"), "FROM scratch\n").unwrap();
+        std::fs::write(repo.path().join("README"), "x").unwrap();
+        let root = repo.path().canonicalize().unwrap();
+
+        let base = guard::resolve_inside(repo.path(), "apps/web", false).unwrap();
+        assert_eq!(base, root.join("apps/web"));
+        assert!(guard::resolve_inside(&base, "Dockerfile.prod", true).is_ok());
+        assert!(guard::resolve_inside(repo.path(), "apps/missing", false).is_err());
+        assert!(guard::resolve_inside(repo.path(), "README", false).is_err(), "a file as base");
+        assert!(guard::resolve_inside(repo.path(), "apps/web", true).is_err(), "a dir as file");
+
+        // A link that leaves the checkout is refused, whatever it points at.
+        std::os::unix::fs::symlink(outside.path(), repo.path().join("escape")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("Dockerfile"),
+            repo.path().join("apps/web/Dockerfile.link"),
+        )
+        .unwrap();
+        let error = guard::resolve_inside(repo.path(), "escape", false).unwrap_err();
+        assert!(error.contains("outside"), "{error}");
+        assert!(guard::resolve_inside(&base, "Dockerfile.link", true).is_err());
+        // A link that stays inside is fine.
+        std::os::unix::fs::symlink("apps/web", repo.path().join("web")).unwrap();
+        assert!(guard::resolve_inside(repo.path(), "web", false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_build_in_a_subdirectory_with_an_escaping_link_is_refused_before_docker_runs() {
+        let outside = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("app")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), repo.path().join("app/leak")).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let request = Build {
+            context: repo.path(),
+            tag: "engine-test/never:1",
+            strategy: None,
+            scratch: scratch.path(),
+            secrets: &[],
+            options: BuildOptions { base_directory: Some("/app"), ..BuildOptions::default() },
+        };
+        let (log, _lines) = tokio::sync::mpsc::unbounded_channel();
+        let error = build(&request, &Tools::default(), &log).await.unwrap_err();
+        assert!(error.contains("symbolic link that points outside"), "{error}");
+        let request = Build {
+            options: BuildOptions { base_directory: Some("/../x"), ..BuildOptions::default() },
+            ..request
+        };
+        assert!(build(&request, &Tools::default(), &log).await.is_err());
+    }
+
+    #[test]
+    fn a_named_dockerfile_selects_the_dockerfile_strategy_under_the_base_directory() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("svc")).unwrap();
+        std::fs::write(repo.path().join("svc/prod.Dockerfile"), "FROM scratch\n").unwrap();
+        // `detect` looks only in the context, so the base directory decides.
+        assert_eq!(detect(repo.path()), Strategy::Railpack);
+        assert_eq!(detect(&repo.path().join("svc")), Strategy::Railpack);
+    }
+
+    #[test]
+    fn a_builder_with_limits_is_named_and_created_from_the_limits() {
+        assert_eq!(limited_builder_name(Some(2048), Some(1.5)), "engine-build-2048m-1500c");
+        assert_eq!(limited_builder_name(None, Some(0.5)), "engine-build-0m-500c");
+        assert_eq!(limited_builder_name(Some(512), None), "engine-build-512m-0c");
+        let args = limited_builder_create_args("n", Some(2048), Some(1.5));
+        assert_eq!(args[..6], ["buildx", "create", "--name", "n", "--driver", "docker-container"]);
+        assert_eq!(args[6], "--driver-opt");
+        assert_eq!(args[7], "memory=2048m,cpu-period=100000,cpu-quota=150000");
+        let memory_only = limited_builder_create_args("n", Some(512), None);
+        assert_eq!(memory_only[7], "memory=512m");
+        assert!(!limited_builder_create_args("n", None, None).iter().any(|a| a == "--driver-opt"));
+    }
+
+    #[tokio::test]
+    async fn no_limits_means_the_configured_builder_is_used_unchanged() {
+        let (log, _lines) = tokio::sync::mpsc::unbounded_channel();
+        let none = limited_builder(&BuildOptions::default(), &Tools::default(), &log).await;
+        assert_eq!(none, Ok(None));
+    }
+
+    #[test]
+    fn the_username_for_a_token_follows_the_forge() {
+        assert_eq!(git_token_user("https://github.com/o/r.git"), "x-access-token");
+        assert_eq!(git_token_user("https://gitlab.com/o/r.git"), "oauth2");
+        assert_eq!(git_token_user("https://gitlab.example.org/o/r.git"), "oauth2");
+        assert_eq!(git_token_user("https://gitea.example.org/o/r.git"), "token");
+        assert_eq!(git_token_user("https://codeberg.org/o/r.git"), "token");
+        assert_eq!(git_token_user("https://git.example.org/o/r.git"), "x-access-token");
+        // The credentials in a URL do not decide the host.
+        assert_eq!(git_token_user("https://gitlab@github.com/o/r.git"), "x-access-token");
+    }
+
+    #[tokio::test]
+    async fn stopping_a_build_takes_down_what_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let script = format!("sleep 60 & echo $! > {}; wait", pidfile.display());
+        let mut command = Command::new("sh");
+        command.args(["-c", &script]);
+        let (log, _lines) = tokio::sync::mpsc::unbounded_channel();
+        // Dropping the future is what a cancelled build does.
+        let _ = tokio::time::timeout(
+            Duration::from_millis(700),
+            run(command, "sh", &log, &Tools::default()),
+        )
+        .await;
+        let pid: u32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+        let alive = || {
+            std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while alive() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!alive(), "the grandchild survived the stopped build");
     }
 }

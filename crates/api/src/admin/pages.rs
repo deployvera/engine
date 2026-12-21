@@ -204,7 +204,7 @@ pub fn without_userinfo(url: &str) -> String {
 pub fn source_line(source: Option<&Source>) -> String {
     match source {
         None => "none".to_owned(),
-        Some(Source::Git { url, git_ref }) => {
+        Some(Source::Git { url, git_ref, .. }) => {
             format!("git {} at {}", without_userinfo(url), git_ref.as_deref().unwrap_or("default"))
         }
         Some(Source::Image { image }) => format!("image {}", without_userinfo(image)),

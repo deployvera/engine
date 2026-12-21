@@ -101,7 +101,12 @@ async fn a_shadow_release_is_built_measured_removed_and_never_run() {
     commit(repo.path(), &dockerfile(1));
 
     let spec = Spec {
-        health: Health { path: "/".into(), timeout_seconds: 60, interval_ms: 200 },
+        health: Health {
+            path: "/".into(),
+            timeout_seconds: 60,
+            interval_ms: 200,
+            ..Health::default()
+        },
         drain_seconds: 0,
         ..Spec::default()
     };
@@ -112,6 +117,8 @@ async fn a_shadow_release_is_built_measured_removed_and_never_run() {
             source: Some(Source::Git {
                 url: format!("file://{}", repo.path().display()),
                 git_ref: Some("main".into()),
+                base_directory: None,
+                dockerfile: None,
             }),
             port: Some(8080),
             hosts: vec![host.clone()],

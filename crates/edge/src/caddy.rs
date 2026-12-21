@@ -1,14 +1,27 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Translates the routing table into Caddy's JSON configuration and loads it.
 
+use contract::model::Edge;
 use serde_json::{Value, json};
 use std::cmp::Ordering;
 
-/// One domain name and the upstreams ("address:port") that serve it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One domain name and the upstreams ("address:port") that serve it, with the edge options of the
+/// workload that owns it (`spec.edge`; the default for a hand-written route).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Route {
     pub host: String,
     pub upstreams: Vec<String>,
+    pub edge: Edge,
+}
+
+impl Route {
+    pub fn new(host: &str, upstreams: &[&str]) -> Self {
+        Self {
+            host: host.to_owned(),
+            upstreams: upstreams.iter().map(|upstream| (*upstream).to_owned()).collect(),
+            edge: Edge::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +49,7 @@ pub fn is_valid(route: &Route) -> bool {
     contract::model::valid_host(&route.host)
         && !route.upstreams.is_empty()
         && route.upstreams.iter().all(|upstream| upstream_is_valid(upstream))
+        && route.edge.validate().is_ok()
 }
 
 /// Caddy takes the first route that matches, so an exact host must come before any wildcard that
@@ -68,9 +82,25 @@ pub fn render(routes: &[Route], options: &Options) -> (Value, Vec<String>) {
         .map(|route| {
             let upstreams: Vec<Value> =
                 route.upstreams.iter().map(|dial| json!({ "dial": dial })).collect();
-            json!({
-                "match": [{ "host": [route.host] }],
-                "handle": [{
+            // Headers first, so that the 401 of the authentication carries them too.
+            let mut handle: Vec<Value> = Vec::new();
+            if route.edge.noindex {
+                handle.push(json!({
+                    "handler": "headers",
+                    "response": { "set": { "X-Robots-Tag": ["noindex, nofollow"] } }
+                }));
+            }
+            if let Some(auth) = &route.edge.basic_auth {
+                handle.push(json!({
+                    "handler": "authentication",
+                    "providers": { "http_basic": {
+                        "accounts": [{ "username": auth.username, "password": auth.password_hash }],
+                        "hash": { "algorithm": "bcrypt" },
+                        "realm": "restricted"
+                    }}
+                }));
+            }
+            handle.push(json!({
                     "handler": "reverse_proxy",
                     "upstreams": upstreams,
                     "load_balancing": {
@@ -81,7 +111,10 @@ pub fn render(routes: &[Route], options: &Options) -> (Value, Vec<String>) {
                     // Caddy keeps an idle upstream connection for 2 minutes by default, and the
                     // controller reads every established connection as "somebody is connected".
                     "transport": { "protocol": "http", "keep_alive": { "idle_timeout": "30s" } }
-                }],
+            }));
+            json!({
+                "match": [{ "host": [route.host] }],
+                "handle": handle,
                 "terminal": true
             })
         })
@@ -138,7 +171,7 @@ mod tests {
     use super::*;
 
     fn route(host: &str, upstreams: &[&str]) -> Route {
-        Route { host: host.into(), upstreams: upstreams.iter().map(|u| u.to_string()).collect() }
+        Route::new(host, upstreams)
     }
 
     fn options() -> Options {
@@ -291,5 +324,81 @@ mod tests {
         // Without automatic HTTPS nothing is issued, whatever the ask setting says.
         let off = Options { automatic_https: false, ..ask };
         assert!(render(&[], &off).0["apps"].get("tls").is_none());
+    }
+
+    const HASH: &str = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy";
+
+    fn with_edge(host: &str, noindex: bool, basic_auth: bool) -> Route {
+        let mut route = Route::new(host, &["10.0.0.1:80"]);
+        route.edge.noindex = noindex;
+        route.edge.basic_auth = basic_auth.then(|| contract::model::BasicAuth {
+            username: "admin".into(),
+            password_hash: HASH.into(),
+        });
+        route
+    }
+
+    fn handlers(document: &Value, host: &str) -> Vec<String> {
+        let routes = document["apps"]["http"]["servers"]["engine"]["routes"].as_array().unwrap();
+        let route = routes.iter().find(|r| r["match"][0]["host"][0] == host).unwrap();
+        route["handle"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|handler| handler["handler"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn noindex_and_basic_auth_are_added_only_to_the_hosts_that_ask_for_them() {
+        let routes = [
+            with_edge("plain.example.com", false, false),
+            with_edge("hidden.example.com", true, false),
+            with_edge("locked.example.com", false, true),
+            with_edge("both.example.com", true, true),
+        ];
+        let (document, skipped) = render(&routes, &options());
+        assert!(skipped.is_empty());
+        assert_eq!(handlers(&document, "plain.example.com"), ["reverse_proxy"]);
+        assert_eq!(handlers(&document, "hidden.example.com"), ["headers", "reverse_proxy"]);
+        assert_eq!(handlers(&document, "locked.example.com"), ["authentication", "reverse_proxy"]);
+        // Headers first: the 401 of a locked host is not indexed either.
+        assert_eq!(
+            handlers(&document, "both.example.com"),
+            ["headers", "authentication", "reverse_proxy"]
+        );
+
+        let text = document.to_string();
+        assert_eq!(text.matches("X-Robots-Tag").count(), 2, "only the two hidden hosts");
+        assert_eq!(text.matches("http_basic").count(), 2, "only the two locked hosts");
+        let routes = document["apps"]["http"]["servers"]["engine"]["routes"].as_array().unwrap();
+        let hidden = routes.iter().find(|r| r["match"][0]["host"][0] == "hidden.example.com");
+        assert_eq!(
+            hidden.unwrap()["handle"][0]["response"]["set"]["X-Robots-Tag"],
+            json!(["noindex, nofollow"])
+        );
+        let locked = routes.iter().find(|r| r["match"][0]["host"][0] == "locked.example.com");
+        let provider = &locked.unwrap()["handle"][0]["providers"]["http_basic"];
+        assert_eq!(provider["accounts"], json!([{ "username": "admin", "password": HASH }]));
+        assert_eq!(provider["hash"], json!({ "algorithm": "bcrypt" }));
+    }
+
+    #[test]
+    fn a_route_with_a_plain_password_is_skipped_rather_than_served() {
+        let mut bad = with_edge("locked.example.com", false, true);
+        bad.edge.basic_auth.as_mut().unwrap().password_hash = "hunter2".into();
+        let (document, skipped) =
+            render(&[bad, route("ok.example.com", &["10.0.0.1:80"])], &options());
+        assert_eq!(skipped, ["locked.example.com"]);
+        assert!(!document.to_string().contains("hunter2"));
+        assert_eq!(handlers(&document, "ok.example.com"), ["reverse_proxy"]);
+    }
+
+    #[test]
+    fn a_route_without_edge_options_renders_exactly_as_before() {
+        let (document, _) = render(&[route("a.example.com", &["10.0.0.1:80"])], &options());
+        let text = document.to_string();
+        assert!(!text.contains("X-Robots-Tag") && !text.contains("authentication"));
+        assert_eq!(handlers(&document, "a.example.com"), ["reverse_proxy"]);
     }
 }

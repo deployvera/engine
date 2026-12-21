@@ -59,8 +59,9 @@ private network or behind the edge).
 | `GET /healthz` | No auth. |
 | `GET /v1/info` | API and schema version. |
 | `GET /v1/status` | Read scope. "Is the engine healthy": 200 when every check passes, 503 otherwise, same body either way. Checks: `database`, `schema` (at least the version this build needs), `docker`, `controller` and `edge` (each writes a heartbeat in `engine.heartbeats` on every pass; `docker` is not asked by the API, which runs without Docker access: it is the controller's last report of its own ping, and unknown, so not ok, while the controller's heartbeat is missing or stale; silent for more than 120 s / 180 s counts as down, and a component that never reported is down). `summary` adds workload count and release queue facts under `releases`: `queued`, `running`, `oldest_queued_seconds` and `failed_last_day` count **normal releases only** (shadow builds never make the platform look busy or unhealthy), and `shadow_queued` is the number of queued shadow builds (additive field). It is meant for a monitor or a person; `/healthz` stays the plain liveness answer of the API process. |
-| `GET/POST /v1/workloads`, `GET/PATCH/DELETE /v1/workloads/{id}` | Validation: id, port, hosts (lowercased, a host belongs to exactly one workload or route, otherwise 409), replicas 0 or 1, spec, git URL and ref, image reference. `PATCH` replaces `spec` as a whole. |
-| `POST .../deploy` | Optional `{"ref": ...}` (git) or `{"image": ...}` (image sources). Answers 202 with the queued release; a newer queued release cancels older queued ones. |
+| `GET/POST /v1/workloads`, `GET/PATCH/DELETE /v1/workloads/{id}` | Validation: id, port, hosts (lowercased, a host belongs to exactly one workload or route, otherwise 409), replicas 0 or 1, spec, git URL and ref, image reference. `PATCH` replaces `spec` as a whole. See "Spec fields for git apps" below. |
+| `POST .../deploy` | Optional `{"ref": ...}` and `{"git_token": ...}` (git) or `{"image": ...}` (image sources). Answers 202 with the queued release; a newer queued release cancels older queued ones. `git_token` is a read token for a private repository (slice 1): https URL only (400 otherwise, and 400 on image sources), 1 to 512 printable characters, kept for an hour in `engine.release_credentials` (the shadow-build mechanism, no schema change), given to git through a credential helper that reads an environment variable (never on a command line or in a file), masked in git's output, **deleted as soon as the clone has finished** (success or failure) and when the release is cancelled, replaced or failed; never on the release row, never returned, logged or audited. The user name that goes with it follows the host of the URL: GitHub and unknown hosts `x-access-token`, GitLab (host contains `gitlab`) `oauth2`, Gitea, Forgejo and Codeberg `token`. ssh URLs stay refused. |
+| `POST .../releases/{release}/cancel` | Deploy scope. Stops a `queued` or `building` normal release: the status becomes `cancelled` (error `cancelled by request`), its token is deleted, and the controller (which polls once a second) kills the build's whole process group, so the build slot is free within seconds. A release waiting for a build slot never starts. Calling it again on a cancelled release answers 200 with the same release (idempotent); 404 for an unknown release or another workload's; 409 for a release that is already `built`, `deploying`, `live`, `superseded` or `failed`, and for shadow builds (they yield to customer builds by themselves). |
 | `POST .../restart`, `.../rollback` | A new release of the live image, or of an earlier release (`{"release": id}`, default the last superseded one). They go through the same health-gated swap as a deploy. |
 | `POST .../stop`, `.../start` | Set desired replicas to 0 or 1; the controller removes or recreates the container and the route. |
 | `POST .../shadow-builds` | Deploy scope. Optional `{"ref": ..., "external": {"status": "finished" \| "failed" \| "cancelled", "seconds": number}, "git_token": "..."}`. `external` is what the platform saw the other builder do (Coolify's `coolify_status` and `coolify_duration_ms` / 1000; the admin Workloads page shows it next to the engine's result). `git_token` is a read token for a private repository: https URL only (400 otherwise), 1 to 512 printable characters, kept for an hour in `engine.release_credentials` (not on the release), given to git through a credential helper that reads an environment variable, masked in git's output, deleted when the release ends, never returned or audited. This endpoint is the "build only" release: a separate action, not a flag on `deploy`, so that no code path can turn a build-only release into a deployment (the database also refuses a shadow release in any deploy state). Queues a **shadow release** of a git workload: the controller builds it through the normal queue and limiter with the workload's build variables only, records `build_stats` (`seconds`, `image_bytes`, `strategy`), removes the image and ends it as `shadowed`. No container is started, no runtime variable is read, no route, replica count or generation changes. 202 with the release; 400 for an image source or invalid input; 409 for a workload without a source; 429 with `Retry-After` when more than `ENGINE_SHADOW_MAX_QUEUED` (default 3) shadow releases are queued or building engine-wide (the count and the insert run under one advisory lock, so the cap is exact even for concurrent callers). A shadow build is also **lower priority than every customer build**, and one at a time engine-wide: when it would start and a normal release is queued or building, or the host's one-minute load is above `ENGINE_SHADOW_MAX_LOAD` (default 70% of the CPUs, 0 turns it off), nothing is built and the release ends as `skipped_busy` (`build_stats.reason` is `customer_build` or `host_load`; no waiting, no retry: the platform may queue it again). A running one is stopped and queued again when a normal release is queued (its log says so) and is then skipped if the customer build is still there. A failed shadow build records `build_stats` `{"seconds", "error_class"}` with the class `clone`, `build`, `timeout`, `output_limit` or `other`. Shadow releases are not in `GET .../releases` (the deploy history); `GET .../releases/{release}` shows one, with `kind`, `external` and `build_stats`. |
@@ -73,8 +74,44 @@ private network or behind the edge).
 | `GET/POST /v1/tokens`, `DELETE /v1/tokens/{id}` | Admin. `POST {"name", "scopes"}` returns the token **once** (`enk_` plus 64 hex characters; only its SHA-256 is stored). `GET` lists names, scopes, creator, last use and revocation, never the token. `DELETE` revokes at once; the row stays so the audit log stays attributable. |
 | `GET /v1/audit?workload=&limit=` | Admin. Newest first: time, actor, method, path, status, workload. |
 
+**Spec fields for git apps (slice 1).** All optional and additive; `deny_unknown_fields` stays, and
+they live in the existing `source` and `spec` JSON, so there is no schema migration.
+
+- `source.base_directory`, `source.dockerfile` (git sources). Coolify's meaning: `base_directory`
+  is the build context inside the repository (`/` or unset: the root); `dockerfile` is relative to
+  the base directory, and a leading `/` means that directory (`/Dockerfile`). Setting `dockerfile`
+  without `spec.strategy` selects the Dockerfile strategy; Railpack builds in the base directory
+  too and ignores `dockerfile`. Checked when the workload is written and again on the checked-out
+  tree: relative only (a leading `/` is "from the root", never the host's), at most 255 bytes,
+  letters, digits and `._@+-/`, no `.`, `..`, empty or `.git` segments, no backslash; after the
+  checkout every symbolic link must stay in the tree and the real (canonical) path of the base
+  directory and of the Dockerfile must stay under the repository, else the build fails before
+  Docker runs.
+- `spec.strategy`: `nixpacks` is accepted on input and **stored and shown as `railpack`** (Nixpacks
+  apps are built with Railpack).
+- `spec.health.retries` (0 to 100, default 0 = only the timeout ends the wait) and
+  `spec.health.start_period_secs` (0 to 600, default 0). The start period is added to
+  `timeout_seconds`; probes that fail during it are not counted; a probe that succeeds in it makes
+  the container healthy. After it, `retries` failed probes in a row fail the deploy early (the old
+  release keeps serving).
+- `spec.build.memory_mb` (256 to 65536) and `spec.build.cpus` (0.1 to 64): limits of this
+  workload's builds. BuildKit has no per-build limit, so the build runs on a `docker-container`
+  buildx builder named `engine-build-<MiB>m-<millicpus>c`, created on first use with
+  `--driver-opt memory=...,cpu-period=100000,cpu-quota=...` and reused afterwards (its cache
+  survives, separate from the default builder's). Unset: `ENGINE_BUILD_MEMORY_MB` and
+  `ENGINE_BUILD_CPUS` of the controller, and when those are unset too, the configured
+  `ENGINE_BUILDER` (or Docker's own BuildKit) as before.
+- `spec.edge.noindex`: the edge adds `X-Robots-Tag: noindex, nofollow` to every response of the
+  workload's hosts (also the 401 of the basic authentication). `spec.edge.basic_auth`
+  `{"username", "password_hash"}`: Caddy `http_basic` in front of the workload's hosts. Only a
+  bcrypt hash is accepted (`$2a$`, `$2b$` or `$2y$`, cost 4 to 14, 60 characters; a plain password
+  is a 400 and is never stored); the user name is 1 to 64 printable characters without space,
+  colon, quote or backslash. The hash is part of `spec` and so visible to `read` tokens: it is a
+  hash, but treat it as a secret. Other hosts and workloads get none of it, and a route whose edge
+  options cannot be read is not served at all (it never falls back to "no password").
+
 **Scopes.** `read` (every `GET` except tokens and audit), `deploy` (deploy, restart, rollback,
-stop, start, queue a shadow build), `write` (create, change, delete workloads; replace environment variables), `admin`
+stop, start, cancel a build, queue a shadow build), `write` (create, change, delete workloads; replace environment variables), `admin`
 (tokens, audit, and everything else). They are independent except that `admin` includes all; a
 token for the panel's API would carry `read`, `deploy` and `write`, not `admin`.
 
