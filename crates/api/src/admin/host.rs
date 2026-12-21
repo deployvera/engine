@@ -17,7 +17,7 @@ const GROUP_W: i32 = 320;
 const COL_GAP: i32 = 24;
 const HEAD_H: i32 = 44;
 const PAD: i32 = 12;
-const CARD_H: i32 = 100;
+const CARD_H: i32 = 110;
 const CARD_GAP: i32 = 8;
 const WIDTH: i32 = LEFT * 2 + COLS * GROUP_W + (COLS - 1) * COL_GAP;
 const UNKNOWN_OWNER: &str = "sahibi bilinmiyor";
@@ -245,10 +245,14 @@ pub fn board(containers: &[&Container], owners: &HashMap<String, Owner>, mode: G
         let _ = write!(
             html,
             "<div class=\"group\" style=\"left:{x}px;top:{y}px;width:{GROUP_W}px;height:{height}px\">\
-             <span class=\"gt\">{}</span><span class=\"gs\">{} &middot; {}</span></div>",
+             <span class=\"gt\">{}</span><span class=\"gs\">{}</span></div>",
             esc(&group.title),
-            group.members.len(),
-            esc(&group.subtitle),
+            esc(&[group.members.len().to_string(), group.subtitle.clone()]
+                .iter()
+                .filter(|part| !part.is_empty())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" \u{b7} ")),
         );
     }
     let mut wires = String::new();
