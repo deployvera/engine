@@ -124,9 +124,9 @@ without a session is still redirected to the sign-in page.
 The **Host** page shows every Docker container on the server, not only the engine's workloads:
 engine workloads, Coolify applications and databases, Coolify core (`coolify`, `coolify-db`,
 `coolify-redis`, `coolify-realtime`, `coolify-proxy`), tailnet proxies and anything else. The board
-groups them **by network** (default; a container also gets a dashed wire to each further network it
-joins), **by owner** (engine / coolify app / coolify core / system) or **by customer**
-(`?group=customer`). A search box (`?q=`, matches name, image, uuid, customer number, email,
+groups them **by network** (default; a card names the further networks it joins, "also on: ..."), **by owner** (engine / coolify app / coolify core / system) or **by customer**
+(`?group=customer`). The group boxes flow in as many columns as the window is wide (CSS
+`columns: 300px`, a box never splits). A search box (`?q=`, matches name, image, uuid, customer number, email,
 project, plan) filters on the server and live in the browser. A card shows state (with health),
 image, cpu, memory, restarts and Docker's status text; it links to `/host/c/{id}` with the details,
 the owner and the actions. `/host/actions` lists the last 50 requests and their outcome.
