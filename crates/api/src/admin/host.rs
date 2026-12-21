@@ -119,6 +119,19 @@ struct Placed<'a> {
     members: Vec<&'a Container>,
 }
 
+/// Networks nearly every container joins (Coolify attaches all of them to `coolify`): grouping by
+/// them puts the whole host in one box, so a container is placed by its own internal network.
+const SHARED_NETWORKS: [&str; 4] = ["coolify", "bridge", "host", "none"];
+
+/// The network a container is grouped under: its first own (non-shared) network, else the first.
+fn primary_network(container: &Container) -> Option<&String> {
+    container
+        .networks
+        .iter()
+        .find(|name| !SHARED_NETWORKS.contains(&name.as_str()))
+        .or_else(|| container.networks.first())
+}
+
 fn group_key(
     container: &Container,
     mode: Group,
@@ -126,8 +139,16 @@ fn group_key(
 ) -> (String, String) {
     match mode {
         Group::Network => (
-            container.networks.first().cloned().unwrap_or_else(|| "(no network)".to_owned()),
-            String::new(),
+            primary_network(container).cloned().unwrap_or_else(|| "(no network)".to_owned()),
+            match (container.kind, owner_of(container, owners)) {
+                (Kind::CoolifyApp, Some(owner)) => [owner.customer.as_str(), owner.plan.as_str()]
+                    .iter()
+                    .filter(|part| !part.is_empty())
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(" \u{b7} "),
+                _ => String::new(),
+            },
         ),
         Group::Owner => (container.kind.label().to_owned(), String::new()),
         Group::Customer => match (container.kind, owner_of(container, owners)) {
@@ -163,9 +184,11 @@ fn card(container: &Container, owners: &HashMap<String, Owner>, mode: Group) -> 
     // The networks it also joins, as text: groups flow by the width of the window, so there is no
     // fixed position a wire could end at.
     let also = if mode == Group::Network && container.networks.len() > 1 {
-        let shown: Vec<String> =
-            container.networks.iter().skip(1).take(MAX_ALSO_ON).map(|n| esc(n)).collect();
-        let more = container.networks.len().saturating_sub(1 + MAX_ALSO_ON);
+        let primary = primary_network(container);
+        let others: Vec<&String> =
+            container.networks.iter().filter(|name| Some(*name) != primary).collect();
+        let shown: Vec<String> = others.iter().take(MAX_ALSO_ON).map(|n| esc(n)).collect();
+        let more = others.len().saturating_sub(MAX_ALSO_ON);
         let more = if more > 0 { format!(" +{more}") } else { String::new() };
         format!(
             "<span class=\"meta\" title=\"also on these networks\">also on: {}{more}</span>",
@@ -588,6 +611,19 @@ mod tests {
             network.contains("class=\"cols\"") && !network.contains("left:"),
             "flowing, not placed"
         );
+    }
+
+    #[test]
+    fn network_view_groups_by_the_own_network_not_the_shared_coolify_one() {
+        let mut app = container("app", Kind::CoolifyApp);
+        app.networks = vec!["coolify".into(), "dvsvc_abc".into()];
+        let mut core = container("core", Kind::CoolifyCore);
+        core.networks = vec!["coolify".into()];
+        assert_eq!(primary_network(&app).map(String::as_str), Some("dvsvc_abc"));
+        assert_eq!(primary_network(&core).map(String::as_str), Some("coolify"));
+        let html = board(&[&app, &core], &owners(), Group::Network);
+        assert!(html.contains("dvsvc_abc") && html.contains("also on: coolify"));
+        assert!(html.contains("DV-&lt;1&gt; \u{b7} Pro"), "the group names its owner");
     }
 
     #[test]
