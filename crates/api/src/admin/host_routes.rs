@@ -24,7 +24,7 @@ pub struct HostQuery {
 }
 
 /// The latest snapshot and its age; also tells the controller somebody is looking.
-async fn current(admin: &Admin) -> Result<(Snapshot, Option<f64>), Response> {
+pub(super) async fn current(admin: &Admin) -> Result<(Snapshot, Option<f64>), Response> {
     let client = admin.app.pool.get().await.map_err(failed)?;
     store::want(&client).await.map_err(failed)?;
     store::snapshot_get(&client).await.map_err(failed)
@@ -51,9 +51,11 @@ pub async fn host_page(
 ) -> Result<Response, Response> {
     let (snapshot, age) = current(&admin).await?;
     let (owners, status) = owners_of(&admin, &snapshot).await;
+    let found = admin.coolify.get_now(false).await;
+    let apps = super::customers::directory(coolify_data(&found).as_deref());
     let text: String = query.q.unwrap_or_default().chars().take(80).collect();
     let mode = Group::parse(query.group.as_deref());
-    let body = host::host_page(&snapshot, age, &owners, status, mode, &text);
+    let body = host::host_page(&snapshot, age, &owners, &apps, status, mode, &text);
     Ok(page(&me, "host", "Host", &body))
 }
 
@@ -103,10 +105,10 @@ pub struct CoolifyQuery {
 }
 
 /// Shown (with a 3 s reload) until the first answer from Coolify is in.
-const LOADING: &str = "Coolify'dan yükleniyor…";
-const RELOAD_WHILE_LOADING: &str = "<meta http-equiv=\"refresh\" content=\"3\">";
+pub(super) const LOADING: &str = "Coolify'dan yükleniyor…";
+pub(super) const RELOAD_WHILE_LOADING: &str = "<meta http-equiv=\"refresh\" content=\"3\">";
 
-fn coolify_notes(found: &super::coolify::Fetched) -> Vec<String> {
+pub(super) fn coolify_notes(found: &super::coolify::Fetched) -> Vec<String> {
     use super::coolify::Fetched;
     match found {
         Fetched::Disabled => {
@@ -120,7 +122,9 @@ fn coolify_notes(found: &super::coolify::Fetched) -> Vec<String> {
     }
 }
 
-fn coolify_data(found: &super::coolify::Fetched) -> Option<std::sync::Arc<super::coolify::Data>> {
+pub(super) fn coolify_data(
+    found: &super::coolify::Fetched,
+) -> Option<std::sync::Arc<super::coolify::Data>> {
     use super::coolify::Fetched;
     match found {
         Fetched::Ok(data) | Fetched::Refreshing(data) | Fetched::Failed(_, Some(data)) => {

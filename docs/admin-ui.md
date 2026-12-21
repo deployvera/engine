@@ -262,6 +262,63 @@ any other action name for the host target. Nothing else exists: no reboot, no pa
 volume prune, no `system prune -a`. Migration 10 only loosens two CHECK constraints of
 `engine.container_actions` to allow those rows.
 
+## Workloads (everything), Coolify resource detail and Erişim
+
+**Workloads** (`/workloads`) is one table: the engine's workloads plus every Coolify application,
+database and service (name, kind, owner `customer · plan` from the owner cache, status pill,
+domains from `fqdn` split on commas, `repo @ branch` or image, the newest deployment with short
+commit and age, a link to the container's Host card, and, when traffic is available, requests and
+5xx in the last 24 h). Filters (`kind`, `status` = running/stopped/other, `q` over name, domain,
+customer, email, source) and sorting (`sort` = name/kind/owner/status/deploy/requests/errors,
+`dir` = asc/desc) are query parameters handled on the server, so it all works without JS. A row
+opens `/workloads/coolify/{uuid}` for a Coolify resource (all allow-listed fields, project and
+environment, containers, backup schedules with executions for a database, up to 20 deployments of
+that application, owner, traffic over 1, 7 and 30 days) or the existing workload page for an
+engine one. Deployments come from Coolify's `/deployments` list, which only holds recent ones, and
+are matched to an application by its name. Secrets cannot appear: the same allow-list as the
+Coolify page applies.
+
+**Erişim** (`/access?days=1|7|30`) is the access map, from request statistics the DeployVera API
+keeps: `POST` to the owner lookup URL with its trailing `/owners` replaced by `/traffic` (same
+bearer token, no new setting; any other URL shape turns the feature off) with
+`{"uuids":[...at most 500...],"days":N}`; answer
+`{"days","traffic":{"<uuid>":{"requests","s2xx","s3xx","s4xx","s5xx","avg_ms","unique_ips",
+"last_request_at","countries":[{"code","requests"}]}},"totals":{"requests","unique_ips","countries"}}`
+(a uuid without traffic is absent; totals cover only the uuids sent, so all application and
+service uuids go in one call, in batches of 500 beyond that and their totals are added). It shows
+totals, countries as bars with flag emoji (`??` is a globe), the 20 busiest resources with owner,
+4xx/5xx rate and average time, and a per-customer roll-up, as plain HTML/CSS bars. Fetched on
+demand, cached in memory for 5 minutes per range, 5 s timeout (10 s for 30 days), one request set
+at a time. None of these pages ever waits for Coolify or the traffic endpoint: a cold cache shows
+a loading note with a 3 s reload while the fetch runs in the background, and an old answer is
+shown while a new one is fetched.
+
+## Canvas, Customers and search
+
+**Canvas** (`/`) is read-only. The server sends nodes and links as JSON (embedded in a
+`<script type="application/json">` block with every `<` escaped, refreshed from `/canvas.json` every 30 s
+while the tab is visible and on focus); `/static/topology.js` lays them out and draws them, setting text only
+through `textContent`. Zones are customers (`unknown` for resources the owner lookup does not know); inside a
+zone, groups are Coolify project / environment. Cards show name, status, first domain, owner, requests 24 h
+and the containers of the resource. Links are derived, never edited: application to the databases of the same
+environment and customer, and edge to every application with a domain (drawn only for the hovered or selected
+card; there are about a hundred). Camera: one world element with `translate/scale`, left-drag on empty space and
+middle-drag pan (4 px threshold), the wheel pans, ctrl/cmd+wheel and pinch zoom around the cursor, 25-200 %,
+buttons and ctrl/cmd +/-/0 step 1.2, fit uses 48 px padding (at least 60 % on first load); the camera is kept
+in `localStorage` `engine-canvas-view:<path>`. Clicking a card selects it and opens a side panel (details,
+domains as links, owner, traffic, links, Open); a quick double click opens the detail page; Esc closes. Filters
+`?customer=` and `?project=` and a highlight box (Enter fits the matches). Without script the same data is a
+plain list. Nothing on the page posts anything.
+
+**Customers** (`/customers`, `/customers/{code}`): one row per customer from the owner cache (containers,
+running, apps, dbs, domains, requests 24 h; search and sorting by query string). A customer page lists the
+Host cards of its containers and its Coolify resources with domains as links (`https://`, new tab,
+`rel="noopener noreferrer"`; anything that is not a plain domain or an http(s) URL stays text), repository,
+status, last deployment and traffic 24 h / 7 d. **Search**: the top-bar box (`/search?q=`) finds customers,
+domains, Coolify resources and containers; the Host search also matches domains and the Coolify name (joined
+by the container's resource uuid), and Host cards show the Coolify name as the title with the container name as
+the small line and the first domain underneath.
+
 ## Mutating actions
 
 The container actions above are the first mutating routes. The rule stands for every later one:

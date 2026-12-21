@@ -14,20 +14,24 @@
 mod canvas;
 mod coolify;
 mod coolify_view;
+mod customers;
 mod host;
 mod host_routes;
+mod inventory;
+mod inventory_routes;
 mod owners;
 mod pages;
 mod server;
 mod session;
 mod throttle;
+mod traffic;
 mod verify;
 
 use crate::AppState;
 use crate::access::{Actor, Scope, identify, record};
 use axum::body::Body;
 use axum::extract::connect_info::IntoMakeServiceWithConnectInfo;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, Path, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, Path, Query, Request, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, ORIGIN, REFERRER_POLICY,
     RETRY_AFTER, SET_COOKIE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
@@ -65,6 +69,7 @@ const OWNER_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 const COOLIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 const CANVAS_JS: &str = include_str!("canvas.js");
+const TOPOLOGY_JS: &str = include_str!("topology.js");
 
 /// What `ENGINE_ADMIN_LISTEN` and `ENGINE_ADMIN_ALLOWED_HOSTS` say, already checked.
 pub struct Settings {
@@ -134,6 +139,7 @@ struct Admin {
     throttle: Arc<Mutex<Throttle>>,
     owners: Arc<owners::Owners>,
     coolify: Arc<coolify::Coolify>,
+    traffic: Arc<traffic::Traffic>,
 }
 
 /// A std mutex, never held across an await point.
@@ -186,6 +192,9 @@ pub fn router(
         throttle: Arc::new(Mutex::new(Throttle::default())),
         owners: Arc::new(owners::Owners::new(settings.owners.clone(), OWNER_LOOKUP_TIMEOUT)),
         coolify: Arc::new(coolify::Coolify::new(settings.coolify.clone(), COOLIFY_TIMEOUT)),
+        traffic: Arc::new(traffic::Traffic::new(
+            settings.owners.as_ref().and_then(|config| config.sibling("traffic")),
+        )),
     };
     // Warm the Coolify cache once, in the background, so the first click after a start is instant.
     if tokio::runtime::Handle::try_current().is_ok() {
@@ -198,6 +207,8 @@ pub fn router(
         .route("/", get(canvas_page))
         .route("/status", get(index))
         .route("/static/canvas.js", get(canvas_js))
+        .route("/static/topology.js", get(topology_js))
+        .route("/canvas.json", get(canvas_json))
         .route("/coolify", get(host_routes::coolify_page))
         .route("/verify", get(host_routes::verify_page))
         .route("/server", get(host_routes::server_page))
@@ -205,7 +216,12 @@ pub fn router(
         .route("/host.json", get(host_routes::host_json))
         .route("/host/c/{id}", get(host_routes::container_page))
         .route("/host/actions", get(host_routes::actions_page).post(host_routes::post_action))
-        .route("/workloads", get(workloads))
+        .route("/workloads", get(inventory_routes::workloads))
+        .route("/workloads/coolify/{uuid}", get(inventory_routes::coolify_detail))
+        .route("/access", get(inventory_routes::access))
+        .route("/customers", get(inventory_routes::customers))
+        .route("/customers/{code}", get(inventory_routes::customer))
+        .route("/search", get(inventory_routes::search))
         .route("/workloads/{id}", get(workload))
         .route("/workloads/{id}/releases/{release}", get(release))
         .route("/logout", post(logout))
@@ -442,12 +458,9 @@ async fn canvas_js() -> Response {
     ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], CANVAS_JS).into_response()
 }
 
-/// The landing page: every workload with its newest release, and the sleep flag, from the same
-/// store calls the other pages use (one `list_releases` per workload, limit 1).
-async fn canvas_page(
-    State(admin): State<Admin>,
-    Extension(me): Extension<Signed>,
-) -> Result<Response, Response> {
+/// Every workload with its newest release and the sleep flag, from the same store calls the other
+/// pages use (one `list_releases` per workload, limit 1).
+async fn canvas_entries(admin: &Admin) -> Result<Vec<canvas::Entry>, Response> {
     let client = admin.app.pool.get().await.map_err(failed)?;
     let list = store::list_workloads(&client).await.map_err(failed)?;
     let asleep: std::collections::HashSet<String> = store::sleep_states(&client)
@@ -467,16 +480,34 @@ async fn canvas_page(
         let asleep = asleep.contains(&workload.id);
         entries.push(canvas::Entry { workload, latest, asleep });
     }
-    Ok(page(&me, "canvas", "Canvas", &canvas::canvas(&entries)))
+    Ok(entries)
 }
 
-async fn workloads(
+/// The landing page: the read-only board of everything (see `canvas.rs`).
+async fn canvas_page(
     State(admin): State<Admin>,
     Extension(me): Extension<Signed>,
+    Query(query): Query<inventory_routes::CanvasQuery>,
 ) -> Result<Response, Response> {
-    let client = admin.app.pool.get().await.map_err(failed)?;
-    let list = store::list_workloads(&client).await.map_err(failed)?;
-    Ok(page(&me, "workloads", "Workloads", &pages::workloads(&list)))
+    let entries = canvas_entries(&admin).await?;
+    let view = inventory_routes::canvas_view(&admin, &entries, query).await;
+    let mut body = inventory_routes::notes_html(&view.notes, view.loading);
+    body.push_str(&canvas::page(&view.value, &view.filter));
+    Ok(page(&me, "canvas", "Canvas", &body))
+}
+
+/// What the open board refreshes from every 30 s: the same JSON the page embeds.
+async fn canvas_json(
+    State(admin): State<Admin>,
+    Query(query): Query<inventory_routes::CanvasQuery>,
+) -> Result<Response, Response> {
+    let entries = canvas_entries(&admin).await?;
+    let view = inventory_routes::canvas_view(&admin, &entries, query).await;
+    Ok(axum::Json(view.value).into_response())
+}
+
+async fn topology_js() -> Response {
+    ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], TOPOLOGY_JS).into_response()
 }
 
 async fn workload(

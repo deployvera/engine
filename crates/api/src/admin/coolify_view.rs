@@ -13,7 +13,7 @@ fn cell(item: &Item, key: &str) -> String {
     esc(item.get(key).map_or("-", String::as_str))
 }
 
-fn status_pill(status: &str) -> String {
+pub fn status_pill(status: &str) -> String {
     let class = if status.starts_with("running") && !status.contains("unhealthy") {
         "ok"
     } else if status.starts_with("running")

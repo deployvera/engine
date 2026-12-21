@@ -4,6 +4,7 @@
 //! restart requests and their history. The API never touches Docker: it reads the snapshot the
 //! controller keeps in the database and queues requests the controller executes.
 
+use super::customers::Apps;
 use super::owners::{Lookup, Owner};
 use super::pages::{esc, pill};
 use contract::host::{self, ActionRow, Container, Kind, Snapshot};
@@ -86,7 +87,7 @@ fn owner_of<'a>(container: &Container, owners: &'a HashMap<String, Owner>) -> Op
 }
 
 /// What a search matches: names, image and, for customer containers, the cached owner.
-fn haystack(container: &Container, owners: &HashMap<String, Owner>) -> String {
+fn haystack(container: &Container, owners: &HashMap<String, Owner>, apps: &Apps) -> String {
     let mut text = format!(
         "{} {} {} {}",
         container.name,
@@ -105,12 +106,20 @@ fn haystack(container: &Container, owners: &HashMap<String, Owner>) -> String {
             owner.service_label.as_deref().unwrap_or("")
         );
     }
+    if let Some(app) = container.resource_uuid.as_ref().and_then(|uuid| apps.get(uuid)) {
+        let _ = write!(text, " {} {}", app.name, app.domains.join(" "));
+    }
     text.to_lowercase()
 }
 
-pub fn matches(container: &Container, owners: &HashMap<String, Owner>, query: &str) -> bool {
+pub fn matches(
+    container: &Container,
+    owners: &HashMap<String, Owner>,
+    apps: &Apps,
+    query: &str,
+) -> bool {
     let query = query.trim().to_lowercase();
-    query.is_empty() || haystack(container, owners).contains(&query)
+    query.is_empty() || haystack(container, owners, apps).contains(&query)
 }
 
 struct Placed<'a> {
@@ -167,16 +176,34 @@ fn group_key(
     }
 }
 
-fn card(container: &Container, owners: &HashMap<String, Owner>, mode: Group) -> String {
+fn card(
+    container: &Container,
+    owners: &HashMap<String, Owner>,
+    apps: &Apps,
+    mode: Group,
+) -> String {
     let (class, label) = state_look(container);
     let owner_line = match (container.kind, owner_of(container, owners)) {
         (Kind::CoolifyApp, Some(owner)) => {
-            let service = owner.service_label.as_deref().unwrap_or(&owner.project);
+            // The owner's project is literally "PROJECT" for some deployments: say the plan then.
+            let service = owner
+                .service_label
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or(Some(owner.project.as_str()).filter(|p| !p.is_empty() && *p != "PROJECT"))
+                .unwrap_or(&owner.plan);
             format!("{} \u{b7} {}", owner.customer, service)
         }
         (Kind::CoolifyApp, None) => UNKNOWN_OWNER.to_owned(),
         (kind, _) => kind.label().to_owned(),
     };
+    let app = container.resource_uuid.as_ref().and_then(|uuid| apps.get(uuid));
+    // The human name on top, the container's own name small underneath (never the same twice).
+    let (title, second) = match app {
+        Some(app) => (app.name.as_str(), container.name.as_str()),
+        None => (container.name.as_str(), container.image.as_str()),
+    };
+    let domain = app.and_then(|a| a.domains.first()).map_or("", String::as_str);
     let mut ports = container.ports.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
     if container.ports.len() > 2 {
         ports.push_str(" ...");
@@ -199,16 +226,18 @@ fn card(container: &Container, owners: &HashMap<String, Owner>, mode: Group) -> 
     };
     format!(
         "<a class=\"node ct hc\" href=\"/host/c/{id}\" data-id=\"{id}\" data-q=\"{q}\">\
-         <span class=\"row\"><span class=\"t mono\" title=\"{name}\">{name}</span>\
+         <span class=\"row\"><span class=\"t\" title=\"{name}\">{name}</span>\
          <span class=\"pill js-state {class}\">{label}</span></span>\
          <span class=\"sub mono\" title=\"{image}\">{image}</span>\
+         <span class=\"meta mono\">{domain}</span>\
          <span class=\"meta js-stats\">{stats}</span>\
          <span class=\"meta\">{owner} {ports}</span>{also}</a>",
         id = esc(&container.id),
-        q = esc(&haystack(container, owners)),
-        name = esc(&container.name),
+        q = esc(&haystack(container, owners, apps)),
+        name = esc(title),
+        domain = esc(domain),
         label = esc(&label),
-        image = esc(&container.image),
+        image = esc(second),
         stats = esc(&stats_line(container)),
         owner = esc(&owner_line),
         ports = esc(&ports),
@@ -218,7 +247,12 @@ fn card(container: &Container, owners: &HashMap<String, Owner>, mode: Group) -> 
 /// The board for the (already filtered) containers: one box per group, flowing in as many columns
 /// as the window is wide (CSS `columns`, boxes never split); a card in network mode names the
 /// further networks it joins.
-pub fn board(containers: &[&Container], owners: &HashMap<String, Owner>, mode: Group) -> String {
+pub fn board(
+    containers: &[&Container],
+    owners: &HashMap<String, Owner>,
+    apps: &Apps,
+    mode: Group,
+) -> String {
     if containers.is_empty() {
         return "<p>No containers match.</p>".to_owned();
     }
@@ -247,7 +281,7 @@ pub fn board(containers: &[&Container], owners: &HashMap<String, Owner>, mode: G
             esc(&count),
         );
         for container in &group.members {
-            html.push_str(&card(container, owners, mode));
+            html.push_str(&card(container, owners, apps, mode));
         }
         html.push_str("</section>");
     }
@@ -303,12 +337,13 @@ pub fn host_page(
     snapshot: &Snapshot,
     age: Option<f64>,
     owners: &HashMap<String, Owner>,
+    apps: &Apps,
     status: Lookup,
     mode: Group,
     query: &str,
 ) -> String {
     let shown: Vec<&Container> =
-        snapshot.containers.iter().filter(|c| matches(c, owners, query)).collect();
+        snapshot.containers.iter().filter(|c| matches(c, owners, apps, query)).collect();
     let tab = |group: Group, label: &str| {
         let on = if group == mode { " class=\"on\"" } else { "" };
         let q = if query.is_empty() {
@@ -323,7 +358,7 @@ pub fn host_page(
         "<div class=\"bar\"><form method=\"get\" action=\"/host\" class=\"find\">\
          <input type=\"hidden\" name=\"group\" value=\"{group}\">\
          <input id=\"q\" type=\"search\" name=\"q\" value=\"{query}\" maxlength=\"80\" \
-          placeholder=\"search email, customer, project, name\" autocomplete=\"off\">\
+          placeholder=\"search email, customer, domain, name\" autocomplete=\"off\">\
          <button>Search</button></form>\
          <span class=\"tabs\">{}{}{}</span>\
          <span id=\"host-age\">{}</span>\
@@ -334,7 +369,7 @@ pub fn host_page(
         tab(Group::Owner, "By owner"),
         age_html,
         owner_note(status),
-        board(&shown, owners, mode),
+        board(&shown, owners, apps, mode),
         group = mode.key(),
         query = esc(query),
     )
@@ -593,7 +628,7 @@ mod tests {
     fn the_board_escapes_names_owners_and_images() {
         let mut hostile = container("<img src=x onerror=1>", Kind::CoolifyApp);
         hostile.image = "\"><script>".into();
-        let html = board(&[&hostile], &owners(), Group::Customer);
+        let html = board(&[&hostile], &owners(), &Apps::new(), Group::Customer);
         assert!(!html.contains("<img") && !html.contains("<script>") && !html.contains("DV-<1>"));
         assert!(html.contains("DV-&lt;1&gt;") && html.contains("a@example.com"));
         assert!(html.contains("href=\"/host/c/0123456789ab\""));
@@ -606,7 +641,8 @@ mod tests {
         );
         assert!(Group::parse(Some("network")) == Group::Network);
         assert!(Group::parse(Some("owner")) == Group::Owner);
-        let html = board(&[&container("one", Kind::CoolifyApp)], &owners(), Group::Customer);
+        let html =
+            board(&[&container("one", Kind::CoolifyApp)], &owners(), &Apps::new(), Group::Customer);
         for key in ["out", "reset", "in", "fit"] {
             assert!(html.contains(&format!("data-z=\"{key}\"")), "{key}");
         }
@@ -619,9 +655,9 @@ mod tests {
         let known = container("one", Kind::CoolifyApp);
         let mut unknown = container("two", Kind::CoolifyApp);
         unknown.resource_uuid = Some("zzzzzzzzzzzzzzzzzzzz9999".into());
-        let html = board(&[&known, &unknown], &owners(), Group::Customer);
+        let html = board(&[&known, &unknown], &owners(), &Apps::new(), Group::Customer);
         assert!(html.contains("sahibi bilinmiyor") && html.contains("DV-&lt;1&gt;"));
-        let network = board(&[&known, &unknown], &owners(), Group::Network);
+        let network = board(&[&known, &unknown], &owners(), &Apps::new(), Group::Network);
         assert!(network.contains("also on: "), "a container on two networks names the second");
         assert!(!html.contains("also on: "), "only the network view shows it");
         assert!(
@@ -638,7 +674,7 @@ mod tests {
         core.networks = vec!["coolify".into()];
         assert_eq!(primary_network(&app).map(String::as_str), Some("dvsvc_abc"));
         assert_eq!(primary_network(&core).map(String::as_str), Some("coolify"));
-        let html = board(&[&app, &core], &owners(), Group::Network);
+        let html = board(&[&app, &core], &owners(), &Apps::new(), Group::Network);
         assert!(html.contains("dvsvc_abc") && html.contains("also on: coolify"));
         assert!(html.contains("DV-&lt;1&gt; \u{b7} Pro"), "the group names its owner");
     }
@@ -646,10 +682,10 @@ mod tests {
     #[test]
     fn search_runs_over_cached_owners() {
         let one = container("one", Kind::CoolifyApp);
-        assert!(matches(&one, &owners(), "A@EXAMPLE.com"));
-        assert!(matches(&one, &owners(), "dv-<1>"));
-        assert!(!matches(&one, &owners(), "nobody"));
-        assert!(matches(&one, &HashMap::new(), ""));
+        assert!(matches(&one, &owners(), &Apps::new(), "A@EXAMPLE.com"));
+        assert!(matches(&one, &owners(), &Apps::new(), "dv-<1>"));
+        assert!(!matches(&one, &owners(), &Apps::new(), "nobody"));
+        assert!(matches(&one, &HashMap::new(), &Apps::new(), ""));
     }
 
     #[test]

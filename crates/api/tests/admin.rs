@@ -296,10 +296,41 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
     };
     assert!(status_page.contains("controller") && status_page.contains("Summary"));
     assert!(list_page.contains(&format!("href=\"/workloads/{id}\"")));
-    // The Canvas is the landing page: a node per workload and its release, linked, no inline script.
-    assert!(canvas_page.contains(&format!("href=\"/workloads/{id}\" style=")));
-    assert!(canvas_page.contains(&format!("href=\"/workloads/{id}/releases/{number}\"")));
-    assert!(canvas_page.contains("<svg") && canvas_page.contains("src=\"/static/canvas.js\""));
+    assert!(
+        list_page.contains("<option value=\"engine\">engine</option>"),
+        "the one table with filters"
+    );
+    assert!(!list_page.contains("loading"), "no Coolify configured: nothing to wait for");
+    // The access map and the Coolify detail need their upstreams; without them they say so, or 404.
+    let access = ui.get("/access", Some(&cookie)).await;
+    assert_eq!(access.status(), StatusCode::OK);
+    assert!(access.text().await.unwrap().contains("not configured"));
+    assert_eq!(
+        ui.get("/workloads/coolify/not-a-uuid", Some(&cookie)).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(ui.get("/access", None).await.status(), StatusCode::SEE_OTHER);
+    for path in ["/customers", "/search?q=shop", "/customers?q=<x>&sort=zz"] {
+        assert_eq!(ui.get(path, Some(&cookie)).await.status(), StatusCode::OK, "{path}");
+    }
+    assert_eq!(ui.get("/customers/a%2Fb", Some(&cookie)).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(ui.get("/customers/UNKNOWN1", Some(&cookie)).await.status(), StatusCode::NOT_FOUND);
+    // The Canvas is the landing page: read-only, its data as JSON (no `<`), a list without script.
+    assert!(
+        canvas_page.contains(&format!("href=\"/workloads/{id}\"")),
+        "the no-script list links the workload"
+    );
+    assert!(
+        canvas_page.contains("id=\"cv-data\"")
+            && canvas_page.contains("src=\"/static/topology.js\"")
+    );
+    assert!(
+        !canvas_page.contains("<script>")
+            && !canvas_page.contains("<form method=\"post\" action=\"/host")
+    );
+    let json = ui.get("/canvas.json", Some(&cookie)).await;
+    assert_eq!(json.status(), StatusCode::OK);
+    assert!(json.text().await.unwrap().contains(&format!("engine:{id}")));
     assert!(!canvas_page.contains("<script>"));
     assert!(workload_page.contains("API_KEY") && workload_page.contains("NPM_TOKEN"));
     assert!(workload_page.contains("<td>build</td>") && workload_page.contains("<td>runtime</td>"));
