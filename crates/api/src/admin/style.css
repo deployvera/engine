@@ -84,8 +84,13 @@ form.act{display:inline-flex;gap:6px;margin:0 12px 10px 0}form.act input[name=co
 .cvview.panning,.cvview.panning *{cursor:grabbing!important}
 .cvworld{position:absolute;left:0;top:0;transform-origin:0 0}
 .cvworld .edges{position:absolute;left:0;top:0;overflow:visible;pointer-events:none}
-.edge{fill:none;stroke:#6b7280;stroke-width:1.75}.edge.lazy{display:none}.edge.lazy.show{display:inline}
-.edge.hot{stroke:#e5e7eb;stroke-width:2.5}.edge.fade{opacity:.2}
+.edge{fill:none;stroke:rgba(255,255,255,var(--a,.14));stroke-width:var(--w,1.25px);vector-effect:non-scaling-stroke}
+.edge.stub{stroke-dasharray:4 4;stroke-width:1px}
+.edge.hot{stroke:var(--lime);stroke-width:max(var(--w,1.25px),2px);stroke-opacity:1}
+.card.mini{padding:4px 10px;height:38px;box-sizing:border-box;overflow:hidden;gap:1px}.card.mini .c1{gap:6px}.card.mini .t{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.card.mini .rq{font-size:11px;color:var(--muted,#9ca3af)}.card.mini .url{font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.card.customer{border-color:#3d4a1c;height:46px}.edge.fade{opacity:.06}.nolinks .edges{display:none}
+.zh{cursor:grab}.card.dragging{z-index:5;box-shadow:0 8px 24px #000}
+.cvctl button.on{color:var(--lime)}
 .zone{position:absolute;border:1px solid var(--line);border-radius:16px;background:rgba(255,255,255,.025)}
 .zh{display:flex;align-items:center;gap:10px;height:40px;padding:0 16px;font-size:12px}
 .zn{font-weight:600}.zc{margin-left:auto;display:flex;align-items:center;gap:4px}
