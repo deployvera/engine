@@ -19,6 +19,9 @@ mod host;
 mod host_routes;
 mod inventory;
 mod inventory_routes;
+mod ops;
+mod ops_routes;
+mod ops_view;
 mod owners;
 mod pages;
 mod server;
@@ -26,6 +29,7 @@ mod session;
 mod throttle;
 mod traffic;
 mod verify;
+mod workload_form;
 
 use crate::AppState;
 use crate::access::{Actor, Scope, identify, record};
@@ -58,7 +62,7 @@ const CLEAR_COOKIE: &str = "engine_admin=; HttpOnly; SameSite=Strict; Path=/; Ma
 const FORM_LIMIT: usize = 4096;
 
 const CONTENT_SECURITY: &str = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; \
-     form-action 'self'; frame-ancestors 'none'";
+     form-action 'self'; frame-ancestors 'none'; connect-src 'self'";
 
 /// The one script (drag to pan the Canvas), served from this listener behind the login.
 /// The owner lookup never holds a page longer than this.
@@ -70,6 +74,7 @@ const COOLIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 const CANVAS_JS: &str = include_str!("canvas.js");
 const TOPOLOGY_JS: &str = include_str!("topology.js");
+const LOGS_JS: &str = include_str!("logs.js");
 
 /// What `ENGINE_ADMIN_LISTEN` and `ENGINE_ADMIN_ALLOWED_HOSTS` say, already checked.
 pub struct Settings {
@@ -227,7 +232,15 @@ pub fn router(
         .route("/customers", get(inventory_routes::customers))
         .route("/customers/{code}", get(inventory_routes::customer))
         .route("/search", get(inventory_routes::search))
+        .route("/workloads/new", get(ops_routes::create_page).post(ops_routes::create))
         .route("/workloads/{id}", get(workload))
+        .route("/workloads/{id}/edit", get(ops_routes::edit_page).post(ops_routes::edit))
+        .route("/workloads/{id}/actions/{action}", post(ops_routes::action))
+        .route("/workloads/{id}/env/set", post(ops_routes::env_set))
+        .route("/workloads/{id}/env/remove", post(ops_routes::env_remove))
+        .route("/workloads/{id}/logs", get(ops_routes::logs_page))
+        .route("/workloads/{id}/logs/stream", get(ops_routes::logs_stream))
+        .route("/static/logs.js", get(logs_js))
         .route("/workloads/{id}/releases/{release}", get(release))
         .route("/logout", post(logout))
         .route_layer(middleware::from_fn(require_csrf))
@@ -515,10 +528,20 @@ async fn topology_js() -> Response {
     ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], TOPOLOGY_JS).into_response()
 }
 
+async fn logs_js() -> Response {
+    ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], LOGS_JS).into_response()
+}
+
+#[derive(Deserialize)]
+struct Done {
+    done: Option<String>,
+}
+
 async fn workload(
     State(admin): State<Admin>,
     Extension(me): Extension<Signed>,
     Path(id): Path<String>,
+    Query(done): Query<Done>,
 ) -> Result<Response, Response> {
     let client = admin.app.pool.get().await.map_err(failed)?;
     let Some(found) = store::get_workload(&client, &id).await.map_err(failed)? else {
@@ -526,7 +549,12 @@ async fn workload(
     };
     let env = store::env_entries(&client, &id).await.map_err(failed)?;
     let releases = store::list_releases(&client, &id, pages::RELEASE_ROWS).await.map_err(failed)?;
-    Ok(page(&me, "workloads", &found.id, &pages::workload(&found, &env, &releases)))
+    // The console under the details: only the buttons this session's token may use (ops_view).
+    let notice = done.done.as_deref().and_then(ops::notice);
+    let mut body = notice.map(|text| format!("<p class=\"ok\">{text}</p>")).unwrap_or_default();
+    body.push_str(&pages::workload(&found, &env, &releases));
+    body.push_str(&ops_view::panel(&me.csrf, ops_routes::can(&me), &found, &env, &releases));
+    Ok(page(&me, "workloads", &found.id, &body))
 }
 
 async fn release(

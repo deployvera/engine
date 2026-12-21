@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The create and edit forms: what the operator types becomes the JSON body the `/v1` handlers
+//! take (`workloads::create`, `workloads::update`), which stay the only place that validates it.
+//! This module only turns text fields into that JSON (and refuses what is not even a number), and
+//! draws the forms.
+
+use super::pages::{csrf_field, esc, source_line, without_userinfo};
+use contract::model::{Source, Workload};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct WorkloadForm {
+    pub id: String,
+    /// `git`, `image` or empty (no source yet).
+    pub kind: String,
+    pub url: String,
+    pub git_ref: String,
+    pub image: String,
+    /// `dockerfile`, `railpack` or empty (detect).
+    pub strategy: String,
+    pub port: String,
+    /// Space, comma or line separated.
+    pub hosts: String,
+    pub replicas: String,
+    pub confirm: String,
+}
+
+fn hosts_of(text: &str) -> Vec<String> {
+    text.split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|host| !host.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn number(label: &str, text: &str) -> Result<Option<i64>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    text.parse().map(Some).map_err(|_| format!("{label} must be a whole number"))
+}
+
+fn source_of(form: &WorkloadForm) -> Result<Option<Value>, String> {
+    let git_ref = form.git_ref.trim();
+    match form.kind.as_str() {
+        "git" if form.url.trim().is_empty() => Err("a git source needs a URL".to_owned()),
+        "git" if git_ref.is_empty() => Ok(Some(json!({"kind": "git", "url": form.url.trim()}))),
+        "git" => Ok(Some(json!({"kind": "git", "url": form.url.trim(), "ref": git_ref}))),
+        "image" if form.image.trim().is_empty() => Err("an image source needs an image".to_owned()),
+        "image" => Ok(Some(json!({"kind": "image", "image": form.image.trim()}))),
+        "" => Ok(None),
+        _ => Err("source must be git, image or none".to_owned()),
+    }
+}
+
+fn strategy_of(form: &WorkloadForm) -> Result<Option<&str>, String> {
+    match form.strategy.trim() {
+        "" => Ok(None),
+        s @ ("dockerfile" | "railpack") => Ok(Some(s)),
+        _ => Err("strategy must be dockerfile, railpack or empty".to_owned()),
+    }
+}
+
+/// The `POST /v1/workloads` body. Replicas default to 1 as in the API; the id is passed through
+/// untouched for the API to check.
+pub fn create_body(form: &WorkloadForm) -> Result<Value, String> {
+    let mut body = Map::new();
+    body.insert("id".into(), json!(form.id.trim()));
+    if let Some(source) = source_of(form)? {
+        body.insert("source".into(), source);
+    }
+    if let Some(port) = number("port", &form.port)? {
+        body.insert("port".into(), json!(port));
+    }
+    body.insert("hosts".into(), json!(hosts_of(&form.hosts)));
+    if let Some(strategy) = strategy_of(form)? {
+        body.insert("spec".into(), json!({"strategy": strategy}));
+    }
+    if let Some(replicas) = number("replicas", &form.replicas)? {
+        body.insert("replicas".into(), json!(replicas));
+    }
+    Ok(Value::Object(body))
+}
+
+/// What an edit changes, as the `PATCH /v1/workloads/{id}` body (only the fields that differ from
+/// `current`), and whether it touches hosts (which asks for the typed confirmation). Replicas are
+/// not part of the form: start and stop are their own buttons.
+pub struct Edit {
+    pub patch: Value,
+    pub changes_hosts: bool,
+}
+
+pub fn edit_body(form: &WorkloadForm, current: &Workload) -> Result<Edit, String> {
+    let mut patch = Map::new();
+    let port = number("port", &form.port)?;
+    if port.is_some() && port != current.port.map(i64::from) {
+        patch.insert("port".into(), json!(port));
+    }
+    let mut wanted = hosts_of(&form.hosts);
+    wanted.sort();
+    wanted.dedup();
+    let mut have = current.hosts.clone();
+    have.sort();
+    let changes_hosts = wanted != have;
+    if changes_hosts {
+        patch.insert("hosts".into(), json!(wanted));
+    }
+    if let Some(source) = source_of(form)? {
+        // The form shows a URL without credentials; submitting it unchanged must not strip them.
+        let unchanged = form_matches_source(form, current.source.as_ref());
+        if !unchanged {
+            patch.insert("source".into(), keep_build_paths(source, current.source.as_ref()));
+        }
+    }
+    if strategy_of(form)? != current.spec.strategy.as_deref() {
+        // PATCH replaces the whole spec, so start from the current one.
+        let mut spec = serde_json::to_value(&current.spec).map_err(|error| error.to_string())?;
+        spec["strategy"] = strategy_of(form)?.map_or(Value::Null, |s| json!(s));
+        patch.insert("spec".into(), spec);
+    }
+    Ok(Edit { patch: Value::Object(patch), changes_hosts })
+}
+
+/// The form has no fields for `base_directory`/`dockerfile`; a changed git URL or ref keeps them.
+fn keep_build_paths(mut source: Value, current: Option<&Source>) -> Value {
+    if let (Some(Source::Git { base_directory, dockerfile, .. }), Some("git")) =
+        (current, source.get("kind").and_then(Value::as_str))
+    {
+        if let Some(dir) = base_directory {
+            source["base_directory"] = json!(dir);
+        }
+        if let Some(file) = dockerfile {
+            source["dockerfile"] = json!(file);
+        }
+    }
+    source
+}
+
+fn form_matches_source(form: &WorkloadForm, current: Option<&Source>) -> bool {
+    let shown = |text: &str| without_userinfo(text.trim());
+    match current {
+        Some(Source::Git { url, git_ref, .. }) => {
+            form.kind == "git"
+                && shown(&form.url) == without_userinfo(url)
+                && form.git_ref.trim() == git_ref.as_deref().unwrap_or("")
+        }
+        Some(Source::Image { image }) => {
+            form.kind == "image" && shown(&form.image) == without_userinfo(image)
+        }
+        None => false,
+    }
+}
+
+fn field(label: &str, name: &str, value: &str, hint: &str) -> String {
+    format!(
+        "<p><label>{label}<br><input name=\"{name}\" value=\"{}\" placeholder=\"{}\" \
+         autocomplete=\"off\" maxlength=\"300\"></label></p>",
+        esc(value),
+        esc(hint)
+    )
+}
+
+fn choice(name: &str, label: &str, current: &str, options: &[(&str, &str)]) -> String {
+    let rows: String = options
+        .iter()
+        .map(|(value, text)| {
+            let on = if *value == current { " selected" } else { "" };
+            format!("<option value=\"{value}\"{on}>{}</option>", esc(text))
+        })
+        .collect();
+    format!("<p><label>{label}<br><select name=\"{name}\">{rows}</select></label></p>")
+}
+
+const STRATEGIES: [(&str, &str); 3] = [
+    ("", "detect (Dockerfile if present, else Railpack)"),
+    ("dockerfile", "dockerfile"),
+    ("railpack", "railpack"),
+];
+
+fn source_fields(kind: &str, url: &str, git_ref: &str, image: &str) -> String {
+    let kinds = [("", "none yet"), ("git", "git repository"), ("image", "ready-made image")];
+    let mut out = choice("kind", "Source", kind, &kinds);
+    out.push_str(&field("Git URL (https)", "url", url, "https://github.com/org/app.git"));
+    out.push_str(&field("Branch, tag or commit (optional)", "git_ref", git_ref, "main"));
+    out.push_str(&field("Image (for an image source)", "image", image, "ghcr.io/org/app:1.2"));
+    out
+}
+
+pub fn create_form(csrf: &str) -> String {
+    let mut out = format!(
+        "<form method=\"post\" action=\"/workloads/new\" class=\"ops-form\">{}",
+        csrf_field(csrf)
+    );
+    out.push_str(&field("Id (lowercase letters, digits, hyphens)", "id", "", "my-app"));
+    out.push_str(&source_fields("git", "", "", ""));
+    out.push_str(&choice("strategy", "Build strategy", "", &STRATEGIES));
+    out.push_str(&field("Port the app listens on", "port", "", "3000"));
+    out.push_str(&field("Hosts (space or comma separated)", "hosts", "", "app.example.com"));
+    out.push_str(&choice(
+        "replicas",
+        "Replicas",
+        "1",
+        &[("1", "1 (run it)"), ("0", "0 (stopped)")],
+    ));
+    out.push_str("<p><button>Create workload</button></p></form>");
+    out
+}
+
+pub fn edit_form(csrf: &str, workload: &Workload) -> String {
+    let (kind, url, git_ref, image) = match &workload.source {
+        Some(Source::Git { url, git_ref, .. }) => {
+            ("git", without_userinfo(url), git_ref.clone().unwrap_or_default(), String::new())
+        }
+        Some(Source::Image { image }) => {
+            ("image", String::new(), String::new(), without_userinfo(image))
+        }
+        None => ("", String::new(), String::new(), String::new()),
+    };
+    let id = esc(&workload.id);
+    let mut out = format!(
+        "<p>Current source: {}</p><form method=\"post\" action=\"/workloads/{id}/edit\" class=\"ops-form\">{}",
+        esc(&source_line(workload.source.as_ref())),
+        csrf_field(csrf)
+    );
+    out.push_str(&source_fields(kind, &url, &git_ref, &image));
+    out.push_str(&choice(
+        "strategy",
+        "Build strategy",
+        workload.spec.strategy.as_deref().unwrap_or(""),
+        &STRATEGIES,
+    ));
+    out.push_str(&field(
+        "Port",
+        "port",
+        &workload.port.map(|p| p.to_string()).unwrap_or_default(),
+        "3000",
+    ));
+    out.push_str(&field(
+        "Hosts (space or comma separated)",
+        "hosts",
+        &workload.hosts.join(" "),
+        "",
+    ));
+    out.push_str(&format!(
+        "<p class=\"mute\">Changing hosts moves live traffic: type <b>{id}</b> to confirm.</p>\
+         <p><input name=\"confirm\" placeholder=\"{id}\" autocomplete=\"off\"></p>\
+         <p><button>Save changes</button> <a href=\"/workloads/{id}\">Cancel</a></p></form>"
+    ));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contract::model::Spec;
+
+    fn workload() -> Workload {
+        Workload {
+            id: "app".into(),
+            image: String::new(),
+            replicas: 1,
+            node_id: None,
+            port: Some(3000),
+            hosts: vec!["b.example.com".into(), "a.example.com".into()],
+            spec: Spec::default(),
+            source: Some(Source::Git {
+                url: "https://user:pw@git.example.com/org/app.git".into(),
+                git_ref: Some("main".into()),
+                base_directory: Some("apps/web".into()),
+                dockerfile: None,
+            }),
+            generation: 1,
+            observed_generation: 1,
+            current_release: None,
+        }
+    }
+
+    fn same_as_current() -> WorkloadForm {
+        WorkloadForm {
+            kind: "git".into(),
+            url: "https://git.example.com/org/app.git".into(),
+            git_ref: "main".into(),
+            port: "3000".into(),
+            hosts: "a.example.com, b.example.com".into(),
+            ..WorkloadForm::default()
+        }
+    }
+
+    #[test]
+    fn create_turns_fields_into_the_api_body() {
+        let form = WorkloadForm {
+            id: " my-app ".into(),
+            kind: "git".into(),
+            url: "https://git.example.com/o/a.git".into(),
+            git_ref: "dev".into(),
+            strategy: "railpack".into(),
+            port: "8080".into(),
+            hosts: "a.example.com\nb.example.com,c.example.com".into(),
+            replicas: "0".into(),
+            ..WorkloadForm::default()
+        };
+        assert_eq!(
+            create_body(&form).unwrap(),
+            json!({"id": "my-app", "source": {"kind": "git", "url": "https://git.example.com/o/a.git", "ref": "dev"},
+                   "port": 8080, "hosts": ["a.example.com", "b.example.com", "c.example.com"],
+                   "spec": {"strategy": "railpack"}, "replicas": 0})
+        );
+        let image = WorkloadForm {
+            id: "x".into(),
+            kind: "image".into(),
+            image: "busybox:1".into(),
+            ..WorkloadForm::default()
+        };
+        assert_eq!(
+            create_body(&image).unwrap()["source"],
+            json!({"kind": "image", "image": "busybox:1"})
+        );
+    }
+
+    #[test]
+    fn non_numbers_and_unknown_choices_are_refused_before_the_api() {
+        let bad = |edit: fn(&mut WorkloadForm)| {
+            let mut form = WorkloadForm { id: "x".into(), ..WorkloadForm::default() };
+            edit(&mut form);
+            create_body(&form).is_err()
+        };
+        assert!(bad(|f| f.port = "80a".into()));
+        assert!(bad(|f| f.replicas = "many".into()));
+        assert!(bad(|f| f.kind = "ftp".into()));
+        assert!(bad(|f| f.kind = "git".into()));
+        assert!(bad(|f| f.strategy = "make".into()));
+    }
+
+    #[test]
+    fn an_unchanged_edit_sends_nothing_and_keeps_source_credentials() {
+        let edit = edit_body(&same_as_current(), &workload()).unwrap();
+        assert_eq!(edit.patch, json!({}));
+        assert!(!edit.changes_hosts);
+    }
+
+    #[test]
+    fn an_edit_sends_only_what_differs_and_flags_host_changes() {
+        let mut form = same_as_current();
+        form.port = "4000".into();
+        form.hosts = "a.example.com".into();
+        form.git_ref = "dev".into();
+        form.strategy = "dockerfile".into();
+        let edit = edit_body(&form, &workload()).unwrap();
+        assert!(edit.changes_hosts);
+        assert_eq!(edit.patch["port"], json!(4000));
+        assert_eq!(edit.patch["hosts"], json!(["a.example.com"]));
+        assert_eq!(edit.patch["source"]["ref"], json!("dev"));
+        assert_eq!(edit.patch["source"]["base_directory"], json!("apps/web"), "build paths kept");
+        assert_eq!(edit.patch["spec"]["strategy"], json!("dockerfile"));
+        assert_eq!(edit.patch["spec"]["drain_seconds"], json!(5), "the rest of the spec is kept");
+    }
+
+    #[test]
+    fn forms_escape_what_they_show() {
+        let mut current = workload();
+        current.hosts = vec!["\"><script>x</script>".into()];
+        let html = edit_form("c0ffee", &current);
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("name=\"csrf\""));
+        assert!(!html.contains("pw@"), "credentials of the source never reach the form");
+    }
+}

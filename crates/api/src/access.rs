@@ -127,11 +127,12 @@ pub fn required_scope(method: &Method, path: &str) -> Scope {
     }
 }
 
-/// The workload a path is about, for the audit log.
+/// The workload a path is about, for the audit log. Admin UI paths (`/workloads/{id}/...`) count
+/// too, so one query finds what the API and the console did to a workload.
 fn workload_of(path: &str) -> Option<&str> {
     let mut segments = path.trim_matches('/').split('/');
     match (segments.next(), segments.next(), segments.next()) {
-        (Some("v1"), Some("workloads"), Some(id)) => Some(id),
+        (Some("v1"), Some("workloads"), Some(id)) | (Some("workloads"), Some(id), _) => Some(id),
         _ => None,
     }
 }
@@ -294,6 +295,8 @@ mod tests {
         assert_eq!(workload_of("/v1/workloads/app-1/deploy"), Some("app-1"));
         assert_eq!(workload_of("/v1/workloads"), None);
         assert_eq!(workload_of("/v1/tokens/4"), None);
+        assert_eq!(workload_of("/workloads/app-1/actions/stop"), Some("app-1"));
+        assert_eq!(workload_of("/workloads"), None);
     }
 
     #[test]
