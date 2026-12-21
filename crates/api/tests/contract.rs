@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 const TOKEN: &str = "test-token-0123456789";
 
 async fn start(url: &str) -> String {
-    let state = api::AppState::new(url, TOKEN, true).unwrap();
+    let state = api::AppState::new(url, TOKEN, true).unwrap().with_node_capacity(None, None);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, api::router(state)).await.unwrap() });

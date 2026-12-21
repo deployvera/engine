@@ -9,7 +9,8 @@
 //! - `ENGINE_EDGE_ON_DEMAND`: `false` makes Caddy request every route's certificate when the
 //!   configuration loads instead of at the first handshake (default on).
 //! - `ENGINE_EDGE_ASK_LISTEN`: where the permission endpoint listens (default `127.0.0.1:9123`).
-//!   Caddy asks it before requesting a certificate; keep it on loopback.
+//!   Caddy asks it before requesting a certificate; loopback only (anything else is refused at
+//!   start-up, as is a non-loopback `ENGINE_CADDY_ADMIN_URL`).
 //! - `ENGINE_EDGE_RESYNC_SECS`: safety-net resync and heartbeat interval (default 60).
 //! - `ENGINE_SLEEP=true`: scale to zero (docs/scale-to-zero.md). Off by default; when off, no
 //!   listener is opened and nothing else changes. `ENGINE_WAKER_LISTEN`: where the waker listens
@@ -31,6 +32,23 @@ async fn main() {
     let listen = std::env::var("ENGINE_EDGE_LISTEN").unwrap_or_else(|_| ":80,:443".into());
     let ask_listen =
         std::env::var("ENGINE_EDGE_ASK_LISTEN").unwrap_or_else(|_| DEFAULT_ASK_LISTEN.into());
+    let admin_url =
+        std::env::var("ENGINE_CADDY_ADMIN_URL").unwrap_or_else(|_| "http://127.0.0.1:2019".into());
+    // The permission endpoint and Caddy's admin API have no login: loopback only, checked before
+    // anything is opened. (The waker checks its own address in `waker::Settings`.)
+    if let Err(error) = contract::bind::require_loopback_url("ENGINE_CADDY_ADMIN_URL", &admin_url)
+        .and(
+            contract::bind::checked_listen(
+                "ENGINE_EDGE_ASK_LISTEN",
+                &ask_listen,
+                contract::bind::Reach::Loopback,
+            )
+            .map(drop),
+        )
+    {
+        eprintln!("{error}");
+        std::process::exit(2);
+    }
     let automatic_https = std::env::var("ENGINE_EDGE_AUTO_HTTPS").as_deref() != Ok("false");
     let on_demand =
         automatic_https && std::env::var("ENGINE_EDGE_ON_DEMAND").as_deref() != Ok("false");
@@ -41,8 +59,7 @@ async fn main() {
         .unwrap_or(60);
     let config = Config {
         database_url,
-        admin_url: std::env::var("ENGINE_CADDY_ADMIN_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:2019".into()),
+        admin_url,
         options: Options {
             listen: listen.split(',').map(|address| address.trim().to_owned()).collect(),
             automatic_https,

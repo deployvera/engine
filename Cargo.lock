@@ -180,6 +180,7 @@ dependencies = [
 name = "builder"
 version = "0.1.0"
 dependencies = [
+ "hmac",
  "serde_json",
  "sha2",
  "tempfile",
@@ -271,6 +272,7 @@ dependencies = [
  "builder",
  "contract",
  "futures-util",
+ "getrandom 0.4.4",
  "reqwest",
  "serde",
  "serde_json",
