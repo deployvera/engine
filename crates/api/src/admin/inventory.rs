@@ -487,7 +487,7 @@ pub fn flag(code: &str) -> String {
 
 fn bar(value: u64, max: u64) -> String {
     let pct = (value * 100).checked_div(max).unwrap_or(0);
-    format!("<span class=\"bar\"><i style=\"width:{pct}%\"></i></span>")
+    format!("<span class=\"hbar\"><i style=\"width:{pct}%\"></i></span>")
 }
 
 fn rate(part: u64, whole: u64) -> String {

@@ -415,6 +415,17 @@
   setInterval(refresh, 30000);
   document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') setTimeout(refresh, 300); });
 
+  // A resize keeps the camera unless it would leave the whole board off-screen.
+  var resizeTimer;
+  window.addEventListener('resize', function () {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(function () {
+      var b = world.__bounds || { w: 0, h: 0 }, m = 40;
+      var off = cam.x + b.w * cam.z < m || cam.y + b.h * cam.z < m || cam.x > view.clientWidth - m || cam.y > view.clientHeight - m;
+      if (off) fit(0.6);
+    }, 150);
+  });
+
   render();
   if (loadCam()) apply(); else fit(0.6);
   window.addEventListener('pagehide', save);

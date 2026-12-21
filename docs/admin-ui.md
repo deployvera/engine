@@ -124,10 +124,13 @@ without a session is still redirected to the sign-in page.
 The **Host** page shows every Docker container on the server, not only the engine's workloads:
 engine workloads, Coolify applications and databases, Coolify core (`coolify`, `coolify-db`,
 `coolify-redis`, `coolify-realtime`, `coolify-proxy`), tailnet proxies and anything else. The board
-groups them **by customer** (default, `?group=customer`), **by network** (`?group=network`; a card names the further networks it joins, "also on: ..."), or **by owner** (`?group=owner`: engine / coolify app / coolify core / system). Zoom (Host board and Canvas): pinch or ctrl/cmd + wheel around the cursor, a plain wheel or
-drag pans, buttons (−, % to reset, +, fit) in the corner and the keys `+` `-` `0`; 25%–200% in
-10% steps, CSS `zoom` on the content so columns reflow, remembered per page in localStorage and
-kept across the live refresh. The controls are `hidden` markup that `canvas.js` reveals, so
+groups them **by customer** (default, `?group=customer`), **by network** (`?group=network`; a card names the further networks it joins, "also on: ..."), or **by owner** (`?group=owner`: engine / coolify app / coolify core / system). Camera (Host board): the content is one element moved with translate/scale, like the Canvas. Left-drag
+on empty space (4 px threshold, not on cards) and middle-drag pan, the wheel or a trackpad pans both
+axes (shift+wheel is horizontal), pinch or ctrl/cmd + wheel zoom around the cursor, buttons (−, % to
+reset, +, fit) in the corner and the keys `+` `-` `0`; 25%–200%, the content is laid out `width / zoom`
+wide so zooming out shows more columns. Remembered per page in localStorage (`engine-host-view:`) and kept
+across the live refresh. Pages with a board (Host, Canvas) fill exactly the window below the top and
+filter bars and never scroll as a page; everything moves inside the board. The controls are `hidden` markup that `canvas.js` reveals, so
 without JS there are none. The group boxes flow in as many columns as the window is wide (CSS
 `columns: 300px`, a box never splits). A search box (`?q=`, matches name, image, uuid, customer number, email,
 project, plan) filters on the server and live in the browser. A card shows state (with health),
