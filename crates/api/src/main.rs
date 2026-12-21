@@ -14,6 +14,8 @@
 //! - `DEPLOYVERA_OWNER_LOOKUP_URL`, `DEPLOYVERA_OWNER_LOOKUP_TOKEN` (both or neither): where the
 //!   admin Host pages ask which DeployVera customer owns a Coolify resource (`http://` internal
 //!   address). Unset: the lookup is off.
+//! - `COOLIFY_API_URL` (e.g. `http://10.0.1.1:8000/api/v1`), `COOLIFY_READ_TOKEN` (both or neither):
+//!   the read-only Coolify explorer of the admin UI. Use a token with the `read` permission only.
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
@@ -40,11 +42,21 @@ async fn serve() -> Result<(), String> {
                 std::env::var("DEPLOYVERA_OWNER_LOOKUP_URL"),
                 std::env::var("DEPLOYVERA_OWNER_LOOKUP_TOKEN"),
             );
-            Some(match lookup {
+            let settings = match lookup {
                 (Ok(url), Ok(token)) => settings.with_owner_lookup(&url, &token)?,
                 (Err(_), Err(_)) => settings,
                 _ => {
                     return Err("set DEPLOYVERA_OWNER_LOOKUP_URL and DEPLOYVERA_OWNER_LOOKUP_TOKEN together or not at all".into());
+                }
+            };
+            let coolify = (std::env::var("COOLIFY_API_URL"), std::env::var("COOLIFY_READ_TOKEN"));
+            Some(match coolify {
+                (Ok(url), Ok(token)) => settings.with_coolify(&url, &token)?,
+                (Err(_), Err(_)) => settings,
+                _ => {
+                    return Err(
+                        "set COOLIFY_API_URL and COOLIFY_READ_TOKEN together or not at all".into(),
+                    );
                 }
             })
         }

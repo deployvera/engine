@@ -97,6 +97,105 @@ pub async fn actions_page(
 }
 
 #[derive(Deserialize)]
+pub struct CoolifyQuery {
+    q: Option<String>,
+    refresh: Option<String>,
+}
+
+fn coolify_notes(found: &super::coolify::Fetched) -> Vec<String> {
+    use super::coolify::Fetched;
+    match found {
+        Fetched::Disabled => {
+            vec!["Coolify is not configured on this engine (set COOLIFY_API_URL and COOLIFY_READ_TOKEN).".to_owned()]
+        }
+        Fetched::Failed(error, Some(_)) => vec![format!("{error}; showing an older answer.")],
+        Fetched::Failed(error, None) => vec![format!("{error}.")],
+        Fetched::Ok(_) => Vec::new(),
+    }
+}
+
+fn coolify_data(found: &super::coolify::Fetched) -> Option<std::sync::Arc<super::coolify::Data>> {
+    use super::coolify::Fetched;
+    match found {
+        Fetched::Ok(data) | Fetched::Failed(_, Some(data)) => Some(data.clone()),
+        _ => None,
+    }
+}
+
+/// Read-only explorer of Coolify, fetched on demand (cached 30 s in memory).
+pub async fn coolify_page(
+    State(admin): State<Admin>,
+    Extension(me): Extension<Signed>,
+    Query(query): Query<CoolifyQuery>,
+) -> Result<Response, Response> {
+    let found = admin.coolify.get(query.refresh.as_deref() == Some("1")).await;
+    let (snapshot, _) = current(&admin).await?;
+    let text: String = query.q.unwrap_or_default().chars().take(80).collect();
+    let body = match coolify_data(&found) {
+        Some(data) => super::coolify_view::page(&data, &snapshot, &text, &coolify_notes(&found)),
+        None => coolify_notes(&found)
+            .iter()
+            .map(|n| format!("<p class=\"note\">{}</p>", super::pages::esc(n)))
+            .collect(),
+    };
+    Ok(page(&me, "coolify", "Coolify", &body))
+}
+
+/// Coolify against the host: what does not match, computed now.
+pub async fn verify_page(
+    State(admin): State<Admin>,
+    Extension(me): Extension<Signed>,
+) -> Result<Response, Response> {
+    use super::owners::Lookup;
+    let found = admin.coolify.get(false).await;
+    let mut notes = coolify_notes(&found);
+    let Some(data) = coolify_data(&found) else {
+        return Ok(page(&me, "verify", "Doğrulama", &super::verify::page(&[], &notes)));
+    };
+    let (snapshot, age) = current(&admin).await?;
+    if age.is_none_or(|secs| secs > store::STALE_SECS) {
+        notes.push(
+            "The container snapshot is stale or missing; open the Host page and retry.".to_owned(),
+        );
+    }
+    let uuids: Vec<String> = data
+        .applications
+        .iter()
+        .chain(&data.databases)
+        .chain(&data.services)
+        .filter_map(|item| item.get("uuid").cloned())
+        .collect();
+    let resolved = admin.owners.resolve(&uuids).await;
+    match resolved.status {
+        Lookup::Disabled => {
+            notes.push("Owner check skipped: the owner lookup is not configured.".to_owned())
+        }
+        Lookup::Failed => notes.push("Owner check skipped: sahip bilgisi alınamadı.".to_owned()),
+        Lookup::Ok => {}
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+    let owners = (resolved.status == Lookup::Ok).then_some(&resolved.owners);
+    let input = super::verify::Inputs { data: &data, snapshot: &snapshot, owners, now };
+    Ok(page(
+        &me,
+        "verify",
+        "Doğrulama",
+        &super::verify::page(&super::verify::findings(&input), &notes),
+    ))
+}
+
+pub async fn server_page(
+    State(admin): State<Admin>,
+    Extension(me): Extension<Signed>,
+) -> Result<Response, Response> {
+    let (snapshot, age) = current(&admin).await?;
+    let body = super::server::page(snapshot.facts.as_ref(), age, &me.csrf);
+    Ok(page(&me, "server", "Sunucu", &body))
+}
+
+#[derive(Deserialize)]
 pub struct ActionForm {
     container: String,
     action: String,
@@ -123,6 +222,50 @@ pub async fn post_action(
     Form(form): Form<ActionForm>,
 ) -> Result<Response, Response> {
     let client = admin.app.pool.get().await.map_err(failed)?;
+    let post = Method::POST;
+    if form.container == store::MAINTENANCE_TARGET {
+        let recent = store::accepted_last_minute(&client, &me.actor.name).await.map_err(failed)?;
+        let decision = host::decide_maintenance(
+            me.actor.allows(Scope::Admin),
+            &form.action,
+            &form.confirm,
+            recent,
+        );
+        let target = store::MAINTENANCE_TARGET;
+        return Ok(match decision {
+            Decision::Accept => {
+                store::insert_action(
+                    &client,
+                    target,
+                    target,
+                    &form.action,
+                    &me.actor.name,
+                    "pending",
+                    None,
+                )
+                .await
+                .map_err(failed)?;
+                record(&admin.app, &me.actor.name, &post, "/host/actions", 303).await;
+                Redirect::to("/host/actions").into_response()
+            }
+            Decision::Refuse(status, why) => {
+                if store::is_maintenance(&form.action) {
+                    let row = store::insert_action(
+                        &client,
+                        target,
+                        target,
+                        &form.action,
+                        &me.actor.name,
+                        "refused",
+                        Some(&why),
+                    );
+                    row.await.map_err(failed)?;
+                }
+                record(&admin.app, &me.actor.name, &post, "/host/actions", status).await;
+                refused(&me, status, &why)
+            }
+        });
+    }
     let (snapshot, _) = store::snapshot_get(&client).await.map_err(failed)?;
     let found = store::is_short_id(&form.container)
         .then(|| snapshot.containers.iter().find(|c| c.id == form.container))
@@ -130,7 +273,6 @@ pub async fn post_action(
     let recent = store::accepted_last_minute(&client, &me.actor.name).await.map_err(failed)?;
     let decision =
         host::decide(me.actor.allows(Scope::Admin), &form.action, found, &form.confirm, recent);
-    let post = Method::POST;
     match (decision, found) {
         (Decision::Accept, Some(container)) => {
             store::insert_action(

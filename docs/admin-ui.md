@@ -196,6 +196,61 @@ HTTP client has no TLS, so the URL must be `http://` to an internal address; thi
 outbound destination of `engine-api`, so if the unit restricts outbound traffic
 (`IPAddressAllow=`), allow exactly that address and port.
 
+## Coolify explorer, Doğrulama and Sunucu (contract 10)
+
+**Coolify** (`/coolify`) is a read-only view of Coolify's REST API v1, to check Coolify's own data
+from here. `COOLIFY_API_URL` (for example `http://10.0.1.1:8000/api/v1`; plain `http://` on a
+private address, the engine's HTTP client has no TLS) and `COOLIFY_READ_TOKEN` (create it in
+Coolify with the **`read`** permission only, never `read:sensitive`) are set together or not at
+all; unset, the page and Doğrulama say Coolify is not configured. It is fetched only when a page is
+opened (or `?refresh=1`, honoured at most every 5 s), one fetch at a time, 3 s timeout, cached in
+memory for 30 s, never stored; after a failure nothing is retried for 10 s and an older answer is
+shown with a note. Endpoints (all `GET`): `/servers`, `/projects`, `/projects/{uuid}`
+(environments), `/applications`, `/databases`, `/services`, `/databases/{uuid}/backups` (schedules
+with executions), `/deployments`. Their exact shapes were written from memory of Coolify's API and
+are **unverified against a live Coolify**: every field is optional, and a missing one just shows `-`.
+
+Secrets cannot reach a page because the code copies **only allow-listed fields** (never filters out
+bad ones), and only strings, numbers and booleans (objects and arrays are dropped; 200 characters,
+control characters removed; `user:password@` removed from `fqdn` and `git_repository`):
+
+| Resource | Fields kept |
+|---|---|
+| server | uuid, name, ip, description, is_reachable, is_usable |
+| project / environment | uuid, name, description / id, name |
+| application | uuid, name, fqdn, git_repository, git_branch, build_pack, status, limits_memory, limits_cpus, environment_id |
+| database | uuid, name, type (or database_type), status, is_public, public_port, image, environment_id |
+| service | uuid, name, status, description, environment_id |
+| backup schedule / execution | uuid, enabled, frequency, database_backup_retention_amount_locally / status, size, created_at, finished_at |
+| deployment | deployment_uuid (or id), application_name, status, commit, created_at |
+
+Applications, databases and services link to their Host cards by uuid (`/host/c/{id}`), and a
+container's page links back with `/coolify?q=<uuid>`.
+
+**Doğrulama** (`/verify`) compares Coolify with the host, on demand, and only reports (no fixing).
+Rules, each with a severity, the resource, a link and one line: Coolify says running but no
+container carries the uuid (high); Coolify says running but its containers are not (high); Coolify
+says exited but a container runs (medium); no container exists for a stopped resource (low);
+container of a `coolify app` kind whose uuid Coolify does not know, an orphan (medium); a database
+with no enabled backup schedule (medium), a scheduled backup that never ran, whose last execution
+did not succeed, or whose last success is older than 26 h (high); a public database (high); a
+resource without an owner in DeployVera (medium; only when the owner lookup is configured and
+answered).
+
+**Sunucu** (`/server`) shows the host itself. The controller adds `facts` to the snapshot about
+once a minute (not every 5 s) while a page is open: hostname, kernel, uptime, load, cpus, memory
+and swap (`/proc`), disk use of `/` and Docker's root directory (`df`), Docker version and `docker
+system df` (as Docker prints it), `systemctl is-active` of `engine-controller`, `engine-api`,
+`engine-edge`, `engine-edge-firewall.timer`, `engine.target`, `docker`, `tailscaled`, and the age of
+the newest file in `ENGINE_BACKUP_DIR` (set that variable for the controller to see it). Two
+maintenance actions go through the same queue and audit as container actions (a row with
+`container_id` `host`): `prune-builder` (`docker builder prune --force --filter until=24h`) and
+`prune-images` (`docker image prune --force`, dangling images only). The operator types `onayla`
+(not a container name); admin scope, CSRF and the 10 per minute limit apply; the controller refuses
+any other action name for the host target. Nothing else exists: no reboot, no package upgrade, no
+volume prune, no `system prune -a`. Migration 10 only loosens two CHECK constraints of
+`engine.container_actions` to allow those rows.
+
 ## Mutating actions
 
 The container actions above are the first mutating routes. The rule stands for every later one:

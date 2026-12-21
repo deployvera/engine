@@ -415,6 +415,10 @@ pub fn container_page(
         }
     }
     out.push_str("</table>");
+    if let Some(uuid) = &container.resource_uuid {
+        let _ =
+            write!(out, "<p><a href=\"/coolify?q={}\">Open in the Coolify view</a></p>", esc(uuid));
+    }
     out.push_str(owner_note(status));
     out.push_str("<h2>Actions</h2>");
     if let Some(reason) = host::protected_reason(&container.name, container.kind) {
@@ -488,6 +492,28 @@ pub fn actions_page(rows: &[ActionRow]) -> String {
 
 pub fn any_open(rows: &[ActionRow]) -> bool {
     rows.iter().any(|row| matches!(row.status.as_str(), "pending" | "running"))
+}
+
+/// The same checks for the two host maintenance actions: the operator types `onayla`.
+pub fn decide_maintenance(
+    is_admin: bool,
+    action: &str,
+    confirm: &str,
+    accepted_last_minute: i64,
+) -> Decision {
+    if !is_admin {
+        return Decision::Refuse(403, "host maintenance needs a token with the admin scope".into());
+    }
+    if !host::is_maintenance(action) {
+        return Decision::Refuse(400, "unknown maintenance action".into());
+    }
+    if confirm != host::CONFIRM_WORD {
+        return Decision::Refuse(400, format!("type {} to confirm", host::CONFIRM_WORD));
+    }
+    if accepted_last_minute >= host::RATE_PER_MINUTE {
+        return Decision::Refuse(429, "too many actions in the last minute".into());
+    }
+    Decision::Accept
 }
 
 /// What the API does with a request, before anything is written.
@@ -604,7 +630,7 @@ mod tests {
         assert_eq!(state_look(&c).0, "bad");
         c.state = "exited".into();
         assert_eq!(state_look(&c).0, "mute");
-        let json = live_json(&Snapshot { containers: vec![c] }, Some(3.0)).to_string();
+        let json = live_json(&Snapshot { containers: vec![c], facts: None }, Some(3.0)).to_string();
         assert!(!json.contains("example.com") && json.contains("0123456789ab"));
     }
 
@@ -629,6 +655,35 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn maintenance_needs_admin_the_typed_word_and_stays_within_the_rate() {
+        assert_eq!(decide_maintenance(true, "prune-builder", "onayla", 0), Decision::Accept);
+        assert!(matches!(
+            decide_maintenance(false, "prune-builder", "onayla", 0),
+            Decision::Refuse(403, _)
+        ));
+        assert!(matches!(
+            decide_maintenance(true, "prune-builder", "", 0),
+            Decision::Refuse(400, _)
+        ));
+        assert!(matches!(
+            decide_maintenance(true, "prune-builder", "ONAYLA", 0),
+            Decision::Refuse(400, _)
+        ));
+        assert!(matches!(
+            decide_maintenance(true, "prune-volumes", "onayla", 0),
+            Decision::Refuse(400, _)
+        ));
+        assert!(matches!(
+            decide_maintenance(true, "restart", "onayla", 0),
+            Decision::Refuse(400, _)
+        ));
+        assert!(matches!(
+            decide_maintenance(true, "prune-images", "onayla", 10),
+            Decision::Refuse(429, _)
+        ));
     }
 
     #[test]

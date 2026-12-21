@@ -1,0 +1,498 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! A read-only view of Coolify's REST API v1, fetched on demand for the "Coolify" and "Doğrulama"
+//! pages. Nothing is stored in the engine database; the answer lives in memory for 30 seconds.
+//!
+//! **Secrets never get in.** Every Coolify object goes through an allow-list of fields per resource
+//! type (`pick`); a field that is not listed is never copied, so a secret that Coolify one day adds
+//! to a response (environment values, private keys, passwords, connection URLs, webhook secrets)
+//! cannot reach a page. Only strings, numbers and booleans are kept, capped and stripped of control
+//! characters, and `fqdn` / `git_repository` lose any `user:password@` part. The token should have
+//! Coolify's `read` permission only (not `read:sensitive`).
+//!
+//! Endpoints used (all `GET`, Bearer token): `/servers`, `/projects`, `/projects/{uuid}`,
+//! `/applications`, `/databases`, `/services`, `/databases/{uuid}/backups`, `/deployments`.
+
+use futures_util::future::join_all;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const FRESH: Duration = Duration::from_secs(30);
+/// A forced refresh is served from the cache when the cache is this young.
+const MIN_REFRESH: Duration = Duration::from_secs(5);
+/// After a failure the next page does not try again for this long (it would only wait 3 s again).
+const RETRY_AFTER: Duration = Duration::from_secs(10);
+const MAX_ITEMS: usize = 500;
+
+pub type Item = BTreeMap<&'static str, String>;
+
+type Allowed = [(&'static str, &'static [&'static str])];
+
+pub const SERVER: &Allowed = &[
+    ("uuid", &["uuid"]),
+    ("name", &["name"]),
+    ("ip", &["ip"]),
+    ("description", &["description"]),
+    ("reachable", &["is_reachable"]),
+    ("usable", &["is_usable"]),
+];
+pub const PROJECT: &Allowed =
+    &[("uuid", &["uuid"]), ("name", &["name"]), ("description", &["description"])];
+pub const ENVIRONMENT: &Allowed = &[("id", &["id"]), ("name", &["name"])];
+pub const APPLICATION: &Allowed = &[
+    ("uuid", &["uuid"]),
+    ("name", &["name"]),
+    ("fqdn", &["fqdn"]),
+    ("git_repository", &["git_repository"]),
+    ("git_branch", &["git_branch"]),
+    ("build_pack", &["build_pack"]),
+    ("status", &["status"]),
+    ("limits_memory", &["limits_memory"]),
+    ("limits_cpus", &["limits_cpus"]),
+    ("environment_id", &["environment_id"]),
+];
+pub const DATABASE: &Allowed = &[
+    ("uuid", &["uuid"]),
+    ("name", &["name"]),
+    ("type", &["type", "database_type"]),
+    ("status", &["status"]),
+    ("is_public", &["is_public"]),
+    ("public_port", &["public_port"]),
+    ("image", &["image"]),
+    ("environment_id", &["environment_id"]),
+];
+pub const SERVICE: &Allowed = &[
+    ("uuid", &["uuid"]),
+    ("name", &["name"]),
+    ("status", &["status"]),
+    ("description", &["description"]),
+    ("environment_id", &["environment_id"]),
+];
+pub const BACKUP: &Allowed = &[
+    ("uuid", &["uuid"]),
+    ("enabled", &["enabled"]),
+    ("frequency", &["frequency"]),
+    ("retention", &["database_backup_retention_amount_locally"]),
+];
+pub const EXECUTION: &Allowed = &[
+    ("status", &["status"]),
+    ("size", &["size"]),
+    ("created_at", &["created_at"]),
+    ("finished_at", &["finished_at"]),
+];
+pub const DEPLOYMENT: &Allowed = &[
+    ("id", &["deployment_uuid", "id"]),
+    ("application", &["application_name"]),
+    ("status", &["status"]),
+    ("commit", &["commit"]),
+    ("created_at", &["created_at"]),
+];
+
+/// `user:password@` in front of a host, dropped from every part of a comma separated list.
+fn without_userinfo(text: &str) -> String {
+    text.split(',')
+        .map(|part| match part.split_once("://") {
+            Some((scheme, rest)) => {
+                let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+                let (authority, tail) = rest.split_at(end);
+                format!(
+                    "{scheme}://{}{tail}",
+                    authority.rsplit_once('@').map_or(authority, |(_, host)| host)
+                )
+            }
+            None => part.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn scalar(value: &Value) -> Option<String> {
+    let text = match value {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        Value::Bool(flag) => flag.to_string(),
+        _ => return None,
+    };
+    Some(without_userinfo(&text.chars().filter(|c| !c.is_control()).take(200).collect::<String>()))
+}
+
+/// Only the allow-listed fields of one object, as plain text.
+pub fn pick(raw: &Value, allowed: &Allowed) -> Item {
+    let mut item = Item::new();
+    for (out, sources) in allowed {
+        if let Some(text) = sources.iter().find_map(|key| raw.get(key).and_then(scalar)) {
+            item.insert(out, text);
+        }
+    }
+    item
+}
+
+fn list(raw: &Value, allowed: &Allowed) -> Vec<Item> {
+    raw.as_array()
+        .map(|all| all.iter().take(MAX_ITEMS).map(|one| pick(one, allowed)).collect())
+        .unwrap_or_default()
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Project {
+    pub item: Item,
+    pub environments: Vec<Item>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Backup {
+    pub database: String,
+    pub item: Item,
+    pub executions: Vec<Item>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Data {
+    pub servers: Vec<Item>,
+    pub projects: Vec<Project>,
+    pub applications: Vec<Item>,
+    pub databases: Vec<Item>,
+    pub services: Vec<Item>,
+    pub backups: Vec<Backup>,
+    pub deployments: Vec<Item>,
+}
+
+#[derive(Clone)]
+pub struct Config {
+    base: String,
+    token: String,
+}
+
+impl Config {
+    /// `http://` only (the engine's HTTP client has no TLS; Coolify is reached on the host's private
+    /// address), no credentials in the URL, token at least 16 characters.
+    pub fn new(url: &str, token: &str) -> Result<Self, String> {
+        let url = url.trim().trim_end_matches('/');
+        let rest = url
+            .strip_prefix("http://")
+            .ok_or("COOLIFY_API_URL must start with http:// (a private address)")?;
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') || url.chars().any(char::is_whitespace) {
+            return Err("COOLIFY_API_URL is not a valid http:// URL".to_owned());
+        }
+        let token = token.trim();
+        if token.len() < 16 || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err("COOLIFY_READ_TOKEN must be at least 16 characters".to_owned());
+        }
+        Ok(Self { base: url.to_owned(), token: token.to_owned() })
+    }
+}
+
+pub enum Fetched {
+    /// `COOLIFY_API_URL` / `COOLIFY_READ_TOKEN` are not set.
+    Disabled,
+    Ok(Arc<Data>),
+    /// The request failed or timed out; an older answer is passed on when there is one.
+    Failed(String, Option<Arc<Data>>),
+}
+
+#[derive(Default)]
+struct Cache {
+    data: Option<(Instant, Arc<Data>)>,
+    failed: Option<(Instant, String)>,
+}
+
+pub struct Coolify {
+    config: Option<Config>,
+    http: reqwest::Client,
+    timeout: Duration,
+    cache: Mutex<Cache>,
+    flight: tokio::sync::Mutex<()>,
+}
+
+impl Coolify {
+    pub fn new(config: Option<Config>, timeout: Duration) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default();
+        Self {
+            config,
+            http,
+            timeout,
+            cache: Mutex::new(Cache::default()),
+            flight: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn cache(&self) -> std::sync::MutexGuard<'_, Cache> {
+        self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn json(&self, config: &Config, path: &str) -> Result<Value, String> {
+        let response = self
+            .http
+            .get(format!("{}{path}", config.base))
+            .bearer_auth(&config.token)
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .map_err(|error| error.without_url().to_string())?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "Coolify answered {} for {}",
+                response.status(),
+                path.split('/').nth(1).unwrap_or("")
+            ));
+        }
+        response.json().await.map_err(|_| "Coolify sent something that is not JSON".to_owned())
+    }
+
+    async fn fetch_all(&self, config: &Config) -> Result<Data, String> {
+        let (servers, projects, apps, dbs, services) = tokio::try_join!(
+            self.json(config, "/servers"),
+            self.json(config, "/projects"),
+            self.json(config, "/applications"),
+            self.json(config, "/databases"),
+            self.json(config, "/services"),
+        )?;
+        let mut data = Data {
+            servers: list(&servers, SERVER),
+            applications: list(&apps, APPLICATION),
+            databases: list(&dbs, DATABASE),
+            services: list(&services, SERVICE),
+            ..Data::default()
+        };
+        // The rest is a bonus: a failure leaves it empty instead of failing the page.
+        let project_items = list(&projects, PROJECT);
+        let details = join_all(project_items.iter().map(|project| async move {
+            let uuid = project.get("uuid").cloned().unwrap_or_default();
+            self.json(config, &format!("/projects/{uuid}")).await.ok()
+        }))
+        .await;
+        for (item, detail) in project_items.into_iter().zip(details) {
+            let environments = detail
+                .as_ref()
+                .and_then(|d| d.get("environments"))
+                .map(|e| list(e, ENVIRONMENT))
+                .unwrap_or_default();
+            data.projects.push(Project { item, environments });
+        }
+        let backups = join_all(data.databases.iter().map(|db| async move {
+            let uuid = db.get("uuid").cloned().unwrap_or_default();
+            let raw = self.json(config, &format!("/databases/{uuid}/backups")).await.ok()?;
+            Some((uuid, raw))
+        }))
+        .await;
+        for (uuid, raw) in backups.into_iter().flatten() {
+            for schedule in raw.as_array().into_iter().flatten().take(20) {
+                let executions =
+                    schedule.get("executions").map(|e| list(e, EXECUTION)).unwrap_or_default();
+                data.backups.push(Backup {
+                    database: uuid.clone(),
+                    item: pick(schedule, BACKUP),
+                    executions,
+                });
+            }
+        }
+        if let Ok(raw) = self.json(config, "/deployments").await {
+            data.deployments = list(&raw, DEPLOYMENT);
+        }
+        Ok(data)
+    }
+
+    /// The Coolify data: from the cache while it is under 30 seconds old (a forced refresh is
+    /// honoured at most every 5 seconds), otherwise fetched, one request set at a time, within the
+    /// timeout. A failure is remembered for 10 seconds.
+    pub async fn get(&self, force: bool) -> Fetched {
+        let Some(config) = &self.config else { return Fetched::Disabled };
+        let min_age = if force { MIN_REFRESH } else { FRESH };
+        let usable = |cache: &Cache| {
+            cache
+                .data
+                .as_ref()
+                .filter(|(at, _)| at.elapsed() < min_age)
+                .map(|(_, data)| data.clone())
+        };
+        let stale = |cache: &Cache| cache.data.as_ref().map(|(_, data)| data.clone());
+        {
+            let cache = self.cache();
+            if let Some(data) = usable(&cache) {
+                return Fetched::Ok(data);
+            }
+            if let Some((at, error)) = &cache.failed
+                && !force
+                && at.elapsed() < RETRY_AFTER
+            {
+                return Fetched::Failed(error.clone(), stale(&cache));
+            }
+        }
+        let outcome = tokio::time::timeout(self.timeout, async {
+            let _turn = self.flight.lock().await;
+            // The request ahead of us may have filled the cache already.
+            if let Some(data) = usable(&self.cache()) {
+                return Ok(data);
+            }
+            self.fetch_all(config).await.map(Arc::new)
+        })
+        .await;
+        let mut cache = self.cache();
+        match outcome {
+            Ok(Ok(data)) => {
+                cache.data = Some((Instant::now(), data.clone()));
+                cache.failed = None;
+                Fetched::Ok(data)
+            }
+            Ok(Err(error)) => {
+                eprintln!("admin UI: Coolify fetch failed: {error}");
+                cache.failed = Some((Instant::now(), error.clone()));
+                Fetched::Failed(error, stale(&cache))
+            }
+            Err(_) => {
+                eprintln!("admin UI: Coolify fetch timed out");
+                let error = "Coolify did not answer in time".to_owned();
+                cache.failed = Some((Instant::now(), error.clone()));
+                Fetched::Failed(error, stale(&cache))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const TOKEN: &str = "coolify-read-token-0123";
+    pub const SECRETS: [&str; 8] = [
+        "ENV-SECRET-VALUE",
+        "PRIVATE-KEY-BODY",
+        "db-pass-123",
+        "postgres://u:pw-in-url@db/x",
+        "webhook-secret-xyz",
+        "gh-token-abc",
+        "compose-secret",
+        "pw-in-repo",
+    ];
+
+    fn app_json() -> Value {
+        serde_json::json!([{
+            "uuid": "aaaaaaaaaaaaaaaaaaaa1111", "name": "Shop <b>", "fqdn": "https://shop.example.com",
+            "git_repository": "https://bot:pw-in-repo@github.com/acme/shop.git", "git_branch": "main",
+            "build_pack": "nixpacks", "status": "running:healthy", "environment_id": 1,
+            "manual_webhook_secret_github": "webhook-secret-xyz", "private_key": "PRIVATE-KEY-BODY",
+            "docker_compose_raw": "compose-secret", "environment_variables": [{"key":"A","value":"ENV-SECRET-VALUE"}],
+            "custom_labels": "gh-token-abc"
+        }])
+    }
+
+    async fn server(hits: Arc<AtomicUsize>, delay: Duration) -> String {
+        let route = |value: Value, hits: Arc<AtomicUsize>| {
+            get(move |headers: axum::http::HeaderMap| {
+                let (value, hits) = (value.clone(), hits.clone());
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(delay).await;
+                    assert_eq!(headers["authorization"], format!("Bearer {TOKEN}").as_str());
+                    Json(value)
+                }
+            })
+        };
+        let db = serde_json::json!([{
+            "uuid": "bbbbbbbbbbbbbbbbbbbb2222", "name": "main-db", "type": "standalone-postgresql", "status": "running:healthy",
+            "is_public": true, "public_port": 5433, "postgres_password": "db-pass-123",
+            "internal_db_url": "postgres://u:pw-in-url@db/x", "external_db_url": "postgres://u:db-pass-123@h:5433/x", "environment_id": 1
+        }]);
+        let backups = serde_json::json!([{"uuid": "s1", "enabled": true, "frequency": "0 3 * * *", "s3_secret": "gh-token-abc",
+            "executions": [{"status": "success", "size": 1234, "created_at": "2026-12-21T03:00:05Z", "message": "ENV-SECRET-VALUE"}]}]);
+        let app = Router::new()
+            .route("/api/v1/servers", route(serde_json::json!([{"uuid": "srv1", "name": "main", "ip": "10.0.1.1", "private_key_id": 3, "is_reachable": true}]), hits.clone()))
+            .route("/api/v1/projects", route(serde_json::json!([{"uuid": "prj1", "name": "Shop"}]), hits.clone()))
+            .route("/api/v1/projects/prj1", route(serde_json::json!({"uuid": "prj1", "environments": [{"id": 1, "name": "production"}]}), hits.clone()))
+            .route("/api/v1/applications", route(app_json(), hits.clone()))
+            .route("/api/v1/databases", route(db, hits.clone()))
+            .route("/api/v1/services", route(serde_json::json!([]), hits.clone()))
+            .route("/api/v1/databases/bbbbbbbbbbbbbbbbbbbb2222/backups", route(backups, hits.clone()))
+            .route("/api/v1/deployments", route(serde_json::json!([{"deployment_uuid": "d1", "application_name": "Shop", "status": "in_progress", "commit": "abc123", "logs": "ENV-SECRET-VALUE"}]), hits));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    fn client(url: &str, timeout: Duration) -> Coolify {
+        Coolify::new(Some(Config::new(url, TOKEN).unwrap()), timeout)
+    }
+
+    #[test]
+    fn the_allow_list_keeps_only_listed_scalar_fields_and_strips_credentials() {
+        let kept = pick(&app_json()[0], APPLICATION);
+        let text = format!("{kept:?}");
+        for secret in SECRETS {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
+        assert_eq!(kept["git_repository"], "https://github.com/acme/shop.git");
+        assert_eq!(kept["environment_id"], "1");
+        assert!(!kept.contains_key("private_key"));
+        assert!(
+            pick(&serde_json::json!({"uuid": ["nested"], "name": {"a": 1}}), SERVER).is_empty(),
+            "no objects or arrays"
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_without_configuration_and_the_config_is_checked() {
+        assert!(matches!(
+            Coolify::new(None, Duration::from_secs(1)).get(false).await,
+            Fetched::Disabled
+        ));
+        assert!(Config::new("https://x/api/v1", TOKEN).is_err());
+        assert!(Config::new("http://u:p@x/api/v1", TOKEN).is_err());
+        assert!(Config::new("http://10.0.1.1:8000/api/v1/", "short").is_err());
+        assert!(Config::new("http://10.0.1.1:8000/api/v1/", TOKEN).is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_fetch_is_redacted_and_cached_for_thirty_seconds() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let coolify = client(&server(hits.clone(), Duration::ZERO).await, Duration::from_secs(3));
+        let Fetched::Ok(data) = coolify.get(false).await else { panic!("expected data") };
+        let dump = format!("{data:?}");
+        for secret in SECRETS {
+            assert!(!dump.contains(secret), "{secret} reached the data");
+        }
+        assert_eq!(data.databases[0]["is_public"], "true");
+        assert_eq!(data.projects[0].environments[0]["name"], "production");
+        assert_eq!(data.backups[0].executions[0]["size"], "1234");
+        assert_eq!(data.deployments[0]["commit"], "abc123");
+        let first = hits.load(Ordering::SeqCst);
+        assert_eq!(first, 8, "one request per endpoint");
+        coolify.get(false).await;
+        coolify.get(true).await; // forced, but the cache is under 5 s old
+        assert_eq!(hits.load(Ordering::SeqCst), first);
+    }
+
+    #[tokio::test]
+    async fn a_slow_coolify_times_out_and_the_failure_is_remembered() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let coolify =
+            client(&server(hits.clone(), Duration::from_secs(2)).await, Duration::from_millis(200));
+        let started = Instant::now();
+        assert!(matches!(coolify.get(false).await, Fetched::Failed(..)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let seen = hits.load(Ordering::SeqCst);
+        assert!(matches!(coolify.get(false).await, Fetched::Failed(..)));
+        assert_eq!(hits.load(Ordering::SeqCst), seen, "no new request within 10 s of a failure");
+    }
+
+    #[tokio::test]
+    async fn concurrent_pages_share_one_fetch() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let coolify = Arc::new(client(
+            &server(hits.clone(), Duration::from_millis(100)).await,
+            Duration::from_secs(3),
+        ));
+        let (a, b, c) = tokio::join!(coolify.get(false), coolify.get(false), coolify.get(false));
+        assert!(matches!((a, b, c), (Fetched::Ok(_), Fetched::Ok(_), Fetched::Ok(_))));
+        assert_eq!(hits.load(Ordering::SeqCst), 8);
+    }
+}

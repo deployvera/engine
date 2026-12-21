@@ -12,12 +12,16 @@
 //! Design: `docs/admin-ui.md`.
 
 mod canvas;
+mod coolify;
+mod coolify_view;
 mod host;
 mod host_routes;
 mod owners;
 mod pages;
+mod server;
 mod session;
 mod throttle;
+mod verify;
 
 use crate::AppState;
 use crate::access::{Actor, Scope, identify, record};
@@ -56,6 +60,9 @@ const CONTENT_SECURITY: &str = "default-src 'none'; script-src 'self'; style-src
 /// The owner lookup never holds a page longer than this.
 const OWNER_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Coolify is asked for everything within this long, or the page goes on without it.
+const COOLIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 const CANVAS_JS: &str = include_str!("canvas.js");
 
 /// What `ENGINE_ADMIN_LISTEN` and `ENGINE_ADMIN_ALLOWED_HOSTS` say, already checked.
@@ -63,11 +70,18 @@ pub struct Settings {
     listen: SocketAddr,
     hosts: Vec<String>,
     owners: Option<owners::Config>,
+    coolify: Option<coolify::Config>,
 }
 
 impl Settings {
     pub fn listen(&self) -> SocketAddr {
         self.listen
+    }
+
+    /// Turns the read-only Coolify explorer on (`COOLIFY_API_URL`, `COOLIFY_READ_TOKEN`).
+    pub fn with_coolify(mut self, url: &str, token: &str) -> Result<Self, String> {
+        self.coolify = Some(coolify::Config::new(url, token)?);
+        Ok(self)
     }
 
     /// Turns the on-demand owner lookup on (`DEPLOYVERA_OWNER_LOOKUP_URL` and `_TOKEN`); without
@@ -108,7 +122,7 @@ pub fn settings(listen: &str, allowed_hosts: Option<&str>) -> Result<Settings, S
         }
         hosts.push(entry.to_ascii_lowercase());
     }
-    Ok(Settings { listen, hosts, owners: None })
+    Ok(Settings { listen, hosts, owners: None, coolify: None })
 }
 
 #[derive(Clone)]
@@ -118,6 +132,7 @@ struct Admin {
     sessions: Arc<Mutex<Sessions>>,
     throttle: Arc<Mutex<Throttle>>,
     owners: Arc<owners::Owners>,
+    coolify: Arc<coolify::Coolify>,
 }
 
 /// A std mutex, never held across an await point.
@@ -169,11 +184,15 @@ pub fn router(
         sessions: Arc::new(Mutex::new(Sessions::default())),
         throttle: Arc::new(Mutex::new(Throttle::default())),
         owners: Arc::new(owners::Owners::new(settings.owners.clone(), OWNER_LOOKUP_TIMEOUT)),
+        coolify: Arc::new(coolify::Coolify::new(settings.coolify.clone(), COOLIFY_TIMEOUT)),
     };
     let signed_in = Router::new()
         .route("/", get(canvas_page))
         .route("/status", get(index))
         .route("/static/canvas.js", get(canvas_js))
+        .route("/coolify", get(host_routes::coolify_page))
+        .route("/verify", get(host_routes::verify_page))
+        .route("/server", get(host_routes::server_page))
         .route("/host", get(host_routes::host_page))
         .route("/host.json", get(host_routes::host_json))
         .route("/host/c/{id}", get(host_routes::container_page))

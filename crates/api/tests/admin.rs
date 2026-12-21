@@ -584,6 +584,11 @@ async fn host_pages_show_the_snapshot_and_actions_are_checked_queued_and_audited
             host_container(web, "web-app", Kind::CoolifyApp),
             host_container(proxy, "coolify-proxy", Kind::CoolifyCore),
         ],
+        facts: Some(contract::host::Facts {
+            hostname: "<b>box</b>".into(),
+            cpus: 4,
+            ..Default::default()
+        }),
     };
     contract::host::snapshot_put(&db, &snapshot).await.unwrap();
 
@@ -647,6 +652,54 @@ async fn host_pages_show_the_snapshot_and_actions_are_checked_queued_and_audited
     let history = ui.get("/host/actions", Some(&cookie)).await.text().await.unwrap();
     assert!(history.contains("restarted") && history.contains("refused"));
     assert!(rows_at(&db, "/host/actions").await > 0, "audited in the usual log");
+
+    // Coolify and the owner lookup are not configured here: the pages say so instead of failing.
+    for path in ["/coolify", "/verify"] {
+        let body = ui.get(path, Some(&cookie)).await.text().await.unwrap();
+        assert!(body.contains("not configured"), "{path}");
+    }
+    let server_page = ui.get("/server", Some(&cookie)).await.text().await.unwrap();
+    assert!(server_page.contains("&lt;b&gt;box&lt;/b&gt;") && !server_page.contains("<b>box"));
+    assert!(
+        server_page.contains("value=\"prune-builder\"")
+            && server_page.contains("value=\"prune-images\"")
+    );
+
+    // Maintenance: only the two prunes, only with the typed word, always on the record.
+    let host_act = |action: &'static str, confirm: &'static str, with_csrf: bool| {
+        act(&ui, &cookie, with_csrf.then_some(csrf.as_str()), "host", action, confirm)
+    };
+    assert_eq!(host_act("prune-builder", "yes", true).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(host_act("prune-volumes", "onayla", true).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(host_act("system-prune", "onayla", true).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        act(&ui, &cookie, Some(&csrf), web, "prune-images", "onayla").await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let denied = act(&ui, &read_cookie, Some(&read_csrf), "host", "prune-images", "onayla").await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(host_act("prune-images", "onayla", true).await.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        action_status(&db, "host", &name).await,
+        [
+            ("prune-builder".to_owned(), "refused".to_owned()),
+            ("prune-images".to_owned(), "pending".to_owned())
+        ]
+    );
+    let queued = contract::host::claim_actions(&db, 50).await.unwrap();
+    let mine =
+        queued.iter().find(|row| row.requested_by == name && row.container_id == "host").unwrap();
+    contract::host::finish_action(&db, mine.id, "done", Some("Total reclaimed space: 0B"))
+        .await
+        .unwrap();
+    assert!(
+        ui.get("/host/actions", Some(&cookie))
+            .await
+            .text()
+            .await
+            .unwrap()
+            .contains("Total reclaimed space")
+    );
 
     // At most ten accepted requests per token and minute.
     let mut last = StatusCode::OK;

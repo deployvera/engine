@@ -64,13 +64,16 @@ pub fn layout(title: &str, viewer: Option<Viewer>, body: &str) -> String {
     };
     format!(
         "{head}<body><div class=\"shell\"><aside class=\"side\"><div class=\"brand\"><span class=\"logo\"></span>engine</div>\
-         <nav>{}{}{}{}</nav></aside><div class=\"col\"><header class=\"top\">\
+         <nav>{}{}{}{}{}{}{}</nav></aside><div class=\"col\"><header class=\"top\">\
          <span class=\"who\">{}</span><form method=\"post\" action=\"/logout\">{}\
          <button>Sign out</button></form></header><main><h1>{title}</h1>{body}</main></div></div></body></html>",
         link("status", "/status", "Status"),
         link("canvas", "/", "Canvas"),
         link("workloads", "/workloads", "Workloads"),
         link("host", "/host", "Host"),
+        link("server", "/server", "Sunucu"),
+        link("coolify", "/coolify", "Coolify"),
+        link("verify", "/verify", "Doğrulama"),
         esc(viewer.name),
         csrf_field(viewer.csrf)
     )
