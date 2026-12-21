@@ -289,7 +289,12 @@ mod tests {
             mem_bytes: None,
             mem_limit: None,
         };
-        let html = page(&data, &Snapshot { containers: vec![container], facts: None }, "", &[]);
+        let html = page(
+            &data,
+            &Snapshot { containers: vec![container], facts: None, detail_age_secs: None },
+            "",
+            &[],
+        );
         assert!(
             !html.contains("<script>")
                 && !html.contains("PRIVATE-KEY-BODY")

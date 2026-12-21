@@ -110,6 +110,7 @@ fn coolify_notes(found: &super::coolify::Fetched) -> Vec<String> {
         }
         Fetched::Failed(error, Some(_)) => vec![format!("{error}; showing an older answer.")],
         Fetched::Failed(error, None) => vec![format!("{error}.")],
+        Fetched::Refreshing(_) => vec!["Showing the last answer from Coolify; a fresh one is being fetched, reload in a few seconds.".to_owned()],
         Fetched::Ok(_) => Vec::new(),
     }
 }
@@ -117,7 +118,9 @@ fn coolify_notes(found: &super::coolify::Fetched) -> Vec<String> {
 fn coolify_data(found: &super::coolify::Fetched) -> Option<std::sync::Arc<super::coolify::Data>> {
     use super::coolify::Fetched;
     match found {
-        Fetched::Ok(data) | Fetched::Failed(_, Some(data)) => Some(data.clone()),
+        Fetched::Ok(data) | Fetched::Refreshing(data) | Fetched::Failed(_, Some(data)) => {
+            Some(data.clone())
+        }
         _ => None,
     }
 }
@@ -190,7 +193,8 @@ pub async fn server_page(
     State(admin): State<Admin>,
     Extension(me): Extension<Signed>,
 ) -> Result<Response, Response> {
-    let (snapshot, age) = current(&admin).await?;
+    let (snapshot, _) = current(&admin).await?;
+    let age = host::facts_age(snapshot.facts.as_ref());
     let body = super::server::page(snapshot.facts.as_ref(), age, &me.csrf);
     Ok(page(&me, "server", "Sunucu", &body))
 }

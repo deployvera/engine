@@ -41,10 +41,14 @@ pub fn page(facts: Option<&Facts>, age: Option<f64>, csrf: &str) -> String {
     let Some(f) = facts else {
         return format!(
             "{}<p>No host facts yet: the controller collects them (about once a minute) while this page is open.</p>",
-            super::host::age_line(age)
+            super::host::age_line_within(age, contract::host::FACTS_STALE_SECS, "host facts")
         );
     };
-    let _ = write!(out, "<p>{}</p><table>", super::host::age_line(age));
+    let _ = write!(
+        out,
+        "<p>{}</p><table>",
+        super::host::age_line_within(age, contract::host::FACTS_STALE_SECS, "host facts")
+    );
     let mem_used = f.mem_total.saturating_sub(f.mem_available);
     let swap_used = f.swap_total.saturating_sub(f.swap_free);
     let rows = [
@@ -162,5 +166,18 @@ mod tests {
         assert_eq!(html.matches("name=\"action\"").count(), 2);
         assert!(html.contains("name=\"csrf\" value=\"c&quot;d\"") && html.contains("type onayla"));
         assert!(page(None, None, "c").contains("No host facts yet"));
+    }
+
+    #[test]
+    fn facts_are_judged_by_their_own_age_with_a_150_second_limit() {
+        let facts = Facts { hostname: "h".into(), ..Facts::default() };
+        let fresh = page(Some(&facts), Some(100.0), "c");
+        assert!(fresh.contains("collected 100 s ago") && !fresh.contains("stale"), "{fresh}");
+        assert!(page(Some(&facts), Some(151.0), "c").contains("stale: collected 151 s ago"));
+        // The container snapshot's 30 s limit does not apply to them.
+        assert!(page(Some(&facts), Some(33.0), "c").contains("collected 33 s ago"));
+        let stamped = Facts { collected_epoch: 1, ..Facts::default() };
+        assert!(super::super::host::facts_age(Some(&stamped)).unwrap() > 150.0);
+        assert_eq!(super::super::host::facts_age(Some(&Facts::default())), None);
     }
 }

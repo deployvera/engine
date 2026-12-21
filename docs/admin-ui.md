@@ -136,9 +136,13 @@ the owner and the actions. `/host/actions` lists the last 50 requests and their 
 - The **controller** (`controller/src/host.rs`, the same thread, its own database connection)
   collects. While an admin Host page was opened in the last minute (`host_topology.wanted_until`,
   extended by the API at most every 30 s and announced with `NOTIFY engine_host`) it lists the
-  containers, inspects each one and reads one stats sample of each running one (8 at a time), and
-  writes **one row** of `engine.host_topology` about every 5 s (a cycle with many containers takes
-  as long as it takes). With nobody looking it collects nothing. The snapshot is built only from
+  containers (**one list call**, nothing per container) and writes **one row** of
+  `engine.host_topology` every 5 s. Restart counts, health, start time, cpu and memory come from a
+  **slow pass** (inspect + one stats sample of each running container, 4 at a time) that runs as a
+  task of its own at most once a minute (it took ~40 s for 141 containers), never delays the 5 s
+  list, and whose last finished result is merged into each snapshot by container id; the snapshot
+  carries its age (`detail_age_secs`, shown on the Host page). With nobody looking it collects
+  nothing. The snapshot is built only from
   fields on an allow-list: short id, name, image `repo:tag` (digest dropped), networks, published
   ports, state, health, restart count, start time, Docker's status text, cpu %, memory. Environment
   variables, command lines, mounts and label **values** are never read into it (the labels
@@ -203,8 +207,10 @@ from here. `COOLIFY_API_URL` (for example `http://10.0.1.1:8000/api/v1`; plain `
 private address, the engine's HTTP client has no TLS) and `COOLIFY_READ_TOKEN` (create it in
 Coolify with the **`read`** permission only, never `read:sensitive`) are set together or not at
 all; unset, the page and Doğrulama say Coolify is not configured. It is fetched only when a page is
-opened (or `?refresh=1`, honoured at most every 5 s), one fetch at a time, 3 s timeout, cached in
-memory for 30 s, never stored; after a failure nothing is retried for 10 s and an older answer is
+opened (or `?refresh=1`, honoured at most every 5 s), one fetch at a time, 20 s timeout (Coolify's
+`/databases` alone takes ~5 s), cached in memory for 60 s, never stored. An answer older than 60 s
+is shown at once with a "refreshing" note while one background task fetches the new one (only a
+cold cache makes a page wait); after a failure nothing is retried for 10 s and an older answer is
 shown with a note. Endpoints (all `GET`): `/servers`, `/projects`, `/projects/{uuid}`
 (environments), `/applications`, `/databases`, `/services`, `/databases/{uuid}/backups` (schedules
 with executions), `/deployments`. Their exact shapes were written from memory of Coolify's API and
@@ -238,7 +244,8 @@ resource without an owner in DeployVera (medium; only when the owner lookup is c
 answered).
 
 **Sunucu** (`/server`) shows the host itself. The controller adds `facts` to the snapshot about
-once a minute (not every 5 s) while a page is open: hostname, kernel, uptime, load, cpus, memory
+once a minute (not every 5 s) while a page is open, stamped with their own collection time (the
+Sunucu page calls them stale after 150 s, independent of the 30 s container snapshot): hostname, kernel, uptime, load, cpus, memory
 and swap (`/proc`), disk use of `/` and Docker's root directory (`df`), Docker version and `docker
 system df` (as Docker prints it), `systemctl is-active` of `engine-controller`, `engine-api`,
 `engine-edge`, `engine-edge-firewall.timer`, `engine.target`, `docker`, `tailscaled`, and the age of

@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const FRESH: Duration = Duration::from_secs(30);
+const FRESH: Duration = Duration::from_secs(60);
 /// A forced refresh is served from the cache when the cache is this young.
 const MIN_REFRESH: Duration = Duration::from_secs(5);
 /// After a failure the next page does not try again for this long (it would only wait 3 s again).
@@ -193,6 +193,8 @@ pub enum Fetched {
     Ok(Arc<Data>),
     /// The request failed or timed out; an older answer is passed on when there is one.
     Failed(String, Option<Arc<Data>>),
+    /// An older answer, shown at once; a background fetch is bringing a newer one.
+    Refreshing(Arc<Data>),
 }
 
 /// A backup schedule with its executions.
@@ -217,6 +219,7 @@ pub struct Coolify {
     cache: Mutex<Cache>,
     details: Mutex<Details>,
     flight: tokio::sync::Mutex<()>,
+    refreshing: std::sync::atomic::AtomicBool,
 }
 
 impl Coolify {
@@ -233,6 +236,7 @@ impl Coolify {
             cache: Mutex::new(Cache::default()),
             details: Mutex::new(Details::default()),
             flight: tokio::sync::Mutex::new(()),
+            refreshing: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -378,23 +382,16 @@ impl Coolify {
         Ok(data)
     }
 
-    /// The Coolify data: from the cache while it is under 30 seconds old (a forced refresh is
-    /// honoured at most every 5 seconds), otherwise fetched, one request set at a time, within the
-    /// timeout. A failure is remembered for 10 seconds.
-    pub async fn get(&self, force: bool) -> Fetched {
+    /// The Coolify data. Fresh enough (under 60 s; a forced refresh is honoured at most every 5 s):
+    /// straight from the cache. Older but known: the old answer at once, marked `Refreshing`, while
+    /// one background task fetches the new one. Nothing cached yet: fetch and wait, one request set
+    /// at a time, within the timeout. A failure is remembered for 10 seconds.
+    pub async fn get(self: &Arc<Self>, force: bool) -> Fetched {
         let Some(config) = &self.config else { return Fetched::Disabled };
         let min_age = if force { MIN_REFRESH } else { FRESH };
-        let usable = |cache: &Cache| {
-            cache
-                .data
-                .as_ref()
-                .filter(|(at, _)| at.elapsed() < min_age)
-                .map(|(_, data)| data.clone())
-        };
-        let stale = |cache: &Cache| cache.data.as_ref().map(|(_, data)| data.clone());
-        {
+        let known = {
             let cache = self.cache();
-            if let Some(data) = usable(&cache) {
+            if let Some(data) = fresh(&cache, min_age) {
                 return Fetched::Ok(data);
             }
             if let Some((at, error)) = &cache.failed
@@ -403,11 +400,25 @@ impl Coolify {
             {
                 return Fetched::Failed(error.clone(), stale(&cache));
             }
+            stale(&cache)
+        };
+        let Some(old) = known else { return self.load(config, min_age).await };
+        if !self.refreshing.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let (this, config) = (self.clone(), config.clone());
+            tokio::spawn(async move {
+                this.load(&config, min_age).await;
+                this.refreshing.store(false, std::sync::atomic::Ordering::SeqCst);
+            });
         }
+        Fetched::Refreshing(old)
+    }
+
+    /// One fetch, single flight, within the timeout; fills the cache or the failure memory.
+    async fn load(&self, config: &Config, min_age: Duration) -> Fetched {
         let outcome = tokio::time::timeout(self.timeout, async {
             let _turn = self.flight.lock().await;
             // The request ahead of us may have filled the cache already.
-            if let Some(data) = usable(&self.cache()) {
+            if let Some(data) = fresh(&self.cache(), min_age) {
                 return Ok(data);
             }
             self.fetch_all(config).await.map(Arc::new)
@@ -433,6 +444,14 @@ impl Coolify {
             }
         }
     }
+}
+
+fn fresh(cache: &Cache, min_age: Duration) -> Option<Arc<Data>> {
+    cache.data.as_ref().filter(|(at, _)| at.elapsed() < min_age).map(|(_, data)| data.clone())
+}
+
+fn stale(cache: &Cache) -> Option<Arc<Data>> {
+    cache.data.as_ref().map(|(_, data)| data.clone())
 }
 
 #[cfg(test)]
@@ -499,8 +518,8 @@ mod tests {
         url
     }
 
-    fn client(url: &str, timeout: Duration) -> Coolify {
-        Coolify::new(Some(Config::new(url, TOKEN).unwrap()), timeout)
+    fn client(url: &str, timeout: Duration) -> Arc<Coolify> {
+        Arc::new(Coolify::new(Some(Config::new(url, TOKEN).unwrap()), timeout))
     }
 
     #[test]
@@ -522,7 +541,7 @@ mod tests {
     #[tokio::test]
     async fn disabled_without_configuration_and_the_config_is_checked() {
         assert!(matches!(
-            Coolify::new(None, Duration::from_secs(1)).get(false).await,
+            Arc::new(Coolify::new(None, Duration::from_secs(1))).get(false).await,
             Fetched::Disabled
         ));
         assert!(Config::new("https://x/api/v1", TOKEN).is_err());
@@ -567,13 +586,38 @@ mod tests {
     #[tokio::test]
     async fn concurrent_pages_share_one_fetch() {
         let hits = Arc::new(AtomicUsize::new(0));
-        let coolify = Arc::new(client(
-            &server(hits.clone(), Duration::from_millis(100)).await,
-            Duration::from_secs(3),
-        ));
+        let coolify =
+            client(&server(hits.clone(), Duration::from_millis(100)).await, Duration::from_secs(3));
         let (a, b, c) = tokio::join!(coolify.get(false), coolify.get(false), coolify.get(false));
         assert!(matches!((a, b, c), (Fetched::Ok(_), Fetched::Ok(_), Fetched::Ok(_))));
         assert_eq!(hits.load(Ordering::SeqCst), 8);
+    }
+
+    #[tokio::test]
+    async fn an_old_answer_is_served_at_once_while_one_background_fetch_replaces_it() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let coolify = client(
+            &server(hits.clone(), Duration::from_millis(100)).await,
+            Duration::from_secs(10),
+        );
+        assert!(matches!(coolify.get(false).await, Fetched::Ok(_)), "cold cache waits");
+        assert_eq!(hits.load(Ordering::SeqCst), 8);
+        // Age the cache past the 60 s limit.
+        let old = Instant::now() - FRESH - Duration::from_secs(1);
+        coolify.cache().data.as_mut().unwrap().0 = old;
+        let before = std::time::Instant::now();
+        let (a, b) = tokio::join!(coolify.get(false), coolify.get(false));
+        assert!(before.elapsed() < Duration::from_millis(80), "no waiting on Coolify");
+        assert!(matches!((a, b), (Fetched::Refreshing(_), Fetched::Refreshing(_))));
+        for _ in 0..100 {
+            if matches!(coolify.get(false).await, Fetched::Ok(_)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(matches!(coolify.get(false).await, Fetched::Ok(_)));
+        // One refresh, not two: the lists again (6 calls), the details still cached.
+        assert_eq!(hits.load(Ordering::SeqCst), 8 + 6);
     }
 
     #[tokio::test]

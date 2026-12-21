@@ -285,13 +285,35 @@ pub fn board(containers: &[&Container], owners: &HashMap<String, Owner>, mode: G
 
 /// How old the snapshot is, as a line above the board.
 pub fn age_line(age: Option<f64>) -> String {
+    age_line_within(age, host::STALE_SECS, "snapshot")
+}
+
+/// The same line for anything collected on its own schedule (`limit` seconds before it is stale).
+pub fn age_line_within(age: Option<f64>, limit: f64, what: &str) -> String {
     match age {
-        None => pill("warn", "no snapshot yet: the controller collects while this page is open"),
-        Some(secs) if secs > host::STALE_SECS => {
+        None => {
+            pill("warn", &format!("no {what} yet: the controller collects while this page is open"))
+        }
+        Some(secs) if secs > limit => {
             pill("bad", &format!("stale: collected {secs:.0} s ago, the controller may be down"))
         }
         Some(secs) => pill("ok", &format!("collected {secs:.0} s ago")),
     }
+}
+
+/// Restart counts, cpu and memory come from a slower pass than the container list.
+fn detail_note(age: Option<u64>) -> String {
+    match age {
+        Some(secs) => pill("mute", &format!("cpu, memory and restarts: {secs} s old")),
+        None => pill("mute", "cpu, memory and restarts: still being collected"),
+    }
+}
+
+/// Facts age, from the time the controller stamped on them.
+pub fn facts_age(facts: Option<&contract::host::Facts>) -> Option<f64> {
+    let stamped = facts.map(|f| f.collected_epoch).filter(|epoch| *epoch > 0)?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    Some(now.saturating_sub(stamped) as f64)
 }
 
 pub fn owner_note(status: Lookup) -> &'static str {
@@ -323,6 +345,7 @@ pub fn host_page(
         };
         format!("<a{on} href=\"/host?group={}{q}\">{label}</a>", group.key())
     };
+    let age_html = format!("{} {}", age_line(age), detail_note(snapshot.detail_age_secs));
     format!(
         "<div class=\"bar\"><form method=\"get\" action=\"/host\" class=\"find\">\
          <input type=\"hidden\" name=\"group\" value=\"{group}\">\
@@ -336,7 +359,7 @@ pub fn host_page(
         tab(Group::Network, "By network"),
         tab(Group::Owner, "By owner"),
         tab(Group::Customer, "By customer"),
-        age_line(age),
+        age_html,
         owner_note(status),
         board(&shown, owners, mode),
         group = mode.key(),
@@ -370,6 +393,7 @@ pub fn live_json(snapshot: &Snapshot, age: Option<f64>) -> serde_json::Value {
     serde_json::json!({
         "age": age,
         "stale": age.is_none_or(|secs| secs > host::STALE_SECS),
+        "detail_age": snapshot.detail_age_secs,
         "containers": containers,
     })
 }
@@ -630,7 +654,11 @@ mod tests {
         assert_eq!(state_look(&c).0, "bad");
         c.state = "exited".into();
         assert_eq!(state_look(&c).0, "mute");
-        let json = live_json(&Snapshot { containers: vec![c], facts: None }, Some(3.0)).to_string();
+        let json = live_json(
+            &Snapshot { containers: vec![c], facts: None, detail_age_secs: None },
+            Some(3.0),
+        )
+        .to_string();
         assert!(!json.contains("example.com") && json.contains("0123456789ab"));
     }
 
