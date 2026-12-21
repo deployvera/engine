@@ -21,7 +21,7 @@ only and is **never reachable from the public internet**.
   `http://` plus one of those values; otherwise 403 (another site's form posting here).
 - Every response carries `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline';
   form-action 'self'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`,
-  `Referrer-Policy: no-referrer`, `Cache-Control: no-store` and `X-Frame-Options: DENY`. The pages
+  `Referrer-Policy: same-origin` (not `no-referrer`: that makes browsers send `Origin: null` on POSTs), `Cache-Control: no-store` and `X-Frame-Options: DENY`. The pages
   have no script, no external resource and no image.
 
 ## Signing in
