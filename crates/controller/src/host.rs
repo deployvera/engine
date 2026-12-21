@@ -9,7 +9,7 @@
 //! It runs beside the converge loop on the same single thread, over a connection of its own.
 
 use bollard::Docker;
-use bollard::models::{ContainerInspectResponse, ContainerStatsResponse, ContainerSummary};
+use bollard::models::{ContainerStatsResponse, ContainerSummary};
 use bollard::query_parameters::{
     InspectContainerOptions, ListContainersOptionsBuilder, RestartContainerOptionsBuilder,
     StartContainerOptions, StatsOptionsBuilder, StopContainerOptionsBuilder,
@@ -26,7 +26,9 @@ const IDLE_TICK: Duration = Duration::from_secs(60);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 const STATS_TIMEOUT: Duration = Duration::from_secs(5);
 const GRACE_SECONDS: i32 = 10;
-const CONCURRENCY: usize = 8;
+const DETAIL_CONCURRENCY: usize = 4;
+/// Inspect and stats of every running container are slow (about 40 s for 140 containers).
+const DETAIL_EVERY: Duration = Duration::from_secs(60);
 const ACTIONS_PER_PASS: i64 = 5;
 
 fn text<T: serde::Serialize>(value: &T) -> Option<String> {
@@ -92,20 +94,6 @@ pub fn from_summary(summary: &ContainerSummary) -> Option<Container> {
     })
 }
 
-/// Restart count, start time and health from an inspect answer; nothing else is read.
-pub fn apply_inspect(container: &mut Container, info: &ContainerInspectResponse) {
-    container.restarts = info.restart_count.unwrap_or(0);
-    if let Some(state) = &info.state {
-        container.started_at = state
-            .started_at
-            .clone()
-            .filter(|at| !at.starts_with("0001-"))
-            .map(|at| capped(&at, 40));
-        container.health =
-            state.health.as_ref().and_then(|health| health.status.as_ref()).and_then(text);
-    }
-}
-
 /// CPU as percent of one core, from the two samples inside one stats answer.
 pub fn cpu_percent(stats: &ContainerStatsResponse) -> Option<f64> {
     let now = stats.cpu_stats.as_ref()?;
@@ -129,53 +117,127 @@ pub fn memory(stats: &ContainerStatsResponse) -> (Option<u64>, Option<u64>) {
     (memory.usage.map(|usage| usage.saturating_sub(cache)), memory.limit)
 }
 
-struct Detail {
-    info: Option<ContainerInspectResponse>,
-    stats: Option<ContainerStatsResponse>,
+/// What inspect and stats say about one container; the slow pass collects it, the 5 s snapshot
+/// only merges the last known copy.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Fields {
+    pub restarts: i64,
+    pub started_at: Option<String>,
+    pub health: Option<String>,
+    pub cpu_percent: Option<f64>,
+    pub mem_bytes: Option<u64>,
+    pub mem_limit: Option<u64>,
 }
 
-async fn detail(docker: &Docker, id: &str, running: bool) -> Detail {
-    let info = docker.inspect_container(id, None::<InspectContainerOptions>).await.ok();
-    let mut stats = None;
-    if running {
-        let options = StatsOptionsBuilder::new().stream(false).one_shot(false).build();
-        let mut stream = docker.stats(id, Some(options));
-        stats = tokio::time::timeout(STATS_TIMEOUT, stream.next())
-            .await
-            .ok()
-            .flatten()
-            .and_then(Result::ok);
+/// Restart count, start time, health (inspect) and cpu/memory (stats) of a running container.
+async fn fetch_fields(docker: Docker, id: String) -> Option<Fields> {
+    let info = docker.inspect_container(&id, None::<InspectContainerOptions>).await.ok()?;
+    let options = StatsOptionsBuilder::new().stream(false).one_shot(false).build();
+    let mut stream = docker.stats(&id, Some(options));
+    let stats = tokio::time::timeout(STATS_TIMEOUT, stream.next())
+        .await
+        .ok()
+        .flatten()
+        .and_then(Result::ok);
+    let state = info.state.as_ref();
+    let (mem_bytes, mem_limit) = stats.as_ref().map_or((None, None), memory);
+    Some(Fields {
+        restarts: info.restart_count.unwrap_or(0),
+        started_at: state
+            .and_then(|s| s.started_at.clone())
+            .filter(|at| !at.starts_with("0001-"))
+            .map(|at| capped(&at, 40)),
+        health: state
+            .and_then(|s| s.health.as_ref())
+            .and_then(|h| h.status.as_ref())
+            .and_then(text),
+        cpu_percent: stats.as_ref().and_then(cpu_percent),
+        mem_bytes,
+        mem_limit,
+    })
+}
+
+type Found = Vec<(String, Fields)>;
+
+/// The slow pass: inspect and stats for the running containers, at most once per `every`, four at
+/// a time, as a task of its own, so the 5 s list snapshot never waits for it. The last finished
+/// pass is merged into every snapshot by container id.
+pub struct DetailPass {
+    every: Duration,
+    started: Option<tokio::time::Instant>,
+    running: Option<tokio::task::JoinHandle<Found>>,
+    known: HashMap<String, Fields>,
+    known_at: Option<tokio::time::Instant>,
+}
+
+impl DetailPass {
+    pub fn new(every: Duration) -> Self {
+        Self { every, started: None, running: None, known: HashMap::new(), known_at: None }
     }
-    Detail { info, stats }
+
+    /// Collects a finished pass and starts the next one when it is due. Never waits.
+    pub fn poll<F, Fut>(&mut self, running_ids: Vec<String>, fetch: F)
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Option<Fields>> + Send + 'static,
+    {
+        use futures_util::FutureExt;
+        if let Some(handle) = self.running.as_mut() {
+            match handle.now_or_never() {
+                None => return,
+                Some(done) => {
+                    self.running = None;
+                    // A panicked pass keeps the old values; the next one retries.
+                    if let Ok(found) = done {
+                        self.known = found.into_iter().collect();
+                        self.known_at = Some(tokio::time::Instant::now());
+                    }
+                }
+            }
+        }
+        if self.started.is_some_and(|at| at.elapsed() < self.every) {
+            return;
+        }
+        self.started = Some(tokio::time::Instant::now());
+        self.running = Some(tokio::spawn(async move {
+            futures_util::stream::iter(running_ids)
+                .map(|id| {
+                    let next = fetch(id.clone());
+                    async move { next.await.map(|fields| (id, fields)) }
+                })
+                .buffer_unordered(DETAIL_CONCURRENCY)
+                .filter_map(|found| async move { found })
+                .collect()
+                .await
+        }));
+    }
+
+    /// Fills restarts, start time, health, cpu and memory from the last finished pass; returns its
+    /// age in seconds (`None` before the first pass finished).
+    pub fn merge(&self, containers: &mut [Container]) -> Option<u64> {
+        let age = self.known_at?.elapsed().as_secs();
+        for container in containers {
+            let Some(found) = self.known.get(&container.id) else { continue };
+            container.restarts = found.restarts;
+            container.started_at.clone_from(&found.started_at);
+            container.health.clone_from(&found.health);
+            if container.state == "running" {
+                container.cpu_percent = found.cpu_percent;
+                container.mem_bytes = found.mem_bytes;
+                container.mem_limit = found.mem_limit;
+            }
+        }
+        Some(age)
+    }
 }
 
-/// Every container on the host, sanitized, with restart counts and (for running ones) cpu/memory.
-pub async fn collect(docker: &Docker) -> Result<Snapshot, String> {
+/// Every container on the host, sanitized: one list call, nothing per container.
+pub async fn collect_list(docker: &Docker) -> Result<Vec<Container>, String> {
     let options = ListContainersOptionsBuilder::default().all(true).build();
     let list = docker.list_containers(Some(options)).await.map_err(|error| error.to_string())?;
     let mut containers: Vec<Container> = list.iter().filter_map(from_summary).collect();
-    let wanted: Vec<(String, bool)> =
-        containers.iter().map(|c| (c.id.clone(), c.state == "running")).collect();
-    let details: HashMap<String, Detail> = futures_util::stream::iter(wanted)
-        .map(|(id, running)| async move {
-            let found = detail(docker, &id, running).await;
-            (id, found)
-        })
-        .buffer_unordered(CONCURRENCY)
-        .collect()
-        .await;
-    for container in &mut containers {
-        let Some(found) = details.get(&container.id) else { continue };
-        if let Some(info) = &found.info {
-            apply_inspect(container, info);
-        }
-        if let Some(stats) = &found.stats {
-            container.cpu_percent = cpu_percent(stats);
-            (container.mem_bytes, container.mem_limit) = memory(stats);
-        }
-    }
     containers.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(Snapshot { containers, facts: None })
+    Ok(containers)
 }
 
 /// Why this container may not be touched, judged from what Docker says now (name and labels), not
@@ -270,6 +332,7 @@ async fn session(database_url: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     host::fail_stale_actions(&client).await.map_err(|error| error.to_string())?;
     let mut facts: Option<(tokio::time::Instant, host::Facts)> = None;
+    let mut pass = DetailPass::new(DETAIL_EVERY);
     loop {
         run_actions(&client, &docker).await?;
         let looked_at = host::wanted(&client).await.map_err(|error| error.to_string())?;
@@ -278,9 +341,18 @@ async fn session(database_url: &str) -> Result<(), String> {
             if facts.as_ref().is_none_or(|(at, _)| at.elapsed() >= FACTS_EVERY) {
                 facts = Some((tokio::time::Instant::now(), crate::facts::collect().await));
             }
-            match collect(&docker).await {
-                Ok(mut snapshot) => {
-                    snapshot.facts = facts.as_ref().map(|(_, found)| found.clone());
+            match collect_list(&docker).await {
+                Ok(mut containers) => {
+                    let ids =
+                        containers.iter().filter(|c| c.state == "running").map(|c| c.id.clone());
+                    let handle = docker.clone();
+                    pass.poll(ids.collect(), move |id| fetch_fields(handle.clone(), id));
+                    let detail_age_secs = pass.merge(&mut containers);
+                    let snapshot = Snapshot {
+                        containers,
+                        facts: facts.as_ref().map(|(_, found)| found.clone()),
+                        detail_age_secs,
+                    };
                     host::snapshot_put(&client, &snapshot)
                         .await
                         .map_err(|error| error.to_string())?;
@@ -317,6 +389,8 @@ mod tests {
     use bollard::models::{
         ContainerSummaryNetworkSettings, EndpointSettings, PortSummary, PortSummaryTypeEnum,
     };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const SECRET: &str = "s3cr3t-value-xyz";
 
@@ -384,5 +458,70 @@ mod tests {
         .unwrap();
         assert_eq!(cpu_percent(&stats), Some(40.0));
         assert_eq!(memory(&stats), (Some(600), Some(4000)));
+    }
+
+    fn container(id: &str, state: &str) -> Container {
+        let mut c = from_summary(&summary()).unwrap();
+        c.id = id.to_owned();
+        c.state = state.to_owned();
+        c
+    }
+
+    fn fields(restarts: i64) -> Fields {
+        Fields { restarts, cpu_percent: Some(1.5), mem_bytes: Some(10), ..Fields::default() }
+    }
+
+    #[tokio::test]
+    async fn the_slow_pass_never_blocks_the_snapshot_is_merged_by_id_and_is_rate_limited() {
+        let started = Arc::new(AtomicUsize::new(0));
+        let fetch = {
+            let started = started.clone();
+            move |id: String| {
+                let started = started.clone();
+                async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    (id == "aaaaaaaaaaaa").then(|| fields(7))
+                }
+            }
+        };
+        let mut pass = DetailPass::new(Duration::from_millis(400));
+        let ids = || vec!["aaaaaaaaaaaa".to_owned(), "bbbbbbbbbbbb".to_owned()];
+        let mut list =
+            vec![container("aaaaaaaaaaaa", "running"), container("bbbbbbbbbbbb", "running")];
+
+        // The first call returns at once although the pass takes 150 ms; no detail is known yet.
+        let before = std::time::Instant::now();
+        pass.poll(ids(), fetch.clone());
+        assert!(before.elapsed() < Duration::from_millis(50));
+        assert_eq!(pass.merge(&mut list), None);
+        assert_eq!(list[0].restarts, 0);
+
+        // Polling again while it runs, or right after, starts nothing new.
+        pass.poll(ids(), fetch.clone());
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        pass.poll(ids(), fetch.clone());
+        assert_eq!(started.load(Ordering::SeqCst), 2, "one pass of two containers so far");
+
+        // The finished pass is merged by id; the container without detail keeps its list values.
+        assert_eq!(pass.merge(&mut list), Some(0));
+        assert_eq!((list[0].restarts, list[0].cpu_percent), (7, Some(1.5)));
+        assert_eq!((list[1].restarts, list[1].cpu_percent), (0, None));
+
+        // After the interval the next pass starts.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        pass.poll(ids(), fetch);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(started.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn detail_cpu_is_not_applied_to_a_container_that_stopped() {
+        let mut pass = DetailPass::new(DETAIL_EVERY);
+        pass.known.insert("aaaaaaaaaaaa".into(), fields(3));
+        pass.known_at = Some(tokio::time::Instant::now());
+        let mut list = vec![container("aaaaaaaaaaaa", "exited")];
+        pass.merge(&mut list);
+        assert_eq!((list[0].restarts, list[0].cpu_percent), (3, None));
     }
 }

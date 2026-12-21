@@ -587,8 +587,13 @@ async fn host_pages_show_the_snapshot_and_actions_are_checked_queued_and_audited
         facts: Some(contract::host::Facts {
             hostname: "<b>box</b>".into(),
             cpus: 4,
+            collected_epoch: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
             ..Default::default()
         }),
+        detail_age_secs: Some(42),
     };
     contract::host::snapshot_put(&db, &snapshot).await.unwrap();
 
@@ -659,6 +664,7 @@ async fn host_pages_show_the_snapshot_and_actions_are_checked_queued_and_audited
         assert!(body.contains("not configured"), "{path}");
     }
     let server_page = ui.get("/server", Some(&cookie)).await.text().await.unwrap();
+    assert!(server_page.contains("collected") && !server_page.contains("stale"), "{server_page}");
     assert!(server_page.contains("&lt;b&gt;box&lt;/b&gt;") && !server_page.contains("<b>box"));
     assert!(
         server_page.contains("value=\"prune-builder\"")

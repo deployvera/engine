@@ -319,7 +319,7 @@ mod tests {
         containers: Vec<Container>,
         owners: Option<&HashMap<String, Owner>>,
     ) -> Vec<Finding> {
-        let snapshot = Snapshot { containers, facts: None };
+        let snapshot = Snapshot { containers, facts: None, detail_age_secs: None };
         findings(&Inputs { data, snapshot: &snapshot, owners, now: parse_utc(NOW).unwrap() })
     }
 

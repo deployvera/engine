@@ -59,5 +59,10 @@ a.node:hover{border-color:var(--lime)}
 .gt{position:absolute;left:14px;top:10px;font-weight:600;font-family:var(--mono);font-size:13px;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .gs{position:absolute;left:14px;top:26px;color:var(--mute);font-size:11px;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wire.thin{stroke-dasharray:4 4;stroke-width:1}
+.cols{columns:300px;column-gap:20px;padding:20px}
+.hgroup{display:block;break-inside:avoid;margin:0 0 20px;padding:10px 12px 4px;border:1px dashed var(--line2);border-radius:14px;background:#0e0e10}
+.hgt{display:block;font-weight:600;font-family:var(--mono);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hgs{display:block;margin-bottom:8px;color:var(--mute);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.node.hc{position:static;margin-bottom:8px;min-height:110px}
 .ct{z-index:1}.ct[hidden]{display:none}
 form.act{display:inline-flex;gap:6px;margin:0 12px 10px 0}form.act input[name=confirm]{width:260px}

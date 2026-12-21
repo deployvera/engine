@@ -60,8 +60,9 @@ const CONTENT_SECURITY: &str = "default-src 'none'; script-src 'self'; style-src
 /// The owner lookup never holds a page longer than this.
 const OWNER_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Coolify is asked for everything within this long, or the page goes on without it.
-const COOLIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// Coolify is asked for everything within this long, or the page goes on without it. Its
+/// `/databases` list alone took 5.4 s on the production host (2026-12-21), so 3 s always failed.
+const COOLIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 const CANVAS_JS: &str = include_str!("canvas.js");
 

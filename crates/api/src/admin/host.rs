@@ -10,19 +10,9 @@ use contract::host::{self, ActionRow, Container, Kind, Snapshot};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
-const COLS: i32 = 3;
-const LEFT: i32 = 32;
-const TOP: i32 = 36;
-const GROUP_W: i32 = 320;
-const COL_GAP: i32 = 24;
-const HEAD_H: i32 = 44;
-const PAD: i32 = 12;
-const CARD_H: i32 = 110;
-const CARD_GAP: i32 = 8;
-const WIDTH: i32 = LEFT * 2 + COLS * GROUP_W + (COLS - 1) * COL_GAP;
 const UNKNOWN_OWNER: &str = "sahibi bilinmiyor";
-/// Network wires drawn per container: a container on a dozen networks stays readable.
-const MAX_WIRES: usize = 3;
+/// Networks named on a card besides its own group: a container on a dozen networks stays readable.
+const MAX_ALSO_ON: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Group {
@@ -156,7 +146,7 @@ fn group_key(
     }
 }
 
-fn card(container: &Container, owners: &HashMap<String, Owner>, x: i32, y: i32) -> String {
+fn card(container: &Container, owners: &HashMap<String, Owner>, mode: Group) -> String {
     let (class, label) = state_look(container);
     let owner_line = match (container.kind, owner_of(container, owners)) {
         (Kind::CoolifyApp, Some(owner)) => {
@@ -170,17 +160,29 @@ fn card(container: &Container, owners: &HashMap<String, Owner>, x: i32, y: i32) 
     if container.ports.len() > 2 {
         ports.push_str(" ...");
     }
+    // The networks it also joins, as text: groups flow by the width of the window, so there is no
+    // fixed position a wire could end at.
+    let also = if mode == Group::Network && container.networks.len() > 1 {
+        let shown: Vec<String> =
+            container.networks.iter().skip(1).take(MAX_ALSO_ON).map(|n| esc(n)).collect();
+        let more = container.networks.len().saturating_sub(1 + MAX_ALSO_ON);
+        let more = if more > 0 { format!(" +{more}") } else { String::new() };
+        format!(
+            "<span class=\"meta\" title=\"also on these networks\">also on: {}{more}</span>",
+            shown.join(", ")
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "<a class=\"node ct\" href=\"/host/c/{id}\" data-id=\"{id}\" data-q=\"{q}\" \
-         style=\"left:{x}px;top:{y}px;width:{w}px;height:{CARD_H}px\">\
+        "<a class=\"node ct hc\" href=\"/host/c/{id}\" data-id=\"{id}\" data-q=\"{q}\">\
          <span class=\"row\"><span class=\"t mono\" title=\"{name}\">{name}</span>\
          <span class=\"pill js-state {class}\">{label}</span></span>\
          <span class=\"sub mono\" title=\"{image}\">{image}</span>\
          <span class=\"meta js-stats\">{stats}</span>\
-         <span class=\"meta\">{owner} {ports}</span></a>",
+         <span class=\"meta\">{owner} {ports}</span>{also}</a>",
         id = esc(&container.id),
         q = esc(&haystack(container, owners)),
-        w = GROUP_W - 2 * PAD,
         name = esc(&container.name),
         label = esc(&label),
         image = esc(&container.image),
@@ -190,17 +192,9 @@ fn card(container: &Container, owners: &HashMap<String, Owner>, x: i32, y: i32) 
     )
 }
 
-fn wire(x1: i32, y1: i32, x2: i32, y2: i32) -> String {
-    let mid = (x1 + x2) / 2;
-    format!(
-        "<path class=\"wire thin\" d=\"M{x1} {y1}C{mid} {y1} {mid} {y2} {x2} {y2}\"/>\
-         <circle class=\"dot\" cx=\"{x1}\" cy=\"{y1}\" r=\"3\"/>"
-    )
-}
-
-/// The board for the (already filtered) containers: groups in `COLS` columns, each new group
-/// under the shortest column; in network mode a container also gets a wire to each further
-/// network it joins.
+/// The board for the (already filtered) containers: one box per group, flowing in as many columns
+/// as the window is wide (CSS `columns`, boxes never split); a card in network mode names the
+/// further networks it joins.
 pub fn board(containers: &[&Container], owners: &HashMap<String, Owner>, mode: Group) -> String {
     if containers.is_empty() {
         return "<p>No containers match.</p>".to_owned();
@@ -215,83 +209,59 @@ pub fn board(containers: &[&Container], owners: &HashMap<String, Owner>, mode: G
         });
         group.members.push(container);
     }
-    if mode == Group::Network {
-        // A network only joined as a second one still gets its box, so the wires have an end.
-        for container in containers {
-            for network in &container.networks {
-                groups.entry(network.clone()).or_insert_with(|| Placed {
-                    title: network.clone(),
-                    subtitle: String::new(),
-                    members: Vec::new(),
-                });
-            }
-        }
-    }
-    let mut heights = [TOP; COLS as usize];
-    let mut anchors: HashMap<String, (i32, i32)> = HashMap::new();
     let mut html = String::new();
-    let mut spots: Vec<(i32, i32, &Placed)> = Vec::new();
-    let ordered: Vec<&Placed> = groups.values().collect();
-    for group in ordered {
-        let col = (0..COLS as usize).min_by_key(|c| heights[*c]).unwrap_or(0);
-        let x = LEFT + col as i32 * (GROUP_W + COL_GAP);
-        let y = heights[col];
-        let members =
-            i32::try_from(group.members.len()).unwrap_or(i32::MAX / (CARD_H + CARD_GAP) - 1);
-        let height = HEAD_H + members * (CARD_H + CARD_GAP) + PAD;
-        heights[col] = y + height + COL_GAP;
-        anchors.insert(group.title.clone(), (x, y + HEAD_H / 2));
-        spots.push((x, y, group));
+    for group in groups.values() {
+        let count = [group.members.len().to_string(), group.subtitle.clone()]
+            .iter()
+            .filter(|part| !part.is_empty())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" \u{b7} ");
         let _ = write!(
             html,
-            "<div class=\"group\" style=\"left:{x}px;top:{y}px;width:{GROUP_W}px;height:{height}px\">\
-             <span class=\"gt\">{}</span><span class=\"gs\">{}</span></div>",
+            "<section class=\"hgroup\"><span class=\"hgt\">{}</span><span class=\"hgs\">{}</span>",
             esc(&group.title),
-            esc(&[group.members.len().to_string(), group.subtitle.clone()]
-                .iter()
-                .filter(|part| !part.is_empty())
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(" \u{b7} ")),
+            esc(&count),
         );
-    }
-    let mut wires = String::new();
-    for (x, y, group) in &spots {
-        for (i, container) in group.members.iter().enumerate() {
-            let cy = y + HEAD_H + i32::try_from(i).unwrap_or(0) * (CARD_H + CARD_GAP);
-            let cx = x + PAD;
-            html.push_str(&card(container, owners, cx, cy));
-            if mode != Group::Network {
-                continue;
-            }
-            for other in container.networks.iter().skip(1).take(MAX_WIRES) {
-                let Some((ax, ay)) = anchors.get(other) else { continue };
-                let mid = cy + CARD_H / 2;
-                if *ax > *x {
-                    wires.push_str(&wire(cx + GROUP_W - 2 * PAD, mid, *ax, *ay));
-                } else if *ax < *x {
-                    wires.push_str(&wire(cx, mid, ax + GROUP_W, *ay));
-                }
-            }
+        for container in &group.members {
+            html.push_str(&card(container, owners, mode));
         }
+        html.push_str("</section>");
     }
-    let height = heights.iter().max().copied().unwrap_or(TOP) + COL_GAP;
-    format!(
-        "<div class=\"board\" data-live=\"1\"><div class=\"plane\" style=\"width:{WIDTH}px;height:{height}px\">\
-         <svg width=\"{WIDTH}\" height=\"{height}\" viewBox=\"0 0 {WIDTH} {height}\" aria-hidden=\"true\">{wires}</svg>\
-         {html}</div></div>"
-    )
+    format!("<div class=\"board\" data-live=\"1\"><div class=\"cols\">{html}</div></div>")
 }
 
 /// How old the snapshot is, as a line above the board.
 pub fn age_line(age: Option<f64>) -> String {
+    age_line_within(age, host::STALE_SECS, "snapshot")
+}
+
+/// The same line for anything collected on its own schedule (`limit` seconds before it is stale).
+pub fn age_line_within(age: Option<f64>, limit: f64, what: &str) -> String {
     match age {
-        None => pill("warn", "no snapshot yet: the controller collects while this page is open"),
-        Some(secs) if secs > host::STALE_SECS => {
+        None => {
+            pill("warn", &format!("no {what} yet: the controller collects while this page is open"))
+        }
+        Some(secs) if secs > limit => {
             pill("bad", &format!("stale: collected {secs:.0} s ago, the controller may be down"))
         }
         Some(secs) => pill("ok", &format!("collected {secs:.0} s ago")),
     }
+}
+
+/// Restart counts, cpu and memory come from a slower pass than the container list.
+fn detail_note(age: Option<u64>) -> String {
+    match age {
+        Some(secs) => pill("mute", &format!("cpu, memory and restarts: {secs} s old")),
+        None => pill("mute", "cpu, memory and restarts: still being collected"),
+    }
+}
+
+/// Facts age, from the time the controller stamped on them.
+pub fn facts_age(facts: Option<&contract::host::Facts>) -> Option<f64> {
+    let stamped = facts.map(|f| f.collected_epoch).filter(|epoch| *epoch > 0)?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    Some(now.saturating_sub(stamped) as f64)
 }
 
 pub fn owner_note(status: Lookup) -> &'static str {
@@ -323,6 +293,7 @@ pub fn host_page(
         };
         format!("<a{on} href=\"/host?group={}{q}\">{label}</a>", group.key())
     };
+    let age_html = format!("{} {}", age_line(age), detail_note(snapshot.detail_age_secs));
     format!(
         "<div class=\"bar\"><form method=\"get\" action=\"/host\" class=\"find\">\
          <input type=\"hidden\" name=\"group\" value=\"{group}\">\
@@ -336,7 +307,7 @@ pub fn host_page(
         tab(Group::Network, "By network"),
         tab(Group::Owner, "By owner"),
         tab(Group::Customer, "By customer"),
-        age_line(age),
+        age_html,
         owner_note(status),
         board(&shown, owners, mode),
         group = mode.key(),
@@ -370,6 +341,7 @@ pub fn live_json(snapshot: &Snapshot, age: Option<f64>) -> serde_json::Value {
     serde_json::json!({
         "age": age,
         "stale": age.is_none_or(|secs| secs > host::STALE_SECS),
+        "detail_age": snapshot.detail_age_secs,
         "containers": containers,
     })
 }
@@ -603,14 +575,19 @@ mod tests {
     }
 
     #[test]
-    fn customer_grouping_names_unknown_owners_and_wires_follow_networks() {
+    fn customer_grouping_names_unknown_owners_and_network_view_lists_further_networks() {
         let known = container("one", Kind::CoolifyApp);
         let mut unknown = container("two", Kind::CoolifyApp);
         unknown.resource_uuid = Some("zzzzzzzzzzzzzzzzzzzz9999".into());
         let html = board(&[&known, &unknown], &owners(), Group::Customer);
         assert!(html.contains("sahibi bilinmiyor") && html.contains("DV-&lt;1&gt;"));
         let network = board(&[&known, &unknown], &owners(), Group::Network);
-        assert!(network.contains("<path"), "a container on two networks gets a wire");
+        assert!(network.contains("also on: "), "a container on two networks names the second");
+        assert!(!html.contains("also on: "), "only the network view shows it");
+        assert!(
+            network.contains("class=\"cols\"") && !network.contains("left:"),
+            "flowing, not placed"
+        );
     }
 
     #[test]
@@ -630,7 +607,11 @@ mod tests {
         assert_eq!(state_look(&c).0, "bad");
         c.state = "exited".into();
         assert_eq!(state_look(&c).0, "mute");
-        let json = live_json(&Snapshot { containers: vec![c], facts: None }, Some(3.0)).to_string();
+        let json = live_json(
+            &Snapshot { containers: vec![c], facts: None, detail_age_secs: None },
+            Some(3.0),
+        )
+        .to_string();
         assert!(!json.contains("example.com") && json.contains("0123456789ab"));
     }
 

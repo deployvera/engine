@@ -174,6 +174,9 @@ pub async fn collect() -> Facts {
         Err(_) => None,
     };
     Facts {
+        collected_epoch: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
         hostname: capped(&proc("/proc/sys/kernel/hostname").await, 80),
         kernel: capped(&proc("/proc/sys/kernel/osrelease").await, 80),
         uptime_secs: parse_uptime(&proc("/proc/uptime").await),

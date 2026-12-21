@@ -15,6 +15,8 @@ use tokio_postgres::{Client, Error};
 pub const HOST_CHANNEL: &str = "engine_host";
 /// A snapshot older than this is shown as stale.
 pub const STALE_SECS: f64 = 30.0;
+/// Facts are collected every 60 s, so the Sunucu page tolerates two missed rounds.
+pub const FACTS_STALE_SECS: f64 = 150.0;
 /// At most this many accepted actions per signed-in token name and minute.
 pub const RATE_PER_MINUTE: i64 = 10;
 
@@ -70,6 +72,10 @@ pub struct Snapshot {
     /// The host itself, refreshed about once a minute by the controller.
     #[serde(default)]
     pub facts: Option<Facts>,
+    /// Age in seconds of the oldest restart/cpu/memory detail merged into `containers` (the slow
+    /// pass runs about once a minute); `None` when no detail is known yet.
+    #[serde(default)]
+    pub detail_age_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -97,6 +103,9 @@ pub struct Unit {
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Facts {
+    /// Unix time at which the controller collected these facts; they age apart from the containers.
+    #[serde(default)]
+    pub collected_epoch: u64,
     pub hostname: String,
     pub kernel: String,
     pub uptime_secs: u64,
