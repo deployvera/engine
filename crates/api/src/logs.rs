@@ -14,11 +14,46 @@ use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::convert::Infallible;
-use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::mpsc::{Sender, channel};
 
 const DEFAULT_TAIL: u32 = 200;
 const MAX_TAIL: u32 = 5000;
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
+/// Chunks waiting between the Docker stream and the client. With a chunk cut at `MAX_CHUNK_BYTES`
+/// one request holds at most 256 x 64 KiB = 16 MiB; a client that falls this far behind is cut off.
+const QUEUE_CHUNKS: usize = 256;
+const MAX_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Cuts a chunk at `MAX_CHUNK_BYTES` (on a character boundary).
+fn clip(mut chunk: String) -> String {
+    if chunk.len() > MAX_CHUNK_BYTES {
+        let mut end = MAX_CHUNK_BYTES;
+        while !chunk.is_char_boundary(end) {
+            end -= 1;
+        }
+        chunk.truncate(end);
+        chunk.push_str(" [line cut]\n");
+    }
+    chunk
+}
+
+/// Forwards chunks into the bounded queue. Following: a full queue means the client reads too
+/// slowly, so the stream ends (the client sees the event stream close and may reconnect) instead
+/// of the API buffering without limit. Not following: the reader is this request itself, so wait.
+async fn pump(
+    mut output: impl futures_util::Stream<Item = String> + Unpin,
+    send: Sender<String>,
+    follow: bool,
+) {
+    while let Some(chunk) = output.next().await {
+        let chunk = clip(chunk);
+        let delivered =
+            if follow { send.try_send(chunk).is_ok() } else { send.send(chunk).await.is_ok() };
+        if !delivered {
+            break;
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct LogsQuery {
@@ -75,15 +110,15 @@ pub async fn container_logs(
 
     // A task owns the Docker stream and forwards chunks; dropping the receiver (the client went
     // away) ends it at the next chunk.
-    let (send, mut receive) = unbounded_channel::<String>();
+    let (send, mut receive) = channel::<String>(QUEUE_CHUNKS);
     let docker = app.docker.clone();
+    let follow = query.follow;
     tokio::spawn(async move {
-        let mut output = std::pin::pin!(docker.logs(&container, Some(options)));
-        while let Some(Ok(chunk)) = output.next().await {
-            if send.send(chunk.to_string()).is_err() {
-                break;
-            }
-        }
+        let output = docker
+            .logs(&container, Some(options))
+            .take_while(|chunk| std::future::ready(chunk.is_ok()))
+            .filter_map(|chunk| std::future::ready(chunk.ok().map(|chunk| chunk.to_string())));
+        pump(Box::pin(output), send, follow).await;
     });
 
     if query.follow {
@@ -102,4 +137,50 @@ pub async fn container_logs(
         }
     }
     Ok(([(CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_follower_that_does_not_read_is_cut_off_with_bounded_memory() {
+        let (send, mut receive) = channel::<String>(QUEUE_CHUNKS);
+        let endless = stream::repeat("line\n".to_owned());
+        // Finishes (does not spin forever) because the full queue ends the stream.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            pump(Box::pin(endless), send, true),
+        )
+        .await
+        .expect("the pump must stop when the queue is full");
+        let mut queued = 0;
+        while receive.try_recv().is_ok() {
+            queued += 1;
+        }
+        assert_eq!(queued, QUEUE_CHUNKS);
+    }
+
+    #[tokio::test]
+    async fn a_plain_read_waits_for_the_reader_instead_of_dropping() {
+        let (send, mut receive) = channel::<String>(2);
+        let reader = tokio::spawn(async move {
+            let mut count = 0;
+            while receive.recv().await.is_some() {
+                count += 1;
+            }
+            count
+        });
+        let chunks: Vec<String> = (0..50).map(|n| format!("{n}\n")).collect();
+        pump(Box::pin(stream::iter(chunks)), send, false).await;
+        assert_eq!(reader.await.unwrap(), 50);
+    }
+
+    #[test]
+    fn a_huge_line_is_cut_on_a_character_boundary() {
+        let clipped = clip("ş".repeat(MAX_CHUNK_BYTES));
+        assert!(clipped.len() <= MAX_CHUNK_BYTES + 16);
+        assert!(clipped.ends_with("[line cut]\n"));
+        assert_eq!(clip("short".into()), "short");
+    }
 }

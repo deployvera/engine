@@ -232,3 +232,25 @@ and restore rehearsal of section 6, on Postgres 18.
   first real trial.
 - **Not measured on x86_64.** The gate runs on arm64. The idle-memory numbers and the sleep timings
   (for example the 30 s keep-alive floor) were not repeated on the server's architecture.
+
+## 12. Where each service listens
+
+Customer containers reach the host through the Docker bridge gateway, so any service on the host
+that listens on `0.0.0.0`, `::` or the gateway address is reachable from every customer container.
+Audit of every listener of the engine (2026-12-21):
+
+| Service | Setting | Allowed | Enforced by |
+|---|---|---|---|
+| `engine-api` management API | `ENGINE_API_LISTEN` (default `127.0.0.1:8080`) | loopback or a private address | start-up check (`contract::bind`), refuses `0.0.0.0`, `::` and public addresses |
+| `engine-api` admin UI | `ENGINE_ADMIN_LISTEN` (unset: none) | the VPN address | the same check, plus the existing port and `Host` checks |
+| `engine-edge` permission endpoint | `ENGINE_EDGE_ASK_LISTEN` (default `127.0.0.1:9123`) | loopback only | start-up check, exit code 2 |
+| `engine-edge` waker | `ENGINE_WAKER_LISTEN` (default `127.0.0.1:9124`) | loopback only | start-up check (existed) |
+| Caddy admin API | `ENGINE_CADDY_ADMIN_URL` (engine side) and Caddy's own `admin` setting | loopback | the edge refuses a non-loopback URL; Caddy's binding itself is **not** checked by the engine: keep Caddy's default (`localhost:2019`), never `admin 0.0.0.0:2019` |
+| Postgres | its own configuration (`-p 127.0.0.1:5433:5432` in [prod-install.md](prod-install.md)) | loopback or a private address | **not enforced**: operator's configuration; never publish it on the bridge gateway or `0.0.0.0` |
+| Caddy public listeners | `ENGINE_EDGE_LISTEN` (default `:80,:443`) | public, intended | not restricted; in [prod-install.md](prod-install.md) it is the gateway address on purpose (the existing proxy forwards to it) |
+
+A private address is still reachable from containers when it belongs to the host or a bridge. Keep
+a host firewall rule that drops traffic from the `engine` bridge (and `docker0`) to the host's
+service ports, and check from inside a container (`wget -T3 http://<gateway>:<port>`) after every
+change of these settings. The checks above refuse the unsafe shapes at start-up; they cannot see
+the firewall.

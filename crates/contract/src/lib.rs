@@ -4,6 +4,7 @@
 //! The tables are documented in `docs/schema.md`. This crate ships the numbered SQL files,
 //! applies them (`migrate`) and lets components refuse to run against an older schema (`check`).
 
+pub mod bind;
 pub mod host;
 pub mod model;
 pub mod store;

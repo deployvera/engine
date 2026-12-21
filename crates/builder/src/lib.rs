@@ -67,6 +67,9 @@ pub struct Tools {
     pub builder: Option<String>,
     /// Accept `file://` repositories; for tests and local trials only.
     pub allow_local_sources: bool,
+    /// Key of the HMAC that turns the build secrets into the `secrets-hash` build argument. The
+    /// argument lands in image history, so a plain hash of a weak secret could be brute-forced.
+    pub secrets_key: Vec<u8>,
 }
 
 impl Default for Tools {
@@ -79,6 +82,7 @@ impl Default for Tools {
             output_limit: 64 * 1024 * 1024,
             builder: None,
             allow_local_sources: false,
+            secrets_key: Vec::new(),
         }
     }
 }
@@ -208,20 +212,23 @@ fn masks_for(secrets: &[(String, String)]) -> Vec<String> {
     masks
 }
 
-/// Hash of all secret names and values: changing a value changes the build cache key (Railpack's
-/// `secrets-hash`), so a stale layer that used the old value is not reused.
-fn secrets_hash(secrets: &[(String, String)]) -> String {
-    use sha2::{Digest, Sha256};
+/// HMAC-SHA256 (keyed with the engine's own key) of all secret names and values: changing a value
+/// changes the build cache key (Railpack's `secrets-hash`), so a stale layer that used the old
+/// value is not reused. The value is visible in image history; without the key it cannot be
+/// checked against guesses of a weak secret.
+fn secrets_hash(key: &[u8], secrets: &[(String, String)]) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
     let mut sorted: Vec<&(String, String)> = secrets.iter().collect();
     sorted.sort();
-    let mut hasher = Sha256::new();
-    for (key, value) in sorted {
-        hasher.update(key.as_bytes());
-        hasher.update(b"=");
-        hasher.update(value.as_bytes());
-        hasher.update(b"\n");
+    // HMAC accepts a key of any length, so this cannot fail.
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key).expect("HMAC takes any key length");
+    for (name, value) in sorted {
+        mac.update(name.as_bytes());
+        mac.update(b"=");
+        mac.update(value.as_bytes());
+        mac.update(b"\n");
     }
-    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+    mac.finalize().into_bytes().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Process variable that carries a secret to `docker build`: prefixed so a build variable can
@@ -584,7 +591,9 @@ async fn railpack_build(
         }
     }
     if !request.secrets.is_empty() {
-        buildx.arg("--build-arg").arg(format!("secrets-hash={}", secrets_hash(request.secrets)));
+        buildx
+            .arg("--build-arg")
+            .arg(format!("secrets-hash={}", secrets_hash(&tools.secrets_key, request.secrets)));
     }
     buildx.arg(context);
     run_masked(buildx, "docker buildx build", log, tools, &masks).await
@@ -733,8 +742,8 @@ mod tests {
         let a = vec![("A".to_owned(), "1".to_owned()), ("B".to_owned(), "2".to_owned())];
         let b = vec![("B".to_owned(), "2".to_owned()), ("A".to_owned(), "1".to_owned())];
         let c = vec![("A".to_owned(), "1".to_owned()), ("B".to_owned(), "3".to_owned())];
-        assert_eq!(secrets_hash(&a), secrets_hash(&b));
-        assert_ne!(secrets_hash(&a), secrets_hash(&c));
+        assert_eq!(secrets_hash(b"k", &a), secrets_hash(b"k", &b));
+        assert_ne!(secrets_hash(b"k", &a), secrets_hash(b"k", &c));
         assert_eq!(secret_env_name("TOKEN"), "ENGINE_BUILD_SECRET_TOKEN");
     }
 
@@ -793,6 +802,19 @@ mod tests {
             assert!(validate_git_token(bad).is_err(), "{bad:?}");
         }
         assert!(validate_git_token(SECRET).is_ok());
+    }
+
+    #[test]
+    fn the_secrets_hash_is_keyed_and_is_not_a_plain_sha256() {
+        use sha2::{Digest, Sha256};
+        let secrets = vec![("A".to_owned(), "1".to_owned())];
+        let plain: String =
+            Sha256::digest(b"A=1\n").iter().map(|byte| format!("{byte:02x}")).collect();
+        let keyed = secrets_hash(b"engine-key", &secrets);
+        assert_eq!(keyed.len(), 64);
+        assert_ne!(keyed, plain, "the old unkeyed hash must not come back");
+        assert_ne!(keyed, secrets_hash(b"other-key", &secrets));
+        assert_eq!(keyed, secrets_hash(b"engine-key", &secrets));
     }
 
     #[test]

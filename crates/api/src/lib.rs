@@ -8,6 +8,7 @@
 
 mod access;
 pub mod admin;
+mod admission;
 mod error;
 mod lifecycle;
 mod logs;
@@ -33,6 +34,9 @@ pub struct AppState {
     docker: bollard::Docker,
     token: Arc<str>,
     allow_local_sources: bool,
+    node: admission::NodeLimits,
+    /// Serializes admission check and write (see `admission`).
+    admission_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Tokens shorter than this are refused at startup.
@@ -56,7 +60,21 @@ impl AppState {
         }
         .map_err(|error| error.to_string())?;
         let docker = bollard::Docker::connect_with_local_defaults().map_err(|e| e.to_string())?;
-        Ok(Self { pool, docker, token: Arc::from(token), allow_local_sources })
+        Ok(Self {
+            pool,
+            docker,
+            token: Arc::from(token),
+            allow_local_sources,
+            node: admission::NodeLimits::from_env()?,
+            admission_lock: Arc::default(),
+        })
+    }
+
+    /// Replaces the node capacity read from the environment: memory in MiB and CPUs (overcommit
+    /// included); `None` is not checked. For tests and embedders.
+    pub fn with_node_capacity(mut self, memory_mb: Option<u64>, cpus: Option<f64>) -> Self {
+        self.node = admission::NodeLimits::new(memory_mb, cpus);
+        self
     }
 
     /// Fails unless the database holds a schema this build can work with.

@@ -113,6 +113,11 @@ pub fn parse_listen(value: &str) -> Result<SocketAddr, String> {
     if address.port() == 0 {
         return Err("ENGINE_ADMIN_LISTEN needs a port".to_owned());
     }
+    contract::bind::checked_listen(
+        "ENGINE_ADMIN_LISTEN",
+        &address.to_string(),
+        contract::bind::Reach::Private,
+    )?;
     Ok(address)
 }
 
@@ -551,6 +556,7 @@ mod tests {
         {
             assert!(parse_listen(bad).is_err(), "{bad:?} must be refused");
         }
+        assert!(parse_listen("203.0.113.7:8081").is_err(), "a public address is refused");
         assert_eq!(parse_listen("10.0.0.5:8081").unwrap().to_string(), "10.0.0.5:8081");
         assert!(parse_listen("[fd00::5]:8081").is_ok());
         assert!(parse_listen("127.0.0.1:8081").is_ok());

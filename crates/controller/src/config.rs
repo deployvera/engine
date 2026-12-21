@@ -77,6 +77,58 @@ fn number(name: &str, default: u64) -> Result<u64, String> {
     }
 }
 
+/// Name of the generated key file inside the work directory. Not `build-*`: those directories are
+/// removed at start-up.
+const SECRET_KEY_FILE: &str = "secrets-hmac.key";
+const MIN_SECRET_KEY_LEN: usize = 16;
+
+/// The key of the build `secrets-hash` HMAC: `ENGINE_BUILD_SECRET_KEY` when set (at least 16
+/// characters), else a random key generated once and kept in `<work dir>/secrets-hmac.key` (mode
+/// 0600). Fewest moving parts: no schema change and no new secret to provision. If the work
+/// directory is lost the key changes, which costs one cache miss for builds that have secrets.
+fn secret_key(work_dir: &std::path::Path) -> Result<Vec<u8>, String> {
+    if let Ok(key) = std::env::var("ENGINE_BUILD_SECRET_KEY") {
+        if key.len() < MIN_SECRET_KEY_LEN {
+            return Err(format!(
+                "ENGINE_BUILD_SECRET_KEY must have at least {MIN_SECRET_KEY_LEN} characters"
+            ));
+        }
+        return Ok(key.into_bytes());
+    }
+    load_or_create_key(&work_dir.join(SECRET_KEY_FILE))
+}
+
+fn load_or_create_key(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let text = |error: std::io::Error| format!("build secret key {}: {error}", path.display());
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(text)?;
+    }
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|error| format!("no randomness: {error}"))?;
+    let fresh: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    // create_new: two controllers starting together cannot overwrite each other's key.
+    match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) {
+        Ok(mut file) => {
+            file.write_all(fresh.as_bytes()).map_err(text)?;
+            Ok(fresh.into_bytes())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let existing = std::fs::read_to_string(path).map_err(text)?;
+            let existing = existing.trim();
+            if existing.len() < MIN_SECRET_KEY_LEN {
+                return Err(format!(
+                    "{} is too short; delete it to generate a new key",
+                    path.display()
+                ));
+            }
+            Ok(existing.as_bytes().to_vec())
+        }
+        Err(error) => Err(text(error)),
+    }
+}
+
 impl Config {
     /// Reads the configuration from the environment (see `main.rs` for the variables).
     pub fn from_env() -> Result<Self, String> {
@@ -86,6 +138,7 @@ impl Config {
             .map(PathBuf::from)
             .unwrap_or_else(|_| std::env::temp_dir().join("engine-builds"));
         let tools = Tools {
+            secrets_key: secret_key(&work_dir)?,
             railpack_bin: std::env::var("ENGINE_RAILPACK_BIN")
                 .unwrap_or_else(|_| "railpack".into()),
             railpack_frontend: std::env::var("ENGINE_RAILPACK_FRONTEND")
@@ -123,5 +176,23 @@ impl Config {
             tools,
             policy,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_secret_key_is_generated_once_and_kept_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("work").join(SECRET_KEY_FILE);
+        let first = load_or_create_key(&path).unwrap();
+        assert_eq!(first.len(), 64);
+        assert_eq!(load_or_create_key(&path).unwrap(), first, "second start reuses the key");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::write(&path, "short").unwrap();
+        assert!(load_or_create_key(&path).unwrap_err().contains("too short"));
     }
 }
