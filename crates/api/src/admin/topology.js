@@ -491,7 +491,8 @@
     }
     list.forEach(function (c) {
       c.open = !!c.lane || !collapsed[c.id];
-      c.items = c.open ? c.nodes.slice().sort(function (a, b) { return (b.req || 0) - (a.req || 0) || a.name.localeCompare(b.name); }) : [];
+      var GO = { DeployVera: 0, Coolify: 1, Engine: 2, 'Host helpers': 3 };
+      c.items = c.open ? c.nodes.slice().sort(function (a, b) { return (c.lane ? (GO[a.group] === undefined ? 9 : GO[a.group]) - (GO[b.group] === undefined ? 9 : GO[b.group]) : 0) || (b.req || 0) - (a.req || 0) || a.name.localeCompare(b.name); }) : [];
       var pseudo = { id: c.id, type: 'customer', name: c.z.name, subtitle: c.z.sub, status: '', req: c.req, link: c.z.link, zone: c.z.id, context: '' };
       nodesById[c.id] = pseudo;
       var sub = c.apps + ' apps' + (c.nodes.length > c.apps ? ' · ' + (c.nodes.length - c.apps) + ' db' : '') + (c.open ? '' : ' · +' + c.nodes.length);
@@ -500,10 +501,17 @@
       d.style.width = CW + 'px'; world.appendChild(d); els.cards[c.id] = d;
       var ids = c.items.map(function (n) { return n.id; });
       if (edgeNode) {
-        var w = 1 + 3 * Math.log(1 + c.req) / Math.log(1 + maxReq);
-        addPath(['edge', c.id].concat(ids), function () { return geo.cards.edge && geo.cards[c.id] ? edgePath(geo.cards.edge, geo.cards[c.id]) : ''; });
-        var p = edgeDefs[edgeDefs.length - 1].p;
-        p.style.setProperty('--w', w.toFixed(2) + 'px'); p.style.setProperty('--a', (0.12 + 0.3 * w / 4).toFixed(2));
+        var w = 1 + 3 * Math.log(1 + c.req) / Math.log(1 + maxReq), all = ['edge', c.id].concat(ids);
+        if (c.lane) {
+          addPath(all, function () { return geo.cards.edge && geo.cards[c.id] ? edgePath(geo.cards.edge, geo.cards[c.id]) : ''; });
+        } else {
+          // the whole route shows only when lit; the last leg (into the customer) carries the traffic width
+          addPath(all, function () { return c.route ? roundedPath(c.route.pts, 10) : ''; });
+          edgeDefs[edgeDefs.length - 1].p.classList.add('hotonly');
+          addPath(all, function () { return c.route ? roundedPath(c.route.leg, 10) : ''; });
+          var p = edgeDefs[edgeDefs.length - 1].p;
+          p.style.setProperty('--w', w.toFixed(2) + 'px'); p.style.setProperty('--a', (0.12 + 0.3 * w / 4).toFixed(2));
+        }
       }
       var inItems = {};
       c.items.forEach(function (n) { inItems[n.id] = true; });
@@ -522,25 +530,34 @@
         if (!c.domain[n.id]) edgeDefs[edgeDefs.length - 1].p.classList.add('stub');
       });
     });
+    if (edgeNode) {
+      // the shared part of every route, painted once
+      addPath(['edge'], function () { return list.filter(function (c) { return c.route; }).map(function (c) { return roundedPath(c.route.pts, 10); }).join(''); });
+    }
     treeLayout();
   }
   // A customer block: the customer node, then its resources as a grid (at most GRID_ROWS rows, wrapping
   // into more columns outward) and, further out, the databases that have evidence of use by an app.
   // Coordinates are relative to the block's inner edge and grow outward.
   function blockLayout(c) {
-    var grid = c.items.filter(function (n) { return !c.wired[n.id]; });
-    var dbs = c.items.filter(function (n) { return c.wired[n.id]; });
-    var gx0 = CW + 60, rowsH = grid.length ? Math.min(grid.length, GRID_ROWS) * (MH + TGAP) - TGAP : 0;
-    var ncols = Math.ceil(grid.length / GRID_ROWS), gridW = ncols ? ncols * (MW + COL_GAP) - COL_GAP : 0;
+    // small blocks keep their databases in the grid (narrow); big ones put the evidenced databases in a 4th column
+    var side = c.items.length > GRID_ROWS;
+    var grid = c.items.filter(function (n) { return !side || !c.wired[n.id]; });
+    var dbs = side ? c.items.filter(function (n) { return c.wired[n.id]; }) : [];
+    // about square: as wide as tall (cards are about 6 times wider than high)
+    var GR = grid.length <= GRID_ROWS ? Math.max(1, grid.length) : Math.ceil(Math.sqrt(grid.length * (MW + COL_GAP) / (MH + TGAP)));
+    var top = CH + 14, rowsH = grid.length ? Math.min(grid.length, GR) * (MH + TGAP) - TGAP : 0;
+    var ncols = Math.ceil(grid.length / GR), gridW = ncols ? ncols * (MW + COL_GAP) - COL_GAP : 0;
     c.rel = {}; var rowY = {};
-    grid.forEach(function (n, i) { var y = (i % GRID_ROWS) * (MH + TGAP); rowY[n.id] = y; c.rel[n.id] = { x: gx0 + Math.floor(i / GRID_ROWS) * (MW + COL_GAP), y: y }; });
-    var y4 = 0, endY = 0;
+    // the customer node on top, its resources in a grid beneath it, evidenced databases to the right
+    grid.forEach(function (n, i) { var y = top + (i % GR) * (MH + TGAP); rowY[n.id] = y; c.rel[n.id] = { x: Math.floor(i / GR) * (MW + COL_GAP), y: y }; });
+    var y4 = top, endY = 0;
     dbs.sort(function (a, b) { return (rowY[c.wired[a.id]] || 0) - (rowY[c.wired[b.id]] || 0); });
-    dbs.forEach(function (n) { y4 = Math.max(y4, rowY[c.wired[n.id]] || 0); c.rel[n.id] = { x: gx0 + gridW + 50, y: y4 }; y4 += MH + TGAP; endY = y4 - TGAP; });
-    c.bh = Math.max(CH, rowsH, endY);
-    c.bw = dbs.length ? gx0 + gridW + 50 + MW : grid.length ? gx0 + gridW : CW;
-    c.cy = (c.bh - CH) / 2;
-    c.gy = (c.bh - Math.max(rowsH, endY)) / 2;
+    dbs.forEach(function (n) { y4 = Math.max(y4, rowY[c.wired[n.id]] || top); c.rel[n.id] = { x: gridW + 40, y: y4 }; y4 += MH + TGAP; endY = y4 - TGAP; });
+    c.bh = Math.max(CH, top + rowsH, endY);
+    c.bw = Math.max(CW, dbs.length ? gridW + 40 + MW : gridW);
+    c.cy = 0;
+    c.gy = 0;
   }
   function placeBlock(c, ix, y, s, out) {
     // ix: the block's inner edge; s: +1 grows right, -1 grows left
@@ -558,7 +575,7 @@
     var sides = [[], []];
     rest.forEach(function (c, i) { sides[i % 2].push(c); });
     var inner = EW / 2 + 110, COLG = 70, best = null;
-    var laneH = lane ? 90 + CH + 30 + Math.min(lane.items.length, GRID_ROWS) * (MH + TGAP) : 0;
+    var laneH = lane ? 90 + 22 + CH + 30 + GRID_ROWS * (MH + TGAP) : 0;
     function plan(k) {
       var out = { cols: [[], []], W: 0, H: 0 };
       sides.forEach(function (cs, si) {
@@ -590,19 +607,35 @@
         var order = [];
         col.forEach(function (c, i) { if (i % 2 === 0) order.push(c); else order.unshift(c); });
         var y = -(sp.h[ci] - BGAP) / 2;
-        order.forEach(function (c) { placeBlock(c, ix, y, s, geo.cards); y += c.bh + BGAP; });
+        order.forEach(function (c) {
+          placeBlock(c, ix, y, s, geo.cards);
+          var n = geo.cards[c.id], ty = n.y + n.h / 2, gx = ix - s * 35, g0 = s * (EW / 2 + 55), topY = -best.H / 2 - 45;
+          c.route = ci === 0
+            ? { pts: [[s * EW / 2, 0], [g0, 0], [g0, ty], [ix, ty]], leg: [[g0, 0], [g0, ty], [ix, ty]] }
+            : { pts: [[s * EW / 2, 0], [g0, 0], [g0, topY], [gx, topY], [gx, ty], [ix, ty]], leg: [[gx, topY], [gx, ty], [ix, ty]] };
+          y += c.bh + BGAP;
+        });
         ix += s * (sp.w[ci] + COLG);
       });
     });
     var top = -best.H / 2;
+    geo.labels = [];
     if (lane) {
-      // The platform lane: its node centred above the Edge, its resources in a grid under the node.
-      var ncols = Math.max(1, Math.ceil(lane.items.length / GRID_ROWS)), gw = ncols * (MW + COL_GAP) - COL_GAP;
-      var rows = Math.min(lane.items.length, GRID_ROWS), gh = rows ? rows * (MH + TGAP) - TGAP : 0;
-      var ly = top - 90 - gh - 30 - CH;
+      // The platform lane: its node centred above the Edge, then one column block per group.
+      var groups = [], seen = {};
+      lane.items.forEach(function (n) { var g = n.group || 'DeployVera'; if (!seen[g]) { seen[g] = []; groups.push(g); } seen[g].push(n); });
+      var LR = 6, total = 0, gwid = {};
+      groups.forEach(function (g) { gwid[g] = Math.ceil(seen[g].length / LR) * (MW + COL_GAP) - COL_GAP; total += gwid[g] + 40; });
+      total -= 40;
+      var maxRows = Math.min(LR, Math.max.apply(null, groups.map(function (g) { return seen[g].length; })));
+      var gh = maxRows * (MH + TGAP) - TGAP;
+      var ly = top - 90 - 22 - gh - 30 - CH;
       geo.cards[lane.id] = { x: -CW / 2, y: ly, w: CW, h: CH };
-      lane.items.forEach(function (n, i) {
-        geo.cards[n.id] = { x: -gw / 2 + Math.floor(i / GRID_ROWS) * (MW + COL_GAP), y: ly + CH + 30 + (i % GRID_ROWS) * (MH + TGAP), w: MW, h: MH };
+      var lx = -total / 2;
+      groups.forEach(function (g) {
+        geo.labels.push({ text: g, x: lx, y: ly + CH + 12 });
+        seen[g].forEach(function (n, i) { geo.cards[n.id] = { x: lx + Math.floor(i / LR) * (MW + COL_GAP), y: ly + CH + 34 + (i % LR) * (MH + TGAP), w: MW, h: MH }; });
+        lx += gwid[g] + 40;
       });
     }
     var x0 = 0, y0 = 0, x1 = 0, y1 = 0;
@@ -612,6 +645,10 @@
     bounds = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
   }
   function repositionTree() {
+    (geo.labels || []).forEach(function (l) {
+      var e = els.groups[l.text]; if (!e) { e = els.groups[l.text] = el('div', 'lanelbl', l.text); world.appendChild(e); }
+      e.style.left = l.x + 'px'; e.style.top = l.y + 'px';
+    });
     Object.keys(geo.cards).forEach(function (id) {
       var r = geo.cards[id], c = els.cards[id]; if (c) { c.style.left = r.x + 'px'; c.style.top = r.y + 'px'; }
     });

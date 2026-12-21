@@ -14,7 +14,7 @@ use super::customers::domain_link;
 use super::owners::Owner;
 use super::pages::{esc, state};
 use super::traffic::Report;
-use contract::host::Snapshot;
+use contract::host::{Kind, Snapshot};
 use contract::model::{Release, Workload};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -192,6 +192,7 @@ pub fn build(input: &Input, filter: &Filter) -> Value {
                     "id": uuid, "type": kind, "name": item.get("name").unwrap_or(uuid),
                     "status": item.get("status").cloned().unwrap_or_default(),
                     "zone": format!("c:{customer}"), "context": context, "project": project,
+                    "group": if customer == PLATFORM { "DeployVera" } else { "" },
                     "subtitle": subtitle, "urls": urls, "children": children,
                     "link": format!("/workloads/coolify/{uuid}"),
                     "owner": if customer == UNKNOWN { String::new() } else { customer.clone() },
@@ -204,6 +205,34 @@ pub fn build(input: &Input, filter: &Filter) -> Value {
     }
     // No app -> database wires: the same Coolify environment proves nothing. Until the owner lookup
     // returns recorded links (deployment_managed_resources / database_connections) there are none.
+    // Our own processes from the host snapshot: Coolify core, the engine's own containers and the host
+    // helpers, as nodes of the platform zone (read-only: the link goes to the Host board).
+    if (filter.customer.is_empty() || filter.customer == PLATFORM) && filter.project.is_empty() {
+        for c in &input.snapshot.containers {
+            let lower = c.name.to_ascii_lowercase();
+            let group = match c.kind {
+                Kind::CoolifyCore => "Coolify",
+                Kind::Engine if lower == "engine" || lower.starts_with("engine-") => "Engine",
+                Kind::System
+                    if ["tailscale", "tailnet", "loopback"].iter().any(|k| lower.contains(k)) =>
+                {
+                    "Host helpers"
+                }
+                _ => continue,
+            };
+            customers.insert(PLATFORM.to_owned());
+            zones
+                .entry(format!("c:{PLATFORM}"))
+                .or_insert_with(|| (PLATFORM.to_owned(), String::new(), None));
+            let health = c.health.as_deref().filter(|h| !h.is_empty());
+            nodes.push(json!({
+                "id": format!("ct:{}", c.id), "type": "container", "name": c.name,
+                "status": health.map_or(c.state.clone(), |h| format!("{}:{h}", c.state)),
+                "zone": format!("c:{PLATFORM}"), "context": group, "group": group,
+                "subtitle": c.image, "urls": [], "children": [], "link": "/host", "owner": "",
+            }));
+        }
+    }
     // App -> database wires only with evidence: a DeployVera record (`managed`, `connection`, from the
     // owner lookup) or the app's environment naming the database's uuid (`env`, from the host pass).
     let db_ids: BTreeSet<&str> =
@@ -251,7 +280,7 @@ pub fn build(input: &Input, filter: &Filter) -> Value {
                 .map_or("no release".to_owned(), |r| format!("release #{} {}", r.id, r.status));
             nodes.push(json!({
                 "id": format!("engine:{}", w.id), "type": "engine", "name": w.id,
-                "status": engine_status(entry), "zone": "engine", "subtitle": release,
+                "status": engine_status(entry), "zone": "engine", "group": "Engine", "subtitle": release,
                 "urls": w.hosts.iter().map(|h| format!("https://{h}")).collect::<Vec<_>>(),
                 "children": [], "link": format!("/workloads/{}", w.id),
             }));
@@ -546,5 +575,61 @@ mod tests {
             Some("env")
         );
         assert_eq!(via(&run_with(&Filter::default(), vec![A.into()], Vec::new())), None);
+    }
+
+    #[test]
+    fn our_own_resources_form_the_platform_zone() {
+        let mut d = data();
+        d.projects.push(Project {
+            item: pick(
+                &json!({"uuid": "pp", "name": "DeployVera"}),
+                crate::admin::coolify::PROJECT,
+            ),
+            environments: vec![pick(&json!({"id": 9, "name": "sandbox"}), ENVIRONMENT)],
+        });
+        let own = "cccccccccccccccccccc3333";
+        d.applications.push(pick(
+            &json!({"uuid": own, "name": "api", "fqdn": "https://api.example.com", "status": "running:healthy", "environment_id": 9, "build_pack": "nixpacks", "git_branch": "main"}),
+            APPLICATION,
+        ));
+        let core = Container {
+            id: "ffffffffffff".into(),
+            name: "coolify-proxy".into(),
+            image: "traefik:v3".into(),
+            kind: Kind::CoolifyCore,
+            resource_uuid: None,
+            networks: vec![],
+            ports: vec![],
+            state: "running".into(),
+            health: None,
+            restarts: 0,
+            status: String::new(),
+            started_at: None,
+            cpu_percent: None,
+            mem_bytes: None,
+            mem_limit: None,
+            uses: Vec::new(),
+        };
+        let snapshot = Snapshot { containers: vec![core], facts: None, detail_age_secs: None };
+        let owners = HashMap::new();
+        let entries = [workload()];
+        let v = build(
+            &Input {
+                entries: &entries,
+                data: Some(&d),
+                snapshot: &snapshot,
+                owners: &owners,
+                day: None,
+                week: None,
+            },
+            &Filter::default(),
+        );
+        let node =
+            |id: &str| v["nodes"].as_array().unwrap().iter().find(|n| n["id"] == id).cloned();
+        assert_eq!(node(own).unwrap()["zone"], "c:platform", "project DeployVera, no owner");
+        assert_eq!(node(own).unwrap()["group"], "DeployVera");
+        assert_eq!(node(A).unwrap()["zone"], "c:unknown", "other ownerless resources stay unknown");
+        assert_eq!(node("ct:ffffffffffff").unwrap()["group"], "Coolify");
+        assert_eq!(v["zones"][2]["id"], "c:platform", "platform comes first after edge and engine");
     }
 }
