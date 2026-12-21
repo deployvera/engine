@@ -84,6 +84,8 @@ step_reload() {
   docker stats --no-stream --format 'caddy memory after loading 5000 routes: {{.MemUsage}}' caddy
 }
 step_sleep() { cargo test -p edge --test sleep --locked -- --nocapture; }
+# Not in the default list (`test` already runs it); on demand, for the measured times it prints.
+step_builder() { cargo test -p builder --test build --locked -- --nocapture; }
 step_backup() {
   local tmp=/tmp/gate-backup shim=/tmp/gate-backup/pgshim
   rm -rf "$tmp"; mkdir -p "$shim"

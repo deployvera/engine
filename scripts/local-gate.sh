@@ -5,6 +5,7 @@
 #
 #   scripts/local-gate.sh <path-to-checkout> [step ...]
 #   steps: fmt clippy test reload sleep backup bench-smoke deny audit secrets idle-memory release
+#          (on demand only: builder, the builder tests with their printed times)
 #          (default: all of them in that order; release only if the checkout's ci.yml has the job)
 #
 #   GATE_REPEAT=N     run each selected step N times (flaky-test hunting)
@@ -43,7 +44,7 @@ all="fmt clippy test reload sleep backup bench-smoke deny audit secrets idle-mem
 [ "$has_release" = 1 ] && all="$all release"
 steps="${*:-$all}"
 for s in $steps; do
-  case " $all release " in *" $s "*) ;; *) echo "unknown step: $s"; exit 2 ;; esac
+  case " $all release builder " in *" $s "*) ;; *) echo "unknown step: $s"; exit 2 ;; esac
 done
 if [ "${steps#*release}" != "$steps" ] && [ "$has_release" = 0 ]; then
   echo "this ref's ci.yml has no release job"; exit 2
@@ -157,7 +158,7 @@ start_runner() { # name image platform archdir
 }
 
 need_services=0
-for s in $steps; do case $s in test|reload|sleep|backup|bench-smoke|idle-memory|release) need_services=1 ;; esac; done
+for s in $steps; do case $s in test|reload|sleep|backup|bench-smoke|idle-memory|release|builder) need_services=1 ;; esac; done
 build_image linux/arm64 "gate-rust:$toolchain"
 start_runner gate-runner "gate-rust:$toolchain" linux/arm64 arm64
 if [ "$need_services" = 1 ]; then

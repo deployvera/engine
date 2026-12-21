@@ -147,3 +147,61 @@ async fn shadow_releases_stay_out_of_deploys_history_and_retention() {
 
     assert!(store::delete_workload(&client, id).await.unwrap());
 }
+
+/// The queue reads (`status IN ('queued', ...)`) must not scan every release ever made.
+#[tokio::test]
+async fn open_releases_are_read_through_their_own_index() {
+    let Ok(url) = std::env::var("ENGINE_TEST_DATABASE_URL") else {
+        eprintln!("ENGINE_TEST_DATABASE_URL not set, skipped");
+        return;
+    };
+    let mut client = contract::connect(&url).await.unwrap();
+    contract::migrate(&mut client).await.unwrap();
+    let nonce =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let id = format!("i{nonce:x}");
+    store::create_workload(
+        &client,
+        &NewWorkload {
+            id: id.clone(),
+            source: None,
+            port: None,
+            hosts: vec![],
+            spec: Spec::default(),
+            replicas: 0,
+            node_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    // Twenty thousand finished releases and a few open ones, as after a long time in service.
+    client
+        .execute(
+            "INSERT INTO engine.releases (workload_id, status)
+             SELECT $1, 'superseded' FROM generate_series(1, 20000)",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "INSERT INTO engine.releases (workload_id, status) VALUES ($1, 'queued'), ($1, 'building')",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    client.batch_execute("ANALYZE engine.releases").await.unwrap();
+    // The queries of work.rs and status.rs, as they are written there.
+    for query in [
+        "SELECT count(*) FILTER (WHERE status = 'queued'), count(*) FILTER (WHERE status = 'building')
+         FROM engine.releases WHERE kind = 'normal' AND status IN ('queued', 'building')",
+        "SELECT DISTINCT workload_id FROM engine.releases WHERE status IN ('queued', 'built')",
+        "SELECT count(*) FROM engine.releases WHERE status = 'building'",
+    ] {
+        let plan = client.query(&format!("EXPLAIN {query}"), &[]).await.unwrap();
+        let plan: Vec<String> = plan.iter().map(|row| row.get(0)).collect();
+        let plan = plan.join("\n");
+        assert!(plan.contains("releases_open_idx"), "{query}\n{plan}");
+    }
+    assert!(store::delete_workload(&client, &id).await.unwrap());
+}
