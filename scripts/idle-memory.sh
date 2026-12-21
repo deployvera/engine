@@ -65,6 +65,20 @@ if [ "$live" -ne "$count" ]; then
   echo "==> host"; uptime; docker ps -q | wc -l | sed 's/^/containers running: /'
   echo "==> controller threads and open files"
   grep -E '^(Threads|VmRSS)' "/proc/$controller/status"; ls "/proc/$controller/fd" | wc -l | sed 's/^/open fds: /'
+  # A controller that makes no progress and prints nothing is blocked in a call. Which one: what
+  # the kernel says about the process, its sockets (unread bytes in Recv-Q mean it is not reading),
+  # and what Postgres says about the sessions of the engine (a lock wait, an idle-in-transaction).
+  echo "==> controller process: wait channel, state, utime and stime in ticks, context switches"
+  cat "/proc/$controller/wchan"; echo
+  cut -d' ' -f3,14,15 "/proc/$controller/stat"
+  grep -E 'ctxt_switches' "/proc/$controller/status"
+  echo "==> controller sockets: local remote state tx_queue:rx_queue"
+  awk 'NR > 1 {print $2, $3, $4, $5}' "/proc/$controller/net/tcp"
+  echo "==> postgres sessions"
+  psql "$ENGINE_DATABASE_URL" -X -P pager=off -c "SELECT pid, state, wait_event_type, wait_event, now() - state_change AS since, left(query, 70) AS query FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()" 2>&1 || true
+  echo "==> postgres locks that are waiting"
+  psql "$ENGINE_DATABASE_URL" -X -P pager=off -c "SELECT pid, locktype, mode, granted FROM pg_locks WHERE NOT granted" 2>&1 || true
+  echo "==> postgres log"; docker logs --tail 15 pg 2>&1 || true
   echo "only $live of $count workloads went live"; exit 1
 fi
 

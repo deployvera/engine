@@ -44,7 +44,27 @@ const CONVERGE_COOLDOWN: Duration = Duration::from_secs(5);
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(10);
 
 /// The workload a job worked on, and whether it was a converge pass.
-type Job<'a> = Pin<Box<dyn Future<Output = (String, bool)> + 'a>>;
+pub type Job<'a> = Pin<Box<dyn Future<Output = (String, bool)> + 'a>>;
+
+/// Awaits `work` while the running jobs keep being polled; the jobs that end meanwhile are pushed to
+/// `ended`. Everything the main loop awaits itself must go through here. All queries share one
+/// database connection, which delivers replies in order and hands a reply over only when the
+/// future that asked for it is polled: a job whose rows nobody collects holds up every reply
+/// behind it, the loop's own included, and with the jobs polled only by the loop that is a
+/// deadlock (the cause of 100 releases sitting in `deploying` while their containers ran).
+pub async fn alongside<T>(
+    jobs: &mut FuturesUnordered<Job<'_>>,
+    ended: &mut Vec<(String, bool)>,
+    work: impl Future<Output = T>,
+) -> T {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            result = &mut work => return result,
+            Some(done) = jobs.next(), if !jobs.is_empty() => ended.push(done),
+        }
+    }
+}
 
 /// Runs until the database connection ends or a fatal problem occurs (the caller restarts it).
 /// Scale to zero is on only when `ENGINE_SLEEP=true`.
@@ -89,19 +109,21 @@ pub async fn run_with<R: Runtime>(
 
     // LISTEN is active before the first read, so no change can fall between the two.
     loop {
+        // Jobs that end while the loop awaits something; they stay `busy` until the end of the
+        // pass, so a snapshot taken before they ended cannot plan their workload again.
+        let mut ended: Vec<(String, bool)> = Vec::new();
         if Instant::now() >= next_housekeeping {
-            watched("housekeeping", SLOW_CALL, work::housekeeping(&ctx)).await;
+            let housekeeping = alongside(&mut in_flight, &mut ended, work::housekeeping(&ctx));
+            watched("housekeeping", SLOW_CALL, housekeeping).await;
             next_housekeeping = Instant::now() + config.policy.housekeeping;
         }
-        let snapshot = watched(
-            "reading the desired and observed state",
-            SLOW_CALL,
-            work::snapshot(&client, runtime),
-        )
-        .await?;
+        let reading = alongside(&mut in_flight, &mut ended, work::snapshot(&client, runtime));
+        let snapshot =
+            watched("reading the desired and observed state", SLOW_CALL, reading).await?;
         if Instant::now() >= next_heartbeat {
             let detail = serde_json::json!({ "jobs": in_flight.len() });
-            if let Err(error) = contract::store::heartbeat(&client, "controller", &detail).await {
+            let beat = contract::store::heartbeat(&client, "controller", &detail);
+            if let Err(error) = alongside(&mut in_flight, &mut ended, beat).await {
                 eprintln!("heartbeat failed: {error}");
             }
             next_heartbeat = Instant::now() + HEARTBEAT_EVERY;
@@ -109,13 +131,12 @@ pub async fn run_with<R: Runtime>(
         cooling.retain(|_, until| *until > Instant::now());
         let mut skip: HashSet<String> = busy.iter().chain(cooling.keys()).cloned().collect();
         if let Some(settings) = sleeping {
-            match watched(
-                "the sleep pass",
-                SLOW_CALL,
+            let pass = alongside(
+                &mut in_flight,
+                &mut ended,
                 sleep::pass(&client, settings, &snapshot, &busy),
-            )
-            .await
-            {
+            );
+            match watched("the sleep pass", SLOW_CALL, pass).await {
                 Ok(found) => {
                     skip.extend(found.skip);
                     for step in found.steps {
@@ -160,6 +181,15 @@ pub async fn run_with<R: Runtime>(
             }
         }
 
+        if !ended.is_empty() {
+            for (id, converged) in ended.drain(..) {
+                busy.remove(&id);
+                if converged {
+                    cooling.insert(id, Instant::now() + CONVERGE_COOLDOWN);
+                }
+            }
+            continue; // what they changed has not been looked at yet
+        }
         tokio::select! {
             woken = notified.recv() => {
                 if woken.is_none() {
