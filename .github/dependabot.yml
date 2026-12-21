@@ -1,7 +1,0 @@
-version: 2
-updates:
-  # Actions are pinned by commit SHA; this keeps the SHAs (and their version comments) fresh.
-  - package-ecosystem: github-actions
-    directory: /
-    schedule:
-      interval: weekly

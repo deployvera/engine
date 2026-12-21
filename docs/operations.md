@@ -197,3 +197,19 @@ keeps them for 30 days as the CI artifact `engine-<short-sha>-x86_64-musl`, with
 `BUILD-INFO`. Nothing is published and nothing is built on the server; download and verify steps are
 in [prod-demo.md](prod-demo.md), prerequisite P1. CI runs its database tests, including the backup
 and restore rehearsal of section 6, on Postgres 18.
+
+## 11. Open items (found while gating; not fixed)
+
+- **`ENGINE_SLEEP` flake, root cause unknown.** An earlier CI run failed the sleep test with
+  "container not seen stopped". It never reproduced in the local gate (15 of 15 on `main`, then 6 of
+  6 and several full runs after the sleep changes), so the cause is not found and the flag stays off
+  everywhere until it is.
+- **Slow deploys in `idle-memory`.** One local gate run ended with 16 of 100 workloads live at the
+  timeout (104 containers up); the rerun passed in 176 s. The earlier CI failure looked the same. The
+  controller brings the 100 workloads up one after the other; a cause has not been looked for yet.
+- **Unverified on the real server: reading `/proc/<pid>/net/tcp`.** The sleep check counts open
+  connections by reading that table for the container's pid. If the controller's user cannot read it,
+  or sees another pid namespace, the app simply never sleeps (the safe direction); measure on the
+  first real trial.
+- **Not measured on x86_64.** The gate runs on arm64. The idle-memory numbers and the sleep timings
+  (for example the 30 s keep-alive floor) were not repeated on the server's architecture.
