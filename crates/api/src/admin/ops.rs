@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The rules of the operator console's buttons, with no I/O: which scope an action needs, which
+//! ones ask for the workload id to be typed, and the single place that decides a refusal. The
+//! handlers (`ops_routes.rs`) call [`check`] before anything else, so a page that showed a button
+//! it should not have shown still gets a 403 from the server.
+
+use crate::access::{SHADOW_PREFIX, Scope};
+use axum::http::StatusCode;
+
+/// A button that acts on one workload through the same internal function as its `/v1` endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Deploy,
+    Restart,
+    Stop,
+    Start,
+    Rollback,
+    Delete,
+}
+
+impl Action {
+    pub fn parse(name: &str) -> Option<Action> {
+        [
+            Action::Deploy,
+            Action::Restart,
+            Action::Stop,
+            Action::Start,
+            Action::Rollback,
+            Action::Delete,
+        ]
+        .into_iter()
+        .find(|action| action.name() == name)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Action::Deploy => "deploy",
+            Action::Restart => "restart",
+            Action::Stop => "stop",
+            Action::Start => "start",
+            Action::Rollback => "rollback",
+            Action::Delete => "delete",
+        }
+    }
+
+    /// The scope of the matching `/v1` endpoint (`access::required_scope`).
+    pub fn scope(self) -> Scope {
+        match self {
+            Action::Delete => Scope::Write,
+            _ => Scope::Deploy,
+        }
+    }
+
+    /// Stopping, rolling back and deleting are the ones that take something away.
+    pub fn destructive(self) -> bool {
+        matches!(self, Action::Stop | Action::Rollback | Action::Delete)
+    }
+}
+
+/// What the operator typed into the confirmation box, when the action asks for one.
+#[derive(Debug, Clone, Copy)]
+pub enum Confirm<'a> {
+    NotNeeded,
+    Typed(&'a str),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub status: StatusCode,
+    pub why: String,
+}
+
+fn refuse(status: StatusCode, why: impl Into<String>) -> Result<(), Refusal> {
+    Err(Refusal { status, why: why.into() })
+}
+
+/// Workloads of the shadow-build automation are never changed by hand.
+pub fn is_automation(id: &str) -> bool {
+    id.starts_with(SHADOW_PREFIX)
+}
+
+/// The one decision: automation-owned workloads first (no scope changes that), then the scope,
+/// then the typed confirmation, which must be the workload id and nothing else.
+pub fn check(id: &str, allowed: bool, needed: Scope, confirm: Confirm) -> Result<(), Refusal> {
+    if is_automation(id) {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            format!(
+                "{id} belongs to the shadow-build automation and is read-only here; \
+                 the console never changes workloads named {SHADOW_PREFIX}*"
+            ),
+        );
+    }
+    if !allowed {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            format!("this session's token lacks the {} scope", needed.name()),
+        );
+    }
+    match confirm {
+        Confirm::Typed(typed) if typed.trim() != id => refuse(
+            StatusCode::BAD_REQUEST,
+            format!("confirmation missing: type the workload id ({id}) exactly to continue"),
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Text of the green line after a successful redirect; unknown codes show nothing.
+pub fn notice(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "created" => "Workload created. Deploy it to build and start it.",
+        "edited" => "Changes saved. They reach the container at the next deploy or restart.",
+        "unchanged" => "Nothing was changed.",
+        "deploy" => "Deploy queued.",
+        "restart" => "Restart queued.",
+        "stop" => "Stopped.",
+        "start" => "Started.",
+        "rollback" => "Rollback queued.",
+        "env_set" => "Variable saved. Runtime variables apply at the next deploy or restart.",
+        "env_removed" => "Variable removed. The change applies at the next deploy or restart.",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scopes_match_the_v1_endpoints() {
+        use crate::access::required_scope;
+        use axum::http::Method;
+        for action in
+            [Action::Deploy, Action::Restart, Action::Stop, Action::Start, Action::Rollback]
+        {
+            let path = format!("/v1/workloads/a/{}", action.name());
+            assert_eq!(action.scope(), required_scope(&Method::POST, &path), "{action:?}");
+        }
+        assert_eq!(Action::Delete.scope(), required_scope(&Method::DELETE, "/v1/workloads/a"));
+        assert_eq!(Action::parse("rollback"), Some(Action::Rollback));
+        assert_eq!(Action::parse("shadow-builds"), None);
+    }
+
+    #[test]
+    fn only_removing_actions_are_destructive() {
+        assert!(Action::Stop.destructive() && Action::Delete.destructive());
+        assert!(Action::Rollback.destructive());
+        assert!(!Action::Deploy.destructive() && !Action::Restart.destructive());
+        assert!(!Action::Start.destructive());
+    }
+
+    #[test]
+    fn automation_scope_and_confirmation_are_checked_in_that_order() {
+        let ok = |id, allowed, confirm| check(id, allowed, Scope::Write, confirm);
+        // Even an admin (allowed) cannot touch shadow-*.
+        let shadow = ok("shadow-1", true, Confirm::NotNeeded).unwrap_err();
+        assert_eq!(shadow.status, StatusCode::FORBIDDEN);
+        assert!(shadow.why.contains("shadow-build automation"));
+        assert_eq!(ok("app", false, Confirm::NotNeeded).unwrap_err().status, StatusCode::FORBIDDEN);
+        assert_eq!(ok("app", true, Confirm::NotNeeded), Ok(()));
+        assert_eq!(ok("app", true, Confirm::Typed("app")), Ok(()));
+        assert_eq!(ok("app", true, Confirm::Typed(" app ")), Ok(()));
+        for typed in ["", "ap", "app2", "APP", "yes"] {
+            let refusal = ok("app", true, Confirm::Typed(typed)).unwrap_err();
+            assert_eq!(refusal.status, StatusCode::BAD_REQUEST, "{typed:?}");
+        }
+        // A missing scope is reported before a missing confirmation.
+        assert_eq!(ok("app", false, Confirm::Typed("")).unwrap_err().status, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn only_known_notices_have_text() {
+        assert!(notice("deploy").is_some() && notice("<script>").is_none());
+    }
+}

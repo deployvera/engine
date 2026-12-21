@@ -131,3 +131,5 @@ body:has(.zoomwrap,.cv) main>.zoomwrap,body:has(.zoomwrap,.cv) main>.cv.on{flex:
 
 .card.mini .chev{cursor:pointer;color:var(--muted,#9ca3af);padding:0 4px}.card.mini .chev:hover{color:var(--lime)}
 .edge.hotonly:not(.hot){stroke:none}.lanelbl{position:absolute;font-size:12px;font-weight:600;line-height:18px;color:var(--mute)}
+.ops-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.ops-row input,.ops-row select{width:auto;min-width:200px}
+.ops select,.ops-form select{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line2);border-radius:8px;padding:7px 10px}.ops-form{max-width:520px}.mute{color:var(--mute)}

@@ -105,6 +105,9 @@ pub async fn workloads(
     };
     let shown = inventory::apply(rows, &filter);
     let mut body = loading_body(&notes, matches!(found, super::coolify::Fetched::Loading));
+    if me.actor.allows(crate::access::Scope::Write) {
+        body.push_str("<p><a href=\"/workloads/new\">New workload</a></p>");
+    }
     body.push_str(&inventory::workloads_page(&shown, &filter, now(), traffic.is_some()));
     body.push_str(&pages::shadow_section(&shadow));
     Ok(page(&me, "workloads", "Workloads", &body))

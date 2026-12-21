@@ -37,6 +37,11 @@ impl ApiError {
         self.status
     }
 
+    /// What the client is told; the admin UI shows it as the reason of a refused button.
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+
     pub fn not_found(what: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, "Not found", what)
     }

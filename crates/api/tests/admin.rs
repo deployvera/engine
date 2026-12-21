@@ -186,7 +186,7 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
         let h = response.headers();
         assert_eq!(
             h["content-security-policy"],
-            "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"
+            "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; connect-src 'self'"
         );
         assert_eq!(h["x-content-type-options"], "nosniff");
         assert_eq!(h["referrer-policy"], "same-origin");

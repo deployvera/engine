@@ -1,0 +1,632 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The operator console against a real Postgres (`ENGINE_TEST_DATABASE_URL`): a read session
+//! cannot act, a missing CSRF token is refused, `shadow-*` workloads are untouchable, destructive
+//! buttons need the workload id typed, environment values never come back in any body, and every
+//! outcome (refusals too) is an audit row.
+
+use reqwest::{Client, Response, StatusCode, redirect::Policy};
+use serde_json::{Value, json};
+use std::net::IpAddr;
+
+const TOKEN: &str = "test-token-0123456789";
+const SECRET: &str = "ops-s3cr3t-value-qwerty-9";
+
+struct Ui {
+    base: String,
+    http: Client,
+}
+
+impl Ui {
+    async fn get(&self, path: &str, cookie: &str) -> Response {
+        self.http.get(format!("{}{path}", self.base)).header("Cookie", cookie).send().await.unwrap()
+    }
+
+    /// A urlencoded `POST`; `csrf` is added unless it is `None`.
+    async fn post(
+        &self,
+        path: &str,
+        cookie: &str,
+        csrf: Option<&str>,
+        fields: &[(&str, &str)],
+    ) -> Response {
+        let mut pairs: Vec<String> =
+            fields.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect();
+        if let Some(csrf) = csrf {
+            pairs.push(format!("csrf={csrf}"));
+        }
+        self.http
+            .post(format!("{}{path}", self.base))
+            .header("Cookie", cookie)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(pairs.join("&"))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    /// `(cookie, csrf)` of a new session.
+    async fn session(&self, token: &str) -> (String, String) {
+        let response = self
+            .http
+            .post(format!("{}/login", self.base))
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(format!("token={token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let cookie = response.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let page = self.get("/status", &cookie).await.text().await.unwrap();
+        let marker = "name=\"csrf\" value=\"";
+        let from = page.find(marker).unwrap() + marker.len();
+        (cookie, page[from..].split('"').next().unwrap().to_owned())
+    }
+}
+
+fn enc(text: &str) -> String {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+fn nonce() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+}
+
+struct Env {
+    db: tokio_postgres::Client,
+    public: String,
+    api: Client,
+    ui: Ui,
+}
+
+impl Env {
+    async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+        let mut request =
+            self.api.request(method, format!("{}{path}", self.public)).bearer_auth(TOKEN);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.unwrap();
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+    }
+
+    /// A token with `scopes` and a session for it: `(name, cookie, csrf)`.
+    async fn session(&self, label: &str, scopes: Value) -> (String, String, String) {
+        let name = format!("{label}{:x}", nonce());
+        let (_, made) =
+            self.call("POST", "/v1/tokens", Some(json!({"name": name, "scopes": scopes}))).await;
+        let (cookie, csrf) = self.ui.session(made["token"].as_str().unwrap()).await;
+        (name, cookie, csrf)
+    }
+
+    async fn audit(&self, actor: &str, path: &str, status: i32) -> i64 {
+        let sql = "SELECT count(*) FROM engine.audit_log WHERE actor = $1 AND method = 'POST' AND path = $2 AND status = $3";
+        self.db.query_one(sql, &[&actor, &path, &status]).await.unwrap().get(0)
+    }
+
+    async fn workload(&self, id: &str) -> (StatusCode, Value) {
+        self.call("GET", &format!("/v1/workloads/{id}"), None).await
+    }
+
+    async fn make(&self, id: &str, extra: Value) {
+        let mut body = json!({"id": id, "source": {"kind": "git", "url": "https://example.com/o/app.git"}, "port": 3000});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let (status, text) = self.call("POST", "/v1/workloads", Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{text}");
+    }
+}
+
+async fn setup(source: &str) -> Option<Env> {
+    let Ok(url) = std::env::var("ENGINE_TEST_DATABASE_URL") else {
+        eprintln!("ENGINE_TEST_DATABASE_URL not set, skipped");
+        return None;
+    };
+    let mut db = contract::connect(&url).await.unwrap();
+    contract::migrate(&mut db).await.unwrap();
+    let state = api::AppState::new(&url, TOKEN, true).unwrap().with_node_capacity(None, None);
+    let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let public_base = format!("http://{}", public.local_addr().unwrap());
+    let router = api::router(state.clone());
+    tokio::spawn(async move { axum::serve(public, router).await.unwrap() });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let authority = listener.local_addr().unwrap().to_string();
+    let settings = api::admin::settings(&authority, None).unwrap();
+    let router = api::admin::router(state, &settings);
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let address: IpAddr = source.parse().unwrap();
+    let http = Client::builder().redirect(Policy::none()).local_address(address).build().unwrap();
+    Some(Env {
+        db,
+        public: public_base,
+        api: Client::new(),
+        ui: Ui { base: format!("http://{authority}"), http },
+    })
+}
+
+async fn seen(response: Response) -> (StatusCode, String) {
+    (response.status(), response.text().await.unwrap())
+}
+
+fn location(response: &Response) -> String {
+    response.headers()["location"].to_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn a_read_session_sees_no_buttons_and_the_server_refuses_what_it_posts_anyway() {
+    let Some(env) = setup("127.0.0.41").await else { return };
+    let id = format!("o{:x}", nonce());
+    env.make(&id, json!({"hosts": [format!("{id}.example.com")]})).await;
+    let (name, cookie, csrf) = env.session("rd", json!(["read"])).await;
+
+    let page = env.ui.get(&format!("/workloads/{id}"), &cookie).await.text().await.unwrap();
+    assert!(
+        page.contains("read-only") && !page.contains("/actions/") && !page.contains("/env/set")
+    );
+    assert!(page.contains(&format!("/workloads/{id}/logs")), "logs are a read");
+    assert!(
+        !env.ui.get("/workloads", &cookie).await.text().await.unwrap().contains("/workloads/new")
+    );
+    assert_eq!(env.ui.get("/workloads/new", &cookie).await.status(), StatusCode::FORBIDDEN);
+
+    for (path, fields) in [
+        (format!("/workloads/{id}/actions/deploy"), vec![]),
+        (format!("/workloads/{id}/actions/restart"), vec![]),
+        (format!("/workloads/{id}/actions/stop"), vec![("confirm", id.as_str())]),
+        (format!("/workloads/{id}/actions/delete"), vec![("confirm", id.as_str())]),
+        (
+            format!("/workloads/{id}/env/set"),
+            vec![("key", "A"), ("value", SECRET), ("scope", "runtime")],
+        ),
+        (
+            format!("/workloads/{id}/edit"),
+            vec![("port", "1234"), ("kind", "git"), ("url", "https://example.com/o/app.git")],
+        ),
+        ("/workloads/new".to_owned(), vec![("id", "made-by-reader"), ("replicas", "1")]),
+    ] {
+        let response = env.ui.post(&path, &cookie, Some(&csrf), &fields).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        let body = response.text().await.unwrap();
+        assert!(body.contains("lacks the"), "{path}: says why");
+        assert!(!body.contains(SECRET));
+    }
+    assert_eq!(env.audit(&name, &format!("/workloads/{id}/actions/stop"), 403).await, 1);
+    assert_eq!(env.audit(&name, &format!("/workloads/{id}/env/set/A"), 403).await, 1);
+    assert_eq!(env.audit(&name, "/workloads/made-by-reader/create", 403).await, 1);
+    let (status, found) = env.workload(&id).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!((found["replicas"].clone(), found["port"].clone()), (json!(1), json!(3000)));
+    assert_eq!(env.workload("made-by-reader").await.0, StatusCode::NOT_FOUND);
+    // The audit row names the workload, so one query finds what the console did to it.
+    let rows: i64 = env
+        .db
+        .query_one(
+            "SELECT count(*) FROM engine.audit_log WHERE workload_id = $1 AND actor = $2",
+            &[&id, &name],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(rows >= 5);
+    env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
+}
+
+#[tokio::test]
+async fn a_post_without_the_sessions_csrf_token_changes_nothing() {
+    let Some(env) = setup("127.0.0.42").await else { return };
+    let id = format!("c{:x}", nonce());
+    env.make(&id, json!({})).await;
+    let (_, cookie, csrf) = env.session("cs", json!(["admin"])).await;
+    let flipped = if csrf.ends_with('0') { '1' } else { '0' };
+    let wrong = format!("{}{flipped}", &csrf[..63]);
+    for token in [None, Some(wrong.as_str()), Some("")] {
+        for path in [
+            format!("/workloads/{id}/actions/delete"),
+            format!("/workloads/{id}/actions/stop"),
+            format!("/workloads/{id}/env/set"),
+            "/workloads/new".to_owned(),
+        ] {
+            let fields = [
+                ("confirm", id.as_str()),
+                ("key", "K"),
+                ("value", SECRET),
+                ("scope", "runtime"),
+                ("id", "csrf-made"),
+            ];
+            let response = env.ui.post(&path, &cookie, token, &fields).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path} {token:?}");
+        }
+    }
+    let (status, found) = env.workload(&id).await;
+    assert_eq!((status, found["replicas"].clone()), (StatusCode::OK, json!(1)));
+    assert_eq!(env.workload("csrf-made").await.0, StatusCode::NOT_FOUND);
+    env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
+}
+
+#[tokio::test]
+async fn shadow_workloads_are_read_only_even_for_an_admin_session() {
+    let Some(env) = setup("127.0.0.43").await else { return };
+    let id = format!("shadow-{:x}", nonce());
+    env.make(&id, json!({"replicas": 0})).await;
+    let (name, cookie, csrf) = env.session("sh", json!(["admin"])).await;
+
+    let page = env.ui.get(&format!("/workloads/{id}"), &cookie).await.text().await.unwrap();
+    assert!(
+        page.contains("shadow-build automation")
+            && !page.contains("/actions/")
+            && !page.contains("/env/set")
+    );
+    assert_eq!(
+        env.ui.get(&format!("/workloads/{id}/edit"), &cookie).await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    for (action, fields) in [
+        ("actions/deploy", vec![]),
+        ("actions/start", vec![]),
+        ("actions/delete", vec![("confirm", id.as_str())]),
+        ("env/set", vec![("key", "A"), ("value", SECRET), ("scope", "runtime")]),
+        ("env/remove", vec![("key", "A"), ("confirm", id.as_str())]),
+        ("edit", vec![("port", "1"), ("kind", "git"), ("url", "https://example.com/o/app.git")]),
+    ] {
+        let path = format!("/workloads/{id}/{action}");
+        let response = env.ui.post(&path, &cookie, Some(&csrf), &fields).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{action}");
+        assert!(response.text().await.unwrap().contains("shadow-build automation"));
+    }
+    let made = env
+        .ui
+        .post(
+            "/workloads/new",
+            &cookie,
+            Some(&csrf),
+            &[("id", "shadow-by-hand"), ("replicas", "0")],
+        )
+        .await;
+    assert_eq!(made.status(), StatusCode::FORBIDDEN);
+    assert_eq!(env.workload("shadow-by-hand").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(env.audit(&name, &format!("/workloads/{id}/actions/delete"), 403).await, 1);
+    let (status, found) = env.workload(&id).await;
+    assert_eq!(
+        (status, found["replicas"].clone(), found["port"].clone()),
+        (StatusCode::OK, json!(0), json!(3000))
+    );
+    env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
+}
+
+#[tokio::test]
+async fn destructive_buttons_need_the_workload_id_typed_and_work_with_it() {
+    let Some(env) = setup("127.0.0.44").await else { return };
+    let id = format!("d{:x}", nonce());
+    env.make(&id, json!({"hosts": [format!("{id}.example.com")]})).await;
+    let (name, cookie, csrf) = env.session("op", json!(["read", "deploy", "write"])).await;
+    let post = |path: String, fields: Vec<(&'static str, String)>| {
+        let (env, cookie, csrf) = (&env, cookie.clone(), csrf.clone());
+        async move {
+            let fields: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            env.ui.post(&path, &cookie, Some(&csrf), &fields).await
+        }
+    };
+    let page = env.ui.get(&format!("/workloads/{id}"), &cookie).await.text().await.unwrap();
+    for needle in [
+        "/actions/deploy",
+        "/actions/stop",
+        "/actions/rollback",
+        "/actions/delete",
+        "/env/set",
+        "/edit",
+        "/logs",
+    ] {
+        assert!(page.contains(needle), "{needle}");
+    }
+
+    // Without the id, with a wrong one: 400, and nothing happened.
+    let suffixed = format!("{id}x");
+    for typed in ["", "nope", suffixed.as_str()] {
+        for action in ["stop", "delete", "rollback"] {
+            let response = post(
+                format!("/workloads/{id}/actions/{action}"),
+                vec![("confirm", typed.to_owned())],
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{action} {typed:?}");
+            assert!(response.text().await.unwrap().contains("type the workload id"));
+        }
+    }
+    let host_change = vec![
+        ("kind", "git".to_owned()),
+        ("url", "https://example.com/o/app.git".to_owned()),
+        ("port", "3000".to_owned()),
+        ("hosts", format!("{id}-new.example.com")),
+    ];
+    assert_eq!(
+        post(format!("/workloads/{id}/edit"), host_change.clone()).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let (_, found) = env.workload(&id).await;
+    assert_eq!(found["replicas"], 1);
+    assert_eq!(found["hosts"], json!([format!("{id}.example.com")]));
+    assert_eq!(env.audit(&name, &format!("/workloads/{id}/actions/stop"), 400).await, 3);
+
+    // Host change with the id typed.
+    let mut confirmed = host_change;
+    confirmed.push(("confirm", id.clone()));
+    let response = post(format!("/workloads/{id}/edit"), confirmed).await;
+    assert_eq!(
+        (response.status(), location(&response)),
+        (StatusCode::SEE_OTHER, format!("/workloads/{id}?done=edited"))
+    );
+    assert_eq!(env.workload(&id).await.1["hosts"], json!([format!("{id}-new.example.com")]));
+    // Nothing differs: nothing is sent.
+    let same = vec![
+        ("kind", "git".to_owned()),
+        ("url", "https://example.com/o/app.git".to_owned()),
+        ("port", "3000".to_owned()),
+        ("hosts", format!("{id}-new.example.com")),
+    ];
+    assert_eq!(
+        location(&post(format!("/workloads/{id}/edit"), same).await),
+        format!("/workloads/{id}?done=unchanged")
+    );
+    // The API's own validation answers for a bad value.
+    let bad = vec![("port", "70000".to_owned()), ("hosts", format!("{id}-new.example.com"))];
+    assert_eq!(post(format!("/workloads/{id}/edit"), bad).await.status(), StatusCode::BAD_REQUEST);
+    let words = vec![("port", "many".to_owned()), ("hosts", format!("{id}-new.example.com"))];
+    assert_eq!(
+        post(format!("/workloads/{id}/edit"), words).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Deploy and restart queue releases; rollback has nothing earlier to go back to.
+    let ok =
+        post(format!("/workloads/{id}/actions/deploy"), vec![("git_ref", "main".to_owned())]).await;
+    assert_eq!(location(&ok), format!("/workloads/{id}?done=deploy"));
+    let bad_ref = post(
+        format!("/workloads/{id}/actions/deploy"),
+        vec![("git_ref", "--upload-pack=x".to_owned())],
+    )
+    .await;
+    assert_eq!(bad_ref.status(), StatusCode::BAD_REQUEST);
+    let (_, releases) = env.call("GET", &format!("/v1/workloads/{id}/releases"), None).await;
+    assert_eq!(releases.as_array().unwrap().len(), 1);
+    let rollback =
+        post(format!("/workloads/{id}/actions/rollback"), vec![("confirm", id.clone())]).await;
+    assert_eq!(rollback.status(), StatusCode::CONFLICT);
+
+    // Stop, then start; the typed id is not asked for a start.
+    let stop = post(format!("/workloads/{id}/actions/stop"), vec![("confirm", id.clone())]).await;
+    assert_eq!(location(&stop), format!("/workloads/{id}?done=stop"));
+    assert_eq!(env.workload(&id).await.1["replicas"], 0);
+    assert_eq!(
+        post(format!("/workloads/{id}/actions/start"), vec![]).await.status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(env.workload(&id).await.1["replicas"], 1);
+    assert_eq!(env.audit(&name, &format!("/workloads/{id}/actions/stop"), 303).await, 1);
+    assert_eq!(env.audit(&name, &format!("/workloads/{id}/actions/rollback"), 409).await, 1);
+
+    // Delete with the id.
+    let gone = post(format!("/workloads/{id}/actions/delete"), vec![("confirm", id.clone())]).await;
+    assert_eq!(gone.status(), StatusCode::OK);
+    assert_eq!(env.workload(&id).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(env.audit(&name, &format!("/workloads/{id}/actions/delete"), 200).await, 1);
+    assert_eq!(
+        post(format!("/workloads/{id}/actions/delete"), vec![("confirm", id.clone())])
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn create_form_goes_through_the_api_checks() {
+    let Some(env) = setup("127.0.0.45").await else { return };
+    let id = format!("n{:x}", nonce());
+    let (name, cookie, csrf) = env.session("cr", json!(["read", "write"])).await;
+    let form = env.ui.get("/workloads/new", &cookie).await;
+    assert_eq!(form.status(), StatusCode::OK);
+    assert!(form.text().await.unwrap().contains("action=\"/workloads/new\""));
+    let fields = [
+        ("id", id.as_str()),
+        ("kind", "git"),
+        ("url", "https://example.com/o/app.git"),
+        ("git_ref", "main"),
+        ("strategy", "railpack"),
+        ("port", "8080"),
+        ("hosts", "A.Example.com, b.example.com"),
+        ("replicas", "1"),
+    ];
+    let response = env.ui.post("/workloads/new", &cookie, Some(&csrf), &fields).await;
+    assert_eq!(location(&response), format!("/workloads/{id}?done=created"));
+    let (_, made) = env.workload(&id).await;
+    assert_eq!(made["hosts"], json!(["a.example.com", "b.example.com"]));
+    assert_eq!(made["spec"]["strategy"], "railpack");
+    assert_eq!(made["source"]["ref"], "main");
+    assert_eq!(env.audit(&name, &format!("/workloads/{id}/create"), 303).await, 1);
+    // Again: the id exists (409). Bad id (400). Host taken by another workload (409). Not a number (400).
+    assert_eq!(
+        env.ui.post("/workloads/new", &cookie, Some(&csrf), &fields).await.status(),
+        StatusCode::CONFLICT
+    );
+    let mut other = fields.to_vec();
+    other[0] = ("id", "Bad_ID");
+    assert_eq!(
+        env.ui.post("/workloads/new", &cookie, Some(&csrf), &other).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let taken_id = format!("t{:x}", nonce());
+    other[0] = ("id", taken_id.as_str());
+    assert_eq!(
+        env.ui.post("/workloads/new", &cookie, Some(&csrf), &other).await.status(),
+        StatusCode::CONFLICT
+    );
+    other[5] = ("port", "x");
+    assert_eq!(
+        env.ui.post("/workloads/new", &cookie, Some(&csrf), &other).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    // No deploy scope: the page offers no deploy button and the server refuses one.
+    let page = env.ui.get(&format!("/workloads/{id}"), &cookie).await.text().await.unwrap();
+    assert!(!page.contains("/actions/deploy") && page.contains("/actions/delete"));
+    let deploy =
+        env.ui.post(&format!("/workloads/{id}/actions/deploy"), &cookie, Some(&csrf), &[]).await;
+    assert_eq!(deploy.status(), StatusCode::FORBIDDEN);
+    env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
+}
+
+#[tokio::test]
+async fn an_environment_value_is_stored_but_never_appears_in_any_response_or_audit_row() {
+    let Some(env) = setup("127.0.0.46").await else { return };
+    let id = format!("e{:x}", nonce());
+    env.make(&id, json!({})).await;
+    let (name, cookie, csrf) = env.session("ev", json!(["read", "write"])).await;
+    let mut bodies = Vec::new();
+
+    let path = format!("/workloads/{id}/env/set");
+    let first = env
+        .ui
+        .post(
+            &path,
+            &cookie,
+            Some(&csrf),
+            &[("key", "API_KEY"), ("value", "plain-1"), ("scope", "runtime")],
+        )
+        .await;
+    assert_eq!(location(&first), format!("/workloads/{id}?done=env_set"));
+    let second = env
+        .ui
+        .post(
+            &path,
+            &cookie,
+            Some(&csrf),
+            &[("key", "DB_PASSWORD"), ("value", SECRET), ("scope", "both")],
+        )
+        .await;
+    assert_eq!(second.status(), StatusCode::SEE_OTHER);
+    bodies.push(seen(second).await.1);
+    // Both are kept (setting one does not drop the other), with their scopes.
+    let (_, listed) = env.call("GET", &format!("/v1/workloads/{id}/env"), None).await;
+    assert_eq!(listed["keys"], json!(["API_KEY", "DB_PASSWORD"]));
+    bodies.push(listed.to_string());
+    let stored: String = env
+        .db
+        .query_one(
+            "SELECT value FROM engine.workload_env WHERE workload_id = $1 AND key = 'DB_PASSWORD'",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(stored, SECRET, "the value did reach the database");
+    // A bad name, a bad scope and an update of the same name: answered, never echoed.
+    for fields in [
+        [("key", "lower-case"), ("value", SECRET), ("scope", "runtime")],
+        [("key", "OK_KEY"), ("value", SECRET), ("scope", "everywhere")],
+        [("key", "DB_PASSWORD"), ("value", SECRET), ("scope", "runtime")],
+    ] {
+        let (status, body) = seen(env.ui.post(&path, &cookie, Some(&csrf), &fields).await).await;
+        assert!(status == StatusCode::BAD_REQUEST || status == StatusCode::SEE_OTHER);
+        bodies.push(body);
+    }
+    // Removing needs the id, then drops only that variable.
+    let remove = format!("/workloads/{id}/env/remove");
+    let (status, body) =
+        seen(env.ui.post(&remove, &cookie, Some(&csrf), &[("key", "API_KEY")]).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    bodies.push(body);
+    let removed = env
+        .ui
+        .post(&remove, &cookie, Some(&csrf), &[("key", "API_KEY"), ("confirm", id.as_str())])
+        .await;
+    assert_eq!(location(&removed), format!("/workloads/{id}?done=env_removed"));
+    let (_, listed) = env.call("GET", &format!("/v1/workloads/{id}/env"), None).await;
+    assert_eq!(listed["keys"], json!(["DB_PASSWORD"]));
+    assert_eq!(env.audit(&name, &format!("/workloads/{id}/env/remove/API_KEY"), 303).await, 1);
+    assert_eq!(env.audit(&name, &format!("/workloads/{id}/env/set/DB_PASSWORD"), 303).await, 2);
+    let missing = env
+        .ui
+        .post(&remove, &cookie, Some(&csrf), &[("key", "NOPE"), ("confirm", id.as_str())])
+        .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // Every page that could show it.
+    for page in [
+        format!("/workloads/{id}"),
+        format!("/workloads/{id}/edit"),
+        format!("/workloads/{id}/logs"),
+        format!("/workloads/{id}?done=env_set"),
+        "/workloads".to_owned(),
+    ] {
+        let (status, body) = seen(env.ui.get(&page, &cookie).await).await;
+        assert!(status.is_success(), "{page}");
+        bodies.push(body);
+    }
+    for body in &bodies {
+        assert!(!body.contains(SECRET) && !body.contains("plain-1"), "a value leaked: {body}");
+    }
+    let page = env.ui.get(&format!("/workloads/{id}"), &cookie).await.text().await.unwrap();
+    assert!(page.contains("DB_PASSWORD"), "names are shown");
+    let leaked: i64 = env
+        .db
+        .query_one(
+            "SELECT count(*) FROM engine.audit_log WHERE path LIKE '%' || $1 || '%'",
+            &[&SECRET],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(leaked, 0);
+    env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
+}
+
+#[tokio::test]
+async fn the_log_page_works_without_a_script_and_the_stream_is_served_same_origin() {
+    let Some(env) = setup("127.0.0.47").await else { return };
+    let id = format!("l{:x}", nonce());
+    env.make(&id, json!({})).await;
+    let (_, cookie, _) = env.session("lg", json!(["read"])).await;
+    let page = env.ui.get(&format!("/workloads/{id}/logs"), &cookie).await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let csp = page.headers()["content-security-policy"].to_str().unwrap().to_owned();
+    assert!(csp.contains("script-src 'self'") && csp.contains("connect-src 'self'"));
+    let html = page.text().await.unwrap();
+    assert!(
+        html.contains("<script src=\"/static/logs.js\"></script>")
+            && html.matches("<script").count() == 1
+    );
+    assert!(html.contains(&format!("data-stream=\"/workloads/{id}/logs/stream\"")));
+    let script = env.ui.get("/static/logs.js", &cookie).await;
+    assert!(script.headers()["content-type"].to_str().unwrap().starts_with("text/javascript"));
+    // No running container here (and possibly no Docker): an error status, never a hang or a 500.
+    let stream = env.ui.get(&format!("/workloads/{id}/logs/stream"), &cookie).await;
+    assert!(matches!(stream.status(), StatusCode::NOT_FOUND | StatusCode::SERVICE_UNAVAILABLE));
+    assert_eq!(
+        env.ui.get("/workloads/nope-nope/logs", &cookie).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    // Behind the login like everything else.
+    let anonymous = env
+        .ui
+        .http
+        .get(format!("{}/workloads/{id}/logs/stream", env.ui.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), StatusCode::SEE_OTHER);
+    env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
+}
