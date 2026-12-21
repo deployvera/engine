@@ -262,7 +262,7 @@ pub fn build(input: &Input, filter: &Filter) -> Value {
         }
     }
     let mut named: Vec<_> = zones.into_iter().collect();
-    named.sort_by_key(|(id, (name, ..))| (name == UNKNOWN, id.clone()));
+    named.sort_by_key(|(id, (name, ..))| (name != PLATFORM, name == UNKNOWN, id.clone()));
     for (id, (name, sub, link)) in named {
         ordered_zones.push(json!({"id": id, "name": name, "sub": sub, "link": link}));
     }
@@ -337,6 +337,8 @@ pub fn page(value: &Value, filter: &Filter) -> String {
          <button type=\"button\" data-z=\"fit\" aria-label=\"Fit to screen\">fit</button>\
          <button type=\"button\" data-z=\"v-edge\" class=\"on\">Edge</button>\
          <button type=\"button\" data-z=\"v-zones\">Customers</button>\
+         <button type=\"button\" data-z=\"collapse-all\" aria-label=\"Collapse all customers\">collapse all</button>\
+         <button type=\"button\" data-z=\"expand-all\" aria-label=\"Expand all customers\">expand all</button>\
          <button type=\"button\" data-z=\"links\" class=\"on\" aria-label=\"Show or hide the links\">links</button>\
          <button type=\"button\" data-z=\"layout\" aria-label=\"Reset the layout\">reset layout</button>\
          <button type=\"button\" data-z=\"refresh\" aria-label=\"Load the latest data\">\u{21bb}</button></div>\
