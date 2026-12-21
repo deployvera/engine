@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# The only thing the engine adds to the platform's reverse proxy: one static file in its
+# file-provider directory, placed by root as a reviewed step (docs/prod-install.md, step 16).
+# Render it with bin/render-route; do not copy this template as it is.
+#
+# Rules this file keeps, because a bad file in that directory can take every customer route down:
+#  - every router and service name starts with `engine-demo-`; nothing here can replace a name of
+#    the platform;
+#  - it references no middleware at all (a missing `@file` middleware once made every route 404).
+#    The proxy's entry-point middleware still applies to these routes, as to every route; it is
+#    configured on the entry point, not here;
+#  - only the `https` entry point; the HTTP-01 challenge is answered by the proxy itself on `http`;
+#  - certificates: per host, through the resolver the platform already uses (`letsencrypt`), for the
+#    hosts below only. No wildcard, no DNS challenge.
+http:
+  routers:
+    engine-demo-hello:
+      rule: "Host(`@HELLO_HOST@`)"
+      entryPoints:
+        - https
+      service: engine-demo-edge
+      tls:
+        certResolver: letsencrypt
+    engine-demo-mcp:
+      rule: "Host(`@MCP_HOST@`)"
+      entryPoints:
+        - https
+      service: engine-demo-edge
+      tls:
+        certResolver: letsencrypt
+  services:
+    engine-demo-edge:
+      loadBalancer:
+        passHostHeader: true
+        servers:
+          # The engine's Caddy: the address of the proxy network's gateway on the host, and the
+          # edge port. Reachable from the proxy container; checked in step 14 before this file goes in.
+          - url: "http://@EDGE_ADDRESS@"

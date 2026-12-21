@@ -1,0 +1,56 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Step 16 of docs/prod-install.md, on the server, as root: puts the rendered route file into the
+# reverse proxy's file-provider directory, checks that nothing else changed, and removes the file
+# again at the first sign of trouble.
+#
+#   place-route <rendered file> <demo host> <customer host> <customer host> <customer host>
+#
+# Variables, both required (the values read on the server in R5): PROXY_DIR, PROXY_CONTAINER.
+# Order: record how the three customer hosts answer now; copy the file in with the owner and mode of
+# its siblings; watch the proxy log for 15 s; ask the three customer hosts again (same answer
+# required); wait up to 120 s for the demo host to answer over HTTPS with a valid certificate.
+# Any failure removes the file at once and exits 1. Changes nothing but that one file.
+set -eu
+[ "$#" = 5 ] || { sed -n '4,16p' "$0" >&2; exit 2; }
+file=$1 demo=$2; shift 2
+dir=${PROXY_DIR:?set PROXY_DIR}
+proxy=${PROXY_CONTAINER:?set PROXY_CONTAINER}
+target=$dir/engine-demo.yaml
+[ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+[ -d "$dir" ] && [ -f "$file" ] || { echo "no such directory or file" >&2; exit 1; }
+[ ! -e "$target" ] || { echo "$target exists already; remove it deliberately first" >&2; exit 1; }
+state=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$proxy")
+case $state in healthy | running) ;; *) echo "the proxy is not healthy ($state)" >&2; exit 1 ;; esac
+
+code() { curl -sS -o /dev/null --max-time 10 -w '%{http_code}' "https://$1/" 2>/dev/null || printf '000'; }
+before=""; for host in "$@"; do before="$before $(code "$host")"; done
+echo "customer hosts before:$before"
+case $before in *000*) echo "a customer host does not answer before the change; stop" >&2; exit 1 ;; esac
+
+undo() { rm -f "$target"; echo "ROLLED BACK: $1; $target removed" >&2; exit 1; }
+# Owner and mode of a sibling file (the first regular file that is not ours).
+ref=$(find "$dir" -maxdepth 1 -type f ! -name 'engine-demo.yaml' | head -n 1)
+[ -n "$ref" ] || { echo "no sibling file to copy owner and mode from" >&2; exit 1; }
+install -m "$(stat -c %a "$ref")" -o "$(stat -c %u "$ref")" -g "$(stat -c %g "$ref")" "$file" "$target"
+echo "placed $target (like $(basename "$ref"))"
+
+sleep 15
+logs=$(docker logs --since 20s "$proxy" 2>&1 || true)
+printf '%s\n' "$logs" | tail -n 20
+if printf '%s\n' "$logs" | grep -Ei 'engine-demo|middleware.*(not exist|does not)|cannot|invalid' | grep -Ei 'err|fail|cannot|invalid|not exist'; then
+  undo "the proxy logged an error about the file"
+fi
+after=""; for host in "$@"; do after="$after $(code "$host")"; done
+echo "customer hosts after: $after"
+[ "$before" = "$after" ] || undo "a customer host answers differently ($before -> $after)"
+
+i=0
+until [ "$(code "$demo")" != 000 ]; do
+  i=$((i + 1)); [ "$i" -le 12 ] || undo "the demo host does not answer over HTTPS within 120 s (certificate?)"
+  sleep 10
+done
+echo "demo host answers: $(code "$demo")  (a 502 or 404 from the edge is normal until a workload is deployed)"
+after=""; for host in "$@"; do after="$after $(code "$host")"; done
+[ "$before" = "$after" ] || undo "a customer host answers differently after the certificate ($before -> $after)"
+echo "ok: the route file stays"

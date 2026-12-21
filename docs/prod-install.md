@@ -1,0 +1,332 @@
+# Installing the engine for the live demos: the exact server steps
+
+Status: **for review. Nothing here has been run on the server.** It turns [prod-demo.md](prod-demo.md)
+into an ordered command list. The operator reads it, then runs the server steps; every step has its
+check and its undo. Decisions behind it (2026-12-21): per-host HTTP-01 certificates through the
+platform's existing resolver for **two demo hosts at most**; one static route file placed by root
+and never written by the engine; admin on the tailnet address, port 8081; the builder is the
+engine's own `docker-container` builder `engine-build` (the platform's builder is not touched); scale
+to zero stays off; no customer workload.
+
+Values read on the server on 2026-12-21 (R1 to R7): x86_64, kernel 5.15, glibc 2.35, systemd 249,
+cgroup v2, Docker 29.10, buildx 0.39, 15 GiB of memory available, `/var/lib/docker` at 73 %, reverse
+proxy Traefik v3.7 with a watched file-provider directory and the resolver `letsencrypt`
+(HTTP-01 only, per-host certificates, no wildcard), `127.0.0.1:8081` held by another container.
+No address, host or name of the server is written in this repository: the steps derive them with
+commands, and the three demo hostnames and the three customer hostnames are shell variables.
+
+Shell variables used throughout (set them in the session; nothing is written to a file):
+
+```sh
+VERSION=<short commit of the build>         # the name of the release directory
+HELLO_HOST=<demo host 1>                    # the two public demo hosts, no others
+MCP_HOST=<demo host 2>
+CUSTOMERS="<live host 1> <live host 2> <live host 3>"   # three existing customer sites, for the checks
+EDGE_PORT=8088
+PROXY_NETWORK=<the reverse proxy's docker network>     # the operator reads these three on the server
+export PROXY_CONTAINER=<the reverse proxy's container> PROXY_DIR=<its file-provider directory>
+```
+
+## Part A. On the operator's machine
+
+**1. Build the release and read what it is.** The release step of the local gate builds the five
+static `x86_64-unknown-linux-musl` binaries (under emulation on an arm machine) and the gate copies
+them to `<log dir>/dist` (a directory `engine-<commit>-x86_64-musl` with `SHA256SUMS` and `BUILD-INFO`):
+
+```sh
+scripts/local-gate.sh . release          # on a checkout of main at the commit to deploy
+DIST=$(ls -d /tmp/gate-logs/*/dist/engine-*-x86_64-musl | tail -n 1)
+(cd "$DIST" && sha256sum -c SHA256SUMS && cat BUILD-INFO)    # `commit` must be the commit to deploy
+```
+
+Railpack (pinned, verified like the gate does):
+
+```sh
+RP=0.46.1; cd "$(mktemp -d)"
+curl -sfLO https://github.com/railwayapp/railpack/releases/download/v$RP/railpack-v$RP-x86_64-unknown-linux-musl.tar.gz
+curl -sfLO https://github.com/railwayapp/railpack/releases/download/v$RP/checksums.txt
+grep " railpack-v$RP-x86_64-unknown-linux-musl.tar.gz\$" checksums.txt | sha256sum -c -
+tar -xzf railpack-v$RP-x86_64-unknown-linux-musl.tar.gz && ls railpack
+```
+
+**2. Render and check the route file.** Only two hosts and the edge address vary; the script
+refuses anything outside `engine-demo-*`, any middleware, any entry point but `https`, bad YAML, a
+host that is not a plain lower-case DNS name (needs `ruby`, which a Mac has). `<gateway>` is read on
+the server in step 4; render again with it before step 16 if it was not known yet.
+
+```sh
+deploy/prod-demo/bin/render-route "$HELLO_HOST" "$MCP_HOST" "<gateway>:$EDGE_PORT" ~/engine-demo.yaml
+```
+
+**3. Copy everything over the tailnet** (the server fetches nothing from the internet except
+container images and the two demo repositories):
+
+```sh
+scp -r "$DIST" deploy/prod-demo scripts/backup.sh scripts/restore-rehearsal.sh \
+  examples/systemd <server>:/root/engine-install/
+scp ~/engine-demo.yaml <the railpack binary from step 1> <server>:/root/engine-install/
+```
+
+## Part B. On the server, as root
+
+**4. Preflight, read only, and the baseline.**
+
+```sh
+df -h /var/lib/docker /; free -m; docker ps -q | wc -l
+ss -ltn | grep -E ':(8088|2019|5433|18080|8081) ' || echo "ports free"      # 8081 on 127.0.0.1 is taken: expected
+GATEWAY=$(docker network inspect "$PROXY_NETWORK" --format '{{(index .IPAM.Config 0).Gateway}}'); echo "$GATEWAY"
+echo "$GATEWAY" | grep -Eq '^[0-9]+(\.[0-9]+){3}$' || echo "NOT AN IPV4 ADDRESS: stop"
+TAILNET_IP=$(tailscale ip -4 | head -n 1); echo "$TAILNET_IP"
+command -v git docker sudo curl openssl ruby; docker info --format '{{.Driver}} {{.ServerVersion}}'
+for h in $CUSTOMERS; do curl -sS -o /dev/null -m 10 -w "$h %{http_code} %{time_total}s\n" https://$h/; done   # keep this output
+getent hosts $HELLO_HOST $MCP_HOST        # both must resolve to this machine (wildcard record)
+ss -ltn | grep -E ':(80|443) ' | wc -l    # the count to compare with in step 10
+```
+
+Read, before anything is installed, what the platform's own guards do with files and containers they
+do not know (they run on timers and could remove or flag the engine's pieces; **not read yet**):
+the units of the traefik guard, the container-security check, the runtime process guard, the
+memory-pressure guard and the docker-retention timer (`systemctl list-timers`, then `systemctl cat`
+each) and the scripts they call. Write down: does any of them delete or rewrite files in the
+proxy's dynamic directory, stop or remove containers it does not recognise, or prune images and
+volumes (a `docker image prune` or `docker volume prune` there would hit `engine-pgdata` or the
+engine's images)? If yes, **stop and tell the engine's owner**; the steps below assume they do not.
+
+**5. User and directories.**
+
+```sh
+useradd --system --home-dir /var/lib/engine --create-home --shell /usr/sbin/nologin engine
+install -d -m 0750 -o root -g engine /etc/engine
+install -d -m 0700 -o engine -g engine /var/lib/engine/work /var/backups/engine
+install -d -m 0755 /opt/engine/$VERSION
+```
+
+The `engine` user is **not** in the `docker` group; only the controller unit gets that group (the
+group is root-equivalent).
+
+**6. Binaries.**
+
+```sh
+cd /root/engine-install/engine-*-x86_64-musl && sha256sum -c SHA256SUMS
+install -m 0755 engine-* /opt/engine/$VERSION/ && install -m 0644 SHA256SUMS BUILD-INFO /opt/engine/$VERSION/
+ln -sfn /opt/engine/$VERSION /opt/engine/current
+install -m 0755 /root/engine-install/railpack /usr/local/bin/railpack && railpack --version
+cd /root/engine-install/prod-demo/bin && install -m 0755 engine-stop engine-remove place-route /usr/local/sbin/
+```
+
+**7. Configuration and secrets** (`root:root`, `0600`; systemd reads the file, no daemon needs to).
+The token is printed **once**: put it in the password manager.
+
+```sh
+umask 077
+PGPASS=$(openssl rand -hex 24); TOKEN=$(openssl rand -hex 32)
+printf 'POSTGRES_USER=engine\nPOSTGRES_DB=engine\nPOSTGRES_PASSWORD=%s\n' "$PGPASS" > /etc/engine/postgres.env
+cat > /etc/engine/engine.env <<EOF
+ENGINE_DATABASE_URL=postgres://engine:${PGPASS}@127.0.0.1:5433/engine?sslmode=disable
+ENGINE_DATABASE_ALLOW_PLAINTEXT=true
+ENGINE_API_TOKEN=${TOKEN}
+ENGINE_API_LISTEN=127.0.0.1:18080
+ENGINE_ADMIN_LISTEN=${TAILNET_IP}:8081
+ENGINE_CADDY_ADMIN_URL=http://127.0.0.1:2019
+ENGINE_EDGE_LISTEN=${GATEWAY}:${EDGE_PORT}
+ENGINE_EDGE_AUTO_HTTPS=false
+ENGINE_EDGE_ON_DEMAND=false
+ENGINE_NODE_ID=node-1
+ENGINE_WORK_DIR=/var/lib/engine/work
+ENGINE_BUILDER=engine-build
+ENGINE_BUILD_CACHE_MB=2048
+ENGINE_KEEP_IMAGES=2
+ENGINE_SHADOW_MAX_QUEUED=2
+EOF
+chown root:root /etc/engine/*.env; chmod 0600 /etc/engine/*.env
+echo "API token (once): $TOKEN"
+```
+
+`ENGINE_SLEEP` is **not** set; `ENGINE_ALLOW_LOCAL_SOURCES` is not set. Plain-text Postgres is
+allowed only because the address is the loopback.
+
+**8. Postgres** (own container, own volume, loopback port 5433 only, 256 MiB). The volume goes at
+`/var/lib/postgresql`, not `.../data` (Postgres 18 image, see [prod-demo.md](prod-demo.md) section 4).
+
+```sh
+docker pull postgres:18-trixie
+PG_IMAGE=$(docker image inspect --format '{{index .RepoDigests 0}}' postgres:18-trixie); echo "$PG_IMAGE"   # note it down
+docker run -d --name engine-postgres --restart unless-stopped --memory 256m \
+  --log-opt max-size=10m --log-opt max-file=3 \
+  -p 127.0.0.1:5433:5432 -v engine-pgdata:/var/lib/postgresql --env-file /etc/engine/postgres.env "$PG_IMAGE"
+sleep 10; docker exec engine-postgres pg_isready -U engine -d engine
+docker exec engine-postgres psql -U engine -d engine -Atc 'show data_directory'    # under /var/lib/postgresql
+docker inspect engine-postgres --format '{{range .Mounts}}{{.Name}} -> {{.Destination}}{{println}}{{end}}'
+docker restart engine-postgres; sleep 8; docker exec engine-postgres pg_isready -U engine -d engine
+```
+
+**9. Schema** (version 8).
+
+```sh
+env $(grep -E '^ENGINE_DATABASE' /etc/engine/engine.env | xargs) /opt/engine/current/engine-migrate   # engine schema is at version 8
+docker exec engine-postgres psql -U engine -d engine -Atc 'select max(version) from engine.schema_version'   # 8
+```
+
+(`engine.env` is readable by root only, so the migration runs as root with just the two database
+variables; the daemons read the file through systemd.)
+
+**10. Caddy** (the edge's proxy; host network so it can bind the gateway address; the image's
+default command would load a config that listens on port 80, so the command is overridden to start
+without any configuration, admin API on the loopback only).
+
+```sh
+docker pull caddy:2
+CADDY_IMAGE=$(docker image inspect --format '{{index .RepoDigests 0}}' caddy:2); echo "$CADDY_IMAGE"        # note it down
+docker run -d --name engine-caddy --restart unless-stopped --network host --memory 128m \
+  --log-opt max-size=10m --log-opt max-file=3 "$CADDY_IMAGE" caddy run
+sleep 3; curl -sf http://127.0.0.1:2019/config/ && echo; ss -ltn | grep -E ':(80|443) ' | wc -l   # same count as in step 4
+```
+
+**11. The builder.** It belongs to the `engine` user's Docker configuration (that is where the
+controller looks); the platform's own builder is not touched. The memory ceiling is 2 GiB here (docs/operations.md
+uses 4 GiB as a general example); raise it only if a demo build is killed.
+
+```sh
+sudo -u engine -g docker -H docker buildx create --name engine-build --driver docker-container \
+  --driver-opt memory=2g,cpu-shares=128,cpu-quota=100000,cpu-period=100000
+sudo -u engine -g docker -H docker buildx inspect --bootstrap engine-build | head -n 12
+docker inspect buildx_buildkit_engine-build0 --format '{{.HostConfig.Memory}} {{.HostConfig.CpuShares}}'  # 2147483648 128
+```
+
+**12. Units, then start.**
+
+```sh
+S=/root/engine-install; U=/etc/systemd/system
+install -m 0644 $S/prod-demo/systemd/engine.slice $S/prod-demo/systemd/engine.target $U/
+for d in controller api edge; do
+  install -m 0644 $S/systemd/engine-$d.service $U/
+  install -d -m 0755 $U/engine-$d.service.d
+  install -m 0644 $S/prod-demo/systemd/common.conf $U/engine-$d.service.d/10-demo.conf
+  install -m 0644 $S/prod-demo/systemd/$d.conf $U/engine-$d.service.d/20-exec.conf
+done
+systemctl daemon-reload
+systemd-analyze verify engine.target engine-controller.service engine-api.service engine-edge.service
+systemctl enable engine.target && systemctl start engine.target
+sleep 10; systemctl --no-pager status engine-controller engine-edge engine-api | grep -E 'Active|Loaded:|●'
+```
+
+**13. Is it healthy?**
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:18080/v1/status; echo     # 200, every check ok
+curl -s -o /dev/null -w '%{http_code}\n' http://$TAILNET_IP:8081/                   # the admin page answers on the tailnet only
+ss -ltnp | grep -E ':(5433|2019|18080|8081|'"$EDGE_PORT"') '       # exactly the addresses of the change list
+systemd-cgtop -n 1 -b | grep -E 'engine|Control' | head
+```
+
+**14. Can the proxy's network reach the edge?** (tests the host firewall without touching the proxy;
+any HTTP answer, even 404 or 502, is a pass; a timeout or refusal is a fail: stop.)
+
+```sh
+docker run --rm --network "$PROXY_NETWORK" busybox:musl wget -S -T 3 -O /dev/null http://$GATEWAY:$EDGE_PORT/ 2>&1 | head -n 3
+```
+
+**15. Demo workloads, tested through the edge only** (no public route yet). The image demo has no
+public host at all. `<owner>` is the account of the two public demo repositories named in
+[prod-demo.md](prod-demo.md) P3 (check the URLs first); health paths are those read there.
+
+```sh
+api() { curl -sS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' "$@"; echo; }
+B=http://127.0.0.1:18080/v1/workloads
+api -X POST $B -d '{"id":"demo-image","port":80,"hosts":["demo-image.example.test"],"source":{"kind":"image","image":"traefik/whoami:v1.10"},"spec":{"limits":{"memory_mb":64}}}'
+api -X POST $B/demo-image/deploy -d '{}'
+api -X POST $B -d '{"id":"demo-hello","port":8080,"hosts":["'$HELLO_HOST'"],"source":{"kind":"git","url":"https://github.com/<owner>/hello-deployvera","ref":"main"},"spec":{"health":{"path":"/healthz"},"limits":{"memory_mb":256}}}'
+api -X POST $B/demo-hello/deploy -d '{}'
+api -X POST $B -d '{"id":"demo-mcp","port":8080,"hosts":["'$MCP_HOST'"],"source":{"kind":"git","url":"https://github.com/<owner>/deployvera-template-mcp-server","ref":"main"},"spec":{"health":{"path":"/health"},"limits":{"memory_mb":256}}}'
+api -X POST $B/demo-mcp/deploy -d '{}'
+# Watch the builds (the platform must not notice: load, memory), then until each release is live:
+api $B/demo-image/releases; api $B/demo-hello/releases; api $B/demo-mcp/releases
+curl -sS -H 'Host: demo-image.example.test' http://$GATEWAY:$EDGE_PORT/ | head -n 3
+curl -sS -H "Host: $HELLO_HOST" http://$GATEWAY:$EDGE_PORT/ | head -n 3
+```
+
+Stop conditions of prod-demo.md section 8 apply from here on (memory available under 6 GiB, disk free
+under 25 GiB, a neighbour probe failing).
+
+**16. The route file** (the only change to the platform). One command does a to e of the agreed
+procedure: records how the three customer hosts answer; copies the file in with the owner and mode of
+its siblings; watches the proxy log for 15 s; asks the customer hosts again (answers must be
+identical); waits up to 120 s for the demo host to answer over HTTPS; **on any failure removes the
+file at once**. Before it, validate once more on the server: `ruby -ryaml -e 'YAML.safe_load(File.read(ARGV[0]))' /root/engine-install/engine-demo.yaml`.
+
+```sh
+place-route /root/engine-install/engine-demo.yaml "$HELLO_HOST" $CUSTOMERS
+```
+
+Then the second demo host by hand, same eyes: `curl -sS -o /dev/null -w '%{http_code}\n' https://$MCP_HOST/`
+and the three customer hosts once more. To remove it at any time: `rm "$PROXY_DIR/engine-demo.yaml"`.
+
+**17. Verify from outside and record.** From a machine outside the tailnet:
+`curl -sS https://$HELLO_HOST/` and `https://$MCP_HOST/` answer from the engine's containers; the
+admin UI answers from the tailnet and nowhere else. Record, for the neighbour-impact section of
+prod-demo.md: `docker stats --no-stream`, `systemd-cgtop`, `free -m`, `df -h /var/lib/docker`,
+load, the answer times of the three customer hosts.
+
+## Part C. After the demo works (not part of the first run)
+
+**18. Backup.** The engine dump uses `scripts/backup.sh` (daily, encrypted before it leaves the
+machine). Proposal, **not rehearsed, and the platform's own backup units are not read yet**: run the
+two scripts inside the pinned Postgres image (`docker run --rm --network host --env-file
+/etc/engine/postgres.env -v ...`) so no `pg_dump` has to be installed on the host and the client
+version equals the server's; schedule `engine-backup.timer` at 03:30 UTC, after the platform's jobs
+(they end by about 02:45 on the timers list read in R8); the off-site copy joins the platform's
+off-site job only after its unit has been read. Then the restore drill of
+[prod-demo.md](prod-demo.md) section 6.
+
+## Expected changes on the server
+
+| Kind | What |
+|---|---|
+| Users, files | user `engine`; `/opt/engine/<version>/` and `current`; `/etc/engine/{engine.env,postgres.env}` (0600); `/var/lib/engine/{work,.docker}`; `/var/backups/engine` (empty until step 18); `/usr/local/bin/railpack`; `/usr/local/sbin/{engine-stop,engine-remove,place-route}`; `/root/engine-install` (delete after) |
+| systemd | `engine.slice`, `engine.target` (enabled), `engine-{controller,api,edge}.service` with drop-ins; nothing of the platform's units is edited |
+| Docker | containers `engine-postgres`, `engine-caddy`, `buildx_buildkit_engine-build0`, and one per running demo; volumes `engine-pgdata` and the builder's state volume; images `postgres:18-trixie`, `caddy:2`, the BuildKit image, `busybox:musl`, the demos' images (`engine/*` tags and `traefik/whoami`); the builder `engine-build` (**the platform's own builder untouched**) |
+| Listening | `127.0.0.1:5433` (Postgres), `127.0.0.1:2019` (Caddy admin), `127.0.0.1:18080` (API), `<tailnet>:8081` (admin UI), `<proxy gateway>:8088` (edge), one `127.0.0.1:<ephemeral>` per running demo container. Nothing on a public address, nothing on 80/443, nothing on `127.0.0.1:8081` |
+| Reverse proxy | one file, `engine-demo.yaml`, in the proxy's dynamic directory; two per-host certificates through the existing resolver (two ACME orders) |
+| Not changed | the platform's database, Coolify, Traefik's own configuration, firewall, sysctl, cron, other timers, the proxy's networks |
+
+## Disk
+
+All on `/var/lib/docker` (73 % used on 2026-12-21; the size of the volume was not read). **Estimates,
+none measured on the server** (sizes of the same images on an arm laptop): Postgres image 0.7 GB,
+Caddy 0.1, BuildKit 0.2, whoami 0.02, two demo apps at most 0.8 GB per release and two releases kept
+(`ENGINE_KEEP_IMAGES=2`) = up to 1.6, build cache capped at 2.0 (`ENGINE_BUILD_CACHE_MB=2048`),
+database and logs under 0.2: **about 5 GB at the ceiling, about 3 GB typical**. The platform's 75 %
+warning is two points away; whether 5 GB crosses it depends on the volume size, which the operator
+reads in step 4 **before step 8**. If it would, lower the cache cap to 1024 or free space first.
+
+Pruning: the controller keeps the last `ENGINE_KEEP_IMAGES` releases' images per workload and
+removes the other `engine/*` tags; the layers go with their last tag. Docker's global
+`image prune` is **no longer called** (it removed every dangling image of the host, the platform's
+included; changed in this PR because the engine shares this Docker). Untagged leftovers of failed
+builds stay until the next build-cache trim. The platform's own retention timer is not read yet and
+might prune what the engine needs (step 4 asks).
+
+## Undo, in the order a problem is most likely
+
+| Problem at | Undo |
+|---|---|
+| step 16 | `rm "$PROXY_DIR/engine-demo.yaml"` (`place-route` does this itself); the proxy reloads the directory, no restart |
+| anything after step 12 | `engine-stop` (daemons, workload containers, Caddy, Postgres, builder stopped; data kept); `engine-stop --remove-route` also removes the route file |
+| steps 5 to 12 | `engine-remove` (everything above; the data volume and dumps stay), then `engine-remove --delete-data` only if the data is not wanted. Both touch only names of this document |
+| a bad Postgres minor | `scripts/backup.sh` first, then recreate `engine-postgres` from the previous digest on the same volume |
+
+## Not verified, said plainly
+
+- Nothing in Part B has been run. The unit files pass `systemd-analyze verify` (systemd 255 in a
+  container; the server has 249); `render-route` was run on good and bad input; `place-route`,
+  `engine-stop` and `engine-remove` were only syntax-checked: **rehearse them on a throw-away machine
+  before the first run** (prod-demo.md section 7 requires it).
+- `place-route` and `engine-stop` take the proxy container and directory from `PROXY_CONTAINER` and
+  `PROXY_DIR` (values read in R5, kept out of this repository). Whether the container has a
+  health check was not read: the guard accepts `healthy`, or `running` when there is none.
+- The platform's guard timers (step 4) and its backup units are unread: they may interfere.
+- The demo repository URLs and ports, and that both build within the builder's 2 GiB.
+- The disk numbers above are estimates.
+- Binaries built by the gate under emulation have not run on the server's architecture; step 12 is
+  the first run. The `Slice=` memory ceiling (768 MiB for the three daemons) is a guess from idle
+  measurements (about 11 MB controller); the builds' memory is the builder's, not the slice's.

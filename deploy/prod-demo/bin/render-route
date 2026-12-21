@@ -1,0 +1,33 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Renders traefik/engine-demo.yaml.template for two demo hosts and checks the result, on the
+# operator's machine (needs ruby). Writes the file given as the fourth argument.
+#
+#   render-route <hello-host> <mcp-host> <edge-address host:port> <output>
+#
+# Refuses: a host that is not a plain DNS name, a router or service that does not start with
+# `engine-demo-`, any `middlewares` key, an entry point other than `https`, YAML that does not parse.
+set -eu
+[ "$#" = 4 ] || { sed -n '4,11p' "$0" >&2; exit 2; }
+hello=$1 mcp=$2 edge=$3 out=$4
+dir=$(cd "$(dirname "$0")/.." && pwd)
+for host in "$hello" "$mcp"; do
+  printf '%s' "$host" | grep -Eq '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$' \
+    || { echo "not a plain DNS name: $host" >&2; exit 1; }
+done
+[ "$hello" != "$mcp" ] || { echo "the two hosts must differ" >&2; exit 1; }
+printf '%s' "$edge" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}:[0-9]{1,5}$' \
+  || { echo "edge address must be ipv4:port" >&2; exit 1; }
+sed -e "s|@HELLO_HOST@|$hello|" -e "s|@MCP_HOST@|$mcp|" -e "s|@EDGE_ADDRESS@|$edge|" \
+  "$dir/traefik/engine-demo.yaml.template" > "$out"
+if grep -q '@[A-Z_]*@' "$out"; then echo "an unfilled placeholder is left in $out" >&2; exit 1; fi
+ruby -ryaml -e '
+  doc = YAML.safe_load(File.read(ARGV[0]), permitted_classes: [], aliases: false)
+  abort "top level must be only http" unless doc.keys == ["http"] && doc["http"].keys.sort == ["routers", "services"]
+  names = doc["http"]["routers"].keys + doc["http"]["services"].keys
+  abort "name outside engine-demo-*: #{names.inspect}" unless names.all? { |n| n.start_with?("engine-demo-") }
+  abort "a router refers to a service outside engine-demo-*" unless doc["http"]["routers"].values.all? { |r| r["service"].start_with?("engine-demo-") }
+  abort "entry point other than https" unless doc["http"]["routers"].values.all? { |r| r["entryPoints"] == ["https"] }
+  abort "a middleware is referenced" if File.read(ARGV[0]).match?(/middleware/i) && File.read(ARGV[0]).lines.any? { |l| l !~ /^\s*#/ && l =~ /middleware/i }
+  puts "ok: #{doc["http"]["routers"].size} routers, #{doc["http"]["services"].size} service"
+' "$out"

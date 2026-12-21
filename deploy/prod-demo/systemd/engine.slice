@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# The engine's daemons share this slice. On a host with other workloads the engine gives way first.
+# The containers (Postgres, Caddy, the builder, the demo workloads) are Docker's and carry their own limits.
+[Unit]
+Description=The engine's daemons
+
+[Slice]
+MemoryHigh=640M
+MemoryMax=768M
+CPUWeight=50
+IOWeight=30
+TasksMax=512

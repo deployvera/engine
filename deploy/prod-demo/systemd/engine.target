@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Starting, stopping or enabling this target starts, stops or enables the three daemons; the
+# services themselves are not enabled one by one. Postgres and Caddy are containers with
+# `--restart unless-stopped`; the daemons retry until they answer.
+[Unit]
+Description=The engine (controller, edge, API)
+Wants=engine-controller.service engine-edge.service engine-api.service
+After=docker.service network-online.target
+
+[Install]
+WantedBy=multi-user.target

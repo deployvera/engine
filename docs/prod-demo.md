@@ -4,6 +4,13 @@ Status: **proposal for review, 2026-12-20. Nothing here has been run on the serv
 server step waits for the operator's go and for the maintenance window of tonight (Docker, the
 platform database, a reboot) to be finished.
 
+**Since 2026-12-21 the ordered command list is [prod-install.md](prod-install.md)**, written after the
+read-only checks R1 to R7 and the operator's decisions (two demo hosts with per-host certificates,
+one static proxy route file, admin on the tailnet address). Where this runbook and that list differ,
+that list wins. GitHub Actions is off: wherever this text says CI builds the binaries or hosts the
+artifact, read the release step of the local gate (`scripts/local-gate.sh . release`), whose
+output directory holds the same binaries, `SHA256SUMS` and `BUILD-INFO`.
+
 Scope: the engine runs **on the same host as the existing platform** with a few **internal demo
 workloads** (our own sample apps) and **shadow builds of our own projects**. No customer workload,
 no customer data, nothing of the existing platform is changed except one added route file in its

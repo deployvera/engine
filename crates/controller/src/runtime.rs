@@ -13,8 +13,8 @@ use bollard::models::{
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectContainerOptions,
     InspectImageOptions, ListContainersOptionsBuilder, ListImagesOptionsBuilder,
-    LogsOptionsBuilder, PruneImagesOptionsBuilder, RemoveContainerOptionsBuilder,
-    RemoveImageOptions, StartContainerOptions, StopContainerOptionsBuilder,
+    LogsOptionsBuilder, RemoveContainerOptionsBuilder, RemoveImageOptions, StartContainerOptions,
+    StopContainerOptionsBuilder,
 };
 use contract::model::is_engine_image;
 use futures_util::StreamExt;
@@ -498,10 +498,9 @@ impl Runtime for DockerRuntime {
                 removed += 1;
             }
         }
-        // Layers of removed tags and of superseded builds.
-        let filters = HashMap::from([("dangling", vec!["true".to_owned()])]);
-        let options = PruneImagesOptionsBuilder::default().filters(&filters).build();
-        self.docker.prune_images(Some(options)).await.map_err(describe)?;
+        // No `docker image prune`: it removes every dangling image of the host, the engine's or
+        // not, and the engine may share its Docker with other software. Removing a tag already
+        // deletes the layers nothing else uses.
         Ok(removed)
     }
 }
