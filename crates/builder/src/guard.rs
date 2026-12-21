@@ -195,16 +195,20 @@ pub fn refuse_escaping_symlinks(root: &Path) -> Result<(), String> {
 }
 
 /// Whether a link at `dir` (relative to the root) with this target stays under the root, judged
-/// by the path alone.
+/// by the path alone. Only leading `..` are allowed: a `..` after a name is read differently once
+/// that name is itself a link (`a/l/..` with `a/l -> ../..` leaves the tree although the path
+/// looks like `a`), so such a target is refused. shortcut: `a/../b` style links are refused too;
+/// they are rare in a repository, loosen only with a walk that resolves links.
 fn stays_inside(dir: &Path, target: &Path) -> bool {
     let mut depth = dir.components().count() as i64;
+    let mut named = false;
     for part in target.components() {
         match part {
-            Component::Normal(_) => depth += 1,
+            Component::Normal(_) => named = true,
             Component::CurDir => {}
             Component::ParentDir => {
                 depth -= 1;
-                if depth < 0 {
+                if named || depth < 0 {
                     return false;
                 }
             }
@@ -399,7 +403,8 @@ mod tests {
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::os::unix::fs::symlink("../a/file", root.join("a/b/inside")).unwrap();
         std::os::unix::fs::symlink("file", root.join("a/same-dir")).unwrap();
-        std::os::unix::fs::symlink("a/b/../file", root.join("top")).unwrap();
+        std::os::unix::fs::symlink("a/file", root.join("top")).unwrap();
+        std::os::unix::fs::symlink("../..", root.join("a/b/up")).unwrap();
         // Links in .git are not looked at.
         std::os::unix::fs::symlink("/etc/passwd", root.join(".git/odd")).unwrap();
         assert_eq!(refuse_escaping_symlinks(root), Ok(()));
@@ -410,6 +415,9 @@ mod tests {
             ("../outside", "Dockerfile"),
             ("a/../../outside", "x"),
             ("/proc/self/environ", "a/y"),
+            // Looks like `a` on paper; `a/b/up` is a link to the root, so it leaves the tree.
+            ("a/b/up/../..", "m"),
+            ("a/b/../file", "n"),
         ] {
             let link = root.join(at);
             std::os::unix::fs::symlink(target, &link).unwrap();
