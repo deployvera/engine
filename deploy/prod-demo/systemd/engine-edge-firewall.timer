@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# The proxy's address changes when it restarts, and a ufw reload or a reboot drops the jump: run
+# the script 30 s after boot and every 2 minutes after that run.
+[Unit]
+Description=Keeps the engine edge's firewall rule in place
+PartOf=engine.target
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=2min
+AccuracySec=10s
+
+[Install]
+WantedBy=engine.target

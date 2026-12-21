@@ -121,7 +121,11 @@ pub async fn run_with<R: Runtime>(
         let snapshot =
             watched("reading the desired and observed state", SLOW_CALL, reading).await?;
         if Instant::now() >= next_heartbeat {
-            let detail = serde_json::json!({ "jobs": in_flight.len() });
+            let docker = alongside(&mut in_flight, &mut ended, runtime.ping()).await;
+            if let Err(error) = &docker {
+                eprintln!("docker does not answer: {error}");
+            }
+            let detail = serde_json::json!({ "jobs": in_flight.len(), "docker": docker.is_ok() });
             let beat = contract::store::heartbeat(&client, "controller", &detail);
             if let Err(error) = alongside(&mut in_flight, &mut ended, beat).await {
                 eprintln!("heartbeat failed: {error}");

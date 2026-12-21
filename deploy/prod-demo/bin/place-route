@@ -23,7 +23,9 @@ target=$dir/engine-demo.yaml
 state=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$proxy")
 case $state in healthy | running) ;; *) echo "the proxy is not healthy ($state)" >&2; exit 1 ;; esac
 
-code() { curl -sS -o /dev/null --max-time 10 -w '%{http_code}' "https://$1/" 2>/dev/null || printf '000'; }
+# Exactly one three-digit value: curl's own -w output (000 when it fails), never one more printed
+# by a fallback. Anything that is not three digits counts as 000.
+code() { out=$(curl -sS -o /dev/null --max-time 10 -w '%{http_code}' "https://$1/" 2>/dev/null || true); case $out in [0-9][0-9][0-9]) printf '%s' "$out" ;; *) printf '000' ;; esac; }
 before=""; for host in "$@"; do before="$before $(code "$host")"; done
 echo "customer hosts before:$before"
 case $before in *000*) echo "a customer host does not answer before the change; stop" >&2; exit 1 ;; esac

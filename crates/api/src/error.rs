@@ -38,6 +38,10 @@ impl ApiError {
     }
 
     /// Logs the cause; the client only learns that something went wrong on the server.
+    pub fn unavailable(detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable", detail)
+    }
+
     pub fn internal(cause: impl std::fmt::Display) -> Self {
         eprintln!("internal error: {cause}");
         Self::new(

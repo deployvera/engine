@@ -37,7 +37,13 @@ async fn running_container(docker: &bollard::Docker, id: &str) -> Result<String,
         ],
     )]);
     let options = ListContainersOptionsBuilder::default().filters(&filters).build();
-    let containers = docker.list_containers(Some(options)).await.map_err(ApiError::internal)?;
+    let containers = docker.list_containers(Some(options)).await.map_err(|error| {
+        // Only the controller may use Docker in the demo install; say so instead of a bare 500.
+        eprintln!("logs: docker is not reachable from the API: {error}");
+        ApiError::unavailable(
+            "container logs are not available: the API process has no access to Docker",
+        )
+    })?;
     containers
         .into_iter()
         .filter_map(|container| {

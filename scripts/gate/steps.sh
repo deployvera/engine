@@ -75,7 +75,7 @@ tool() { # binary crate [version]: installed once into the gate-cargo volume
   fi
 }
 
-step_fmt() { cargo fmt --all --check; }
+step_fmt() { cargo fmt --all --check && sh deploy/prod-demo/tests/place-route-code.sh; }
 step_clippy() { cargo clippy --workspace --all-targets --locked -- -D warnings; }
 # --no-fail-fast: same verdict as CI, but one failing test binary does not hide the others.
 step_test() { cargo test --workspace --locked --no-fail-fast; }
