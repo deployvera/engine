@@ -187,6 +187,13 @@ pub fn router(
         owners: Arc::new(owners::Owners::new(settings.owners.clone(), OWNER_LOOKUP_TIMEOUT)),
         coolify: Arc::new(coolify::Coolify::new(settings.coolify.clone(), COOLIFY_TIMEOUT)),
     };
+    // Warm the Coolify cache once, in the background, so the first click after a start is instant.
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let coolify = admin.coolify.clone();
+        tokio::spawn(async move {
+            coolify.get_now(false).await;
+        });
+    }
     let signed_in = Router::new()
         .route("/", get(canvas_page))
         .route("/status", get(index))

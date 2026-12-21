@@ -618,6 +618,18 @@ async fn host_pages_show_the_snapshot_and_actions_are_checked_queued_and_audited
     assert_eq!(live["stale"], false);
     assert_eq!(live["containers"][0]["id"], web);
     assert!(!live.to_string().contains("example.com"));
+    // No `group`: by customer, with the zoom controls hidden until the script shows them.
+    assert!(
+        page.contains("<span class=\"hgt\">sahibi bilinmiyor</span>"),
+        "customer is the default"
+    );
+    assert!(page.contains("data-z=\"fit\"") && page.contains("class=\"zoomctl\" hidden"));
+    assert_eq!(page.matches("<script").count(), 1, "only the same-origin file, nothing inline");
+    let by_network = ui.get("/host?group=network", Some(&cookie)).await.text().await.unwrap();
+    assert!(
+        by_network.contains("class=\"on\" href=\"/host?group=network")
+            && !by_network.contains("<span class=\"hgt\">sahibi bilinmiyor</span>")
+    );
     let by_customer = ui.get("/host?group=customer&q=web-app", Some(&cookie)).await;
     assert!(by_customer.text().await.unwrap().contains("sahibi bilinmiyor"));
 

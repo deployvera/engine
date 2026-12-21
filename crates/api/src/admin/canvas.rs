@@ -117,14 +117,14 @@ pub fn canvas(entries: &[Entry]) -> String {
             cards.push_str(&release_card(&entry.workload.id, release, y));
         }
     }
-    format!(
+    let board = format!(
         "<div class=\"board\"><div class=\"plane\" style=\"width:{WIDTH}px;height:{height}px\">\
          <svg width=\"{WIDTH}\" height=\"{height}\" viewBox=\"0 0 {WIDTH} {height}\" aria-hidden=\"true\">{wires}</svg>\
          <span class=\"cap\" style=\"left:{EDGE_X}px\">Edge</span>\
          <span class=\"cap\" style=\"left:{WL_X}px\">Workloads</span>\
-         <span class=\"cap\" style=\"left:{REL_X}px\">Latest release</span>{cards}</div></div>\
-         <script src=\"/static/canvas.js\" defer></script>"
-    )
+         <span class=\"cap\" style=\"left:{REL_X}px\">Latest release</span>{cards}</div></div>"
+    );
+    format!("{}<script src=\"/static/canvas.js\" defer></script>", super::pages::zoomable(&board))
 }
 
 #[cfg(test)]

@@ -124,8 +124,11 @@ without a session is still redirected to the sign-in page.
 The **Host** page shows every Docker container on the server, not only the engine's workloads:
 engine workloads, Coolify applications and databases, Coolify core (`coolify`, `coolify-db`,
 `coolify-redis`, `coolify-realtime`, `coolify-proxy`), tailnet proxies and anything else. The board
-groups them **by network** (default; a card names the further networks it joins, "also on: ..."), **by owner** (engine / coolify app / coolify core / system) or **by customer**
-(`?group=customer`). The group boxes flow in as many columns as the window is wide (CSS
+groups them **by customer** (default, `?group=customer`), **by network** (`?group=network`; a card names the further networks it joins, "also on: ..."), or **by owner** (`?group=owner`: engine / coolify app / coolify core / system). Zoom (Host board and Canvas): pinch or ctrl/cmd + wheel around the cursor, a plain wheel or
+drag pans, buttons (−, % to reset, +, fit) in the corner and the keys `+` `-` `0`; 25%–200% in
+10% steps, CSS `zoom` on the content so columns reflow, remembered per page in localStorage and
+kept across the live refresh. The controls are `hidden` markup that `canvas.js` reveals, so
+without JS there are none. The group boxes flow in as many columns as the window is wide (CSS
 `columns: 300px`, a box never splits). A search box (`?q=`, matches name, image, uuid, customer number, email,
 project, plan) filters on the server and live in the browser. A card shows state (with health),
 image, cpu, memory, restarts and Docker's status text; it links to `/host/c/{id}` with the details,
@@ -209,8 +212,9 @@ Coolify with the **`read`** permission only, never `read:sensitive`) are set tog
 all; unset, the page and Doğrulama say Coolify is not configured. It is fetched only when a page is
 opened (or `?refresh=1`, honoured at most every 5 s), one fetch at a time, 20 s timeout (Coolify's
 `/databases` alone takes ~5 s), cached in memory for 60 s, never stored. An answer older than 60 s
-is shown at once with a "refreshing" note while one background task fetches the new one (only a
-cold cache makes a page wait); after a failure nothing is retried for 10 s and an older answer is
+is shown at once with a "refreshing" note while one background task fetches the new one (a cold
+cache never makes a page wait either: it shows "Coolify'dan yükleniyor…" with a 3 s reload while one
+background fetch runs; the cache is also warmed once at engine-api start); after a failure nothing is retried for 10 s and an older answer is
 shown with a note. Endpoints (all `GET`): `/servers`, `/projects`, `/projects/{uuid}`
 (environments), `/applications`, `/databases`, `/services`, `/databases/{uuid}/backups` (schedules
 with executions), `/deployments`. Their exact shapes were written from memory of Coolify's API and

@@ -25,8 +25,8 @@ impl Group {
     pub fn parse(text: Option<&str>) -> Self {
         match text {
             Some("owner") => Group::Owner,
-            Some("customer") => Group::Customer,
-            _ => Group::Network,
+            Some("network") => Group::Network,
+            _ => Group::Customer,
         }
     }
 
@@ -251,7 +251,9 @@ pub fn board(containers: &[&Container], owners: &HashMap<String, Owner>, mode: G
         }
         html.push_str("</section>");
     }
-    format!("<div class=\"board\" data-live=\"1\"><div class=\"cols\">{html}</div></div>")
+    super::pages::zoomable(&format!(
+        "<div class=\"board\" data-live=\"1\"><div class=\"cols\">{html}</div></div>"
+    ))
 }
 
 /// How old the snapshot is, as a line above the board.
@@ -327,9 +329,9 @@ pub fn host_page(
          <span id=\"host-age\">{}</span>\
          <a href=\"/host/actions\">Action history</a></div>{}{}\
          <script src=\"/static/canvas.js\" defer></script>",
+        tab(Group::Customer, "By customer"),
         tab(Group::Network, "By network"),
         tab(Group::Owner, "By owner"),
-        tab(Group::Customer, "By customer"),
         age_html,
         owner_note(status),
         board(&shown, owners, mode),
@@ -595,6 +597,21 @@ mod tests {
         assert!(!html.contains("<img") && !html.contains("<script>") && !html.contains("DV-<1>"));
         assert!(html.contains("DV-&lt;1&gt;") && html.contains("a@example.com"));
         assert!(html.contains("href=\"/host/c/0123456789ab\""));
+    }
+
+    #[test]
+    fn customer_is_the_default_grouping_and_the_board_has_hidden_zoom_controls() {
+        assert!(
+            Group::parse(None) == Group::Customer && Group::parse(Some("x")) == Group::Customer
+        );
+        assert!(Group::parse(Some("network")) == Group::Network);
+        assert!(Group::parse(Some("owner")) == Group::Owner);
+        let html = board(&[&container("one", Kind::CoolifyApp)], &owners(), Group::Customer);
+        for key in ["out", "reset", "in", "fit"] {
+            assert!(html.contains(&format!("data-z=\"{key}\"")), "{key}");
+        }
+        assert!(html.contains("class=\"zoomctl\" hidden"), "no controls without the script");
+        assert!(!html.contains("<script"), "the script is a separate same-origin file");
     }
 
     #[test]

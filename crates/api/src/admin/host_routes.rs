@@ -102,6 +102,10 @@ pub struct CoolifyQuery {
     refresh: Option<String>,
 }
 
+/// Shown (with a 3 s reload) until the first answer from Coolify is in.
+const LOADING: &str = "Coolify'dan yükleniyor…";
+const RELOAD_WHILE_LOADING: &str = "<meta http-equiv=\"refresh\" content=\"3\">";
+
 fn coolify_notes(found: &super::coolify::Fetched) -> Vec<String> {
     use super::coolify::Fetched;
     match found {
@@ -111,6 +115,7 @@ fn coolify_notes(found: &super::coolify::Fetched) -> Vec<String> {
         Fetched::Failed(error, Some(_)) => vec![format!("{error}; showing an older answer.")],
         Fetched::Failed(error, None) => vec![format!("{error}.")],
         Fetched::Refreshing(_) => vec!["Showing the last answer from Coolify; a fresh one is being fetched, reload in a few seconds.".to_owned()],
+        Fetched::Loading => vec![LOADING.to_owned()],
         Fetched::Ok(_) => Vec::new(),
     }
 }
@@ -131,15 +136,21 @@ pub async fn coolify_page(
     Extension(me): Extension<Signed>,
     Query(query): Query<CoolifyQuery>,
 ) -> Result<Response, Response> {
-    let found = admin.coolify.get(query.refresh.as_deref() == Some("1")).await;
+    let found = admin.coolify.get_now(query.refresh.as_deref() == Some("1")).await;
     let (snapshot, _) = current(&admin).await?;
     let text: String = query.q.unwrap_or_default().chars().take(80).collect();
     let body = match coolify_data(&found) {
         Some(data) => super::coolify_view::page(&data, &snapshot, &text, &coolify_notes(&found)),
-        None => coolify_notes(&found)
-            .iter()
-            .map(|n| format!("<p class=\"note\">{}</p>", super::pages::esc(n)))
-            .collect(),
+        None => {
+            let mut html: String = coolify_notes(&found)
+                .iter()
+                .map(|n| format!("<p class=\"note\">{}</p>", super::pages::esc(n)))
+                .collect();
+            if matches!(found, super::coolify::Fetched::Loading) {
+                html.push_str(RELOAD_WHILE_LOADING);
+            }
+            html
+        }
     };
     Ok(page(&me, "coolify", "Coolify", &body))
 }
@@ -150,10 +161,14 @@ pub async fn verify_page(
     Extension(me): Extension<Signed>,
 ) -> Result<Response, Response> {
     use super::owners::Lookup;
-    let found = admin.coolify.get(false).await;
+    let found = admin.coolify.get_now(false).await;
     let mut notes = coolify_notes(&found);
     let Some(data) = coolify_data(&found) else {
-        return Ok(page(&me, "verify", "Doğrulama", &super::verify::page(&[], &notes)));
+        let mut body = super::verify::page(&[], &notes);
+        if matches!(found, super::coolify::Fetched::Loading) {
+            body.push_str(RELOAD_WHILE_LOADING);
+        }
+        return Ok(page(&me, "verify", "Doğrulama", &body));
     };
     let (snapshot, age) = current(&admin).await?;
     if age.is_none_or(|secs| secs > store::STALE_SECS) {
