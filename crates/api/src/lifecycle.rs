@@ -5,7 +5,7 @@
 use crate::AppState;
 use crate::access::{Actor, Scope};
 use crate::error::ApiError;
-use crate::workloads::{check_image, load};
+use crate::workloads::{admit_start, check_image, load};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
@@ -47,6 +47,8 @@ pub async fn deploy(
     let body = body.map(|Json(body)| body).unwrap_or_default();
     let client = app.pool.get().await?;
     let workload = load(&client, &id).await?;
+    let _room = app.admission_lock.lock().await;
+    admit_start(&app, &client, &workload).await?;
     let release = match &workload.source {
         None => return Err(ApiError::conflict("the workload has no source to deploy")),
         Some(Source::Git { .. }) => {
@@ -89,6 +91,8 @@ pub async fn restart(
             "the workload has no live release to restart; deploy first",
         ));
     }
+    let _room = app.admission_lock.lock().await;
+    admit_start(&app, &client, &workload).await?;
     let release = store::enqueue_image(&client, &id, &workload.image, "restart").await?;
     if workload.replicas == 0 {
         set_replicas(&client, &id, 1).await?;
@@ -109,6 +113,9 @@ pub async fn start(
     Path(id): Path<String>,
 ) -> Result<Json<Workload>, ApiError> {
     let client = app.pool.get().await?;
+    let workload = load(&client, &id).await?;
+    let _room = app.admission_lock.lock().await;
+    admit_start(&app, &client, &workload).await?;
     Ok(Json(set_replicas(&client, &id, 1).await?))
 }
 
@@ -125,6 +132,8 @@ pub async fn rollback(
         .await?
         .ok_or_else(|| ApiError::conflict("there is no earlier release to roll back to"))?;
     let image = target.image.ok_or_else(|| ApiError::conflict("that release has no image"))?;
+    let _room = app.admission_lock.lock().await;
+    admit_start(&app, &client, &workload).await?;
     let origin = format!("rollback to release {}", target.id);
     let release = store::enqueue_image(&client, &id, &image, &origin).await?;
     if workload.replicas == 0 {

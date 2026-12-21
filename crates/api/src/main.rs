@@ -6,6 +6,9 @@
 //! - `ENGINE_API_TOKEN` (required, at least 16 characters): bearer token every `/v1` call needs.
 //! - `ENGINE_API_LISTEN`: listen address (default `127.0.0.1:8080`). The API has no TLS of its
 //!   own: put it behind the edge or keep it on a private network.
+//! - `ENGINE_NODE_MEMORY_MB` (default: host memory minus `ENGINE_NODE_MEMORY_RESERVE_MB`, 1024),
+//!   `ENGINE_NODE_CPUS` (default: this machine's CPUs) times `ENGINE_NODE_CPU_OVERCOMMIT` (4):
+//!   what the running workloads' limits may add up to; a change beyond it answers 409.
 //! - `ENGINE_ALLOW_LOCAL_SOURCES=true`: accept `file://` repositories (local trials only).
 //! - `ENGINE_ADMIN_LISTEN`: socket address of the read-only admin UI, the VPN address only (for
 //!   example `10.0.0.5:8081`). Unset: no admin listener. `0.0.0.0` and `::` are refused.

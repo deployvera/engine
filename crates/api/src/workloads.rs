@@ -2,6 +2,7 @@
 //! Workload CRUD and the validation of what clients send.
 
 use crate::AppState;
+use crate::admission::Footprint;
 use crate::error::ApiError;
 use axum::Json;
 use axum::extract::{Path, State};
@@ -154,6 +155,22 @@ async fn ensure_hosts_free(client: &Client, id: &str, hosts: &[String]) -> Resul
     }
 }
 
+/// Checks that a stopped workload fits the node before it runs again. Callers hold
+/// `admission_lock` across this and the write.
+pub(crate) async fn admit_start(
+    app: &AppState,
+    client: &Client,
+    workload: &Workload,
+) -> Result<(), ApiError> {
+    if workload.replicas > 0 {
+        return Ok(());
+    }
+    let after = app.node.footprint(&workload.spec);
+    app.node
+        .admit(client, &workload.id, workload.node_id.as_deref(), Footprint::default(), after)
+        .await
+}
+
 pub(crate) async fn load(client: &Client, id: &str) -> Result<Workload, ApiError> {
     store::get_workload(client, id)
         .await?
@@ -192,6 +209,11 @@ pub async fn create(
 
     let client = app.pool.get().await?;
     ensure_hosts_free(&client, &body.id, &hosts).await?;
+    let _room = app.admission_lock.lock().await;
+    if body.replicas > 0 {
+        let after = app.node.footprint(&body.spec);
+        app.node.admit(&client, &body.id, None, Footprint::default(), after).await?;
+    }
     let new = NewWorkload {
         id: body.id,
         source: body.source,
@@ -229,6 +251,19 @@ pub async fn update(
     let client = app.pool.get().await?;
     if let Some(hosts) = &hosts {
         ensure_hosts_free(&client, &id, hosts).await?;
+    }
+    let _room = app.admission_lock.lock().await;
+    if body.spec.is_some() || body.replicas.is_some() {
+        let current = load(&client, &id).await?;
+        let footprint = |replicas: i32, spec: &Spec| {
+            if replicas > 0 { app.node.footprint(spec) } else { Footprint::default() }
+        };
+        let before = footprint(current.replicas, &current.spec);
+        let after = footprint(
+            body.replicas.unwrap_or(current.replicas),
+            body.spec.as_ref().unwrap_or(&current.spec),
+        );
+        app.node.admit(&client, &id, current.node_id.as_deref(), before, after).await?;
     }
     let patch = WorkloadPatch {
         port: body.port,
