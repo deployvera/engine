@@ -607,6 +607,7 @@ mod tests {
             cpu_percent: Some(1.25),
             mem_bytes: Some(150 << 20),
             mem_limit: None,
+            uses: Vec::new(),
         }
     }
 
@@ -620,6 +621,7 @@ mod tests {
                 service_label: Some("Shop".into()),
                 plan: "Pro".into(),
                 project: "web".into(),
+                links: Vec::new(),
             },
         )])
     }

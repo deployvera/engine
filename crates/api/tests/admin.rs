@@ -566,6 +566,7 @@ fn host_container(id: &str, name: &str, kind: contract::host::Kind) -> contract:
         cpu_percent: Some(2.5),
         mem_bytes: Some(64 << 20),
         mem_limit: None,
+        uses: Vec::new(),
     }
 }
 

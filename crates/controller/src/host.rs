@@ -91,6 +91,7 @@ pub fn from_summary(summary: &ContainerSummary) -> Option<Container> {
         cpu_percent: None,
         mem_bytes: None,
         mem_limit: None,
+        uses: Vec::new(),
     })
 }
 
@@ -127,10 +128,31 @@ pub struct Fields {
     pub cpu_percent: Option<f64>,
     pub mem_bytes: Option<u64>,
     pub mem_limit: Option<u64>,
+    pub uses: Vec<String>,
+}
+
+/// Which of `targets` (resource uuids) occur inside a VALUE of `env` (`NAME=value` lines). Names and
+/// values are never returned or logged; a target shorter than 20 characters is ignored.
+pub fn env_refs(env: &[String], targets: &[String]) -> Vec<String> {
+    let values: Vec<&str> =
+        env.iter().filter_map(|line| line.split_once('=').map(|(_, v)| v)).collect();
+    let mut found: Vec<String> = targets
+        .iter()
+        .filter(|t| t.len() >= 20 && values.iter().any(|v| v.contains(t.as_str())))
+        .cloned()
+        .collect();
+    found.sort();
+    found.dedup();
+    found
 }
 
 /// Restart count, start time, health (inspect) and cpu/memory (stats) of a running container.
-async fn fetch_fields(docker: Docker, id: String) -> Option<Fields> {
+async fn fetch_fields(
+    docker: Docker,
+    id: String,
+    own: Option<String>,
+    targets: std::sync::Arc<Vec<String>>,
+) -> Option<Fields> {
     let info = docker.inspect_container(&id, None::<InspectContainerOptions>).await.ok()?;
     let options = StatsOptionsBuilder::new().stream(false).one_shot(false).build();
     let mut stream = docker.stats(&id, Some(options));
@@ -141,7 +163,11 @@ async fn fetch_fields(docker: Docker, id: String) -> Option<Fields> {
         .and_then(Result::ok);
     let state = info.state.as_ref();
     let (mem_bytes, mem_limit) = stats.as_ref().map_or((None, None), memory);
+    let env = info.config.as_ref().and_then(|c| c.env.as_deref()).unwrap_or_default();
+    let others: Vec<String> =
+        targets.iter().filter(|t| Some(*t) != own.as_ref()).cloned().collect();
     Some(Fields {
+        uses: env_refs(env, &others),
         restarts: info.restart_count.unwrap_or(0),
         started_at: state
             .and_then(|s| s.started_at.clone())
@@ -221,6 +247,7 @@ impl DetailPass {
             container.restarts = found.restarts;
             container.started_at.clone_from(&found.started_at);
             container.health.clone_from(&found.health);
+            container.uses.clone_from(&found.uses);
             if container.state == "running" {
                 container.cpu_percent = found.cpu_percent;
                 container.mem_bytes = found.mem_bytes;
@@ -346,7 +373,20 @@ async fn session(database_url: &str) -> Result<(), String> {
                     let ids =
                         containers.iter().filter(|c| c.state == "running").map(|c| c.id.clone());
                     let handle = docker.clone();
-                    pass.poll(ids.collect(), move |id| fetch_fields(handle.clone(), id));
+                    let own: std::sync::Arc<HashMap<String, String>> = std::sync::Arc::new(
+                        containers
+                            .iter()
+                            .filter_map(|c| Some((c.id.clone(), c.resource_uuid.clone()?)))
+                            .collect(),
+                    );
+                    let mut all: Vec<String> = own.values().cloned().collect();
+                    all.sort();
+                    all.dedup();
+                    let targets = std::sync::Arc::new(all);
+                    pass.poll(ids.collect(), move |id| {
+                        let mine = own.get(&id).cloned();
+                        fetch_fields(handle.clone(), id, mine, targets.clone())
+                    });
                     let detail_age_secs = pass.merge(&mut containers);
                     let snapshot = Snapshot {
                         containers,
@@ -523,5 +563,21 @@ mod tests {
         let mut list = vec![container("aaaaaaaaaaaa", "exited")];
         pass.merge(&mut list);
         assert_eq!((list[0].restarts, list[0].cpu_percent), (3, None));
+    }
+
+    #[test]
+    fn env_evidence_names_the_resource_but_never_exposes_a_value() {
+        const DB: &str = "m41v2sded7ha7ubgmquhovp8";
+        let env = vec![
+            format!("DATABASE_URL=postgres://u:secret-pass@{DB}:5432/app"),
+            "PORT=3000".to_owned(),
+            format!("{DB}=unrelated-name-does-not-count"),
+        ];
+        let found = env_refs(&env, &[DB.to_owned(), "zzzzzzzzzzzzzzzzzzzzzzzz".to_owned()]);
+        assert_eq!(found, [DB]);
+        assert!(!format!("{found:?}").contains("secret-pass"));
+        let none = vec!["PORT=3000".to_owned(), format!("{DB}=x")];
+        assert!(env_refs(&none, &[DB.to_owned()]).is_empty(), "a name alone is not evidence");
+        assert!(env_refs(&env, &["short".to_owned()]).is_empty());
     }
 }

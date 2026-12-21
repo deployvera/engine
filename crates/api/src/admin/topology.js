@@ -436,18 +436,20 @@
   }
 
   // ---- Edge view: a two-sided tree, Edge in the middle, customers left and right of it ----
-  var MW = 230, MH = 38, CW = 220, CH = 46, EW = 200, TGAP = 4, BGAP = 8, EXPAND_AT = 6;
-  var expanded = {}, tree = null;
+  var MW = 280, MH = 46, CW = 260, CH = 52, EW = 200, TGAP = 4, BGAP = 10, GRID_ROWS = 6, COL_GAP = 16, collapsedKey = 'engine-canvas-collapsed';
+  var collapsed = {}, tree = null;
+  try { (JSON.parse(localStorage.getItem(collapsedKey)) || []).slice(0, 2000).forEach(function (k) { collapsed[String(k)] = true; }); } catch (e) { /* none saved */ }
+  function saveCollapsed() { try { localStorage.setItem(collapsedKey, JSON.stringify(Object.keys(collapsed))); } catch (e) { /* private mode */ } }
   function money(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n); }
   function mini(n, cls, title, sub, req, status) {
     var c = el('div', 'card mini ' + cls);
     c.dataset.id = n; c.tabIndex = 0; c.setAttribute('role', 'button');
     var r1 = el('div', 'c1');
     if (status !== undefined) r1.appendChild(dot(status));
-    r1.appendChild(el('span', 't', title));
+    var tt = el('span', 't', title); tt.title = title; r1.appendChild(tt);
     if (req !== undefined && req !== null && req !== '') r1.appendChild(el('span', 'rq', money(req)));
     c.appendChild(r1);
-    c.appendChild(el('div', 'url mono', sub || ''));
+    var u = el('div', 'url mono', sub || ''); u.title = sub || ''; c.appendChild(u);
     return c;
   }
   function planTree() {
@@ -455,15 +457,21 @@
     data.nodes.forEach(function (n) { (byZone[n.zone] = byZone[n.zone] || []).push(n); });
     var domain = {};
     data.links.forEach(function (l) { if (l.lazy) domain[l.target] = true; });
-    var list = [];
+    var list = [], lane = null;
     data.zones.forEach(function (z) {
       if (z.id === 'edge' || !byZone[z.id]) return;
       var nodes = byZone[z.id], req = 0, apps = 0;
       nodes.forEach(function (n) { if (n.req) req += n.req; if (n.type !== 'database') apps++; });
-      var unk = z.id === 'c:unknown';
-      list.push({ z: z, id: 'cust:' + z.id, nodes: nodes, req: req, apps: apps, unk: unk, domain: domain });
+      if (z.id === 'c:platform' || z.id === 'engine') {
+        // Our own resources are one lane above everything, always open.
+        lane = lane || { z: { id: 'c:platform', name: 'Platform', sub: 'DeployVera, Coolify, engine', link: '' }, id: 'cust:c:platform', nodes: [], req: 0, apps: 0, unk: false, lane: true, domain: domain };
+        lane.nodes = lane.nodes.concat(nodes); lane.req += req; lane.apps += apps;
+        return;
+      }
+      list.push({ z: z, id: 'cust:' + z.id, nodes: nodes, req: req, apps: apps, unk: z.id === 'c:unknown', domain: domain });
     });
     list.sort(function (a, b) { return (a.unk - b.unk) || (b.req - a.req) || a.z.name.localeCompare(b.z.name); });
+    if (lane) list.unshift(lane);
     return list;
   }
   function buildTree() {
@@ -482,12 +490,13 @@
       e.style.width = EW + 'px'; world.appendChild(e); els.cards.edge = e;
     }
     list.forEach(function (c) {
-      var open = !!expanded[c.id] || c.nodes.length <= EXPAND_AT;
-      c.open = open; c.items = open ? c.nodes : [];
+      c.open = !!c.lane || !collapsed[c.id];
+      c.items = c.open ? c.nodes.slice().sort(function (a, b) { return (b.req || 0) - (a.req || 0) || a.name.localeCompare(b.name); }) : [];
       var pseudo = { id: c.id, type: 'customer', name: c.z.name, subtitle: c.z.sub, status: '', req: c.req, link: c.z.link, zone: c.z.id, context: '' };
       nodesById[c.id] = pseudo;
       var sub = c.apps + ' apps' + (c.nodes.length > c.apps ? ' · ' + (c.nodes.length - c.apps) + ' db' : '') + (c.open ? '' : ' · +' + c.nodes.length);
       var d = mini(c.id, 'customer', c.z.name, (c.z.sub ? c.z.sub + ' · ' : '') + sub, c.req);
+      if (!c.lane) { var ch = el('span', 'chev', c.open ? '\u25be' : '\u25b8'); ch.title = c.open ? 'Collapse' : 'Expand'; d.firstChild.insertBefore(ch, d.firstChild.firstChild); }
       d.style.width = CW + 'px'; world.appendChild(d); els.cards[c.id] = d;
       var ids = c.items.map(function (n) { return n.id; });
       if (edgeNode) {
@@ -496,36 +505,107 @@
         var p = edgeDefs[edgeDefs.length - 1].p;
         p.style.setProperty('--w', w.toFixed(2) + 'px'); p.style.setProperty('--a', (0.12 + 0.3 * w / 4).toFixed(2));
       }
+      var inItems = {};
+      c.items.forEach(function (n) { inItems[n.id] = true; });
+      c.wired = {}; c.apps = c.apps;
+      data.links.forEach(function (l) {
+        if (!l.lazy && inItems[l.source] && inItems[l.target]) {
+          c.wired[l.target] = c.wired[l.target] || l.source;
+          addPath([l.source, l.target], function () { return geo.cards[l.source] && geo.cards[l.target] ? edgePath(geo.cards[l.source], geo.cards[l.target]) : ''; });
+        }
+      });
       c.items.forEach(function (n) {
         var m = mini(n.id, n.type, n.name, (n.urls && n.urls[0] ? n.urls[0].replace(/^https?:\/\//, '') : n.subtitle) || '', n.req, n.status);
         m.style.width = MW + 'px'; world.appendChild(m); els.cards[n.id] = m;
+        if (c.wired[n.id]) return;
         addPath([c.id, n.id], function () { return geo.cards[c.id] && geo.cards[n.id] ? edgePath(geo.cards[c.id], geo.cards[n.id]) : ''; });
         if (!c.domain[n.id]) edgeDefs[edgeDefs.length - 1].p.classList.add('stub');
       });
     });
     treeLayout();
   }
-  // Rank 0 (the busiest) lands nearest the middle, alternating below and above; ranks alternate sides.
+  // A customer block: the customer node, then its resources as a grid (at most GRID_ROWS rows, wrapping
+  // into more columns outward) and, further out, the databases that have evidence of use by an app.
+  // Coordinates are relative to the block's inner edge and grow outward.
+  function blockLayout(c) {
+    var grid = c.items.filter(function (n) { return !c.wired[n.id]; });
+    var dbs = c.items.filter(function (n) { return c.wired[n.id]; });
+    var gx0 = CW + 60, rowsH = grid.length ? Math.min(grid.length, GRID_ROWS) * (MH + TGAP) - TGAP : 0;
+    var ncols = Math.ceil(grid.length / GRID_ROWS), gridW = ncols ? ncols * (MW + COL_GAP) - COL_GAP : 0;
+    c.rel = {}; var rowY = {};
+    grid.forEach(function (n, i) { var y = (i % GRID_ROWS) * (MH + TGAP); rowY[n.id] = y; c.rel[n.id] = { x: gx0 + Math.floor(i / GRID_ROWS) * (MW + COL_GAP), y: y }; });
+    var y4 = 0, endY = 0;
+    dbs.sort(function (a, b) { return (rowY[c.wired[a.id]] || 0) - (rowY[c.wired[b.id]] || 0); });
+    dbs.forEach(function (n) { y4 = Math.max(y4, rowY[c.wired[n.id]] || 0); c.rel[n.id] = { x: gx0 + gridW + 50, y: y4 }; y4 += MH + TGAP; endY = y4 - TGAP; });
+    c.bh = Math.max(CH, rowsH, endY);
+    c.bw = dbs.length ? gx0 + gridW + 50 + MW : grid.length ? gx0 + gridW : CW;
+    c.cy = (c.bh - CH) / 2;
+    c.gy = (c.bh - Math.max(rowsH, endY)) / 2;
+  }
+  function placeBlock(c, ix, y, s, out) {
+    // ix: the block's inner edge; s: +1 grows right, -1 grows left
+    var put = function (id, rx, ry, w, h) { out[id] = { x: s > 0 ? ix + rx : ix - rx - w, y: ry, w: w, h: h }; };
+    put(c.id, 0, y + c.cy, CW, CH);
+    c.items.forEach(function (n) { var r = c.rel[n.id]; put(n.id, r.x, y + c.gy + r.y, MW, MH); });
+  }
+  // Customers alternate between the two sides by rank (the busiest nearest the Edge); each side is cut into
+  // block columns (nearest first), their number chosen so the whole picture has the board's shape.
   function treeLayout() {
     geo = { zones: {}, cards: {} };
+    var lane = tree.custs.filter(function (c) { return c.lane; })[0];
+    var rest = tree.custs.filter(function (c) { return !c.lane; });
+    tree.custs.forEach(blockLayout);
     var sides = [[], []];
-    tree.custs.forEach(function (c, i) { sides[i % 2].push(c); });
-    var x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    rest.forEach(function (c, i) { sides[i % 2].push(c); });
+    var inner = EW / 2 + 110, COLG = 70, best = null;
+    var laneH = lane ? 90 + CH + 30 + Math.min(lane.items.length, GRID_ROWS) * (MH + TGAP) : 0;
+    function plan(k) {
+      var out = { cols: [[], []], W: 0, H: 0 };
+      sides.forEach(function (cs, si) {
+        var total = 0, cols = [[]], h = [0], w = [0];
+        cs.forEach(function (c) { total += c.bh + BGAP; });
+        var target = total / k;
+        cs.forEach(function (c) {
+          var ci = cols.length - 1;
+          if (h[ci] >= target && ci < k - 1) { cols.push([]); h.push(0); w.push(0); ci++; }
+          cols[ci].push(c); h[ci] += c.bh + BGAP; w[ci] = Math.max(w[ci], c.bw);
+        });
+        out.cols[si] = { cols: cols, h: h, w: w };
+        out.H = Math.max(out.H, Math.max.apply(null, h) - BGAP);
+        var width = inner + w.reduce(function (a, b) { return a + b + COLG; }, 0);
+        out.W += width;
+      });
+      return out;
+    }
+    for (var k = 1; k <= 10; k++) {
+      var p = plan(k); p.k = k;
+      // the best k is the one the board shows largest: highest zoom that fits both sides and the lane
+      p.score = -Math.min((view.clientWidth - 96) / p.W, (view.clientHeight - 96) / (p.H + laneH));
+      if (!best || p.score < best.score - 1e-9) best = p;
+    }
     if (tree.edge) geo.cards.edge = { x: -EW / 2, y: -MH / 2, w: EW, h: MH };
     sides.forEach(function (cs, si) {
-      var s = si === 0 ? 1 : -1, order = [];
-      cs.forEach(function (c, i) { if (i % 2 === 0) order.push(c); else order.unshift(c); });
-      var total = 0;
-      order.forEach(function (c) { c.bh = Math.max(CH, c.items.length * (MH + TGAP) - TGAP); total += c.bh + BGAP; });
-      var y = -(total - BGAP) / 2;
-      var cx = s > 0 ? EW / 2 + 110 : -(EW / 2 + 110) - CW, ix = s > 0 ? cx + CW + 80 : cx - 80 - MW;
-      order.forEach(function (c) {
-        geo.cards[c.id] = { x: cx, y: y + (c.bh - CH) / 2, w: CW, h: CH };
-        var iy = y + (c.bh - (c.items.length * (MH + TGAP) - TGAP)) / 2;
-        c.items.forEach(function (n, k) { geo.cards[n.id] = { x: ix, y: iy + k * (MH + TGAP), w: MW, h: MH }; });
-        y += c.bh + BGAP;
+      var s = si === 0 ? 1 : -1, sp = best.cols[si], ix = s * inner;
+      sp.cols.forEach(function (col, ci) {
+        var order = [];
+        col.forEach(function (c, i) { if (i % 2 === 0) order.push(c); else order.unshift(c); });
+        var y = -(sp.h[ci] - BGAP) / 2;
+        order.forEach(function (c) { placeBlock(c, ix, y, s, geo.cards); y += c.bh + BGAP; });
+        ix += s * (sp.w[ci] + COLG);
       });
     });
+    var top = -best.H / 2;
+    if (lane) {
+      // The platform lane: its node centred above the Edge, its resources in a grid under the node.
+      var ncols = Math.max(1, Math.ceil(lane.items.length / GRID_ROWS)), gw = ncols * (MW + COL_GAP) - COL_GAP;
+      var rows = Math.min(lane.items.length, GRID_ROWS), gh = rows ? rows * (MH + TGAP) - TGAP : 0;
+      var ly = top - 90 - gh - 30 - CH;
+      geo.cards[lane.id] = { x: -CW / 2, y: ly, w: CW, h: CH };
+      lane.items.forEach(function (n, i) {
+        geo.cards[n.id] = { x: -gw / 2 + Math.floor(i / GRID_ROWS) * (MW + COL_GAP), y: ly + CH + 30 + (i % GRID_ROWS) * (MH + TGAP), w: MW, h: MH };
+      });
+    }
+    var x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     Object.keys(geo.cards).forEach(function (id) {
       var r = geo.cards[id]; x0 = Math.min(x0, r.x); y0 = Math.min(y0, r.y); x1 = Math.max(x1, r.x + r.w); y1 = Math.max(y1, r.y + r.h);
     });
@@ -537,6 +617,14 @@
     });
     edgeDefs.forEach(function (e) { e.p.setAttribute('d', e.geom()); });
     drawEdges(); applyHighlight();
+  }
+  function toggleCollapse(id) {
+    if (collapsed[id]) delete collapsed[id]; else collapsed[id] = true;
+    saveCollapsed(); rebuild(); if (!touched) fit(0.25);
+  }
+  function setAllCollapsed(on) {
+    tree.custs.forEach(function (c) { if (!c.lane) { if (on) collapsed[c.id] = true; else delete collapsed[c.id]; } });
+    saveCollapsed(); rebuild(); if (!touched) fit(0.25);
   }
   function setMode(m) {
     if (m === mode) return;
@@ -571,13 +659,13 @@
       panel.appendChild(el('div', 'meta', 'Containers'));
       n.children.forEach(function (k) { var r = el('div', 'pr'); r.appendChild(dot(k.status)); r.appendChild(el('span', 'mono', k.name)); panel.appendChild(r); });
     }
-    var rel = data.links.filter(related(id)).filter(function (l) { return l.source !== 'edge' || n.type === 'application' || n.type === 'service'; });
+    var rel = data.links.filter(related(id));
     if (n.type === 'database' && !rel.length) panel.appendChild(el('div', 'meta', 'Connected apps: none recorded'));
     if (rel.length) {
       panel.appendChild(el('div', 'meta', 'Links'));
       rel.forEach(function (l) {
         var o = nodesById[l.source === id ? l.target : l.source]; if (!o) return;
-        var b = el('button', 'lk', o.name); b.type = 'button'; b.onclick = function () { select(o.id); }; panel.appendChild(b);
+        var b = el('button', 'lk', o.name + (l.via ? ' (' + l.via + ')' : '')); b.type = 'button'; b.onclick = function () { select(o.id); }; panel.appendChild(b);
       });
     }
     if (n.link) { var open = el('a', 'open', 'Open'); open.href = n.link; panel.appendChild(open); }
@@ -598,6 +686,8 @@
       e.preventDefault(); try { view.setPointerCapture(e.pointerId); } catch (err) { /* synthetic */ } return;
     }
     if (e.button !== 0) return;
+    var chev = e.target.closest && e.target.closest('.chev');
+    if (chev) { toggleCollapse(chev.closest('.card').dataset.id); delete pointers[e.pointerId]; return; }
     var card = e.target.closest && e.target.closest('.card');
     var head = e.target.closest && e.target.closest('.zh');
     if (card && !e.target.closest('a')) {
@@ -651,7 +741,7 @@
     if (arm && arm.id === e.pointerId) {
       view.classList.remove('panning');
       if (arm.moved) { savePos(); var c = els.cards[arm.key]; if (c) c.classList.remove('dragging'); }
-      else if (arm.kind === 'card') { select(arm.key); var cn = nodesById[arm.key]; if (cn && cn.type === 'customer') { var cc = tree.custs.filter(function (c) { return c.id === arm.key; })[0]; if (cc && cc.nodes.length > EXPAND_AT) { expanded[arm.key] = !cc.open; rebuild(); select(arm.key); } } }
+      else if (arm.kind === 'card') select(arm.key);
       else select(null);
       arm = null; return;
     }
@@ -692,6 +782,7 @@
       if (k === 'in') zoomBy(1.2); else if (k === 'out') zoomBy(1 / 1.2);
       else if (k === 'reset') zoomAt(view.clientWidth / 2, view.clientHeight / 2, 1);
       else if (k === 'fit') fit(0.25); else if (k === 'refresh') refresh();
+      else if (k === 'collapse-all') setAllCollapsed(true); else if (k === 'expand-all') setAllCollapsed(false);
       else if (k === 'v-edge') setMode('edge'); else if (k === 'v-zones') setMode('zones');
       else if (k === 'links') setLinks(!linksOn); else if (k === 'layout') resetLayout();
     });

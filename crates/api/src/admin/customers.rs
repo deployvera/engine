@@ -406,6 +406,7 @@ mod tests {
                 service_label: None,
                 plan: "pro".into(),
                 project: "PROJECT".into(),
+                links: Vec::new(),
             },
         )])
     }
@@ -427,6 +428,7 @@ mod tests {
             cpu_percent: None,
             mem_bytes: None,
             mem_limit: None,
+            uses: Vec::new(),
         };
         Snapshot { containers: vec![c], facts: None, detail_age_secs: None }
     }

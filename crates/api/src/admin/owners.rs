@@ -79,6 +79,15 @@ pub struct Owner {
     pub service_label: Option<String>,
     pub plan: String,
     pub project: String,
+    /// Applications recorded as using this database (empty for everything else).
+    pub links: Vec<Link>,
+}
+
+/// `via` is `managed` or `connection`: a DeployVera record, never a guess.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Link {
+    pub app_uuid: String,
+    pub via: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,7 +118,16 @@ struct Raw {
     service_label: Option<String>,
     plan: Option<String>,
     project: Option<String>,
+    links: Option<Vec<RawLink>>,
 }
+
+#[derive(Deserialize)]
+struct RawLink {
+    app_uuid: Option<String>,
+    via: Option<String>,
+}
+
+const MAX_LINKS: usize = 50;
 
 fn clean(text: Option<String>, max: usize) -> String {
     text.unwrap_or_default().chars().filter(|c| !c.is_control()).take(max).collect()
@@ -123,7 +141,19 @@ impl Raw {
             return None;
         }
         let service_label = Some(clean(self.service_label, 60)).filter(|label| !label.is_empty());
+        let links = self
+            .links
+            .into_iter()
+            .flatten()
+            .filter_map(|l| {
+                let (app_uuid, via) = (clean(l.app_uuid, 64), clean(l.via, 16));
+                (!app_uuid.is_empty() && (via == "managed" || via == "connection"))
+                    .then_some(Link { app_uuid, via })
+            })
+            .take(MAX_LINKS)
+            .collect();
         Some(Owner {
+            links,
             kind: clean(self.kind, 16),
             customer,
             email: clean(self.email, 254),
@@ -422,5 +452,26 @@ mod tests {
     async fn an_unreachable_lookup_fails_softly() {
         let owners = owners("http://127.0.0.1:1/lookup", Duration::from_millis(500));
         assert_eq!(owners.resolve(&[A.to_owned()]).await.status, Lookup::Failed);
+    }
+
+    #[test]
+    fn links_are_parsed_and_only_known_vias_survive() {
+        let raw: Raw = serde_json::from_value(serde_json::json!({
+            "kind": "database", "customer": "DV-1",
+            "links": [
+                {"app_uuid": "app1", "via": "managed"},
+                {"app_uuid": "app1", "via": "connection"},
+                {"app_uuid": "app2", "via": "guess"},
+                {"app_uuid": "", "via": "managed"},
+                {"via": "managed"}
+            ]
+        }))
+        .unwrap();
+        let owner = raw.validated().unwrap();
+        let got: Vec<(&str, &str)> =
+            owner.links.iter().map(|l| (l.app_uuid.as_str(), l.via.as_str())).collect();
+        assert_eq!(got, [("app1", "managed"), ("app1", "connection")]);
+        let plain: Raw = serde_json::from_value(serde_json::json!({"customer": "DV-1"})).unwrap();
+        assert!(plain.validated().unwrap().links.is_empty(), "omitted links = none");
     }
 }
