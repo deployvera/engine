@@ -11,6 +11,7 @@ use axum::extract::{Request, State};
 use axum::http::{Method, header::AUTHORIZATION};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use contract::model::{Source, Workload};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
@@ -25,10 +26,15 @@ pub enum Scope {
     Write,
     /// Tokens and the audit log.
     Admin,
+    /// The platform's shadow-build token and nothing else: it may only create, read, change and
+    /// delete workloads that [`is_shadow_workload`] accepts and queue shadow builds on them. It is
+    /// never combined with another scope and never implied by one except `Admin`.
+    Shadow,
 }
 
 impl Scope {
-    pub const ALL: [Scope; 4] = [Scope::Read, Scope::Deploy, Scope::Write, Scope::Admin];
+    pub const ALL: [Scope; 5] =
+        [Scope::Read, Scope::Deploy, Scope::Write, Scope::Admin, Scope::Shadow];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -36,6 +42,7 @@ impl Scope {
             Scope::Deploy => "deploy",
             Scope::Write => "write",
             Scope::Admin => "admin",
+            Scope::Shadow => "shadow",
         }
     }
 
@@ -54,6 +61,49 @@ pub struct Actor {
 impl Actor {
     pub fn allows(&self, needed: Scope) -> bool {
         self.scopes.iter().any(|scope| *scope == Scope::Admin || *scope == needed)
+    }
+
+    /// True for a token whose only scope is `shadow`; such a caller gets [`shadow_gate`] instead
+    /// of the scope table.
+    pub fn is_shadow(&self) -> bool {
+        self.scopes == [Scope::Shadow]
+    }
+}
+
+/// Marks requests that arrived on `ENGINE_API_PRIVATE_LISTEN`, where only shadow tokens pass.
+#[derive(Debug, Clone, Copy)]
+pub struct PrivateListener;
+
+/// Workload ids a shadow token may touch start with this.
+pub const SHADOW_PREFIX: &str = "shadow-";
+
+/// A shadow workload never runs and is never routed: `shadow-` name, zero replicas, no hosts, and
+/// an https git source. A shadow token can reach nothing else.
+pub fn is_shadow_workload(workload: &Workload) -> bool {
+    workload.id.starts_with(SHADOW_PREFIX)
+        && workload.replicas == 0
+        && workload.hosts.is_empty()
+        && matches!(&workload.source, Some(Source::Git { url, .. }) if url.starts_with("https://"))
+}
+
+/// What a shadow token may call, by method and path; the workload named in the path must also be a
+/// shadow workload. Bodies are checked by the handlers (`workloads::create`, `workloads::update`).
+async fn shadow_gate(app: &AppState, method: &Method, path: &str) -> Result<(), ApiError> {
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let id = match (method.as_str(), segments.as_slice()) {
+        ("GET", ["v1", "info"] | ["v1", "shadow", "report"]) | ("POST", ["v1", "workloads"]) => {
+            return Ok(());
+        }
+        ("GET" | "PATCH" | "DELETE", ["v1", "workloads", id])
+        | ("GET", ["v1", "workloads", id, "releases"] | ["v1", "workloads", id, "releases", _])
+        | ("POST", ["v1", "workloads", id, "shadow-builds"]) => *id,
+        _ => return Err(ApiError::forbidden_because("a shadow token cannot call this endpoint")),
+    };
+    let client = app.pool.get().await?;
+    match contract::store::get_workload(&client, id).await? {
+        Some(workload) if is_shadow_workload(&workload) => Ok(()),
+        Some(_) => Err(ApiError::forbidden_because("not a shadow workload")),
+        None => Err(ApiError::not_found(format!("no workload {id:?}"))),
     }
 }
 
@@ -158,10 +208,24 @@ pub async fn authorize(State(app): State<AppState>, mut request: Request, next: 
     };
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
-    let needed = required_scope(&method, &path);
-    if !actor.allows(needed) {
+    // The private listener is for the platform's shadow token only, so a leaked admin token is
+    // useless from a container.
+    if request.extensions().get::<PrivateListener>().is_some() && !actor.is_shadow() {
         record(&app, &actor.name, &method, &path, 403).await;
-        return ApiError::forbidden(needed.name()).into_response();
+        return ApiError::forbidden_because("this listener accepts shadow tokens only")
+            .into_response();
+    }
+    if actor.is_shadow() {
+        if let Err(error) = shadow_gate(&app, &method, &path).await {
+            record(&app, &actor.name, &method, &path, error.status().as_u16()).await;
+            return error.into_response();
+        }
+    } else {
+        let needed = required_scope(&method, &path);
+        if !actor.allows(needed) {
+            record(&app, &actor.name, &method, &path, 403).await;
+            return ApiError::forbidden(needed.name()).into_response();
+        }
     }
     request.extensions_mut().insert(actor.clone());
     let response = next.run(request).await;
@@ -207,6 +271,17 @@ mod tests {
         }
         assert!(deployer.allows(Scope::Deploy) && deployer.allows(Scope::Read));
         assert!(!deployer.allows(Scope::Write) && !deployer.allows(Scope::Admin));
+    }
+
+    #[test]
+    fn only_a_lone_shadow_scope_is_a_shadow_actor() {
+        let actor = |scopes| Actor { name: "s".into(), scopes };
+        assert!(actor(vec![Scope::Shadow]).is_shadow());
+        assert!(!actor(vec![Scope::Shadow, Scope::Read]).is_shadow());
+        assert!(!actor(vec![Scope::Admin]).is_shadow());
+        // The scope table never asks for it: only admin "has" it, and admin is not a shadow actor.
+        assert!(!actor(vec![Scope::Read, Scope::Deploy, Scope::Write]).allows(Scope::Shadow));
+        assert_eq!(Scope::parse("shadow"), Some(Scope::Shadow));
     }
 
     #[test]

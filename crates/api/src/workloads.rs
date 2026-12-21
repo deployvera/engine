@@ -2,11 +2,12 @@
 //! Workload CRUD and the validation of what clients send.
 
 use crate::AppState;
+use crate::access::{Actor, SHADOW_PREFIX};
 use crate::admission::Footprint;
 use crate::error::ApiError;
-use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::{Extension, Json};
 use contract::model::{Source, Spec, Workload, is_engine_image, valid_host, valid_workload_id};
 use contract::store::{self, NewWorkload, WorkloadPatch};
 use serde::Deserialize;
@@ -190,10 +191,38 @@ pub async fn show(
     Ok(Json(load(&client, &id).await?))
 }
 
+/// What a shadow token may create: a build-only workload that never runs and is never routed.
+fn check_shadow_create(body: &CreateBody) -> Result<(), ApiError> {
+    let refuse = |detail: &str| Err(ApiError::forbidden_because(detail.to_owned()));
+    if !body.id.starts_with(SHADOW_PREFIX) {
+        return refuse("a shadow token may only create workloads named shadow-*");
+    }
+    if body.replicas != 0 {
+        return refuse("a shadow workload must set replicas to 0");
+    }
+    if !body.hosts.is_empty() {
+        return refuse("a shadow workload cannot have hosts");
+    }
+    check_shadow_source(body.source.as_ref())
+}
+
+fn check_shadow_source(source: Option<&Source>) -> Result<(), ApiError> {
+    match source {
+        Some(Source::Git { url, .. }) if url.starts_with("https://") => Ok(()),
+        _ => Err(ApiError::forbidden_because(
+            "a shadow workload needs a git source with an https URL".to_owned(),
+        )),
+    }
+}
+
 pub async fn create(
     State(app): State<AppState>,
+    Extension(actor): Extension<Actor>,
     Json(body): Json<CreateBody>,
 ) -> Result<(StatusCode, Json<Workload>), ApiError> {
+    if actor.is_shadow() {
+        check_shadow_create(&body)?;
+    }
     if !valid_workload_id(&body.id) {
         return Err(ApiError::bad_request(
             "id must be 1-40 characters: lowercase letters, digits and hyphens, not starting or ending with a hyphen",
@@ -235,9 +264,20 @@ pub async fn create(
 
 pub async fn update(
     State(app): State<AppState>,
+    Extension(actor): Extension<Actor>,
     Path(id): Path<String>,
     Json(body): Json<PatchBody>,
 ) -> Result<Json<Workload>, ApiError> {
+    if actor.is_shadow() {
+        if body.port.is_some() || body.hosts.is_some() || body.replicas.is_some() {
+            return Err(ApiError::forbidden_because(
+                "a shadow token may change a workload's source and spec only".to_owned(),
+            ));
+        }
+        if body.source.is_some() {
+            check_shadow_source(body.source.as_ref())?;
+        }
+    }
     check_port(body.port)?;
     check_replicas(body.replicas)?;
     if let Some(spec) = &body.spec {

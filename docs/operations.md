@@ -242,6 +242,7 @@ Audit of every listener of the engine (2026-12-21):
 | Service | Setting | Allowed | Enforced by |
 |---|---|---|---|
 | `engine-api` management API | `ENGINE_API_LISTEN` (default `127.0.0.1:8080`) | loopback or a private address | start-up check (`contract::bind`), refuses `0.0.0.0`, `::` and public addresses |
+| `engine-api` private API | `ENGINE_API_PRIVATE_LISTEN` (unset: none), e.g. the bridge gateway `10.0.1.1:18080` | loopback or a private address | the same start-up check; the listener accepts `shadow`-scoped tokens only (403 for any other, `ENGINE_API_TOKEN` included). It is deliberately reachable from containers, so the host firewall must allow only the platform's API container (source address or bridge) to this port and drop every other customer container and network |
 | `engine-api` admin UI | `ENGINE_ADMIN_LISTEN` (unset: none) | the VPN address | the same check, plus the existing port and `Host` checks |
 | `engine-edge` permission endpoint | `ENGINE_EDGE_ASK_LISTEN` (default `127.0.0.1:9123`) | loopback only | start-up check, exit code 2 |
 | `engine-edge` waker | `ENGINE_WAKER_LISTEN` (default `127.0.0.1:9124`) | loopback only | start-up check (existed) |
