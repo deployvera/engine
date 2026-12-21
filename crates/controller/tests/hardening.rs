@@ -107,6 +107,22 @@ async fn containers_start_locked_down_and_cannot_reach_each_other() {
         "a container reached a neighbour"
     );
 
+    // Finding 9: the neighbour's port is published on the host's loopback address only. From
+    // inside a container it must not be reachable through the bridge gateway (the host's address
+    // on the engine network), which depends on how Docker treats `route_localnet`.
+    let gateway = inspect(&a.id, "{{(index .NetworkSettings.Networks \"engine\").Gateway}}");
+    assert!(!gateway.is_empty());
+    let published = b.host_port.unwrap();
+    for address in [gateway.as_str(), "172.17.0.1"] {
+        let url = format!("http://{address}:{published}/");
+        assert!(
+            !docker(&["exec", &a.id, "wget", "-q", "-T", "3", "-O", "/dev/null", &url]).0,
+            "a container reached a published loopback port through {address}"
+        );
+    }
+    // The same request from the host's own loopback still works.
+    assert!(runtime.probe(published, "/").await);
+
     // Read-only root with a small /tmp, running as the requested user.
     assert!(!docker(&["exec", &c.id, "sh", "-c", "touch /x"]).0);
     assert!(docker(&["exec", &c.id, "sh", "-c", "touch /tmp/x"]).0);
