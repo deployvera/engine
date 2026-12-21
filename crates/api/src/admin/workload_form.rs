@@ -111,7 +111,7 @@ pub fn edit_body(form: &WorkloadForm, current: &Workload) -> Result<Edit, String
         // The form shows a URL without credentials; submitting it unchanged must not strip them.
         let unchanged = form_matches_source(form, current.source.as_ref());
         if !unchanged {
-            patch.insert("source".into(), source);
+            patch.insert("source".into(), keep_build_paths(source, current.source.as_ref()));
         }
     }
     if strategy_of(form)? != current.spec.strategy.as_deref() {
@@ -123,10 +123,25 @@ pub fn edit_body(form: &WorkloadForm, current: &Workload) -> Result<Edit, String
     Ok(Edit { patch: Value::Object(patch), changes_hosts })
 }
 
+/// The form has no fields for `base_directory`/`dockerfile`; a changed git URL or ref keeps them.
+fn keep_build_paths(mut source: Value, current: Option<&Source>) -> Value {
+    if let (Some(Source::Git { base_directory, dockerfile, .. }), Some("git")) =
+        (current, source.get("kind").and_then(Value::as_str))
+    {
+        if let Some(dir) = base_directory {
+            source["base_directory"] = json!(dir);
+        }
+        if let Some(file) = dockerfile {
+            source["dockerfile"] = json!(file);
+        }
+    }
+    source
+}
+
 fn form_matches_source(form: &WorkloadForm, current: Option<&Source>) -> bool {
     let shown = |text: &str| without_userinfo(text.trim());
     match current {
-        Some(Source::Git { url, git_ref }) => {
+        Some(Source::Git { url, git_ref, .. }) => {
             form.kind == "git"
                 && shown(&form.url) == without_userinfo(url)
                 && form.git_ref.trim() == git_ref.as_deref().unwrap_or("")
@@ -195,7 +210,7 @@ pub fn create_form(csrf: &str) -> String {
 
 pub fn edit_form(csrf: &str, workload: &Workload) -> String {
     let (kind, url, git_ref, image) = match &workload.source {
-        Some(Source::Git { url, git_ref }) => {
+        Some(Source::Git { url, git_ref, .. }) => {
             ("git", without_userinfo(url), git_ref.clone().unwrap_or_default(), String::new())
         }
         Some(Source::Image { image }) => {
@@ -253,6 +268,8 @@ mod tests {
             source: Some(Source::Git {
                 url: "https://user:pw@git.example.com/org/app.git".into(),
                 git_ref: Some("main".into()),
+                base_directory: Some("apps/web".into()),
+                dockerfile: None,
             }),
             generation: 1,
             observed_generation: 1,
@@ -335,6 +352,7 @@ mod tests {
         assert_eq!(edit.patch["port"], json!(4000));
         assert_eq!(edit.patch["hosts"], json!(["a.example.com"]));
         assert_eq!(edit.patch["source"]["ref"], json!("dev"));
+        assert_eq!(edit.patch["source"]["base_directory"], json!("apps/web"), "build paths kept");
         assert_eq!(edit.patch["spec"]["strategy"], json!("dockerfile"));
         assert_eq!(edit.patch["spec"]["drain_seconds"], json!(5), "the rest of the spec is kept");
     }
