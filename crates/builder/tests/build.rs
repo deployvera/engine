@@ -278,3 +278,79 @@ async fn a_build_on_a_resource_limited_builder_loads_the_image_and_keeps_secrets
     assert!(inspect.status.success(), "the image was not loaded into Docker");
     remove_image(tag);
 }
+
+/// What the BuildKit container is running, one line per process: its own `ps` (the steps run in
+/// nested containers, which the parent pid namespace sees) and Docker's `top`.
+fn buildkit_processes(container: &str) -> String {
+    let mut seen = String::new();
+    for args in [vec!["exec", container, "ps", "-o", "args"], vec!["top", container]] {
+        let output = Command::new("docker").args(&args).output().unwrap();
+        seen.push_str(&String::from_utf8_lossy(&output.stdout));
+    }
+    seen
+}
+
+/// A shadow build is stopped by dropping the future that runs `build` (the controller does that
+/// when a customer build is queued). Dropping kills the `docker buildx build` client; this proves
+/// that BuildKit then also stops the step it was running, instead of finishing a build nobody
+/// waits for on the shared server (a `RUN sleep` that outlives its client would hold CPU, memory
+/// and the cache lock against the customer build that took its place).
+#[tokio::test]
+async fn dropping_a_build_stops_the_running_step_in_buildkit() {
+    let (Ok(name), true) = (std::env::var("ENGINE_TEST_BUILDER"), enabled("DOCKER_TESTS")) else {
+        eprintln!("ENGINE_TEST_BUILDER not set, skipped");
+        return;
+    };
+    let container = format!("buildx_buildkit_{name}0");
+    // A step no other test runs, long enough to outlive the whole test if it were not stopped.
+    let marker = format!("sleep {}", 3000 + std::process::id() % 1000);
+    let dockerfile = format!("FROM busybox\nRUN {marker} && echo finished\n");
+    let repo = repository(&[("Dockerfile", &dockerfile)]);
+    let source = tempfile::tempdir().unwrap();
+    fetch(repo.path(), None, source.path()).await.unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let tag = "engine-test/dropped-build:1";
+    let (log, _lines) = unbounded_channel();
+    let tools = Tools { builder: Some(name), ..Tools::default() };
+    let request = Build {
+        context: source.path(),
+        tag,
+        strategy: None,
+        scratch: scratch.path(),
+        secrets: &[],
+    };
+
+    let began = std::time::Instant::now();
+    let running = async {
+        loop {
+            if buildkit_processes(&container).contains(&marker) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    };
+    tokio::select! {
+        result = build(&request, &tools, &log) => panic!("the build ended on its own: {result:?}"),
+        found = tokio::time::timeout(std::time::Duration::from_secs(120), running) => {
+            found.expect("BuildKit never started the step");
+        }
+    }
+    // The build future is dropped here, as the controller does.
+    println!("step running in BuildKit after {:?}; build dropped", began.elapsed());
+
+    let dropped = std::time::Instant::now();
+    let stopped = loop {
+        if !buildkit_processes(&container).contains(&marker) {
+            break dropped.elapsed();
+        }
+        assert!(
+            dropped.elapsed() < std::time::Duration::from_secs(30),
+            "BuildKit still runs `{marker}` 30 s after its client was killed:\n{}",
+            buildkit_processes(&container)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    println!("BuildKit stopped the step {stopped:?} after the client was killed");
+    let inspect = Command::new("docker").args(["image", "inspect", tag]).output().unwrap();
+    assert!(!inspect.status.success(), "a dropped build must not leave an image");
+}

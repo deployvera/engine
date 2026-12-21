@@ -28,6 +28,9 @@ Contract 7 (scale to zero, off unless the components run with `ENGINE_SLEEP=true
 (client; NULL means never sleeps), `asleep` (controller: the container is stopped but kept and the
 edge routes the hosts to the waker) and `last_active_at` (edge and waker: last request seen).
 
+Contract 8 adds one partial index, `releases_open_idx` on `engine.releases (status)` for the four
+states a release is in flight (`queued`, `building`, `built`, `deploying`); no column changes.
+
 One writer per table keeps reasoning simple. `instances` has no foreign key to `nodes` on
 purpose: an agent may report before its node is registered.
 
