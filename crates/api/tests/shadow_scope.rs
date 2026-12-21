@@ -164,12 +164,13 @@ async fn a_shadow_token_does_shadow_work_only_and_the_private_listener_wants_one
     let (status, _) = public.call(ADMIN, "PATCH", &one, Some(json!({"hosts": []}))).await;
     assert_eq!(status, StatusCode::OK);
 
-    // The private listener refuses every other token, the admin one included; the loopback one
-    // still serves the shadow token (it is just another scoped token there).
-    for token in [ADMIN, reader] {
-        let (status, _) = private.call(token, "GET", "/v1/info", None).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-    }
+    // The private listener refuses the admin token; a read token is a runtime token there and
+    // sees dv-* workloads only (`runtime_scope.rs`); the loopback one still serves the shadow token
+    // (it is just another scoped token there).
+    let (status, _) = private.call(ADMIN, "GET", "/v1/info", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = private.call(reader, "GET", &real_one, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = public.call(shadow, "GET", &one, None).await;
     assert_eq!(status, StatusCode::OK);
 

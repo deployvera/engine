@@ -197,7 +197,8 @@ pub async fn create(
         let body = workload_form::create_body(&form).map_err(ApiError::bad_request)?;
         let body = Json(typed(body)?);
         let _ =
-            workloads::create(State(admin.app.clone()), Extension(me.actor.clone()), body).await?;
+            workloads::create(State(admin.app.clone()), Extension(me.actor.clone()), None, body)
+                .await?;
         Ok::<_, ApiError>("created")
     }
     .await;

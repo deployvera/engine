@@ -8,7 +8,8 @@
 //!   own: put it behind the edge or keep it on a private network. `0.0.0.0`, `::` and public
 //!   addresses are refused at start-up.
 //! - `ENGINE_API_PRIVATE_LISTEN`: optional second API listener on a private address (for example
-//!   the Docker bridge gateway `10.0.1.1:18080`) that accepts `shadow`-scoped tokens only. Needs a
+//!   the Docker bridge gateway `10.0.1.1:18080`) that accepts `shadow`-scoped tokens and runtime
+//!   tokens (`read`/`deploy`/`write` without `admin`, confined to `dv-*` workloads). Needs a
 //!   host firewall rule (`docs/operations.md`, section 12). Unset: no such listener.
 //! - `ENGINE_NODE_MEMORY_MB` (default: host memory minus `ENGINE_NODE_MEMORY_RESERVE_MB`, 1024),
 //!   `ENGINE_NODE_CPUS` (default: this machine's CPUs) times `ENGINE_NODE_CPU_OVERCOMMIT` (4):
@@ -100,7 +101,7 @@ async fn serve() -> Result<(), String> {
         let listener = tokio::net::TcpListener::bind(address)
             .await
             .map_err(|error| format!("cannot listen on {address} (private API): {error}"))?;
-        eprintln!("private API (shadow tokens only) listening on {address}");
+        eprintln!("private API (shadow and runtime tokens only) listening on {address}");
         let router = api::private_router(state.clone());
         tokio::spawn(async move {
             if let Err(error) = axum::serve(listener, router).await {

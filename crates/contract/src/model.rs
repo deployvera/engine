@@ -129,12 +129,30 @@ impl BasicAuth {
 pub struct Edge {
     /// Answer with `X-Robots-Tag: noindex, nofollow`.
     pub noindex: bool,
+    /// Send the same header only on these hosts (each one of the workload's hosts), so a default
+    /// hostname can be hidden while a customer's own domain stays indexable.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub noindex_hosts: Vec<String>,
     pub basic_auth: Option<BasicAuth>,
 }
 
+/// At most this many `edge.noindex_hosts` (a workload has at most 20 hosts; room to spare).
+pub const MAX_NOINDEX_HOSTS: usize = 50;
+
 impl Edge {
     pub fn validate(&self) -> Result<(), String> {
+        if self.noindex_hosts.len() > MAX_NOINDEX_HOSTS {
+            return Err(format!("edge.noindex_hosts has at most {MAX_NOINDEX_HOSTS} entries"));
+        }
+        if let Some(bad) = self.noindex_hosts.iter().find(|host| !valid_host(host)) {
+            return Err(format!("edge.noindex_hosts: {bad:?} is not a valid host name"));
+        }
         self.basic_auth.as_ref().map_or(Ok(()), BasicAuth::validate)
+    }
+
+    /// Whether `host` answers with `X-Robots-Tag: noindex`.
+    pub fn hides(&self, host: &str) -> bool {
+        self.noindex || self.noindex_hosts.iter().any(|hidden| hidden == host)
     }
 }
 
