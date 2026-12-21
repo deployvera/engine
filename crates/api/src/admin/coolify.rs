@@ -195,6 +195,8 @@ pub enum Fetched {
     Failed(String, Option<Arc<Data>>),
     /// An older answer, shown at once; a background fetch is bringing a newer one.
     Refreshing(Arc<Data>),
+    /// Nothing cached yet; the first fetch is running in the background.
+    Loading,
 }
 
 /// A backup schedule with its executions.
@@ -386,7 +388,18 @@ impl Coolify {
     /// straight from the cache. Older but known: the old answer at once, marked `Refreshing`, while
     /// one background task fetches the new one. Nothing cached yet: fetch and wait, one request set
     /// at a time, within the timeout. A failure is remembered for 10 seconds.
+    #[cfg(test)]
     pub async fn get(self: &Arc<Self>, force: bool) -> Fetched {
+        self.get_with(force, true).await
+    }
+
+    /// Like `get`, but a cold cache never makes the caller wait: the fetch starts in the
+    /// background and `Loading` comes back at once. This is what the pages use.
+    pub async fn get_now(self: &Arc<Self>, force: bool) -> Fetched {
+        self.get_with(force, false).await
+    }
+
+    async fn get_with(self: &Arc<Self>, force: bool, wait: bool) -> Fetched {
         let Some(config) = &self.config else { return Fetched::Disabled };
         let min_age = if force { MIN_REFRESH } else { FRESH };
         let known = {
@@ -402,7 +415,9 @@ impl Coolify {
             }
             stale(&cache)
         };
-        let Some(old) = known else { return self.load(config, min_age).await };
+        if known.is_none() && wait {
+            return self.load(config, min_age).await;
+        }
         if !self.refreshing.swap(true, std::sync::atomic::Ordering::SeqCst) {
             let (this, config) = (self.clone(), config.clone());
             tokio::spawn(async move {
@@ -410,7 +425,10 @@ impl Coolify {
                 this.refreshing.store(false, std::sync::atomic::Ordering::SeqCst);
             });
         }
-        Fetched::Refreshing(old)
+        match known {
+            Some(old) => Fetched::Refreshing(old),
+            None => Fetched::Loading,
+        }
     }
 
     /// One fetch, single flight, within the timeout; fills the cache or the failure memory.
@@ -618,6 +636,29 @@ mod tests {
         assert!(matches!(coolify.get(false).await, Fetched::Ok(_)));
         // One refresh, not two: the lists again (6 calls), the details still cached.
         assert_eq!(hits.load(Ordering::SeqCst), 8 + 6);
+    }
+
+    #[tokio::test]
+    async fn a_cold_cache_never_blocks_the_page_the_fetch_runs_in_the_background() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let coolify = client(
+            &server(hits.clone(), Duration::from_millis(700)).await,
+            Duration::from_secs(20),
+        );
+        let before = std::time::Instant::now();
+        let (a, b) = tokio::join!(coolify.get_now(false), coolify.get_now(false));
+        assert!(before.elapsed() < Duration::from_millis(200), "returned at once");
+        assert!(matches!((a, b), (Fetched::Loading, Fetched::Loading)));
+        let mut data = None;
+        for _ in 0..200 {
+            if let Fetched::Ok(found) = coolify.get_now(false).await {
+                data = Some(found);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(data.expect("the background fetch fills the cache").applications.len(), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 8, "one fetch, not one per page");
     }
 
     #[tokio::test]

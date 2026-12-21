@@ -14,6 +14,18 @@ pub const RELEASE_ROWS: i64 = 50;
 
 const STYLE: &str = include_str!("style.css");
 
+/// A board with its zoom controls. The controls are `hidden` markup that `canvas.js` reveals, so
+/// without the script there is nothing to click and the board simply scrolls.
+pub fn zoomable(board: &str) -> String {
+    format!(
+        "<div class=\"zoomwrap\"><div class=\"zoomctl\" hidden>\
+         <button type=\"button\" data-z=\"out\" aria-label=\"Zoom out\">\u{2212}</button>\
+         <button type=\"button\" data-z=\"reset\" class=\"zv\" aria-label=\"Reset zoom to 100%\">100%</button>\
+         <button type=\"button\" data-z=\"in\" aria-label=\"Zoom in\">+</button>\
+         <button type=\"button\" data-z=\"fit\" aria-label=\"Fit the whole board\">fit</button></div>{board}</div>"
+    )
+}
+
 /// HTML-escapes text for element content and quoted attribute values.
 pub fn esc(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
