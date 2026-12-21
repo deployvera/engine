@@ -92,7 +92,8 @@ async fn info() -> Json<serde_json::Value> {
     }))
 }
 
-/// The same API for `ENGINE_API_PRIVATE_LISTEN`: only `shadow`-scoped tokens are accepted.
+/// The same API for `ENGINE_API_PRIVATE_LISTEN`: `shadow`-scoped tokens (as before) and runtime
+/// tokens (`read`/`deploy`/`write`, no `admin`) that may only act on `dv-*` workloads.
 pub fn private_router(state: AppState) -> Router {
     router(state).layer(axum::Extension(access::PrivateListener))
 }

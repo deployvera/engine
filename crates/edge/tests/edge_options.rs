@@ -25,6 +25,7 @@ async fn only_the_hosts_of_a_workload_with_edge_options_get_them() {
             &locked,
             Edge {
                 noindex: true,
+                noindex_hosts: vec![],
                 basic_auth: Some(BasicAuth { username: "u".into(), password_hash: HASH.into() }),
             },
         ),
