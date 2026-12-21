@@ -214,9 +214,18 @@ and restore rehearsal of section 6, on Postgres 18.
   "container not seen stopped". It never reproduced in the local gate (15 of 15 on `main`, then 6 of
   6 and several full runs after the sleep changes), so the cause is not found and the flag stays off
   everywhere until it is.
-- **Slow deploys in `idle-memory`.** One local gate run ended with 16 of 100 workloads live at the
-  timeout (104 containers up); the rerun passed in 176 s. The earlier CI failure looked the same. The
-  controller brings the 100 workloads up one after the other; a cause has not been looked for yet.
+- **Deploys that stop part-way in `idle-memory` (found, fixed, one open question).** The step ended
+  with 0, 16, 32 or 64 of 100 workloads live and the rest in `deploying` while their containers ran
+  (about one run in two on an arm64 laptop; it never failed on the sleep test, which has one
+  workload). The controller's log stayed silent until the watchdog said `reading the desired and
+  observed state is still running after 60 s`: the loop was waiting for a query that Postgres was not
+  slow to answer. Cause: the loop and every job share **one** database connection, which delivers
+  answers in order and hands an answer over only when the future that asked for it is polled; jobs
+  are polled only inside the loop's `select!`, so a job holding unread rows held up the loop's own
+  query, and the loop never got back to the `select!`. `connection_order.rs` shows both halves
+  against real Postgres. Fix: everything the loop awaits itself goes through `alongside`, which keeps
+  polling the jobs. Not shown: that this was the only way to stall; if the watchdog ever names
+  another call, that is a different bug.
 - **Unverified on the real server: reading `/proc/<pid>/net/tcp`.** The sleep check counts open
   connections by reading that table for the container's pid. If the controller's user cannot read it,
   or sees another pid namespace, the app simply never sleeps (the safe direction); measure on the
