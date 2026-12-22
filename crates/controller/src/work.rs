@@ -725,10 +725,12 @@ async fn deploy_phase<R: Runtime>(
     env.retain(|(key, _)| key != "PORT");
     env.push(("PORT".into(), port.to_string()));
     // As Coolify does: an app may show or tag its own version. A value the customer set wins.
-    if let Some(commit) = &pending.source_ref
-        && !env.iter().any(|(key, _)| key == "SOURCE_COMMIT")
+    if !env.iter().any(|(key, _)| key == "SOURCE_COMMIT")
+        && let Some(commit) = store::commit_of_image(ctx.client, &workload.id, &image)
+            .await
+            .map_err(text)?
     {
-        env.push(("SOURCE_COMMIT".into(), commit.clone()));
+        env.push(("SOURCE_COMMIT".into(), commit));
     }
     let limits = &workload.spec.limits;
     let health = &workload.spec.health;

@@ -401,6 +401,24 @@ pub async fn enqueue_image_keyed(
     Ok(to_release(&row, None))
 }
 
+/// The commit `image` was built from: a restart, a rollback and a recovery run the image of an
+/// older release, and their own `source_ref` says "restart" and the like.
+pub async fn commit_of_image(
+    client: &Client,
+    workload_id: &str,
+    image: &str,
+) -> Result<Option<String>, Error> {
+    let row = client
+        .query_opt(
+            "SELECT source_ref FROM engine.releases
+             WHERE workload_id = $1 AND image = $2 AND source_ref ~ '^[0-9a-f]{40,64}$'
+             ORDER BY id LIMIT 1",
+            &[&workload_id, &image],
+        )
+        .await?;
+    Ok(row.map(|row| row.get(0)))
+}
+
 /// The release a deploy request with this key already created, if any.
 pub async fn release_by_request_id(
     client: &Client,
