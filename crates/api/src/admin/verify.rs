@@ -7,6 +7,7 @@ use super::coolify::{Data, Item};
 use super::host::state_look;
 use super::owners::Owner;
 use super::pages::{esc, pill};
+use super::ui::empty;
 use contract::host::{Container, Kind, Snapshot};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -45,6 +46,21 @@ pub fn parse_utc(text: &str) -> Option<i64> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
     Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+/// The way back: seconds since the epoch as `YYYY-MM-DD HH:MM`, UTC.
+pub fn utc_text(secs: i64) -> String {
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (day, month) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let minutes = secs.div_euclid(60);
+    let (hour, minute) = (minutes.div_euclid(60).rem_euclid(24), minutes.rem_euclid(60));
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
 }
 
 pub struct Inputs<'a> {
@@ -91,7 +107,10 @@ pub fn findings(input: &Inputs) -> Vec<Finding> {
             severity: Severity::Low,
             resource: "Coolify".to_owned(),
             link: "/coolify".to_owned(),
-            text: format!("Not checked: only a stored copy of Coolify is in{}.", input.data.age()),
+            text: format!(
+                "Kontrol edilmedi: elde yalnız Coolify'ın saklanan kopyası var{}.",
+                input.data.age()
+            ),
         }];
     }
     let mut out = Vec::new();
@@ -105,9 +124,9 @@ pub fn findings(input: &Inputs) -> Vec<Finding> {
     let resources: Vec<(&str, &Item)> = data
         .applications
         .iter()
-        .map(|i| ("application", i))
-        .chain(data.databases.iter().map(|i| ("database", i)))
-        .chain(data.services.iter().map(|i| ("service", i)))
+        .map(|i| ("uygulama", i))
+        .chain(data.databases.iter().map(|i| ("veritabanı", i)))
+        .chain(data.services.iter().map(|i| ("servis", i)))
         .collect();
     let known: HashSet<&str> =
         resources.iter().filter_map(|(_, i)| i.get("uuid").map(String::as_str)).collect();
@@ -123,13 +142,13 @@ pub fn findings(input: &Inputs) -> Vec<Finding> {
                 Severity::High,
                 resource.clone(),
                 link.clone(),
-                format!("Coolify says \"{status}\" but no container carries this uuid"),
+                format!("Coolify \"{status}\" diyor ama bu uuid'yi taşıyan konteyner yok"),
             )),
             None => out.push(find(
                 Severity::Low,
                 resource.clone(),
                 link.clone(),
-                format!("no container exists for this uuid (Coolify status \"{status}\")"),
+                format!("bu uuid için konteyner yok (Coolify durumu \"{status}\")"),
             )),
             Some(containers) => {
                 let running = containers.iter().any(|c| c.state == "running");
@@ -139,7 +158,7 @@ pub fn findings(input: &Inputs) -> Vec<Finding> {
                         resource.clone(),
                         format!("/host/c/{}", containers[0].id),
                         format!(
-                            "Coolify says \"{status}\" but the containers are not running: {}",
+                            "Coolify \"{status}\" diyor ama konteynerler çalışmıyor: {}",
                             container_states(containers)
                         ),
                     ));
@@ -149,7 +168,7 @@ pub fn findings(input: &Inputs) -> Vec<Finding> {
                         resource.clone(),
                         format!("/host/c/{}", containers[0].id),
                         format!(
-                            "Coolify says \"{status}\" but a container is running: {}",
+                            "Coolify \"{status}\" diyor ama bir konteyner çalışıyor: {}",
                             container_states(containers)
                         ),
                     ));
@@ -163,7 +182,7 @@ pub fn findings(input: &Inputs) -> Vec<Finding> {
                 Severity::Medium,
                 resource.clone(),
                 link.clone(),
-                "no owner found in DeployVera for this uuid".to_owned(),
+                "bu uuid için DeployVera'da sahip bulunamadı".to_owned(),
             ));
         }
     }
@@ -177,9 +196,9 @@ pub fn findings(input: &Inputs) -> Vec<Finding> {
         {
             out.push(find(
                 Severity::Medium,
-                format!("container {}", container.name),
+                format!("konteyner {}", container.name),
                 format!("/host/c/{}", container.id),
-                "carries a Coolify uuid that Coolify does not know (orphan)".to_owned(),
+                "Coolify'ın tanımadığı bir Coolify uuid'si taşıyor (sahipsiz)".to_owned(),
             ));
         }
     }
@@ -187,14 +206,14 @@ pub fn findings(input: &Inputs) -> Vec<Finding> {
     for item in &data.databases {
         let Some(uuid) = item.get("uuid") else { continue };
         let name = item.get("name").map_or(uuid.as_str(), String::as_str);
-        let (resource, link) = (format!("database {name}"), format!("/coolify?q={uuid}"));
+        let (resource, link) = (format!("veritabanı {name}"), format!("/coolify?q={uuid}"));
         if item.get("is_public").is_some_and(|v| v == "true") {
             let port = item.get("public_port").map_or("?", String::as_str);
             out.push(find(
                 Severity::High,
                 resource.clone(),
                 link.clone(),
-                format!("the database is public (port {port})"),
+                format!("veritabanı dışa açık (port {port})"),
             ));
         }
         let schedules: Vec<_> = data
@@ -207,7 +226,7 @@ pub fn findings(input: &Inputs) -> Vec<Finding> {
                 Severity::Medium,
                 resource,
                 link,
-                "no enabled scheduled backup".to_owned(),
+                "açık bir zamanlanmış yedek yok".to_owned(),
             ));
             continue;
         }
@@ -224,7 +243,7 @@ pub fn findings(input: &Inputs) -> Vec<Finding> {
                 Severity::High,
                 resource,
                 link,
-                "a backup is scheduled but has never run".to_owned(),
+                "yedek zamanlanmış ama hiç çalışmamış".to_owned(),
             )),
             (Some(last), ok) => {
                 let status = last.get("status").map_or("?", String::as_str);
@@ -233,7 +252,7 @@ pub fn findings(input: &Inputs) -> Vec<Finding> {
                         Severity::High,
                         resource.clone(),
                         link.clone(),
-                        format!("the last backup execution ended \"{status}\""),
+                        format!("son yedek \"{status}\" durumuyla bitti"),
                     ));
                 }
                 match ok {
@@ -241,14 +260,14 @@ pub fn findings(input: &Inputs) -> Vec<Finding> {
                         Severity::High,
                         resource,
                         link,
-                        "no successful backup on record".to_owned(),
+                        "kayıtlı başarılı yedek yok".to_owned(),
                     )),
                     Some(ok) if input.now - stamp(ok) > BACKUP_MAX_AGE_SECS => out.push(find(
                         Severity::High,
                         resource,
                         link,
                         format!(
-                            "the last successful backup is {} h old (limit 26 h)",
+                            "son başarılı yedek {} saat önce alındı (sınır 26 saat)",
                             (input.now - stamp(ok)) / 3600
                         ),
                     )),
@@ -267,15 +286,15 @@ pub fn page(findings: &[Finding], notes: &[String]) -> String {
         let _ = write!(out, "<p class=\"note\">{}</p>", esc(note));
     }
     if findings.is_empty() {
-        out.push_str("<p>Nothing to report: Coolify and the host agree.</p>");
+        out.push_str(&empty("Sorun yok: Coolify ile sunucu aynı şeyi söylüyor."));
         return out;
     }
-    out.push_str("<table><tr><th>Severity</th><th>Resource</th><th>Finding</th></tr>");
+    out.push_str("<table><tr><th>Önem</th><th>Kaynak</th><th>Bulgu</th></tr>");
     for f in findings {
         let (class, label) = match f.severity {
-            Severity::High => ("bad", "high"),
-            Severity::Medium => ("warn", "medium"),
-            Severity::Low => ("mute", "low"),
+            Severity::High => ("bad", "yüksek"),
+            Severity::Medium => ("warn", "orta"),
+            Severity::Low => ("mute", "düşük"),
         };
         let _ = write!(
             out,
@@ -293,6 +312,14 @@ pub fn page(findings: &[Finding], notes: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utc_text_is_the_way_back_of_parse_utc() {
+        for text in ["1970-01-01 00:00", "2024-02-29 23:59", "2026-12-31 12:05", "2027-03-01 00:00"]
+        {
+            assert_eq!(utc_text(parse_utc(&format!("{text}:00")).unwrap()), text);
+        }
+    }
     use crate::admin::coolify::Backup;
 
     const NOW: &str = "2026-12-21 12:00:00";
@@ -369,15 +396,19 @@ mod tests {
             None,
         );
         let text = texts(&found);
-        assert!(text.contains("High|application shop|Coolify says \"running:healthy\" but the containers are not running"), "{text}");
-        assert!(text.contains("Medium|application blog|Coolify says \"exited:unhealthy\" but a container is running"), "{text}");
-        assert!(text.contains("Low|application gone|no container exists"), "{text}");
-        assert!(text.contains("Medium|container dddddddddddddddddddd4444-1|carries a Coolify uuid that Coolify does not know"), "{text}");
+        assert!(
+            text.contains(
+                "High|uygulama shop|Coolify \"running:healthy\" diyor ama konteynerler çalışmıyor"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("Medium|uygulama blog|Coolify \"exited:unhealthy\" diyor ama bir konteyner çalışıyor"), "{text}");
+        assert!(text.contains("Low|uygulama gone|bu uuid için konteyner yok"), "{text}");
+        assert!(text.contains("Medium|konteyner dddddddddddddddddddd4444-1|Coolify'ın tanımadığı bir Coolify uuid'si"), "{text}");
         let none = run(&data, vec![], None);
         assert!(
-            texts(&none).contains(
-                "High|application shop|Coolify says \"running:healthy\" but no container"
-            )
+            texts(&none)
+                .contains("High|uygulama shop|Coolify \"running:healthy\" diyor ama bu uuid'yi")
         );
         assert_eq!(found[0].severity, Severity::High, "sorted by severity");
     }
@@ -409,11 +440,11 @@ mod tests {
         let live = vec![container(U1, "running")];
         assert!(
             texts(&run(&db("true"), live.clone(), None))
-                .contains("High|database main|the database is public (port 5433)")
+                .contains("High|veritabanı main|veritabanı dışa açık (port 5433)")
         );
         assert!(
             texts(&run(&db("false"), live.clone(), None))
-                .contains("Medium|database main|no enabled scheduled backup")
+                .contains("Medium|veritabanı main|açık bir zamanlanmış yedek yok")
         );
         let fresh = item(&[("status", "success"), ("created_at", "2026-12-21 03:00:05")]);
         assert!(
@@ -423,17 +454,17 @@ mod tests {
         let old = item(&[("status", "success"), ("created_at", "2026-12-19 03:00:05")]);
         assert!(
             texts(&run(&with_backup(db("false"), "true", vec![old.clone()]), live.clone(), None))
-                .contains("last successful backup is 56 h old")
+                .contains("son başarılı yedek 56 saat önce")
         );
         let failed = item(&[("status", "failed"), ("created_at", "2026-12-21 03:00:05")]);
         let text =
             texts(&run(&with_backup(db("false"), "true", vec![old, failed]), live.clone(), None));
-        assert!(text.contains("the last backup execution ended \"failed\""), "{text}");
+        assert!(text.contains("son yedek \"failed\" durumuyla bitti"), "{text}");
         let none = texts(&run(&with_backup(db("false"), "true", vec![]), live.clone(), None));
-        assert!(none.contains("has never run"));
+        assert!(none.contains("hiç çalışmamış"));
         assert!(
             texts(&run(&with_backup(db("false"), "false", vec![fresh]), live, None))
-                .contains("no enabled scheduled backup")
+                .contains("açık bir zamanlanmış yedek yok")
         );
     }
 
@@ -448,7 +479,7 @@ mod tests {
         let none = HashMap::new();
         assert!(
             texts(&run(&data, live, Some(&none)))
-                .contains("Medium|application shop|no owner found in DeployVera")
+                .contains("Medium|uygulama shop|bu uuid için DeployVera'da sahip bulunamadı")
         );
     }
 
@@ -458,6 +489,6 @@ mod tests {
             vec![find(Severity::High, "application <b>".into(), "/x\"".into(), "<script>".into())];
         let html = page(&found, &["<i>".into()]);
         assert!(!html.contains("<b>") && !html.contains("<script>") && !html.contains("<i>"));
-        assert!(page(&[], &[]).contains("Nothing to report"));
+        assert!(page(&[], &[]).contains("Sorun yok"));
     }
 }

@@ -134,6 +134,40 @@ async fn validates_input_queues_releases_and_never_returns_secrets() {
     let (status, _) = api.call("GET", "/v1/workloads/does-not-exist", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
+    // Scheduled tasks: validated, listed, replaced, run by hand once, deleted.
+    let tasks = format!("/v1/workloads/{id}/tasks");
+    let task = json!({"cron": "*/5 * * * *", "command": "echo hi"});
+    for (name, bad) in [
+        ("Bad_Name", task.clone()),
+        ("t", json!({"cron": "* * * *", "command": "x"})),
+        ("t", json!({"cron": "* * * * *", "command": ""})),
+        ("t", json!({"cron": "* * * * *", "command": "x", "timeout_seconds": 0})),
+    ] {
+        let (status, body) = api.call("PUT", &format!("{tasks}/{name}"), Some(bad)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name} -> {body}");
+    }
+    let (status, saved) = api.call("PUT", &format!("{tasks}/t"), Some(task)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(
+        (saved["enabled"].clone(), saved["timeout_seconds"].clone()),
+        (json!(true), json!(300))
+    );
+    let (_, listed) = api.call("GET", &tasks, None).await;
+    assert_eq!(listed, json!([saved]));
+    let (status, queued) = api.call("POST", &format!("{tasks}/t/run"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    assert_eq!(queued["status"], "queued");
+    let (status, _) = api.call("POST", &format!("{tasks}/t/run"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, runs) = api.call("GET", &format!("{tasks}/t/runs"), None).await;
+    assert_eq!(runs.as_array().unwrap().len(), 1);
+    let (status, _) = api.call("DELETE", &format!("{tasks}/t"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    for (method, path) in [("DELETE", "t"), ("POST", "t/run"), ("GET", "t/runs")] {
+        let (status, _) = api.call(method, &format!("{tasks}/{path}"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+    }
+
     // Environment variables are write-only.
     let path = format!("/v1/workloads/{id}/env");
     let (status, _) = api.call("PUT", &path, Some(json!({"vars": {"PORT": "1"}}))).await;
@@ -188,6 +222,31 @@ async fn validates_input_queues_releases_and_never_returns_secrets() {
     let (status, _) =
         api.call("PUT", &path, Some(json!({"vars": {"API_KEY": "s3cr3t-value"}}))).await;
     assert_eq!(status, StatusCode::OK);
+
+    // PATCH changes the named variables only, all or nothing.
+    let change = json!({"set": {"NEW": {"value": "n", "scope": "both"}}, "unset": ["NOT_THERE"]});
+    let (status, answer) = api.call("PATCH", &path, Some(change)).await;
+    assert_eq!((status, &answer["keys"]), (StatusCode::OK, &json!(["API_KEY", "NEW"])));
+    let change = json!({"set": {"NEW": "changed"}, "unset": ["API_KEY"]});
+    let (status, answer) = api.call("PATCH", &path, Some(change)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer["vars"], json!([{"key": "NEW", "scope": "runtime"}]));
+    let full: serde_json::Map<String, Value> =
+        (0..256).map(|n| (format!("V{n}"), json!("v"))).collect();
+    for bad in [
+        json!({"set": {"PORT": "1"}, "unset": ["NEW"]}),
+        json!({"set": {"NEW": "x"}, "unset": ["NEW"]}),
+        json!({"set": full}),
+        json!({"vars": {"NEW": "x"}}),
+    ] {
+        let (status, _) = api.call("PATCH", &path, Some(bad)).await;
+        assert!(status.is_client_error());
+    }
+    let (_, keys) = api.call("GET", &path, None).await;
+    assert_eq!(keys["keys"], json!(["NEW"]));
+    let missing = format!("/v1/workloads/{id}-none/env");
+    let (status, _) = api.call("PATCH", &missing, Some(json!({"set": {"A": "1"}}))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     // Releases: nothing to restart or roll back yet; a deploy queues an image release.
     let (status, _) = api.call("POST", &format!("/v1/workloads/{id}/restart"), None).await;

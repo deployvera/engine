@@ -4,7 +4,7 @@
 //! a call: when it runs longer than a limit, one line says what is waiting and for how long, and
 //! another says when it ended. Nothing is cancelled or retried; this only makes the wait visible.
 
-use crate::runtime::{ComposeContainer, ContainerSpec, Instance, PinnedImage, Runtime};
+use crate::runtime::{ComposeContainer, ContainerSpec, Exec, Instance, PinnedImage, Runtime};
 use std::collections::HashSet;
 use std::fmt::Display;
 use std::future::Future;
@@ -79,6 +79,25 @@ impl<R: Runtime> Runtime for Watched<R> {
     async fn probe(&self, port: u16, path: &str) -> bool {
         watched(format!("health probe of port {port}"), SLOW_CALL, self.0.probe(port, path)).await
     }
+    async fn exec(
+        &self,
+        id: &str,
+        command: &str,
+        tag: &str,
+        timeout: Duration,
+    ) -> Result<Exec, String> {
+        let what = format!("command {tag} in {id}");
+        watched(what, timeout + SLOW_CALL, self.0.exec(id, command, tag, timeout)).await
+    }
+    async fn kill_tagged(&self, id: &str, tag: &str) {
+        watched(format!("stop of {tag} in {id}"), SLOW_CALL, self.0.kill_tagged(id, tag)).await
+    }
+    async fn check(&self, id: &str, command: &[&str]) -> bool {
+        watched(format!("health command in {id}"), SLOW_CALL, self.0.check(id, command)).await
+    }
+    async fn pull_latest(&self, image: &str) -> Result<String, String> {
+        watched(format!("docker pull of {image}"), SLOW_CALL, self.0.pull_latest(image)).await
+    }
     async fn log_tail(&self, id: &str, lines: usize) -> String {
         watched(format!("docker logs of {id}"), SLOW_CALL, self.0.log_tail(id, lines)).await
     }
@@ -106,6 +125,21 @@ impl<R: Runtime> Runtime for Watched<R> {
     async fn pin_image(&self, image: &str) -> Result<PinnedImage, String> {
         watched(format!("docker pull of {image}"), SLOW_CALL, self.0.pin_image(image)).await
     }
+    async fn ensure_link_network(&self, name: &str, subnet: &str) -> Result<(), String> {
+        let what = format!("docker creation of network {name}");
+        watched(what, SLOW_CALL, self.0.ensure_link_network(name, subnet)).await
+    }
+    async fn link_networks(&self) -> Result<Vec<String>, String> {
+        watched("docker list of link networks", SLOW_CALL, self.0.link_networks()).await
+    }
+    async fn join(&self, container: &str, network: &str, alias: &str) -> Result<(), String> {
+        let what = format!("docker connect of {container} to {network}");
+        watched(what, SLOW_CALL, self.0.join(container, network, alias)).await
+    }
+    async fn remove_link_network(&self, name: &str) -> Result<(), String> {
+        let what = format!("docker removal of network {name}");
+        watched(what, SLOW_CALL, self.0.remove_link_network(name)).await
+    }
     async fn network_subnets(&self) -> Result<Vec<(String, String)>, String> {
         watched("docker list of networks", SLOW_CALL, self.0.network_subnets()).await
     }
@@ -117,6 +151,21 @@ mod tests {
     use std::cell::RefCell;
     use std::time::Duration;
     use tokio::time::sleep;
+
+    /// A method left out here would silently use the trait's default ("cannot run commands").
+    #[test]
+    fn every_method_of_the_runtime_is_forwarded() {
+        let source = include_str!("runtime.rs");
+        let methods =
+            source.split("pub trait Runtime").nth(1).unwrap().split("\n}\n").next().unwrap();
+        let methods: Vec<&str> =
+            methods.split("async fn ").skip(1).map(|m| m.split('(').next().unwrap()).collect();
+        assert!(methods.len() > 20);
+        for method in methods {
+            let call = format!("self.0.{method}(");
+            assert!(include_str!("watch.rs").contains(&call), "{method} is not forwarded");
+        }
+    }
 
     #[tokio::test]
     async fn a_slow_call_logs_twice_and_a_fast_one_never() {

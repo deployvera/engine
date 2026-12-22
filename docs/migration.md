@@ -122,6 +122,10 @@ have history. Record the numbers here. No connection to the production database 
 
 ### Step 3: import tool
 
+For the operator's own pages this is done: the admin UI copies deployment history and scrubbed logs
+through Coolify's API into `engine.admin_copy` ([admin-ui.md](admin-ui.md), "The copy"). That copy
+belongs to no engine workload and customers cannot see it; the plan below is for their history.
+
 A first, manual part exists already: the admin UI's **Import from Coolify** page
 ([admin-ui.md](admin-ui.md)) copies application definitions (not history, logs, variables' values
 or domains) into inert workloads (0 replicas, no hosts) so the operator can cut over project by

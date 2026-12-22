@@ -110,9 +110,9 @@ issuing is **not** exercised in CI (it would need public DNS); the first pilot d
 
 `scripts/backup.sh` writes `pg_dump --format=custom --schema=engine` to `ENGINE_BACKUP_DIR`,
 refuses a dump it cannot list, keeps the newest `ENGINE_BACKUP_KEEP` (30, the same as the 30-day
-log retention) and creates files readable by their owner only. The schema holds environment
-variables in clear text, so **the copy that leaves the machine must be encrypted in transit and at
-rest**; the script does not copy anywhere on purpose (the off-site target is the operator's, and
+log retention) and creates files readable by their owner only. The dump holds
+environment variables: encrypted when `ENGINE_SECRET_KEY_FILE` is set, else in clear text. Either
+way **the copy that leaves the machine must be encrypted in transit and at rest**; the script does not copy anywhere on purpose (the off-site target is the operator's, and
 the engine must not know it).
 
 `scripts/restore-rehearsal.sh` restores the newest dump into a throw-away database, checks that the
@@ -120,11 +120,21 @@ schema version and every table came back, compares row counts with the live data
 (`ENGINE_REHEARSAL_STRICT=1` fails on a difference; useful only when nothing writes in between),
 and drops the throw-away database. `examples/systemd/engine-backup.{service,timer}` run both daily.
 CI backs up a database, prunes, restores the dump, requires the counts to match, and requires that a
-truncated dump is **rejected**. A real restore:
+truncated dump is **rejected**.
+
+**The key file is not in the dump.** Back up `ENGINE_SECRET_KEY_FILE` separately, in a
+place that does not also hold the dumps (whoever has both has the values). If the key is lost, the encrypted
+values are lost: every variable has to be entered again. The rehearsal counts rows and does not
+decrypt, so it does not notice a missing or wrong key.
+
+A real restore:
 
 1. Create an empty database and `pg_restore --no-owner -d NAME < DUMP`.
 2. Run `engine-migrate` against it (a dump from an older schema is brought up to date).
-3. Point `ENGINE_DATABASE_URL` at it and start the controller, the API and the edge. The controller
+3. Put the key file of that time back and set `ENGINE_SECRET_KEY_FILE`. `engine-migrate
+   encrypt-secrets` against the restored database opens every value and fails if one does not match
+   the key, so it is also the check.
+4. Point `ENGINE_DATABASE_URL` at it and start the controller, the API and the edge. The controller
    finds the containers by label and converges; the edge reads the routes again.
 
 Not covered: continuous archiving (point-in-time recovery). A daily dump loses up to a day of

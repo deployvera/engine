@@ -6,10 +6,11 @@
 use crate::compose_work;
 use crate::config::{Config, LOCAL_NODE};
 use crate::disk;
+use crate::link;
 use crate::plan::{self, RouteView, WorkloadView};
 use crate::runtime::{ComposeContainer, ContainerSpec, Instance, Runtime};
 use crate::stateful;
-use crate::swap::{Plan, retire, start_and_wait};
+use crate::swap::{Plan, Probe, retire, start_and_wait};
 use crate::watch::watched;
 use builder::{Build, BuildOptions, Log, Strategy};
 use contract::model::{Source, Workload, volume_name};
@@ -27,6 +28,8 @@ const LOG_FLUSH_DELAY: Duration = Duration::from_millis(300);
 const MAX_LOG_BYTES: usize = 2 * 1024 * 1024;
 /// Of a longer log the end is stored too: that is where the error is.
 const LOG_TAIL_BYTES: usize = 256 * 1024;
+/// `/dev/shm` of a database: Postgres parallel queries need more than Docker's 64 MB.
+const DATABASE_SHM_BYTES: i64 = 256 << 20;
 const STOP_GRACE: Duration = Duration::from_secs(10);
 /// How often a shadow build looks for customer builds: while it waits to start, and while it runs.
 const SHADOW_POLL: Duration = Duration::from_secs(5);
@@ -53,6 +56,7 @@ pub struct Snapshot {
     pub routes: Vec<RouteView>,
     /// Containers of the Compose workloads (not in `instances`).
     pub containers: Vec<ComposeContainer>,
+    pub link_networks: Vec<String>,
 }
 
 pub async fn snapshot<R: Runtime>(client: &Client, runtime: &R) -> Result<Snapshot, String> {
@@ -90,7 +94,9 @@ pub async fn snapshot<R: Runtime>(client: &Client, runtime: &R) -> Result<Snapsh
         .collect();
     let views = workloads.iter().map(|w| view(w, latest.get(&w.id).cloned())).collect();
     let containers = runtime.compose_containers().await?;
-    Ok(Snapshot { views, pending, instances: runtime.list().await?, routes, containers })
+    let link_networks = runtime.link_networks().await?;
+    let instances = runtime.list().await?;
+    Ok(Snapshot { views, pending, instances, routes, containers, link_networks })
 }
 
 fn view(workload: &Workload, latest_release: Option<String>) -> WorkloadView {
@@ -106,6 +112,8 @@ fn view(workload: &Workload, latest_release: Option<String>) -> WorkloadView {
         compose: workload.spec.compose.as_ref().map(|compose| compose.routes.clone()),
         client_ip_mode: workload.spec.client_ip_mode,
         stateful: !workload.spec.volumes.is_empty(),
+        database: workload.spec.database.is_some(),
+        links: workload.spec.databases.iter().map(|link| link.id.clone()).collect(),
     }
 }
 
@@ -254,7 +262,7 @@ async fn process<R: Runtime>(
 }
 
 /// The end of `text`, at most `limit` bytes, from the start of a line where there is one.
-fn log_tail(text: &str, limit: usize) -> &str {
+pub(crate) fn log_tail(text: &str, limit: usize) -> &str {
     if text.len() <= limit {
         return text;
     }
@@ -518,6 +526,8 @@ async fn build<R: Runtime>(
         options: BuildOptions {
             base_directory: base_directory.as_deref(),
             dockerfile: dockerfile.as_deref(),
+            publish_directory: workload.spec.publish_directory.as_deref(),
+            spa: workload.spec.spa,
             memory_mb: build_limits.memory_mb,
             cpus: build_limits.cpus,
             ..BuildOptions::default()
@@ -725,7 +735,7 @@ async fn deploy_phase<R: Runtime>(
     workload: &Workload,
     pending: &Pending,
 ) -> Result<(), String> {
-    let Some(image) = pending.image.clone() else {
+    let Some(mut image) = pending.image.clone() else {
         return fail_release(ctx.client, pending.id, "the release has no image").await;
     };
     if let Some(spec) = &workload.spec.compose {
@@ -748,6 +758,25 @@ async fn deploy_phase<R: Runtime>(
     }
     let limits = &workload.spec.limits;
     let health = &workload.spec.health;
+    let memory_bytes = limits.memory_mb.and_then(|mb| i64::try_from(mb).ok()?.checked_mul(1 << 20));
+    let database = workload.spec.database.as_ref();
+    let mut secrets: Vec<String> =
+        database.and_then(|database| link::password(database, &env)).into_iter().collect();
+    let networks = match link::attach(ctx, workload, &mut env, &mut secrets).await {
+        Ok(networks) => networks,
+        Err(reason) => return fail_release(ctx.client, pending.id, &reason).await,
+    };
+    // A database is deployed from its major's tag once; restarts and recoveries reuse the digest.
+    if database.is_some() && !image.contains('@') {
+        image = match ctx.runtime.pull_latest(&image).await {
+            Ok(pinned) => pinned,
+            Err(reason) => return fail_release(ctx.client, pending.id, &reason).await,
+        };
+        ctx.client
+            .execute("UPDATE engine.releases SET image = $2 WHERE id = $1", &[&pending.id, &image])
+            .await
+            .map_err(text)?;
+    }
     let plan = Plan {
         spec: ContainerSpec {
             name: format!("engine-{}-r{}", workload.id, pending.id),
@@ -757,9 +786,7 @@ async fn deploy_phase<R: Runtime>(
             release: pending.id,
             container_port: port,
             env,
-            memory_bytes: limits
-                .memory_mb
-                .and_then(|mb| i64::try_from(mb).ok()?.checked_mul(1 << 20)),
+            memory_bytes,
             nano_cpus: limits.cpus.map(|cpus| (cpus * 1e9) as i64),
             read_only: workload.spec.read_only,
             user: workload.spec.user.clone(),
@@ -769,12 +796,21 @@ async fn deploy_phase<R: Runtime>(
                 .iter()
                 .map(|v| (volume_name(&workload.id, &v.name), v.path.clone()))
                 .collect(),
+            command: database.map(|database| {
+                let default = i64::try_from(ctx.config.policy.default_memory_mb << 20);
+                database.command(memory_bytes.or(default.ok()).unwrap_or(i64::MAX))
+            }),
+            shm_bytes: database.map(|_| DATABASE_SHM_BYTES),
+            publish: database.is_none(),
+            networks,
         },
-        health_path: health.path.clone(),
+        probe: Probe::of(&workload.spec),
+        secrets,
         timeout: Duration::from_secs(health.timeout_seconds),
         interval: Duration::from_millis(health.interval_ms),
         retries: health.retries,
         start_period: Duration::from_secs(health.start_period_secs),
+        post_deploy: workload.spec.post_deploy.clone(),
     };
     let drain = Duration::from_secs(workload.spec.drain_seconds);
 
@@ -1014,7 +1050,7 @@ async fn converge<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &str) -> Result<(),
         sync_routes(client, workload_id, &[], &[]).await?;
     } else {
         let upstreams = plan::desired_upstreams(&view, &instances);
-        if upstreams.is_empty() {
+        if !plan::served(&view, &instances) {
             if view.latest_release.as_deref() == Some("live") && !workload.image.is_empty() {
                 eprintln!("{workload_id}: the container is gone, redeploying the live image");
                 store::enqueue_image(client, workload_id, &workload.image, "recovery")

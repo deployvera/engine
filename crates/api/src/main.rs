@@ -4,6 +4,9 @@
 //! Configuration (environment):
 //! - `ENGINE_DATABASE_URL` (required): Postgres holding the engine schema.
 //! - `ENGINE_API_TOKEN` (required, at least 16 characters): bearer token every `/v1` call needs.
+//! - `ENGINE_SECRET_KEY_FILE`: file with the key (32 random bytes, hex or base64, mode 0600 or
+//!   0640) that encrypts environment values in the database. Unset: they are stored in clear text.
+//!   An unusable file stops the start. Give `engine-api` and `engine-controller` the same file.
 //! - `ENGINE_API_LISTEN`: listen address (default `127.0.0.1:8080`). The API has no TLS of its
 //!   own: put it behind the edge or keep it on a private network. `0.0.0.0`, `::` and public
 //!   addresses are refused at start-up.
@@ -32,8 +35,12 @@
 //!   lets an admin who unlocks with their platform 2FA code change applications through the
 //!   DeployVera API (`.../admin/unlock` and `.../admin/actions` next to the lookup's `/owners`).
 //!   Unset: no such controls.
+//! - `DEPLOYVERA_ADMIN_NO_UNLOCK=true`: skips that 2FA step. The platform must name the admin it
+//!   acts as (`ENGINE_ADMIN_NO_UNLOCK_USER_ID`). Only where the admin UI is reachable over the VPN alone.
 //! - `COOLIFY_API_URL` (e.g. `http://10.0.1.1:8000/api/v1`), `COOLIFY_READ_TOKEN` (both or neither):
 //!   the read-only Coolify explorer of the admin UI. Use a token with the `read` permission only.
+//! - `COOLIFY_COPY_INTERVAL_MINUTES`: how often the admin UI's copy of Coolify is brought up to date on
+//!   its own (at least 15; unset or 0: only with the button on the Coolify page).
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
@@ -60,6 +67,7 @@ async fn serve() -> Result<(), String> {
     };
     let allow_local = std::env::var("ENGINE_ALLOW_LOCAL_SOURCES").as_deref() == Ok("true");
 
+    contract::secret::check()?;
     let protected = contract::host::protected_from_env()?;
 
     // Checked before anything is opened, so a bad address stops the daemon at start-up.
@@ -82,12 +90,20 @@ async fn serve() -> Result<(), String> {
             };
             // Changes through the platform: its own secret, next to the lookup address.
             let settings = match std::env::var("DEPLOYVERA_ADMIN_ACTION_TOKEN") {
-                Ok(token) if !token.trim().is_empty() => settings.with_admin_actions(&token)?,
+                Ok(token) if !token.trim().is_empty() => {
+                    let no_unlock = std::env::var("DEPLOYVERA_ADMIN_NO_UNLOCK")
+                        .is_ok_and(|v| v.trim() == "true");
+                    settings.with_admin_actions(&token, no_unlock)?
+                }
                 _ => settings,
             };
             // Optional; a value that is not "lat,lon" stops the start, like the other settings.
             let settings = match std::env::var("ENGINE_SERVER_LOCATION") {
                 Ok(value) if !value.trim().is_empty() => settings.with_server_location(&value)?,
+                _ => settings,
+            };
+            let settings = match std::env::var("COOLIFY_COPY_INTERVAL_MINUTES") {
+                Ok(value) if !value.trim().is_empty() => settings.with_copy_interval(&value)?,
                 _ => settings,
             };
             let coolify = (std::env::var("COOLIFY_API_URL"), std::env::var("COOLIFY_READ_TOKEN"));

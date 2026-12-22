@@ -334,6 +334,204 @@ fn validate_volumes(volumes: &[Volume]) -> Result<(), String> {
     Ok(())
 }
 
+/// Runs once in each new container after it is healthy and before traffic moves to it (database
+/// migrations). A non-zero exit or a timeout fails the release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostDeploy {
+    /// Given to the container's `/bin/sh -c` as one argument.
+    pub command: String,
+    #[serde(default = "default_command_timeout")]
+    pub timeout_seconds: u64,
+}
+
+pub const MAX_COMMAND_BYTES: usize = 2048;
+pub const MAX_COMMAND_TIMEOUT_SECS: u64 = 3600;
+
+pub fn default_command_timeout() -> u64 {
+    300
+}
+
+/// The rules a command of a post-deploy step and of a scheduled task share. The message never
+/// repeats the command: it may hold a secret.
+pub fn check_command(command: &str, timeout_seconds: u64) -> Result<(), String> {
+    if command.trim().is_empty() || command.len() > MAX_COMMAND_BYTES || command.contains('\0') {
+        return Err(format!("command must be 1 to {MAX_COMMAND_BYTES} bytes"));
+    }
+    if !(1..=MAX_COMMAND_TIMEOUT_SECS).contains(&timeout_seconds) {
+        return Err(format!("timeout_seconds must be between 1 and {MAX_COMMAND_TIMEOUT_SECS}"));
+    }
+    Ok(())
+}
+
+/// The engine of a managed database (`spec.database`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DatabaseEngine {
+    Postgres,
+    Redis,
+    /// The fork of Redis: same protocol, variables and URL, its own image.
+    Valkey,
+}
+
+/// A managed database: the engine picks the image, port, user, volume, command and health check
+/// (docs/databases.md). Never changes after creation: the data belongs to one major version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Database {
+    pub engine: DatabaseEngine,
+    /// The image's version tag: `16`/`18` (Postgres), `7`/`7.2`/`8` (Redis), `9` (Valkey).
+    pub version: String,
+}
+
+/// At least this long for a database to become healthy (a first start runs `initdb`, a restart
+/// after a crash replays the journal).
+const DATABASE_START_TIMEOUT_SECS: u64 = 300;
+/// At least this long for a database to close its files when it is stopped.
+const DATABASE_STOP_SECS: u64 = 60;
+
+impl Database {
+    fn check_version(&self) -> Result<(), String> {
+        let supported: &[&str] = match self.engine {
+            DatabaseEngine::Postgres => &["16", "18"],
+            DatabaseEngine::Redis => &["7", "7.2", "8"],
+            DatabaseEngine::Valkey => &["9"],
+        };
+        if supported.contains(&self.version.as_str()) {
+            return Ok(());
+        }
+        Err(format!("database.version must be {} for this engine", supported.join(" or ")))
+    }
+
+    /// The official alpine image: the version's tag, pinned to a digest at deploy time.
+    pub fn image(&self) -> String {
+        match self.engine {
+            DatabaseEngine::Postgres => format!("postgres:{}-alpine", self.version),
+            DatabaseEngine::Redis => format!("redis:{}-alpine", self.version),
+            DatabaseEngine::Valkey => format!("valkey/valkey:{}-alpine", self.version),
+        }
+    }
+
+    pub fn port(&self) -> u16 {
+        match self.engine {
+            DatabaseEngine::Postgres => 5432,
+            DatabaseEngine::Redis | DatabaseEngine::Valkey => 6379,
+        }
+    }
+
+    /// The image's own unprivileged user.
+    fn user(&self) -> &'static str {
+        match self.engine {
+            DatabaseEngine::Postgres => "70:70",
+            DatabaseEngine::Redis | DatabaseEngine::Valkey => "999:1000",
+        }
+    }
+
+    /// Where the image keeps its data. Postgres moved it in 18 (`PGDATA` of the images).
+    fn data_path(&self) -> &'static str {
+        match (self.engine, self.version.as_str()) {
+            (DatabaseEngine::Postgres, "16") => "/var/lib/postgresql/data",
+            (DatabaseEngine::Postgres, _) => "/var/lib/postgresql",
+            (DatabaseEngine::Redis | DatabaseEngine::Valkey, _) => "/data",
+        }
+    }
+
+    fn volumes(&self) -> Vec<Volume> {
+        vec![Volume { name: "data".into(), path: self.data_path().into() }]
+    }
+
+    /// The variable of the workload that holds the password.
+    pub fn password_key(&self) -> &'static str {
+        match self.engine {
+            DatabaseEngine::Postgres => "POSTGRES_PASSWORD",
+            DatabaseEngine::Redis | DatabaseEngine::Valkey => "REDIS_PASSWORD",
+        }
+    }
+
+    /// The container command.
+    ///
+    /// Redis reads its configuration from stdin, so the password is in no process argument;
+    /// through the image's entrypoint, which loads the modules. `maxmemory` leaves room for forks
+    /// below the container's limit.
+    ///
+    /// Postgres: the image skips initialization as soon as `PG_VERSION` exists, so a volume whose
+    /// first `initdb` was killed would start and look healthy. A marker next to the data directory
+    /// is on disk from before that run until it has succeeded; finding it means the server never
+    /// listened, so the data directory is thrown away. The second `sync` keeps it from coming back
+    /// after a power cut. The engine names the data directory itself and writes nothing in an
+    /// image that cannot initialize: a marker next to a live database would delete it.
+    pub fn command(&self, memory_bytes: i64) -> Vec<String> {
+        let data = self.data_path();
+        let server = match self.engine {
+            DatabaseEngine::Valkey => "valkey-server",
+            _ => "redis-server",
+        };
+        let script = match self.engine {
+            DatabaseEngine::Postgres => {
+                // 16 keeps its files in the mount itself by default, which leaves the marker no
+                // place on the volume.
+                let pgdata = match self.version.as_str() {
+                    "16" => format!("{data}/pgdata"),
+                    version => format!("{data}/{version}/docker"),
+                };
+                format!(
+                    "set -e\ncommand -v docker-ensure-initdb.sh >/dev/null\n\
+                     export PGDATA={pgdata}\nmark=$PGDATA.initialising\n\
+                     if [ -e \"$mark\" ]; then rm -rf -- \"$PGDATA\"; fi\n\
+                     if [ ! -s \"$PGDATA/PG_VERSION\" ]; then\n\
+                     mkdir -p \"${{PGDATA%/*}}\"; : > \"$mark\"; sync\n\
+                     docker-ensure-initdb.sh postgres\n\
+                     rm \"$mark\"; sync\n\
+                     fi\n\
+                     exec docker-entrypoint.sh postgres\n"
+                )
+            }
+            DatabaseEngine::Redis | DatabaseEngine::Valkey => format!(
+                "exec docker-entrypoint.sh {server} - <<EOF\n\
+                 requirepass $REDIS_PASSWORD\n\
+                 appendonly yes\n\
+                 dir {data}\n\
+                 maxmemory {}\n\
+                 EOF\n",
+                memory_bytes / 10 * 7
+            ),
+        };
+        vec!["sh".into(), "-c".into(), script]
+    }
+
+    /// The connection URL of the database workload `host`. Passwords hold only characters that
+    /// need no escaping in a URL.
+    pub fn url(&self, host: &str, password: &str) -> String {
+        let port = self.port();
+        match self.engine {
+            DatabaseEngine::Postgres => {
+                format!("postgresql://postgres:{password}@{host}:{port}/postgres")
+            }
+            DatabaseEngine::Redis | DatabaseEngine::Valkey => {
+                format!("redis://default:{password}@{host}:{port}/0")
+            }
+        }
+    }
+
+    /// Run inside the container; exit code 0 is healthy. Postgres over TCP: the server the image
+    /// starts for its first initialization listens on the socket only.
+    pub fn probe(&self) -> &'static [&'static str] {
+        match self.engine {
+            DatabaseEngine::Postgres => &["pg_isready", "-q", "-h", "127.0.0.1"],
+            DatabaseEngine::Redis => &[
+                "sh",
+                "-c",
+                "REDISCLI_AUTH=\"$REDIS_PASSWORD\" redis-cli -h 127.0.0.1 ping | grep -qx PONG",
+            ],
+            DatabaseEngine::Valkey => &[
+                "sh",
+                "-c",
+                "REDISCLI_AUTH=\"$REDIS_PASSWORD\" valkey-cli -h 127.0.0.1 ping | grep -qx PONG",
+            ],
+        }
+    }
+}
+
 /// The `spec` column: everything about running a workload that is not a column of its own.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -347,6 +545,14 @@ pub struct Spec {
     /// looking for a Dockerfile.
     #[serde(deserialize_with = "strategy_from_input")]
     pub strategy: Option<String>,
+    /// Static site: the directory of the repository (relative to the base directory, `/` is all
+    /// of it) that a web server in the container serves, after the build if there is a
+    /// `package.json`. Built with Railpack. Checked by `builder::clean_relative_path`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publish_directory: Option<String>,
+    /// Single page application: unknown paths answer `index.html` instead of 404.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub spa: bool,
     /// Run with a read-only root file system and a small in-memory `/tmp`. Off by default because
     /// many applications write next to their code.
     pub read_only: bool,
@@ -366,6 +572,27 @@ pub struct Spec {
     /// volumes is deployed stop-then-start, never blue/green.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<Volume>,
+    /// Not with `compose`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_deploy: Option<PostDeploy>,
+    /// Set for a managed database; fixed at creation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database: Option<Database>,
+    /// Managed databases this workload can reach; it reaches no other.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub databases: Vec<DatabaseLink>,
+}
+
+pub const MAX_DATABASE_LINKS: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseLink {
+    /// Workload id of the database, also its host name on the private network.
+    pub id: String,
+    /// Variable the engine sets to the connection URL; unset only opens the network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
 }
 
 impl Default for Spec {
@@ -375,6 +602,8 @@ impl Default for Spec {
             limits: Limits::default(),
             drain_seconds: 5,
             strategy: None,
+            publish_directory: None,
+            spa: false,
             read_only: false,
             user: None,
             build: BuildLimits::default(),
@@ -382,6 +611,9 @@ impl Default for Spec {
             compose: None,
             client_ip_mode: ClientIpMode::default(),
             volumes: Vec::new(),
+            post_deploy: None,
+            database: None,
+            databases: Vec::new(),
         }
     }
 }
@@ -402,6 +634,66 @@ pub const MAX_MEMORY_MB: u64 = 65_536;
 pub const MAX_CPUS: f64 = 64.0;
 
 impl Spec {
+    /// Fills in what the engine fixes for a database, before [`Spec::validate`] and storing.
+    pub fn apply_database(&mut self) {
+        let Some(database) = &self.database else { return };
+        if self.volumes.is_empty() {
+            self.volumes = database.volumes();
+        }
+        if self.user.is_none() {
+            self.user = Some(database.user().into());
+        }
+        self.health.timeout_seconds = self.health.timeout_seconds.max(DATABASE_START_TIMEOUT_SECS);
+        self.drain_seconds = self.drain_seconds.max(DATABASE_STOP_SECS);
+    }
+
+    fn validate_database(&self, database: &Database) -> Result<(), String> {
+        database.check_version()?;
+        if self.strategy.is_some() || self.compose.is_some() {
+            return Err("a database takes no strategy or compose".into());
+        }
+        if self.edge != Edge::default() || self.client_ip_mode != ClientIpMode::Header {
+            return Err(
+                "a database is not served by the edge: leave edge and client_ip_mode out".into()
+            );
+        }
+        if self.read_only {
+            return Err("a database cannot be read_only".into());
+        }
+        if self.volumes != database.volumes() || self.user.as_deref() != Some(database.user()) {
+            return Err("the engine sets a database's volumes and user: leave them out".into());
+        }
+        Ok(())
+    }
+
+    fn validate_links(&self) -> Result<(), String> {
+        if self.databases.is_empty() {
+            return Ok(());
+        }
+        if self.database.is_some() || self.compose.is_some() {
+            return Err("spec.databases is for single-container applications only".into());
+        }
+        if self.databases.len() > MAX_DATABASE_LINKS {
+            return Err(format!("at most {MAX_DATABASE_LINKS} databases per workload"));
+        }
+        let (mut ids, mut names) = (Vec::new(), Vec::new());
+        for link in &self.databases {
+            if !valid_workload_id(&link.id) || ids.contains(&&link.id) {
+                return Err("spec.databases: every id must be a workload id, used once".into());
+            }
+            ids.push(&link.id);
+            if let Some(name) = &link.env {
+                if !valid_env_key(name) || names.contains(&name) {
+                    return Err("spec.databases: env must be a variable name (not PORT), \
+                                used once"
+                        .into());
+                }
+                names.push(name);
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !self.health.path.starts_with('/') || self.health.path.contains(char::is_whitespace) {
             return Err("health.path must start with / and contain no spaces".into());
@@ -449,6 +741,14 @@ impl Spec {
         {
             return Err("strategy must be dockerfile, railpack or compose".into());
         }
+        if self.spa && self.publish_directory.is_none() {
+            return Err("spa needs publish_directory".into());
+        }
+        if self.publish_directory.is_some()
+            && self.strategy.as_deref().is_some_and(|s| s != "railpack")
+        {
+            return Err("publish_directory needs the railpack strategy (or none)".into());
+        }
         match (self.strategy.as_deref() == Some(COMPOSE_STRATEGY), &self.compose) {
             (true, None) => return Err("the compose strategy needs spec.compose".into()),
             (false, Some(_)) => return Err("spec.compose needs strategy compose".into()),
@@ -464,10 +764,21 @@ impl Spec {
         if self.compose.is_some() && !self.volumes.is_empty() {
             return Err("volumes cannot be combined with compose: declare them in the file".into());
         }
+        if let Some(step) = &self.post_deploy {
+            if self.compose.is_some() {
+                return Err("post_deploy is not supported for Compose workloads".into());
+            }
+            check_command(&step.command, step.timeout_seconds)
+                .map_err(|error| format!("post_deploy.{error}"))?;
+        }
         validate_volumes(&self.volumes)?;
         if self.user.as_deref().is_some_and(|user| !valid_user(user)) {
             return Err("user must be a numeric uid or uid:gid".into());
         }
+        if let Some(database) = &self.database {
+            self.validate_database(database)?;
+        }
+        self.validate_links()?;
         Ok(())
     }
 }
@@ -675,6 +986,17 @@ mod tests {
     }
 
     #[test]
+    fn a_static_site_is_built_with_railpack_and_spa_needs_a_directory() {
+        let spec = |json: &str| serde_json::from_str::<Spec>(json).unwrap().validate();
+        assert!(spec(r#"{"publish_directory":"dist","spa":true}"#).is_ok());
+        assert!(spec(r#"{"publish_directory":"/","strategy":"nixpacks"}"#).is_ok());
+        assert!(spec(r#"{"spa":true}"#).is_err());
+        assert!(spec(r#"{"publish_directory":"dist","strategy":"dockerfile"}"#).is_err());
+        let stored = serde_json::to_value(Spec::default()).unwrap();
+        assert!(stored.get("publish_directory").is_none() && stored.get("spa").is_none());
+    }
+
+    #[test]
     fn compose_strategy_and_spec_come_together_and_routes_are_checked() {
         let compose = |routes: &str| {
             serde_json::from_str::<Spec>(&format!(
@@ -766,6 +1088,80 @@ mod tests {
         }
         assert!(serde_json::to_value(Spec::default()).unwrap().get("volumes").is_none());
         assert_eq!(volume_name("my-app", "data"), "engine_my-app_data");
+    }
+
+    #[test]
+    fn a_database_spec_is_filled_in_by_the_engine_and_takes_nothing_else() {
+        let database = |json: &str| {
+            let mut spec: Spec = serde_json::from_str(json).unwrap();
+            spec.apply_database();
+            spec
+        };
+        for (engine, version, path, user) in [
+            ("postgres", "16", "/var/lib/postgresql/data", "70:70"),
+            ("postgres", "18", "/var/lib/postgresql", "70:70"),
+            ("redis", "8", "/data", "999:1000"),
+        ] {
+            let spec = database(&format!(
+                r#"{{"database":{{"engine":"{engine}","version":"{version}"}}}}"#
+            ));
+            assert_eq!(spec.validate(), Ok(()), "{engine} {version}");
+            assert_eq!(spec.volumes, [Volume { name: "data".into(), path: path.into() }]);
+            assert_eq!(spec.user.as_deref(), Some(user));
+            assert_eq!((spec.health.timeout_seconds, spec.drain_seconds), (300, 60));
+            // What was stored is accepted again (a PATCH may send it back).
+            let mut again = spec.clone();
+            again.apply_database();
+            assert_eq!(again, spec);
+        }
+        let pg = r#""database":{"engine":"postgres","version":"18"}"#;
+        for extra in [
+            r#""strategy":"dockerfile""#,
+            r#""strategy":"compose","compose":{}"#,
+            r#""edge":{"noindex":true}"#,
+            r#""client_ip_mode":"transparent""#,
+            r#""read_only":true"#,
+            r#""user":"0""#,
+            r#""volumes":[{"name":"data","path":"/elsewhere"}]"#,
+        ] {
+            assert!(database(&format!("{{{pg},{extra}}}")).validate().is_err(), "{extra}");
+        }
+        for (engine, version) in
+            [("postgres", "17"), ("postgres", "18.1"), ("redis", "6"), ("valkey", "8")]
+        {
+            let json = format!(r#"{{"database":{{"engine":"{engine}","version":"{version}"}}}}"#);
+            assert!(database(&json).validate().is_err(), "{engine} {version}");
+        }
+        assert!(
+            serde_json::from_str::<Spec>(r#"{"database":{"engine":"mysql","version":"8"}}"#)
+                .is_err()
+        );
+        assert!(serde_json::to_value(Spec::default()).unwrap().get("database").is_none());
+    }
+
+    #[test]
+    fn the_redis_family_has_the_images_production_runs() {
+        for (engine, version, image, server) in [
+            (DatabaseEngine::Redis, "7", "redis:7-alpine", "redis-server"),
+            (DatabaseEngine::Redis, "7.2", "redis:7.2-alpine", "redis-server"),
+            (DatabaseEngine::Valkey, "9", "valkey/valkey:9-alpine", "valkey-server"),
+        ] {
+            let database = Database { engine, version: version.into() };
+            assert!(database.check_version().is_ok());
+            assert_eq!(database.image(), image);
+            let command = database.command(100 << 20).join(" ");
+            assert!(command.contains(&format!("docker-entrypoint.sh {server} - ")), "{command}");
+        }
+        let valkey = Database { engine: DatabaseEngine::Valkey, version: "8".into() };
+        assert!(valkey.check_version().is_err());
+    }
+
+    #[test]
+    fn redis_gets_its_password_from_the_environment_not_from_its_arguments() {
+        let redis = Database { engine: DatabaseEngine::Redis, version: "8".into() };
+        let command = redis.command(100 << 20);
+        assert!(command[2].contains("requirepass $REDIS_PASSWORD\n"), "{command:?}");
+        assert!(command[2].contains("maxmemory 73400320\n"), "{command:?}");
     }
 
     #[test]
@@ -943,6 +1339,25 @@ mod tests {
         assert_eq!(EnvScope::parse("both"), Some(EnvScope::Both));
         assert_eq!(EnvScope::parse("secret"), None);
         assert!(EnvScope::Build.at_build() && !EnvScope::Runtime.at_build());
+    }
+
+    #[test]
+    fn post_deploy_is_optional_bounded_and_not_for_compose() {
+        let spec: Spec =
+            serde_json::from_str(r#"{"post_deploy":{"command":"./migrate"}}"#).unwrap();
+        assert_eq!(spec.post_deploy.as_ref().unwrap().timeout_seconds, 300);
+        assert!(spec.validate().is_ok());
+        assert!(serde_json::to_value(Spec::default()).unwrap().get("post_deploy").is_none());
+        for bad in [
+            r#"{"post_deploy":{"command":"  "}}"#.to_owned(),
+            r#"{"post_deploy":{"command":"x","timeout_seconds":0}}"#.to_owned(),
+            r#"{"post_deploy":{"command":"x","timeout_seconds":3601}}"#.to_owned(),
+            format!(r#"{{"post_deploy":{{"command":"{}"}}}}"#, "x".repeat(2049)),
+            r#"{"strategy":"compose","compose":{},"post_deploy":{"command":"x"}}"#.to_owned(),
+        ] {
+            let spec: Spec = serde_json::from_str(&bad).unwrap();
+            assert!(spec.validate().is_err(), "{bad}");
+        }
     }
 
     #[test]

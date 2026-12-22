@@ -6,6 +6,7 @@
 
 use super::coolify::{Data, Item};
 use super::pages::{esc, pill};
+use super::ui::{card, dot, status_look};
 use contract::host::Snapshot;
 use std::fmt::Write;
 
@@ -14,17 +15,17 @@ fn cell(item: &Item, key: &str) -> String {
 }
 
 pub fn status_pill(status: &str) -> String {
-    let class = if status.starts_with("running") && !status.contains("unhealthy") {
-        "ok"
-    } else if status.starts_with("running")
-        || status.starts_with("starting")
-        || status.starts_with("restarting")
-    {
-        "warn"
-    } else {
-        "mute"
-    };
-    pill(class, if status.is_empty() { "-" } else { status })
+    let (class, word) = status_look(status);
+    dot(class, &word)
+}
+
+/// Coolify sends switches as `true` and `false`.
+fn yes_no(item: &Item, key: &str) -> String {
+    match item.get(key).map(String::as_str) {
+        Some("true") => "evet".to_owned(),
+        Some("false") => "hayır".to_owned(),
+        _ => cell(item, key),
+    }
 }
 
 fn matches(item: &Item, query: &str) -> bool {
@@ -42,30 +43,32 @@ fn host_links(item: &Item, snapshot: &Snapshot) -> String {
                 "<a class=\"mono\" href=\"/host/c/{}\">{}</a> {}",
                 esc(&c.id),
                 esc(&c.name.chars().take(24).collect::<String>()),
-                pill(super::host::state_look(c).0, &c.state)
+                dot(super::host::state_look(c).0, &super::host::state_look(c).1)
             )
         })
         .collect();
-    if links.is_empty() { "no container".to_owned() } else { links.join("<br>") }
+    if links.is_empty() { "konteyner yok".to_owned() } else { links.join("<br>") }
 }
 
 fn table(out: &mut String, title: &str, head: &[&str], rows: Vec<Vec<String>>) {
     if rows.is_empty() {
         return;
     }
-    let _ = write!(out, "<h2>{}</h2><table><tr>", esc(title));
+    let heading = esc(title);
+    let mut html = String::from("<table><tr>");
     for h in head {
-        let _ = write!(out, "<th>{h}</th>");
+        let _ = write!(html, "<th>{h}</th>");
     }
-    out.push_str("</tr>");
+    html.push_str("</tr>");
     for row in rows {
-        out.push_str("<tr>");
+        html.push_str("<tr>");
         for c in row {
-            let _ = write!(out, "<td>{c}</td>");
+            let _ = write!(html, "<td>{c}</td>");
         }
-        out.push_str("</tr>");
+        html.push_str("</tr>");
     }
-    out.push_str("</table>");
+    html.push_str("</table>");
+    out.push_str(&card(&heading, "", &html));
 }
 
 pub fn page(data: &Data, snapshot: &Snapshot, query: &str, notes: &[String]) -> String {
@@ -76,18 +79,20 @@ pub fn page(data: &Data, snapshot: &Snapshot, query: &str, notes: &[String]) -> 
     }
     let _ = write!(
         out,
-        "<form method=\"get\" action=\"/coolify\" class=\"find\"><input name=\"q\" value=\"{}\" maxlength=\"80\" placeholder=\"search name, uuid, domain, status\">\
-         <button>Search</button> <a href=\"/coolify?refresh=1\">Refresh from Coolify</a> <a href=\"/verify\">Doğrulama</a></form>",
+        "<form method=\"get\" action=\"/coolify\" class=\"find\"><input name=\"q\" value=\"{}\" maxlength=\"80\" placeholder=\"ad, uuid, alan adı veya durum ara\">\
+         <button>Ara</button> <a class=\"btn\" href=\"/coolify?refresh=1\">Coolify'dan yenile</a> <a class=\"btn\" href=\"/verify\">Doğrulama</a></form>",
         esc(&query)
     );
     table(
         &mut out,
-        "Servers",
-        &["Name", "IP", "Reachable", "Usable"],
+        "Sunucular",
+        &["Ad", "IP", "Erişilebilir", "Kullanılabilir"],
         data.servers
             .iter()
             .filter(|i| matches(i, &query))
-            .map(|i| vec![cell(i, "name"), cell(i, "ip"), cell(i, "reachable"), cell(i, "usable")])
+            .map(|i| {
+                vec![cell(i, "name"), cell(i, "ip"), yes_no(i, "reachable"), yes_no(i, "usable")]
+            })
             .collect(),
     );
     let mut placed: Vec<&Item> = Vec::new();
@@ -112,7 +117,7 @@ pub fn page(data: &Data, snapshot: &Snapshot, query: &str, notes: &[String]) -> 
         loose(&data.databases, &placed),
         loose(&data.services, &placed),
     );
-    section(&mut out, "Not in a known project", &apps, &dbs, &svcs, snapshot, &query);
+    section(&mut out, "Bilinen bir projede olmayanlar", &apps, &dbs, &svcs, snapshot, &query);
 
     let name_of = |uuid: &str| {
         data.databases
@@ -124,8 +129,8 @@ pub fn page(data: &Data, snapshot: &Snapshot, query: &str, notes: &[String]) -> 
     };
     table(
         &mut out,
-        "Scheduled backups",
-        &["Database", "Schedule", "Enabled", "Last execution", "Size", "When"],
+        "Zamanlanmış yedekler",
+        &["Veritabanı", "Zamanlama", "Açık", "Son çalışma", "Boyut", "Zaman"],
         data.backups
             .iter()
             .filter_map(|b| {
@@ -136,16 +141,14 @@ pub fn page(data: &Data, snapshot: &Snapshot, query: &str, notes: &[String]) -> 
                 let row = vec![
                     esc(&name_of(&b.database)),
                     cell(&b.item, "frequency"),
-                    cell(&b.item, "enabled"),
-                    last.map_or("never".to_owned(), |e| {
-                        pill(
-                            if e.get("status").is_some_and(|s| s == "success") {
-                                "ok"
-                            } else {
-                                "bad"
-                            },
-                            e.get("status").map_or("?", String::as_str),
-                        )
+                    yes_no(&b.item, "enabled"),
+                    last.map_or("hiç".to_owned(), |e| {
+                        match e.get("status").map_or("?", String::as_str) {
+                            "success" => dot("ok", "Başarılı"),
+                            "running" => dot("warn", "Çalışıyor"),
+                            "failed" => dot("bad", "Başarısız"),
+                            other => dot("bad", other),
+                        }
                     }),
                     last.map_or("-".to_owned(), |e| cell(e, "size")),
                     last.map_or("-".to_owned(), |e| cell(e, "created_at")),
@@ -159,15 +162,15 @@ pub fn page(data: &Data, snapshot: &Snapshot, query: &str, notes: &[String]) -> 
     );
     table(
         &mut out,
-        "Deployment queue",
-        &["Application", "Status", "Commit", "Created"],
+        "Yayın kuyruğu",
+        &["Uygulama", "Durum", "Commit", "Oluşturulma"],
         data.deployments
             .iter()
             .filter(|i| matches(i, &query))
             .map(|i| {
                 vec![
                     cell(i, "application"),
-                    cell(i, "status"),
+                    esc(super::inventory::deploy_word(i.get("status").map_or("-", String::as_str))),
                     format!("<span class=\"mono\">{}</span>", cell(i, "commit")),
                     cell(i, "created_at"),
                 ]
@@ -198,8 +201,8 @@ fn section(
     }
     table(
         out,
-        &format!("{title}: applications"),
-        &["Name", "Domain", "Repository", "Build", "Status", "Limits", "Container"],
+        &format!("{title}: uygulamalar"),
+        &["Ad", "Alan adı", "Depo", "Derleme", "Durum", "Sınırlar", "Konteyner"],
         apps.iter()
             .map(|i| {
                 vec![
@@ -208,7 +211,7 @@ fn section(
                     format!("{} @ {}", cell(i, "git_repository"), cell(i, "git_branch")),
                     cell(i, "build_pack"),
                     status_pill(i.get("status").map_or("", String::as_str)),
-                    format!("{} / {} cpu", cell(i, "limits_memory"), cell(i, "limits_cpus")),
+                    format!("{} / {} işlemci", cell(i, "limits_memory"), cell(i, "limits_cpus")),
                     host_links(i, snapshot),
                 ]
             })
@@ -216,8 +219,8 @@ fn section(
     );
     table(
         out,
-        &format!("{title}: databases"),
-        &["Name", "Type", "Status", "Public", "Port", "Container"],
+        &format!("{title}: veritabanları"),
+        &["Ad", "Tür", "Durum", "Dışa açık", "Port", "Konteyner"],
         dbs.iter()
             .map(|i| {
                 vec![
@@ -225,9 +228,9 @@ fn section(
                     cell(i, "type"),
                     status_pill(i.get("status").map_or("", String::as_str)),
                     if i.get("is_public").is_some_and(|v| v == "true") {
-                        pill("bad", "public")
+                        pill("bad", "açık")
                     } else {
-                        "no".to_owned()
+                        "hayır".to_owned()
                     },
                     cell(i, "public_port"),
                     host_links(i, snapshot),
@@ -237,8 +240,8 @@ fn section(
     );
     table(
         out,
-        &format!("{title}: services"),
-        &["Name", "Status", "Container"],
+        &format!("{title}: servisler"),
+        &["Ad", "Durum", "Konteyner"],
         svcs.iter()
             .map(|i| {
                 vec![

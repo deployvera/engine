@@ -86,21 +86,21 @@ pub fn check(id: &str, allowed: bool, needed: Scope, confirm: Confirm) -> Result
         return refuse(
             StatusCode::FORBIDDEN,
             format!(
-                "{id} belongs to the shadow-build automation and is read-only here; \
-                 the console never changes workloads named {SHADOW_PREFIX}*"
+                "{id} deneme derlemesi otomasyonuna ait, burada salt okunur; \
+                 {SHADOW_PREFIX}* adlı uygulamalar buradan değiştirilmez"
             ),
         );
     }
     if !allowed {
         return refuse(
             StatusCode::FORBIDDEN,
-            format!("this session's token lacks the {} scope", needed.name()),
+            format!("bu oturumun anahtarında {} yetkisi yok", needed.name()),
         );
     }
     match confirm {
         Confirm::Typed(typed) if typed.trim() != id => refuse(
             StatusCode::BAD_REQUEST,
-            format!("confirmation missing: type the workload id ({id}) exactly to continue"),
+            format!("onay eksik: devam etmek için uygulama kimliğini ({id}) aynen yaz"),
         ),
         _ => Ok(()),
     }
@@ -109,16 +109,25 @@ pub fn check(id: &str, allowed: bool, needed: Scope, confirm: Confirm) -> Result
 /// Text of the green line after a successful redirect; unknown codes show nothing.
 pub fn notice(code: &str) -> Option<&'static str> {
     Some(match code {
-        "created" => "Workload created. Deploy it to build and start it.",
-        "edited" => "Changes saved. They reach the container at the next deploy or restart.",
-        "unchanged" => "Nothing was changed.",
-        "deploy" => "Deploy queued.",
-        "restart" => "Restart queued.",
-        "stop" => "Stopped.",
-        "start" => "Started.",
-        "rollback" => "Rollback queued.",
-        "env_set" => "Variable saved. Runtime variables apply at the next deploy or restart.",
-        "env_removed" => "Variable removed. The change applies at the next deploy or restart.",
+        "created" => "Uygulama oluşturuldu. Çalışması için yayınla.",
+        "edited" => "Kaydedildi. Bir sonraki yayında veya yeniden başlatmada geçerli olur.",
+        "unchanged" => "Değişen bir şey yok.",
+        "deploy" => "Yayın sıraya alındı.",
+        "restart" => "Yeniden başlatma sıraya alındı.",
+        "stop" => "Durduruldu.",
+        "start" => "Başlatıldı.",
+        "rollback" => "Eski sürüme dönüş sıraya alındı.",
+        "env_set" => {
+            "Değişken kaydedildi. Bir sonraki yayında veya yeniden başlatmada geçerli olur."
+        }
+        "env_removed" => {
+            "Değişken silindi. Bir sonraki yayında veya yeniden başlatmada geçerli olur."
+        }
+        "task_saved" => "Görev kaydedildi.",
+        "task_enabled" => "Görev açıldı.",
+        "task_disabled" => "Görev kapatıldı.",
+        "task_removed" => "Görev silindi. Şu an çalışan varsa durmaz.",
+        "task_run" => "Görev sıraya alındı. Sonucu görmek için sayfayı yenile.",
         _ => return None,
     })
 }
@@ -156,7 +165,7 @@ mod tests {
         // Even an admin (allowed) cannot touch shadow-*.
         let shadow = ok("shadow-1", true, Confirm::NotNeeded).unwrap_err();
         assert_eq!(shadow.status, StatusCode::FORBIDDEN);
-        assert!(shadow.why.contains("shadow-build automation"));
+        assert!(shadow.why.contains("deneme derlemesi otomasyonu"));
         assert_eq!(ok("app", false, Confirm::NotNeeded).unwrap_err().status, StatusCode::FORBIDDEN);
         assert_eq!(ok("app", true, Confirm::NotNeeded), Ok(()));
         assert_eq!(ok("app", true, Confirm::Typed("app")), Ok(()));

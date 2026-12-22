@@ -12,6 +12,7 @@
 use super::coolify::{Data, Item};
 use super::owners::Owner;
 use super::pages::{csrf_field, esc, pill};
+use super::ui::{card, empty};
 use contract::host::is_resource_uuid;
 use contract::model::valid_workload_id;
 use sha2::{Digest, Sha256};
@@ -40,6 +41,11 @@ pub struct Proposal {
     pub base_directory: Option<String>,
     /// `Source::Git.dockerfile`: unset is `Dockerfile` at the base directory.
     pub dockerfile: Option<String>,
+    /// `spec.publish_directory`: set for a static site (Coolify's static build pack or its "is
+    /// static" switch).
+    pub publish_directory: Option<String>,
+    /// `spec.spa`.
+    pub spa: bool,
     /// SHA-256 of the mapped fields; a different one later means Coolify changed.
     pub hash: String,
     pub notes: Vec<String>,
@@ -63,14 +69,19 @@ fn hash_of(
     port: Option<i32>,
     base: Option<&str>,
     dockerfile: Option<&str>,
+    site: Option<(&str, bool)>,
 ) -> String {
-    let text = format!(
+    let mut text = format!(
         "{url}\n{}\n{strategy}\n{}\n{}\n{}",
         git_ref.unwrap_or(""),
         port.map_or(0, i32::from),
         base.unwrap_or(""),
         dockerfile.unwrap_or("")
     );
+    // Only for static sites: the hashes of rows imported before them stay as they are.
+    if let Some((publish, spa)) = site {
+        let _ = write!(text, "\n{publish}\n{spa}");
+    }
     Sha256::digest(text.as_bytes()).iter().fold(String::with_capacity(64), |mut out, byte| {
         let _ = write!(out, "{byte:02x}");
         out
@@ -111,6 +122,24 @@ fn layout(item: &Item, strategy: &str) -> Result<(Option<String>, Option<String>
     Ok((base, dockerfile))
 }
 
+/// The publish directory and SPA switch of a static site, `(None, false)` for anything else. The
+/// switches (`is_static`, `is_spa`) come from the application's own page; see `import_routes`.
+fn static_of(item: &Item, pack: &str) -> Result<(Option<String>, bool), Unsupported> {
+    let flag = |key: &str| item.get(key).is_some_and(|v| v == "true");
+    if item.contains_key("settings_unknown") {
+        return Err(no("settings", "Coolify bunun statik site olup olmadığını söylemedi"));
+    }
+    if pack != "static" && (pack == "dockerfile" || !flag("is_static")) {
+        return Ok((None, false));
+    }
+    let publish = item.get("publish_directory").map_or("", |v| v.trim());
+    let publish = if publish.is_empty() { "/" } else { publish };
+    builder::clean_relative_path(publish).map_err(|error| {
+        no("unsupported_path", format!("publish_directory {publish:?}: {error}"))
+    })?;
+    Ok((Some(publish.to_owned()), flag("is_spa")))
+}
+
 /// The first of `ports_exposes` (`3000` or `3000,8080`) and a note when there was more or none.
 fn port_of(item: &Item, notes: &mut Vec<String>) -> Option<i32> {
     let list = item.get("ports_exposes").map_or("", |v| v.trim());
@@ -118,9 +147,9 @@ fn port_of(item: &Item, notes: &mut Vec<String>) -> Option<i32> {
     let first =
         ports.next().and_then(|p| p.parse::<i32>().ok()).filter(|p| (1..=65535).contains(p));
     if first.is_none() {
-        notes.push("no usable port in Coolify".to_owned());
+        notes.push("Coolify'da kullanılabilir port yok".to_owned());
     } else if ports.next().is_some() {
-        notes.push(format!("several ports ({list}); the first one is used"));
+        notes.push(format!("birden çok port ({list}); ilki kullanılır"));
     }
     first
 }
@@ -130,51 +159,52 @@ pub fn propose(item: &Item, allow_local: bool) -> Result<Proposal, Unsupported> 
     let uuid = item.get("uuid").map_or("", String::as_str);
     let id = workload_id(uuid);
     if !is_resource_uuid(uuid) || !valid_workload_id(&id) {
-        return Err(no("id", "the Coolify uuid does not make a valid workload id"));
+        return Err(no("id", "Coolify uuid'sinden geçerli bir uygulama kimliği çıkmıyor"));
     }
     let pack = item.get("build_pack").map_or("", |v| v.trim()).to_ascii_lowercase();
     let strategy = match pack.as_str() {
         "dockerfile" => "dockerfile",
-        "nixpacks" | "railpack" => "railpack",
-        "static" => {
-            return Err(no("static", "static sites: the engine has no static strategy yet"));
-        }
+        "nixpacks" | "railpack" | "static" => "railpack",
         "dockercompose" => {
-            return Err(no("compose", "Docker Compose applications are not supported yet"));
+            return Err(no("compose", "Docker Compose uygulamaları henüz desteklenmiyor"));
         }
         "dockerimage" => {
             return Err(no(
                 "image",
-                "image applications are not imported yet (no registry credentials are copied)",
+                "imaj uygulamaları henüz içe aktarılmıyor (registry bilgileri kopyalanmaz)",
             ));
         }
         "" => {
             return Err(no(
                 "build_pack",
-                "Coolify did not say which build pack the application uses",
+                "Coolify uygulamanın hangi derleme yöntemini kullandığını söylemedi",
             ));
         }
-        other => return Err(no("build_pack", format!("unknown build pack {other:?}"))),
+        other => return Err(no("build_pack", format!("bilinmeyen derleme yöntemi {other:?}"))),
     };
     let (base_directory, dockerfile) = layout(item, strategy)?;
+    let (publish_directory, spa) = static_of(item, &pack)?;
     let mut notes = Vec::new();
+    if publish_directory.is_some() {
+        notes.push("statik site; özel nginx ayarı ve komutlar kopyalanmaz".into());
+    }
     let repo = item.get("git_repository").map_or("", |v| v.trim());
     let url = if is_short_repo(repo) {
-        notes.push("repository is given as owner/repo; github.com is assumed".to_owned());
+        notes.push("depo owner/repo olarak verilmiş; github.com varsayıldı".to_owned());
         format!("https://github.com/{repo}")
     } else {
         repo.to_owned()
     };
     builder::validate_git_url(&url, allow_local).map_err(|_| {
-        no("git_url", "the repository is not an https:// URL (ssh deploy keys are not supported)")
+        no("git_url", "depo https:// adresi değil (ssh yayın anahtarları desteklenmiyor)")
     })?;
     let branch = item.get("git_branch").map_or("", |v| v.trim());
     let git_ref = (!branch.is_empty()).then(|| branch.to_owned());
     if let Some(git_ref) = &git_ref {
-        builder::validate_ref(git_ref)
-            .map_err(|_| no("git_ref", "the branch name is not accepted"))?;
+        builder::validate_ref(git_ref).map_err(|_| no("git_ref", "dal adı kabul edilmiyor"))?;
     }
-    let port = port_of(item, &mut notes);
+    // Coolify serves a static site on port 80 whatever `ports_exposes` says.
+    let port = if publish_directory.is_some() { Some(80) } else { port_of(item, &mut notes) };
     let hash = hash_of(
         &url,
         git_ref.as_deref(),
@@ -182,6 +212,7 @@ pub fn propose(item: &Item, allow_local: bool) -> Result<Proposal, Unsupported> 
         port,
         base_directory.as_deref(),
         dockerfile.as_deref(),
+        publish_directory.as_deref().map(|publish| (publish, spa)),
     );
     Ok(Proposal {
         workload_id: id,
@@ -191,6 +222,8 @@ pub fn propose(item: &Item, allow_local: bool) -> Result<Proposal, Unsupported> 
         port,
         base_directory,
         dockerfile,
+        publish_directory,
+        spa,
         hash,
         notes,
     })
@@ -282,8 +315,8 @@ fn projects_by_environment(data: &Data) -> HashMap<String, (String, String)> {
 }
 
 fn database_reason(item: &Item) -> String {
-    let kind = item.get("type").map_or("database", String::as_str);
-    format!("{kind}: not supported yet (no volumes, no backups in the engine)")
+    let kind = item.get("type").map_or("veritabanı", String::as_str);
+    format!("{kind}: henüz desteklenmiyor (motorda volume ve yedek yok)")
 }
 
 pub fn plan<'a>(
@@ -330,7 +363,7 @@ pub fn plan<'a>(
     }
     for item in &data.services {
         let (project, _, platform) = place(item);
-        let reason = "Coolify services (compose stacks): not supported yet".to_owned();
+        let reason = "Coolify servisleri (compose): henüz desteklenmiyor".to_owned();
         others.push(Other { kind: "service", item, project, platform, reason });
     }
     Plan { apps, others }
@@ -338,11 +371,11 @@ pub fn plan<'a>(
 
 fn state_pill(row: &Row) -> String {
     match row.state() {
-        State::New if row.outcome.is_ok() => pill("mute", "not imported"),
-        State::New => pill("warn", "unsupported"),
-        State::UpToDate => pill("ok", "imported"),
-        State::Changed => pill("warn", "Coolify changed"),
-        State::Unmappable => pill("bad", "imported, now unsupported"),
+        State::New if row.outcome.is_ok() => pill("mute", "aktarılmadı"),
+        State::New => pill("warn", "desteklenmiyor"),
+        State::UpToDate => pill("ok", "aktarıldı"),
+        State::Changed => pill("warn", "Coolify tarafı değişti"),
+        State::Unmappable => pill("bad", "aktarıldı, artık desteklenmiyor"),
     }
 }
 
@@ -352,10 +385,12 @@ fn source_cell(proposal: &Proposal) -> String {
         value.as_ref().map_or(String::new(), |v| format!("<br>{label} {}", esc(v)))
     };
     format!(
-        "<span class=\"mono\">{}</span>{at}{}{}",
+        "<span class=\"mono\">{}</span>{at}{}{}{}{}",
         esc(&proposal.url),
-        part("dir", &proposal.base_directory),
-        part("Dockerfile", &proposal.dockerfile)
+        part("klasör", &proposal.base_directory),
+        part("Dockerfile", &proposal.dockerfile),
+        part("yayın klasörü", &proposal.publish_directory),
+        if proposal.spa { " (SPA)" } else { "" }
     )
 }
 
@@ -396,19 +431,19 @@ fn app_row(out: &mut String, row: &Row) {
     if let Some(m) = row.mapping {
         let _ = write!(
             extra,
-            "<br><span class=\"meta\">{} by {}, {} variable names kept</span>",
+            "<br><span class=\"meta\">{}, {} tarafından; {} değişken adı saklandı</span>",
             esc(&m.imported_at),
             esc(&m.imported_by),
             m.env_names.len()
         );
         if m.serving && row.state() == State::Changed {
-            extra.push_str("<br><span class=\"bad\">this workload serves traffic now; a re-import changes it</span>");
+            extra.push_str("<br><span class=\"bad\">bu uygulama şu an trafik alıyor; yeniden aktarmak onu değiştirir</span>");
         }
     }
     let tick = if row.actionable() {
         let on = if row.preselected() { " checked" } else { "" };
         format!(
-            "<input type=\"checkbox\" name=\"u\" value=\"{}\"{on} aria-label=\"import {}\">",
+            "<input type=\"checkbox\" name=\"u\" value=\"{}\"{on} aria-label=\"{} içe aktarılsın\">",
             esc(uuid),
             esc(name)
         )
@@ -426,17 +461,17 @@ fn app_row(out: &mut String, row: &Row) {
     );
 }
 
-const APP_HEAD: &str = "<table><tr><th></th><th>Application</th><th>Engine id</th><th>Owner</th><th>Project / env</th><th>Source</th><th>Strategy</th><th>Port</th><th>State</th><th>Notes</th></tr>";
+const APP_HEAD: &str = "<table><tr><th></th><th>Uygulama</th><th>Motor kimliği</th><th>Sahibi</th><th>Proje / ortam</th><th>Kaynak</th><th>Yöntem</th><th>Port</th><th>Durum</th><th>Notlar</th></tr>";
 
 fn other_table(out: &mut String, others: &[&Other]) {
     out.push_str(
-        "<table><tr><th>Kind</th><th>Name</th><th>Project</th><th>Status</th><th>Reason</th></tr>",
+        "<table><tr><th>Tür</th><th>Ad</th><th>Proje</th><th>Durum</th><th>Sebep</th></tr>",
     );
     for o in others {
         let _ = write!(
             out,
             "<tr><td>{}</td><td>{}<br><span class=\"mono meta\">{}</span></td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            o.kind,
+            super::inventory::kind_label(if o.kind == "database" { "db" } else { o.kind }),
             esc(o.item.get("name").map_or("-", String::as_str)),
             esc(&short(o.item.get("uuid").map_or("", String::as_str))),
             esc(&o.project),
@@ -454,12 +489,12 @@ pub fn page(plan: &Plan, csrf: &str, can_write: bool, notes: &[String]) -> Strin
     let count = |f: &dyn Fn(&Row) -> bool| plan.apps.iter().filter(|r| f(r)).count();
     let _ = write!(
         out,
-        "<p>A manual copy of Coolify <b>application definitions</b> into engine workloads, so projects can be cut over one by one later. \
-         Nothing changes in Coolify (read-only token, GET only) and nothing starts: a created workload has <b>0 replicas and no hosts</b> \
-         (Coolify keeps the domains until the cutover), and only the <b>names</b> of environment variables are recorded, never their values. \
-         This page is a dry run until you import.</p>\
-         <p class=\"meta\">{} applications: {} not imported, {} changed in Coolify since the import, {} up to date, {} unsupported. \
-         {} databases and services are listed below and not supported yet.</p>",
+        "<p>Coolify'daki <b class=\"mono\">uygulama tanımlarını</b> elle motora kopyalar; böylece projeler sonra tek tek taşınabilir. \
+         Coolify'da hiçbir şey değişmez (salt okunur anahtar, yalnız GET) ve hiçbir şey başlamaz: oluşan uygulamanın <b class=\"mono\">kopyası ve alan adı yoktur</b> \
+         (geçişe kadar alan adları Coolify'da kalır). Ortam değişkenlerinin yalnız <b class=\"mono\">adları</b> kaydedilir, değerleri asla. \
+         Sen içe aktarana kadar bu sayfa yalnız önizlemedir.</p>\
+         <p class=\"meta\">{} uygulama: {} aktarılmadı, {} aktarımdan sonra Coolify'da değişmiş, {} güncel, {} desteklenmiyor. \
+         {} veritabanı ve servis aşağıda listeli, henüz desteklenmiyor.</p>",
         plan.apps.len(),
         count(&|r| r.state() == State::New && r.outcome.is_ok()),
         count(&|r| r.state() == State::Changed),
@@ -468,47 +503,52 @@ pub fn page(plan: &Plan, csrf: &str, can_write: bool, notes: &[String]) -> Strin
         plan.others.len(),
     );
     let (platform, customers): (Vec<&Row>, Vec<&Row>) = plan.apps.iter().partition(|r| r.platform);
-    let _ = write!(
-        out,
-        "<form method=\"post\" action=\"/import\">{}<h2>Applications</h2>",
-        csrf_field(csrf)
-    );
-    if customers.is_empty() {
-        out.push_str("<p>No customer applications.</p>");
+    let apps_table = |rows: &[&Row]| {
+        let mut table = APP_HEAD.to_owned();
+        rows.iter().for_each(|row| app_row(&mut table, row));
+        table.push_str("</table>");
+        table
+    };
+    let _ = write!(out, "<form method=\"post\" action=\"/import\">{}", csrf_field(csrf));
+    let body = if customers.is_empty() {
+        empty("Müşteri uygulaması yok.")
     } else {
-        out.push_str(APP_HEAD);
-        customers.iter().for_each(|row| app_row(&mut out, row));
-        out.push_str("</table>");
-    }
+        apps_table(&customers)
+    };
+    out.push_str(&card("Uygulamalar", "", &body));
     if !platform.is_empty() {
-        let _ = write!(
-            out,
-            "<h2>Platform resources (Coolify project {})</h2><p class=\"meta\">DeployVera's own services. Never ticked by default.</p>",
-            esc(PLATFORM_PROJECT)
-        );
-        out.push_str(APP_HEAD);
-        platform.iter().for_each(|row| app_row(&mut out, row));
-        out.push_str("</table>");
+        out.push_str(&card(
+            &format!("Platform kaynakları (Coolify projesi {})", esc(PLATFORM_PROJECT)),
+            "DeployVera'nın kendi servisleri. Varsayılan olarak hiçbiri işaretli gelmez.",
+            &apps_table(&platform),
+        ));
     }
     if can_write {
         let _ = write!(
             out,
-            "<p>Ticked rows are created (or, when Coolify changed, updated: source, port and strategy only; replicas, hosts and every other setting stay). \
-             At most {MAX_PER_IMPORT} rows at a time. Type <code>import N</code>, N being the number of ticked rows.</p>\
-             <p><input name=\"confirm\" autocomplete=\"off\" required placeholder=\"import N\"> <button>Import ticked rows</button></p>"
+            "<p>İşaretli satırlar oluşturulur (Coolify'da değiştiyse güncellenir: yalnız kaynak, port ve yöntem; kopya sayısı, alan adları ve diğer ayarlar kalır). \
+             Bir seferde en fazla {MAX_PER_IMPORT} satır. Onaylamak için <code>import N</code> yaz; N işaretli satır sayısıdır.</p>\
+             <p><input name=\"confirm\" autocomplete=\"off\" required placeholder=\"import N\"> <button>İşaretlileri içe aktar</button></p>"
         );
     } else {
-        out.push_str("<p class=\"meta\">Importing needs a token with the <code>write</code> scope; this session can only look.</p>");
+        out.push_str("<p class=\"meta\">İçe aktarmak için <code>write</code> yetkili anahtar gerekir; bu oturum yalnız bakabilir.</p>");
     }
     out.push_str("</form>");
     if !plan.others.is_empty() {
         let (platform, rest): (Vec<&Other>, Vec<&Other>) =
             plan.others.iter().partition(|o| o.platform);
-        out.push_str("<h2>Not supported yet</h2>");
-        other_table(&mut out, &rest);
+        let table = |others: &[&Other]| {
+            let mut html = String::new();
+            other_table(&mut html, others);
+            html
+        };
+        out.push_str(&card("Henüz desteklenmeyenler", "", &table(&rest)));
         if !platform.is_empty() {
-            out.push_str("<h2>Not supported yet: platform resources</h2>");
-            other_table(&mut out, &platform);
+            out.push_str(&card(
+                "Henüz desteklenmeyenler: platform kaynakları",
+                "",
+                &table(&platform),
+            ));
         }
     }
     out
@@ -534,8 +574,8 @@ pub struct Done {
 pub fn result_page(done: &[Done]) -> String {
     let n = |f: fn(&Outcome) -> bool| done.iter().filter(|d| f(&d.outcome)).count();
     let mut out = format!(
-        "<p><a href=\"/import\">&larr; Import</a></p><p>{} created, {} updated, {} skipped, {} failed. \
-         Nothing was changed in Coolify and nothing was started.</p><table><tr><th>Application</th><th>Engine id</th><th>Result</th></tr>",
+        "<p><a href=\"/import\">&larr; İçe aktar</a></p><p>{} oluşturuldu, {} güncellendi, {} atlandı, {} başarısız. \
+         Coolify'da hiçbir şey değişmedi, hiçbir şey başlatılmadı.</p><table><tr><th>Uygulama</th><th>Motor kimliği</th><th>Sonuç</th></tr>",
         n(|o| *o == Outcome::Created),
         n(|o| *o == Outcome::Updated),
         n(|o| matches!(o, Outcome::Skipped(_))),
@@ -543,10 +583,10 @@ pub fn result_page(done: &[Done]) -> String {
     );
     for d in done {
         let result = match &d.outcome {
-            Outcome::Created => pill("ok", "created"),
-            Outcome::Updated => pill("ok", "updated"),
-            Outcome::Skipped(why) => format!("{} {}", pill("mute", "skipped"), esc(why)),
-            Outcome::Failed(why) => format!("{} {}", pill("bad", "failed"), esc(why)),
+            Outcome::Created => pill("ok", "oluşturuldu"),
+            Outcome::Updated => pill("ok", "güncellendi"),
+            Outcome::Skipped(why) => format!("{} {}", pill("mute", "atlandı"), esc(why)),
+            Outcome::Failed(why) => format!("{} {}", pill("bad", "başarısız"), esc(why)),
         };
         let note = if d.note.is_empty() {
             String::new()
@@ -655,9 +695,29 @@ mod tests {
     }
 
     #[test]
-    fn static_compose_image_and_unknown_packs_are_unsupported_with_a_reason() {
+    fn static_sites_map_to_a_publish_directory() {
+        let plain = propose(&app(&[("build_pack", "static")]), false).unwrap();
+        assert_eq!((plain.publish_directory.as_deref(), plain.spa), (Some("/"), false));
+        assert_eq!((plain.strategy, plain.port), ("railpack", Some(80)));
+        let built =
+            app(&[("is_static", "true"), ("is_spa", "true"), ("publish_directory", "/dist")]);
+        let built = propose(&built, false).unwrap();
+        assert_eq!((built.publish_directory.as_deref(), built.spa), (Some("/dist"), true));
+        // A publish directory left over on an app that is not static says nothing.
+        let server = propose(&app(&[("publish_directory", "/dist")]), false).unwrap();
+        assert_eq!(server.publish_directory, None);
+        assert_eq!(server.hash, propose(&app(&[]), false).unwrap().hash);
+        assert_ne!(built.hash, server.hash);
+        assert_eq!(
+            code(&[("is_static", "true"), ("publish_directory", "/../x")]),
+            "unsupported_path"
+        );
+        assert_eq!(code(&[("settings_unknown", "true")]), "settings");
+    }
+
+    #[test]
+    fn compose_image_and_unknown_packs_are_unsupported_with_a_reason() {
         for (pack, expected) in [
-            ("static", "static"),
             ("dockercompose", "compose"),
             ("dockerimage", "image"),
             ("", "build_pack"),
@@ -722,7 +782,7 @@ mod tests {
         assert_eq!(code(&[("git_repository", "")]), "git_url");
         let short = propose(&app(&[("git_repository", "acme/shop")]), false).unwrap();
         assert_eq!(short.url, "https://github.com/acme/shop");
-        assert!(short.notes.iter().any(|n| n.contains("github.com is assumed")));
+        assert!(short.notes.iter().any(|n| n.contains("github.com varsayıldı")));
         assert_eq!(code(&[("git_branch", "--upload-pack=x")]), "git_ref");
         assert_eq!(propose(&app(&[("git_branch", "")]), false).unwrap().git_ref, None);
     }
@@ -731,11 +791,11 @@ mod tests {
     fn the_port_is_the_first_exposed_one_and_odd_values_are_noted() {
         let many = propose(&app(&[("ports_exposes", "8080, 9090")]), false).unwrap();
         assert_eq!(many.port, Some(8080));
-        assert!(many.notes[0].contains("several ports"));
+        assert!(many.notes[0].contains("birden çok port"));
         for bad in ["", "abc", "0", "70000"] {
             let p = propose(&app(&[("ports_exposes", bad)]), false).unwrap();
             assert_eq!(p.port, None, "{bad}");
-            assert!(p.notes.iter().any(|n| n.contains("no usable port")));
+            assert!(p.notes.iter().any(|n| n.contains("kullanılabilir port yok")));
         }
     }
 
@@ -806,8 +866,8 @@ mod tests {
         assert_eq!((p.apps[0].state(), p.apps[0].preselected()), (State::New, true));
         let html = page(&p, "csrfcsrf", true, &[]);
         assert!(html.contains(&format!("value=\"{UUID}\" checked")));
-        assert!(html.contains("name=\"csrf\"") && html.contains("not supported yet"));
-        assert!(html.contains("standalone-postgresql") && html.contains("Coolify services"));
+        assert!(html.contains("name=\"csrf\"") && html.contains("henüz desteklenmiyor"));
+        assert!(html.contains("standalone-postgresql") && html.contains("Coolify servisleri"));
 
         mappings.insert(
             UUID.to_owned(),
@@ -830,7 +890,7 @@ mod tests {
         assert!(page_has_tick(&p), "a changed row can be ticked, but is not by default");
         assert!(!page(&p, "c", true, &[]).contains("checked"));
 
-        let unsupported = app(&[("build_pack", "static")]);
+        let unsupported = app(&[("build_pack", "dockercompose")]);
         let d = data(vec![unsupported], "Shop");
         let p = plan(&d, &owners, &mappings, false);
         assert_eq!(p.apps[0].state(), State::Unmappable);
@@ -848,7 +908,7 @@ mod tests {
         let p = plan(&d, &owners, &mappings, false);
         assert!(p.apps[0].platform && p.apps[0].actionable() && !p.apps[0].preselected());
         let html = page(&p, "c", true, &[]);
-        assert!(html.contains("Platform resources") && !html.contains("checked"));
+        assert!(html.contains("Platform kaynakları") && !html.contains("checked"));
         assert!(html.contains("type=\"checkbox\""), "selectable on purpose");
     }
 
@@ -858,7 +918,7 @@ mod tests {
         let (owners, mappings) = (HashMap::new(), HashMap::new());
         let html = page(&plan(&d, &owners, &mappings, false), "c", false, &["<b>x</b>".to_owned()]);
         assert!(!html.contains("<script>") && !html.contains("<b>x</b>"));
-        assert!(!html.contains("name=\"confirm\"") && html.contains("write</code> scope"));
+        assert!(!html.contains("name=\"confirm\"") && html.contains("write</code> yetkili"));
     }
 
     #[test]

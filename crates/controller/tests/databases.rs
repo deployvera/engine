@@ -1,0 +1,540 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+//! Managed databases against real Postgres and Docker (`ENGINE_TEST_DATABASE_URL` and
+//! `DOCKER_TESTS` set; CI sets both): every engine and Postgres major goes live on its official
+//! image, keeps its data over restart, redeploy and `kill -9`, gets its old container back after a
+//! start that fails, is not redeployed by converge passes, and its password shows up nowhere. An
+//! interrupted first initialization is done again, and only linked applications reach a database.
+
+mod common;
+
+use contract::model::{
+    Database, DatabaseEngine, DatabaseLink, Source, Spec, Workload, volume_name,
+};
+use contract::store::{self, NewWorkload, WorkloadPatch};
+use controller::config::Config;
+use controller::link::network_name;
+use controller::runtime::{DockerRuntime, Instance, Runtime};
+use std::future::Future;
+use std::process::Command;
+use std::time::{Duration, Instant};
+use tokio::task::{LocalSet, spawn_local};
+use tokio_postgres::Client;
+
+fn docker(args: &[&str]) -> String {
+    let output = Command::new("docker").args(args).output().unwrap();
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    text.trim().to_owned()
+}
+
+async fn eventually<T, F, Fut>(what: &str, seconds: u64, mut check: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        if let Some(found) = check().await {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+async fn wait_for_status(client: &Client, workload: &str, release: i64, wanted: &str) {
+    eventually(&format!("release {release} to be {wanted}"), 600, || async {
+        let found = store::get_release(client, workload, release).await.unwrap()?;
+        assert!(
+            found.status == wanted || !["failed", "cancelled"].contains(&found.status.as_str()),
+            "release {release} ended as {}, wanted {wanted}: {:?}",
+            found.status,
+            (found.error, found.log)
+        );
+        (found.status == wanted).then_some(())
+    })
+    .await;
+}
+
+async fn containers(runtime: &DockerRuntime, workload: &str) -> Vec<Instance> {
+    let all = runtime.list().await.unwrap();
+    all.into_iter().filter(|instance| instance.workload == workload).collect()
+}
+
+/// Writes `value` inside the container, as the database's own client.
+fn write(database: &Database, container: &str, value: &str) {
+    let answer = match database.engine {
+        DatabaseEngine::Postgres => docker(&[
+            "exec",
+            container,
+            "psql",
+            "-U",
+            "postgres",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-c",
+            &format!("CREATE TABLE IF NOT EXISTS t (v text); INSERT INTO t VALUES ('{value}')"),
+        ]),
+        DatabaseEngine::Redis | DatabaseEngine::Valkey => docker(&[
+            "exec",
+            container,
+            "sh",
+            "-c",
+            &format!("REDISCLI_AUTH=\"$REDIS_PASSWORD\" redis-cli rpush t {value}"),
+        ]),
+    };
+    assert!(!answer.contains("ERR"), "{answer}");
+}
+
+/// Everything written, read with the password over the container's own network address (loopback
+/// is trusted by the image; any other address wants the password). `None` while the server does
+/// not answer.
+fn read(database: &Database, container: &str, password: &str) -> Option<Vec<String>> {
+    let script = match database.engine {
+        DatabaseEngine::Postgres => format!(
+            "PGPASSWORD='{password}' psql -h \"$(hostname -i | cut -d' ' -f1)\" -U postgres -At \
+             -c 'SHOW server_version' -c 'SELECT v FROM t ORDER BY ctid'"
+        ),
+        DatabaseEngine::Redis | DatabaseEngine::Valkey => {
+            format!("REDISCLI_AUTH='{password}' redis-cli --raw lrange t 0 -1")
+        }
+    };
+    let output =
+        Command::new("docker").args(["exec", container, "sh", "-c", &script]).output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.status.success() || text.contains("ERR") || text.contains("NOAUTH") {
+        return None;
+    }
+    let mut lines = text.lines().map(str::to_owned);
+    if database.engine == DatabaseEngine::Postgres {
+        assert!(lines.next()?.starts_with(&database.version), "{text}");
+    }
+    Some(lines.collect())
+}
+
+/// The values, once the only container of the workload is the running one of `release`.
+async fn served(
+    runtime: &DockerRuntime,
+    database: &Database,
+    id: &str,
+    release: i64,
+    password: &str,
+) -> (Vec<String>, String) {
+    eventually(&format!("release {release} to serve alone"), 300, || async {
+        let found = containers(runtime, id).await;
+        let [only] = found.as_slice() else { return None };
+        if only.release != release || !only.running {
+            return None;
+        }
+        assert_eq!(only.host_port, None, "a database publishes no port");
+        Some((read(database, &only.id, password)?, only.id.clone()))
+    })
+    .await
+}
+
+/// The password is in the container's environment and nowhere else an operator or client looks.
+async fn assert_password_hidden(client: &Client, id: &str, container: &str, password: &str) {
+    let command = docker(&["inspect", "-f", "{{json .Config.Cmd}} {{json .Args}}", container]);
+    let processes =
+        docker(&["exec", container, "sh", "-c", "cat /proc/[0-9]*/cmdline | tr '\\0' ' '"]);
+    let logs = docker(&["logs", container]);
+    let releases: String = client
+        .query_one(
+            "SELECT coalesce(string_agg(r::text, ' '), '') FROM engine.releases r
+             WHERE workload_id = $1",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    for (what, text) in
+        [("command", command), ("processes", processes), ("logs", logs), ("releases", releases)]
+    {
+        assert!(!text.is_empty(), "{what}");
+        assert!(!text.contains(password), "the password is in the {what}: {text}");
+    }
+}
+
+/// A volume whose first initialization was killed: `PG_VERSION` is there, the rest is not.
+async fn interrupt_initdb(database: &Database, workload: &Workload) {
+    let volume = volume_name(&workload.id, "data");
+    let labels = [
+        "engine.managed=true".to_owned(),
+        format!("engine.workload={}", workload.id),
+        format!("engine.uid={}", workload.uid),
+    ];
+    let mut args = vec!["volume", "create"];
+    for label in &labels {
+        args.extend(["--label", label.as_str()]);
+    }
+    args.push(&volume);
+    docker(&args);
+    let path = &workload.spec.volumes[0].path;
+    let pgdata = match database.version.as_str() {
+        "16" => format!("{path}/pgdata"),
+        version => format!("{path}/{version}/docker"),
+    };
+    let command = database.command(1 << 29);
+    let name = format!("interrupted-{}", workload.id);
+    let mount = format!("{volume}:{path}");
+    let image = database.image();
+    let mut args = vec!["run", "-d", "--name", &name, "--user", "70:70", "-v", &mount];
+    args.extend(["-e", "POSTGRES_PASSWORD=never-the-real-one-0000", "--entrypoint", "sh", &image]);
+    args.extend(command[1..].iter().map(String::as_str));
+    docker(&args);
+    eventually("initdb to start", 60, || async {
+        let output = Command::new("docker")
+            .args(["exec", &name, "test", "-s", &format!("{pgdata}/PG_VERSION")])
+            .status()
+            .unwrap();
+        output.success().then_some(())
+    })
+    .await;
+    docker(&["kill", "--signal=KILL", &name]);
+    docker(&["rm", "-f", &name]);
+    let marker = format!("test -e {pgdata}.initialising && echo interrupted");
+    let found = docker(&["run", "--rm", "-v", &mount, &image, "sh", "-c", &marker]);
+    assert_eq!(found, "interrupted", "the run was not cut short in time");
+}
+
+async fn create(client: &Client, id: &str, database: &Database, password: &str) -> Workload {
+    let mut spec = Spec { database: Some(database.clone()), ..Spec::default() };
+    spec.health.interval_ms = 200;
+    spec.apply_database();
+    spec.validate().unwrap();
+    let new = NewWorkload {
+        id: id.to_owned(),
+        source: Some(Source::Image { image: database.image() }),
+        port: Some(database.port().into()),
+        hosts: vec![],
+        spec,
+        replicas: 1,
+        node_id: None,
+    };
+    let env = [(database.password_key().to_owned(), password.to_owned())];
+    store::create_workload_with_env(client, &new, &env).await.unwrap()
+}
+
+async fn exercise(client: &Client, runtime: &DockerRuntime, database: &Database, id: &str) {
+    let password = "Sx7-only_in.the~environment0";
+    let what = format!("{:?} {}", database.engine, database.version);
+    eprintln!("=== {what}");
+    let workload = create(client, id, database, password).await;
+    // The deploy below must notice the unfinished volume and initialize it again: the password of
+    // the interrupted run would otherwise be the one in force, or the server would not let anyone
+    // in over the network.
+    if database.engine == DatabaseEngine::Postgres {
+        interrupt_initdb(database, &workload).await;
+    }
+    let events = common::Watch::start(id);
+    let deploy = |image: String| async move {
+        store::enqueue_image(client, id, &image, "image").await.unwrap().id
+    };
+
+    let first = deploy(database.image()).await;
+    wait_for_status(client, id, first, "live").await;
+    let (_, container) = eventually("the first container", 60, || async {
+        let found = containers(runtime, id).await;
+        found.first().map(|only| ((), only.id.clone()))
+    })
+    .await;
+    write(database, &container, "one");
+    assert_eq!(served(runtime, database, id, first, password).await.0, ["one"], "{what}");
+    // The digest is what is recorded: a restart never changes the version.
+    let pinned = store::get_workload(client, id).await.unwrap().unwrap().image;
+    assert!(pinned.contains("@sha256:"), "{pinned}");
+    let recorded = store::get_release(client, id, first).await.unwrap().unwrap().image;
+    assert_eq!(recorded.as_deref(), Some(pinned.as_str()));
+    assert_eq!(docker(&["inspect", "-f", "{{.HostConfig.ShmSize}}", &container]), "268435456");
+    assert_password_hidden(client, id, &container, password).await;
+
+    // Restart (the pinned digest) and redeploy (the tag, pulled again): the same data.
+    let restart = deploy(pinned.clone()).await;
+    wait_for_status(client, id, restart, "live").await;
+    assert_eq!(served(runtime, database, id, restart, password).await.0, ["one"], "{what}");
+    let redeploy = deploy(database.image()).await;
+    wait_for_status(client, id, redeploy, "live").await;
+    let (values, container) = served(runtime, database, id, redeploy, password).await;
+    assert_eq!(values, ["one"], "{what}");
+    write(database, &container, "two");
+    // Redis flushes its append-only file every second.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    // kill -9: the controller brings the same container back.
+    docker(&["kill", "--signal=KILL", &container]);
+    let (values, back) = served(runtime, database, id, redeploy, password).await;
+    assert_eq!(values, ["one", "two"], "{what}");
+    assert_eq!(back, container);
+
+    // A start that fails (no database server in this image) brings the old container back.
+    let broken = deploy("busybox:1".into()).await;
+    wait_for_status(client, id, broken, "failed").await;
+    let (values, back) = served(runtime, database, id, redeploy, password).await;
+    assert_eq!(values, ["one", "two"], "{what}");
+    assert_eq!(back, container);
+    let report = store::get_release(client, id, broken).await.unwrap().unwrap();
+    assert!(report.log.unwrap().contains("is running again"));
+
+    // Several converge passes (2 s apart): no release, no new container.
+    let count = || async { store::list_releases(client, id, 100).await.unwrap().len() };
+    let releases = count().await;
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    assert_eq!(count().await, releases, "{what}: a recovery loop");
+    assert_eq!(served(runtime, database, id, redeploy, password).await.1, container);
+    let routes = "SELECT count(*) FROM engine.routes WHERE workload_id = $1";
+    assert_eq!(client.query_one(routes, &[&id]).await.unwrap().get::<_, i64>(0), 0);
+    assert_password_hidden(client, id, &container, password).await;
+    assert_eq!(events.most_at_once().0, 1, "{what}: two containers had the volume");
+}
+
+/// A Redis that quotes its configuration line in an error must not put the password in the log.
+async fn a_quoted_configuration_line_is_blanked(client: &Client, id: &str) {
+    // Stored behind the API's back: the API accepts no character that needs quoting.
+    let bad = "two words of a password";
+    client
+        .execute("UPDATE engine.workload_env SET value = $2 WHERE workload_id = $1", &[&id, &bad])
+        .await
+        .unwrap();
+    let image = store::get_workload(client, id).await.unwrap().unwrap().image;
+    let release = store::enqueue_image(client, id, &image, "restart").await.unwrap().id;
+    wait_for_status(client, id, release, "failed").await;
+    let log = store::get_release(client, id, release).await.unwrap().unwrap().log.unwrap();
+    assert!(log.contains("requirepass"), "the error quotes the line: {log}");
+    assert!(log.contains("***") && !log.contains(bad), "{log}");
+}
+
+const APP_IMAGE: &str = "engine-test/linked-app:1";
+
+/// An application that serves HTTP and has the database clients.
+fn build_app_image() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Dockerfile"),
+        "FROM postgres:18-alpine\n\
+         COPY --from=busybox:musl /bin/busybox /busybox\n\
+         ENTRYPOINT []\n\
+         CMD [\"/busybox\", \"httpd\", \"-f\", \"-p\", \"8080\", \"-h\", \"/tmp\"]\n",
+    )
+    .unwrap();
+    let out = docker(&["build", "-q", "-t", APP_IMAGE, dir.path().to_str().unwrap()]);
+    assert!(out.contains("sha256:"), "{out}");
+}
+
+async fn create_app(client: &Client, id: &str, links: &[(&str, Option<&str>)]) {
+    let mut spec = Spec { databases: link_list(links), ..Spec::default() };
+    spec.health.interval_ms = 200;
+    spec.drain_seconds = 0;
+    spec.validate().unwrap();
+    let new = NewWorkload {
+        id: id.to_owned(),
+        source: Some(Source::Image { image: APP_IMAGE.into() }),
+        port: Some(8080),
+        hosts: vec![],
+        spec,
+        replicas: 1,
+        node_id: None,
+    };
+    store::create_workload(client, &new).await.unwrap();
+}
+
+fn link_list(links: &[(&str, Option<&str>)]) -> Vec<DatabaseLink> {
+    links
+        .iter()
+        .map(|(id, env)| DatabaseLink { id: (*id).into(), env: env.map(str::to_owned) })
+        .collect()
+}
+
+async fn relink(client: &Client, id: &str, links: &[(&str, Option<&str>)]) {
+    let mut spec = store::get_workload(client, id).await.unwrap().unwrap().spec;
+    spec.databases = link_list(links);
+    let patch = WorkloadPatch { spec: Some(spec), ..WorkloadPatch::default() };
+    store::update_workload(client, id, &patch).await.unwrap();
+}
+
+async fn live(client: &Client, runtime: &DockerRuntime, id: &str, image: &str) -> String {
+    let release = store::enqueue_image(client, id, image, "image").await.unwrap().id;
+    wait_for_status(client, id, release, "live").await;
+    eventually(&format!("{id} to run alone"), 120, || async {
+        let found = containers(runtime, id).await;
+        let [only] = found.as_slice() else { return None };
+        (only.release == release && only.running).then(|| only.id.clone())
+    })
+    .await
+}
+
+fn succeeds(container: &str, script: &str) -> bool {
+    Command::new("docker")
+        .args(["exec", container, "sh", "-c", script])
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+/// Does `container` get a TCP connection to the database by name or by any of its addresses?
+fn reaches(container: &str, database: &str, addresses: &str) -> bool {
+    std::iter::once(database)
+        .chain(addresses.split_whitespace())
+        .any(|host| succeeds(container, &format!("nc -z -w 2 {host} 5432")))
+}
+
+const QUERY: &str = "psql \"$POSTGRES_URL\" -Atc 'select 1'";
+
+async fn links(client: &Client, runtime: &DockerRuntime, nonce: u128) {
+    eprintln!("=== links");
+    build_app_image();
+    let database = Database { engine: DatabaseEngine::Postgres, version: "18".into() };
+    let [db, app, other] = ["ldb", "lapp", "lother"].map(|name| format!("{name}-{nonce:x}"));
+    let password = "Zk3-linked_password.for~apps";
+    create(client, &db, &database, password).await;
+    create_app(client, &app, &[(&db, Some("POSTGRES_URL"))]).await;
+    create_app(client, &other, &[]).await;
+    let network = network_name(&app, &db);
+    let exists =
+        |name: &str| !docker(&["network", "ls", "-q", "-f", &format!("name={name}")]).is_empty();
+
+    // The application first: it gets its network and variable before the database runs.
+    let mut app_container = live(client, runtime, &app, APP_IMAGE).await;
+    let mut db_container = live(client, runtime, &db, &database.image()).await;
+    let outsider = live(client, runtime, &other, APP_IMAGE).await;
+    let addresses = |container: &str| {
+        docker(&[
+            "inspect",
+            "-f",
+            "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}",
+            container,
+        ])
+    };
+    assert!(succeeds(&app_container, QUERY), "the linked app connects by name");
+    assert!(!reaches(&outsider, &db, &addresses(&db_container)), "an unlinked app reached it");
+    let internal = docker(&["network", "inspect", "-f", "{{.Internal}}", &network]);
+    assert_eq!(internal, "true");
+    // Outgoing traffic, and with it the transparent hop, still goes through `engine`.
+    let gateway =
+        docker(&["network", "inspect", "-f", "{{(index .IPAM.Config 0).Gateway}}", "engine"]);
+    for container in [&app_container, &db_container] {
+        let route = docker(&["exec", container, "ip", "route", "show", "default"]);
+        assert!(route.starts_with(&format!("default via {gateway} ")), "{route}");
+        assert!(
+            !docker(&["inspect", "-f", "{{json .HostConfig.PortBindings}}", container])
+                .contains("5432")
+        );
+    }
+
+    // Both restarted: the names still resolve.
+    db_container = live(client, runtime, &db, &database.image()).await;
+    app_container = live(client, runtime, &app, APP_IMAGE).await;
+    eventually("the linked app to connect again", 30, || async {
+        succeeds(&app_container, QUERY).then_some(())
+    })
+    .await;
+
+    // A link added to running containers opens the path at once; the variable waits for a deploy.
+    relink(client, &other, &[(&db, None)]).await;
+    eventually("the new link", 30, || async {
+        succeeds(&outsider, &format!("nc -z -w 2 {db} 5432")).then_some(())
+    })
+    .await;
+    assert!(!succeeds(&outsider, "test -n \"$POSTGRES_URL\""));
+    // Two applications of one database are not on a network together.
+    assert!(!succeeds(&outsider, &format!("nc -z -w 2 {app} 8080")));
+    assert!(!succeeds(&app_container, &format!("nc -z -w 2 {other} 8080")));
+
+    // Unlinked: closed without a deploy, and the network is gone.
+    relink(client, &app, &[]).await;
+    eventually("the network to go", 30, || async { (!exists(&network)).then_some(()) }).await;
+    assert!(!reaches(&app_container, &db, &addresses(&db_container)), "still reachable");
+    app_container = live(client, runtime, &app, APP_IMAGE).await;
+    assert!(!succeeds(&app_container, "test -n \"$POSTGRES_URL\""));
+
+    // Passes change nothing further, and no release appears by itself.
+    let count = || async { store::list_releases(client, &db, 100).await.unwrap().len() };
+    let releases = count().await;
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(count().await, releases, "a recovery loop");
+
+    // A deleted application takes its network with it; the database keeps running.
+    let remaining = network_name(&other, &db);
+    assert!(exists(&remaining));
+    assert!(store::delete_workload(client, &other).await.unwrap());
+    eventually("its network to go", 60, || async { (!exists(&remaining)).then_some(()) }).await;
+    assert_eq!(containers(runtime, &db).await[0].id, db_container);
+
+    let releases: String = client
+        .query_one(
+            "SELECT coalesce(string_agg(r::text, ' '), '') FROM engine.releases r
+             WHERE workload_id IN ($1, $2)",
+            &[&app, &db],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(!releases.contains(password), "{releases}");
+    for id in [&app, &db] {
+        assert!(store::delete_workload(client, id).await.unwrap());
+        eventually("the orphan to go", 120, || async {
+            containers(runtime, id).await.is_empty().then_some(())
+        })
+        .await;
+    }
+    docker(&["volume", "rm", &volume_name(&db, "data")]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn databases_go_live_keep_their_data_and_keep_their_password_to_themselves() {
+    let (Ok(url), Ok(_)) =
+        (std::env::var("ENGINE_TEST_DATABASE_URL"), std::env::var("DOCKER_TESTS"))
+    else {
+        eprintln!("ENGINE_TEST_DATABASE_URL or DOCKER_TESTS not set, skipped");
+        return;
+    };
+    let mut client = contract::connect(&url).await.unwrap();
+    contract::migrate(&mut client).await.unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    let work_dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        database_url: url.clone(),
+        work_dir: work_dir.path().to_path_buf(),
+        build_concurrency: 1,
+        resync: Duration::from_secs(2),
+        tools: builder::Tools::default(),
+        policy: Default::default(),
+    };
+    let runtime = DockerRuntime::connect().unwrap();
+
+    LocalSet::new()
+        .run_until(async {
+            let controller = spawn_local(async move {
+                let runtime = DockerRuntime::connect().unwrap();
+                loop {
+                    let result = controller::run_with(&config, &runtime, None).await;
+                    eprintln!("the controller stopped: {result:?}");
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            });
+            for (engine, version, short) in [
+                (DatabaseEngine::Postgres, "16", "p16"),
+                (DatabaseEngine::Postgres, "18", "p18"),
+                (DatabaseEngine::Redis, "7", "r7"),
+                (DatabaseEngine::Redis, "7.2", "r72"),
+                (DatabaseEngine::Redis, "8", "r8"),
+                (DatabaseEngine::Valkey, "9", "v9"),
+            ] {
+                let database = Database { engine, version: version.into() };
+                let id = format!("{short}-{:x}", now.as_nanos());
+                exercise(&client, &runtime, &database, &id).await;
+                if engine == DatabaseEngine::Redis {
+                    a_quoted_configuration_line_is_blanked(&client, &id).await;
+                }
+                assert!(store::delete_workload(&client, &id).await.unwrap());
+                eventually("the orphan to go", 120, || async {
+                    containers(&runtime, &id).await.is_empty().then_some(())
+                })
+                .await;
+                docker(&["volume", "rm", &volume_name(&id, "data")]);
+            }
+            links(&client, &runtime, now.as_nanos()).await;
+            controller.abort();
+        })
+        .await;
+}

@@ -4,18 +4,23 @@
 //! The trait exists so the swap logic can be tested without Docker and so a remote node (an agent
 //! command instead of a local socket) can implement it later.
 
+use crate::work::log_tail;
 use bollard::Docker;
 use bollard::errors::Error as DockerError;
+use bollard::exec::{StartExecOptions, StartExecResults};
 use bollard::models::{
     ContainerCreateBody, ContainerInspectResponse, ContainerSummaryNetworkSettings,
-    ContainerSummaryStateEnum, HostConfig, HostConfigLogConfig, Mount, MountType,
-    NetworkCreateRequest, PortBinding, RestartPolicy, RestartPolicyNameEnum, VolumeCreateRequest,
+    ContainerSummaryStateEnum, EndpointSettings, ExecConfig, HostConfig, HostConfigLogConfig, Ipam,
+    IpamConfig, Mount, MountType, NetworkConnectRequest, NetworkCreateRequest,
+    NetworkDisconnectRequest, PortBinding, RestartPolicy, RestartPolicyNameEnum,
+    VolumeCreateRequest,
 };
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectContainerOptions,
-    InspectImageOptions, ListContainersOptionsBuilder, ListImagesOptionsBuilder,
-    ListVolumesOptionsBuilder, LogsOptionsBuilder, RemoveContainerOptionsBuilder,
-    RemoveImageOptions, StartContainerOptions, StopContainerOptionsBuilder,
+    InspectImageOptions, InspectNetworkOptions, ListContainersOptionsBuilder,
+    ListImagesOptionsBuilder, ListVolumesOptionsBuilder, LogsOptionsBuilder,
+    RemoveContainerOptionsBuilder, RemoveImageOptions, StartContainerOptions,
+    StopContainerOptionsBuilder,
 };
 use contract::model::{ClientIpMode, VOLUME_PREFIX, is_engine_image, within};
 use futures_util::StreamExt;
@@ -34,6 +39,14 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// loopback port. One shared network, not one per workload: Docker's default address pools hold
 /// only a few hundred networks, and every network costs a bridge device and firewall rules.
 pub const NETWORK: &str = "engine";
+
+/// Name prefix of the private network of one application and one database.
+pub const LINK_PREFIX: &str = "engine-link_";
+const LABEL_LINK: &str = "engine.link";
+
+const ICC_OPTION: &str = "com.docker.network.bridge.enable_icc";
+/// One health command inside a container.
+const EXEC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Capabilities a container keeps. Everything else is dropped; images that run as root and
 /// change ownership of their files at start (`chown`, `su`) still work. Notably gone: `NET_RAW`
@@ -80,6 +93,14 @@ pub struct ContainerSpec {
     pub user: Option<String>,
     /// `(Docker volume name, container path)`: named volumes of this workload only.
     pub volumes: Vec<(String, String)>,
+    /// Replaces the image's command.
+    pub command: Option<Vec<String>>,
+    /// Size of `/dev/shm`; `None` keeps Docker's 64 MB.
+    pub shm_bytes: Option<i64>,
+    /// Publish `container_port` on the host's loopback address (not databases).
+    pub publish: bool,
+    /// Link networks to join, where the container answers as its workload id. They must exist.
+    pub networks: Vec<String>,
 }
 
 /// A container of a Compose workload's project. These are not [`Instance`]s: they carry no
@@ -95,6 +116,23 @@ pub struct ComposeContainer {
     /// Address on the edge network; only routed services have one.
     pub edge_ip: Option<String>,
 }
+
+/// How a command run inside a container ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Exec {
+    /// `None`: it did not finish in time.
+    pub exit_code: Option<i64>,
+    /// The end of what it printed (stdout and stderr), at most [`EXEC_OUTPUT_BYTES`].
+    pub output: String,
+}
+
+pub const EXEC_OUTPUT_BYTES: usize = 16 * 1024;
+/// Set on every process of an exec'd command (children inherit it), so they can be found again.
+const EXEC_TAG: &str = "ENGINE_EXEC";
+/// Kills every process carrying the tag given as `$0`. Twice, for what forked meanwhile.
+const KILL_TAGGED: &str = "for pass in 1 2; do for d in /proc/[0-9]*; do \
+    tr '\\0' '\\n' 2>/dev/null < $d/environ | grep -qxF \"ENGINE_EXEC=$0\" \
+    && kill -9 ${d#/proc/} 2>/dev/null; done; done; true";
 
 /// An image the engine will run: a reference that cannot move, and the local image id.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +153,8 @@ pub struct Instance {
     pub host_port: Option<u16>,
     /// `ip:port` of the container on the `engine` network (what the transparent hop dials).
     pub address: Option<String>,
+    /// The link networks the container is attached to.
+    pub links: Vec<String>,
 }
 
 impl Instance {
@@ -178,6 +218,29 @@ pub trait Runtime {
     async fn is_running(&self, id: &str) -> bool;
     /// One HTTP GET against the container's published port; healthy means an answer below 500.
     async fn probe(&self, port: u16, path: &str) -> bool;
+    /// Runs `command` with the container's `/bin/sh -c`, as the container's user and within its
+    /// limits. The command is one argument, never part of a host command line. On a timeout its
+    /// processes (found by `tag`) are killed.
+    async fn exec(
+        &self,
+        _id: &str,
+        _command: &str,
+        _tag: &str,
+        _timeout: Duration,
+    ) -> Result<Exec, String> {
+        Err("this runtime cannot run commands".into())
+    }
+    /// Kills what an earlier [`Runtime::exec`] with this tag left running.
+    async fn kill_tagged(&self, _id: &str, _tag: &str) {}
+    /// Runs `command` inside the container; healthy means it ran and exited 0.
+    async fn check(&self, _id: &str, _command: &[&str]) -> bool {
+        false
+    }
+    /// Pulls the image even when the tag is already here (a database takes the newest minor of its
+    /// major at every deploy) and returns the digest reference it resolved to.
+    async fn pull_latest(&self, _image: &str) -> Result<String, String> {
+        Err("this runtime has no images".into())
+    }
     /// The last lines a container wrote, for failure reports.
     async fn log_tail(&self, id: &str, lines: usize) -> String;
     /// Removes every engine-built image tag (`engine/...`) that is not in `keep`, and the layers
@@ -210,6 +273,23 @@ pub trait Runtime {
     /// Pulls the image when it is not here and returns what it resolved to.
     async fn pin_image(&self, _image: &str) -> Result<PinnedImage, String> {
         Err("this runtime has no images".into())
+    }
+    /// Creates the internal network of a link, unless it is there.
+    async fn ensure_link_network(&self, _name: &str, _subnet: &str) -> Result<(), String> {
+        Err("this runtime has no link networks".into())
+    }
+    /// Names of the link networks that exist.
+    async fn link_networks(&self) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+    /// Attaches a container to a link network under `alias`; succeeds when it already is.
+    async fn join(&self, _container: &str, _network: &str, _alias: &str) -> Result<(), String> {
+        Err("this runtime has no link networks".into())
+    }
+    /// Detaches every container, stopped ones too (one that still names a removed network cannot
+    /// start again), and removes the network.
+    async fn remove_link_network(&self, _name: &str) -> Result<(), String> {
+        Err("this runtime has no link networks".into())
     }
     /// `(network name, subnet)` of every Docker network, to cut a free subnet for a new project.
     async fn network_subnets(&self) -> Result<Vec<(String, String)>, String> {
@@ -303,20 +383,25 @@ impl DockerRuntime {
     }
 
     /// Creates the shared network if it is not there yet (a race with another creator is fine).
+    /// An existing one must keep containers apart, or nothing is started on it.
     async fn ensure_network(&self) -> Result<(), String> {
         let request = NetworkCreateRequest {
             name: NETWORK.into(),
             driver: Some("bridge".into()),
-            options: Some(HashMap::from([(
-                "com.docker.network.bridge.enable_icc".to_owned(),
-                "false".to_owned(),
-            )])),
+            options: Some(HashMap::from([(ICC_OPTION.to_owned(), "false".to_owned())])),
             labels: Some(HashMap::from([(LABEL_MANAGED.to_owned(), "true".to_owned())])),
             ..Default::default()
         };
         match self.docker.create_network(request).await {
             Ok(_) => Ok(()),
-            Err(DockerError::DockerResponseServerError { status_code: 409, .. }) => Ok(()),
+            Err(DockerError::DockerResponseServerError { status_code: 409, .. }) => {
+                let found = self
+                    .docker
+                    .inspect_network(NETWORK, None::<InspectNetworkOptions>)
+                    .await
+                    .map_err(describe)?;
+                check_isolation(found.options.as_ref())
+            }
             Err(error) => Err(format!("creating the {NETWORK} network: {error}")),
         }
     }
@@ -332,6 +417,10 @@ impl DockerRuntime {
         if let Some(refusal) = refuse_pull(image) {
             return Err(refusal);
         }
+        self.pull(image).await
+    }
+
+    async fn pull(&self, image: &str) -> Result<(), String> {
         let options = CreateImageOptionsBuilder::new().from_image(image).build();
         let mut pull = self.docker.create_image(Some(options), None, None);
         while let Some(progress) = pull.next().await {
@@ -407,12 +496,62 @@ impl DockerRuntime {
         }
     }
 
+    /// One exec, read to its end: the exit code, and the end of the output in `output` (also
+    /// what arrived before the caller gave up).
+    async fn attached(
+        &self,
+        id: &str,
+        cmd: &[&str],
+        env: Vec<String>,
+        output: &mut String,
+    ) -> Result<i64, String> {
+        let config = ExecConfig {
+            attach_stdout: Some(true),
+            attach_stderr: Some(true),
+            cmd: Some(cmd.iter().map(|part| (*part).to_owned()).collect()),
+            env: Some(env),
+            ..Default::default()
+        };
+        let exec = self.docker.create_exec(id, config).await.map_err(describe)?;
+        let started =
+            self.docker.start_exec(&exec.id, None::<StartExecOptions>).await.map_err(describe)?;
+        // The write half is held: dropping it would close the connection's other direction.
+        if let StartExecResults::Attached { output: mut chunks, input: _input } = started {
+            while let Some(chunk) = chunks.next().await {
+                // Postgres text holds no NUL.
+                output.push_str(&chunk.map_err(describe)?.to_string().replace('\0', ""));
+                if output.len() > EXEC_OUTPUT_BYTES {
+                    *output = log_tail(output, EXEC_OUTPUT_BYTES).to_owned();
+                }
+            }
+        }
+        // The stream can end before the daemon has recorded the exit.
+        loop {
+            let state = self.docker.inspect_exec(&exec.id).await.map_err(describe)?;
+            if state.running != Some(true) {
+                return state.exit_code.ok_or_else(|| "Docker reported no exit code".to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// The published loopback port and the address on the `engine` network of a container.
     async fn published(&self, id: &str) -> (Option<u16>, Option<String>) {
         match self.docker.inspect_container(id, None::<InspectContainerOptions>).await {
             Ok(info) => published_of(&info),
             Err(_) => (None, None),
         }
+    }
+}
+
+/// The `engine` network must have inter-container communication switched off.
+fn check_isolation(options: Option<&HashMap<String, String>>) -> Result<(), String> {
+    match options.and_then(|options| options.get(ICC_OPTION)).map(String::as_str) {
+        Some("false") => Ok(()),
+        _ => Err(format!(
+            "the {NETWORK} network lets containers reach each other ({ICC_OPTION} is not false): \
+             nothing is started on it until an operator recreates it"
+        )),
     }
 }
 
@@ -502,14 +641,16 @@ impl Runtime for DockerRuntime {
             (LABEL_WORKLOAD.to_owned(), spec.workload.clone()),
             (LABEL_RELEASE.to_owned(), spec.release.to_string()),
         ]);
+        let publish = spec.publish.then(|| HashMap::from([(key.clone(), Some(vec![binding]))]));
         let body = ContainerCreateBody {
             image: Some(spec.image.clone()),
             env: Some(spec.env.iter().map(|(key, value)| format!("{key}={value}")).collect()),
             labels: Some(labels),
             user: spec.user.clone(),
+            cmd: spec.command.clone(),
             exposed_ports: Some(vec![key.clone()]),
             host_config: Some(HostConfig {
-                port_bindings: Some(HashMap::from([(key.clone(), Some(vec![binding]))])),
+                port_bindings: publish,
                 restart_policy: Some(RestartPolicy {
                     name: Some(RestartPolicyNameEnum::UNLESS_STOPPED),
                     maximum_retry_count: None,
@@ -517,6 +658,7 @@ impl Runtime for DockerRuntime {
                 memory,
                 memory_swap: memory, // equal to memory: no swap
                 nano_cpus: spec.nano_cpus,
+                shm_size: spec.shm_bytes,
                 pids_limit: Some(self.hardening.pids_limit),
                 network_mode: Some(NETWORK.into()),
                 mounts: (!mounts.is_empty()).then_some(mounts),
@@ -542,6 +684,13 @@ impl Runtime for DockerRuntime {
         };
         let options = CreateContainerOptionsBuilder::default().name(&spec.name).build();
         let created = self.docker.create_container(Some(options), body).await.map_err(describe)?;
+        // Joined before the start, so the process finds its database from the first moment.
+        for network in &spec.networks {
+            if let Err(error) = self.join(&created.id, network, &spec.workload).await {
+                let _ = self.remove(&created.id).await;
+                return Err(error);
+            }
+        }
         if let Err(error) =
             self.docker.start_container(&created.id, None::<StartContainerOptions>).await
         {
@@ -556,6 +705,7 @@ impl Runtime for DockerRuntime {
             running: true,
             host_port,
             address,
+            links: spec.networks.clone(),
         })
     }
 
@@ -651,6 +801,13 @@ impl Runtime for DockerRuntime {
                     address: published
                         .zip(address_on_network(&container.network_settings))
                         .map(|(port, ip)| format!("{ip}:{}", port.private_port)),
+                    links: container
+                        .network_settings
+                        .and_then(|settings| settings.networks)
+                        .into_iter()
+                        .flat_map(|networks| networks.into_keys())
+                        .filter(|name| name.starts_with(LINK_PREFIX))
+                        .collect(),
                 })
             })
             .collect())
@@ -672,6 +829,49 @@ impl Runtime for DockerRuntime {
             Ok(response) => response.status().as_u16() < 500,
             Err(_) => false,
         }
+    }
+
+    async fn exec(
+        &self,
+        id: &str,
+        command: &str,
+        tag: &str,
+        timeout: Duration,
+    ) -> Result<Exec, String> {
+        let env = vec![format!("{EXEC_TAG}={tag}")];
+        let mut output = String::new();
+        let command = ["/bin/sh", "-c", command];
+        let ran = self.attached(id, &command, env, &mut output);
+        match tokio::time::timeout(timeout, ran).await {
+            Ok(code) => Ok(Exec { exit_code: Some(code?), output }),
+            Err(_) => {
+                self.kill_tagged(id, tag).await;
+                Ok(Exec { exit_code: None, output })
+            }
+        }
+    }
+
+    async fn kill_tagged(&self, id: &str, tag: &str) {
+        let mut output = String::new();
+        let command = ["/bin/sh", "-c", KILL_TAGGED, tag];
+        let kill = self.attached(id, &command, Vec::new(), &mut output);
+        if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(10), kill).await {
+            eprintln!("cannot stop a command in container {id}: {error}");
+        }
+    }
+
+    async fn check(&self, id: &str, command: &[&str]) -> bool {
+        let mut output = String::new();
+        let run = self.attached(id, command, Vec::new(), &mut output);
+        matches!(tokio::time::timeout(EXEC_TIMEOUT, run).await, Ok(Ok(0)))
+    }
+
+    async fn pull_latest(&self, image: &str) -> Result<String, String> {
+        if let Some(refusal) = refuse_pull(image) {
+            return Err(refusal);
+        }
+        self.pull(image).await?;
+        Ok(self.pin_image(image).await?.reference)
     }
 
     async fn log_tail(&self, id: &str, lines: usize) -> String {
@@ -734,6 +934,78 @@ impl Runtime for DockerRuntime {
             pinned.or(digests.first()).cloned().unwrap_or_else(|| image.to_owned())
         };
         Ok(PinnedImage { reference, id })
+    }
+
+    async fn ensure_link_network(&self, name: &str, subnet: &str) -> Result<(), String> {
+        let request = NetworkCreateRequest {
+            name: name.into(),
+            driver: Some("bridge".into()),
+            internal: Some(true), // no way out: the default route stays on `engine`
+            ipam: Some(Ipam {
+                config: Some(vec![IpamConfig {
+                    subnet: Some(subnet.into()),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            labels: Some(HashMap::from([
+                (LABEL_MANAGED.to_owned(), "true".to_owned()),
+                (LABEL_LINK.to_owned(), "true".to_owned()),
+            ])),
+            ..Default::default()
+        };
+        match self.docker.create_network(request).await {
+            Ok(_) => Ok(()),
+            Err(DockerError::DockerResponseServerError { status_code: 409, .. }) => Ok(()),
+            Err(error) => Err(format!("creating the network {name}: {error}")),
+        }
+    }
+
+    async fn link_networks(&self) -> Result<Vec<String>, String> {
+        let networks = self.docker.list_networks(None).await.map_err(describe)?;
+        Ok(networks
+            .into_iter()
+            .filter(|n| n.labels.as_ref().is_some_and(|labels| labels.contains_key(LABEL_LINK)))
+            .filter_map(|n| n.name)
+            .collect())
+    }
+
+    async fn join(&self, container: &str, network: &str, alias: &str) -> Result<(), String> {
+        let request = NetworkConnectRequest {
+            container: container.into(),
+            endpoint_config: Some(EndpointSettings {
+                aliases: Some(vec![alias.to_owned()]),
+                ..Default::default()
+            }),
+        };
+        match self.docker.connect_network(network, request).await {
+            Ok(()) => Ok(()),
+            Err(DockerError::DockerResponseServerError { status_code: 403, message })
+                if message.contains("already exists") =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(format!("joining the network {network}: {error}")),
+        }
+    }
+
+    async fn remove_link_network(&self, name: &str) -> Result<(), String> {
+        let filters = HashMap::from([("network", vec![name.to_owned()])]);
+        let options = ListContainersOptionsBuilder::default().all(true).filters(&filters).build();
+        let members = self.docker.list_containers(Some(options)).await.map_err(describe)?;
+        for container in members.into_iter().filter_map(|container| container.id) {
+            let request = NetworkDisconnectRequest { container, force: Some(true) };
+            match self.docker.disconnect_network(name, request).await {
+                Ok(()) => {}
+                Err(error) if is_not_found(&error) => {}
+                Err(error) => return Err(format!("leaving the network {name}: {error}")),
+            }
+        }
+        match self.docker.remove_network(name).await {
+            Ok(()) => Ok(()),
+            Err(error) if is_not_found(&error) => Ok(()),
+            Err(error) => Err(format!("removing the network {name}: {error}")),
+        }
     }
 
     async fn network_subnets(&self) -> Result<Vec<(String, String)>, String> {
@@ -860,6 +1132,17 @@ retrnsmt   uid  timeout inode\n";
         ]
         .concat();
         assert_eq!(port_use(&table, 80), PortUse::default());
+    }
+
+    #[test]
+    fn a_network_that_lets_containers_talk_is_refused() {
+        let options = |value: &str| {
+            std::collections::HashMap::from([(super::ICC_OPTION.to_owned(), value.to_owned())])
+        };
+        assert!(super::check_isolation(Some(&options("false"))).is_ok());
+        assert!(super::check_isolation(Some(&options("true"))).is_err());
+        assert!(super::check_isolation(Some(&Default::default())).is_err());
+        assert!(super::check_isolation(None).is_err());
     }
 
     #[test]

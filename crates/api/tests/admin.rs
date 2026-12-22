@@ -245,7 +245,7 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
     let ok_before = audit_rows(&db, "bootstrap", 303).await;
     let signed_in = ui.login(TOKEN).await;
     assert_eq!(signed_in.status(), StatusCode::SEE_OTHER);
-    assert_eq!(signed_in.headers()["location"], "/");
+    assert_eq!(signed_in.headers()["location"], "/projects");
     let set_cookie = signed_in.headers()["set-cookie"].to_str().unwrap().to_owned();
     assert!(set_cookie.starts_with("engine_admin="), "{set_cookie}");
     for attribute in ["HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=28800"] {
@@ -295,28 +295,39 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
         "/".to_owned(),
         format!("/workloads/{id}"),
         format!("/workloads/{id}/releases/{number}"),
+        format!("/workloads/{id}?tab=environment"),
+        format!("/workloads/{id}?tab=deployments"),
+        "/projects".to_owned(),
     ] {
         let response = ui.get(&path, Some(&cookie)).await;
         assert_eq!(response.status(), StatusCode::OK, "{path}");
         assert!(response.headers()["content-type"].to_str().unwrap().starts_with("text/html"));
         pages.push((path, response.text().await.unwrap()));
     }
-    let [(_, status_page), (_, list_page), (_, canvas_page), (_, workload_page), (_, release_page)] =
-        &pages[..]
+    let [
+        (_, status_page),
+        (_, list_page),
+        (_, canvas_page),
+        (_, workload_page),
+        (_, release_page),
+        (_, env_page),
+        (_, deploys_page),
+        (_, projects_page),
+    ] = &pages[..]
     else {
         unreachable!()
     };
-    assert!(status_page.contains("controller") && status_page.contains("Summary"));
+    assert!(status_page.contains("Denetleyici") && status_page.contains("Özet"));
     assert!(list_page.contains(&format!("href=\"/workloads/{id}\"")));
     assert!(
-        list_page.contains("<option value=\"engine\">engine</option>"),
+        list_page.contains("<option value=\"engine\">motor</option>"),
         "the one table with filters"
     );
     assert!(!list_page.contains("loading"), "no Coolify configured: nothing to wait for");
     // The access map and the Coolify detail need their upstreams; without them they say so, or 404.
     let access = ui.get("/access", Some(&cookie)).await;
     assert_eq!(access.status(), StatusCode::OK);
-    assert!(access.text().await.unwrap().contains("not configured"));
+    assert!(access.text().await.unwrap().contains("tanımlı değil"));
     assert_eq!(
         ui.get("/workloads/coolify/not-a-uuid", Some(&cookie)).await.status(),
         StatusCode::NOT_FOUND
@@ -344,8 +355,10 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
     assert_eq!(json.status(), StatusCode::OK);
     assert!(json.text().await.unwrap().contains(&format!("engine:{id}")));
     assert!(!canvas_page.contains("<script>"));
-    assert!(workload_page.contains("API_KEY") && workload_page.contains("NPM_TOKEN"));
-    assert!(workload_page.contains("<td>build</td>") && workload_page.contains("<td>runtime</td>"));
+    assert!(env_page.contains("API_KEY") && env_page.contains("NPM_TOKEN"));
+    assert!(env_page.contains(">derleme</span>") && env_page.contains(">çalışma</span>"));
+    assert!(projects_page.contains(&format!("href=\"/workloads/{id}\"")));
+    assert_eq!(ui.get("/projects/not-a-uuid", Some(&cookie)).await.status(), StatusCode::NOT_FOUND);
     assert!(workload_page.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "source url escaped");
     assert!(release_page.contains("line one\n&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert!(release_page.contains("failed: &lt;script&gt;"));
@@ -355,7 +368,7 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
             assert!(!page.contains(secret), "{path} shows a secret");
         }
     }
-    assert!(workload_page.contains("ref-&lt;script&gt;"), "release source ref escaped");
+    assert!(deploys_page.contains("ref-&lt;script&gt;"), "release source ref escaped");
     let script = ui.get("/static/canvas.js", Some(&cookie)).await;
     assert_eq!(script.status(), StatusCode::OK);
     assert_eq!(script.headers()["content-type"], "text/javascript; charset=utf-8");
@@ -684,7 +697,7 @@ async fn host_pages_show_the_snapshot_and_actions_are_checked_queued_and_audited
     let free = ui.get(&format!("/host/c/{web}"), Some(&cookie)).await.text().await.unwrap();
     assert!(free.contains("value=\"restart\"") && !free.contains(XSS));
     let locked = ui.get(&format!("/host/c/{proxy}"), Some(&cookie)).await.text().await.unwrap();
-    assert!(locked.contains("protected") && !locked.contains("value=\"restart\""));
+    assert!(locked.contains("korumalı") && !locked.contains("value=\"restart\""));
     assert_eq!(ui.get("/host/c/not-an-id", Some(&cookie)).await.status(), StatusCode::NOT_FOUND);
 
     // CSRF is required; a wrong typed name, a protected name and a read-only token are refused.
@@ -714,16 +727,19 @@ async fn host_pages_show_the_snapshot_and_actions_are_checked_queued_and_audited
     assert_eq!((mine.action.as_str(), mine.container_id.as_str()), ("restart", web));
     contract::host::finish_action(&db, mine.id, "done", Some("restarted")).await.unwrap();
     let history = ui.get("/host/actions", Some(&cookie)).await.text().await.unwrap();
-    assert!(history.contains("restarted") && history.contains("refused"));
+    assert!(history.contains("restarted") && history.contains("Reddedildi"));
     assert!(rows_at(&db, "/host/actions").await > 0, "audited in the usual log");
 
     // Coolify and the owner lookup are not configured here: the pages say so instead of failing.
     for path in ["/coolify", "/verify"] {
         let body = ui.get(path, Some(&cookie)).await.text().await.unwrap();
-        assert!(body.contains("not configured"), "{path}");
+        assert!(body.contains("tanımlı değil"), "{path}");
     }
     let server_page = ui.get("/server", Some(&cookie)).await.text().await.unwrap();
-    assert!(server_page.contains("collected") && !server_page.contains("stale"), "{server_page}");
+    assert!(
+        server_page.contains("sn önce toplandı") && !server_page.contains("eski veri"),
+        "{server_page}"
+    );
     assert!(server_page.contains("&lt;b&gt;box&lt;/b&gt;") && !server_page.contains("<b>box"));
     assert!(
         server_page.contains("value=\"prune-builder\"")
@@ -792,7 +808,7 @@ async fn host_pages_show_the_snapshot_and_actions_are_checked_queued_and_audited
     let cookie = guarded.session(token["token"].as_str().unwrap()).await;
     let csrf = csrf_of(&guarded.get("/host/actions", Some(&cookie)).await.text().await.unwrap());
     let page = guarded.get(&format!("/host/c/{web}"), Some(&cookie)).await.text().await.unwrap();
-    assert!(page.contains("part of the platform itself") && !page.contains("value=\"restart\""));
+    assert!(page.contains("platformun kendi parçası") && !page.contains("value=\"restart\""));
     let refused = act(&guarded, &cookie, Some(&csrf), web, "restart", "web-app").await;
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     let accepted = act(&guarded, &cookie, Some(&csrf), other, "restart", "other-app").await;

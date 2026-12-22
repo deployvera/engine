@@ -4,6 +4,9 @@
 //!
 //! Configuration (environment):
 //! - `ENGINE_DATABASE_URL` (required): Postgres holding the engine schema.
+//! - `ENGINE_SECRET_KEY_FILE`: file with the key (32 random bytes, hex or base64, mode 0600 or
+//!   0640) that encrypts environment values in the database. Unset: they are stored in clear text.
+//!   An unusable file stops the start. Give `engine-api` and `engine-controller` the same file.
 //! - `ENGINE_WORK_DIR`: where sources are built (default: a directory under the system temp dir).
 //! - `ENGINE_BUILD_CONCURRENCY`: builds at the same time (default 1).
 //! - `ENGINE_RESYNC_SECONDS`: safety-net re-evaluation interval (default 30).
@@ -51,6 +54,10 @@ async fn main() {
             std::process::exit(2);
         }
     };
+    if let Err(error) = contract::secret::check() {
+        eprintln!("{error}");
+        std::process::exit(2);
+    }
     let protected = match contract::host::protected_from_env() {
         Ok(protected) => protected,
         Err(error) => {

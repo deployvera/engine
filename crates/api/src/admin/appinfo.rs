@@ -2,11 +2,13 @@
 //! What an application's resource page asks Coolify on demand (read-only `GET`s through the one
 //! client, nothing cached): deployment history, the auto-deploy setting and the environment
 //! variable **names** with their flags. Only allow-listed fields are copied: a deployment's `logs`
-//! and a variable's `value` are never picked, so they cannot be drawn or logged.
+//! and a variable's `value` are never picked, so they cannot be drawn or logged. When Coolify does
+//! not answer, the resource page takes the same three from the copy (`copy.rs`).
 
 use super::coolify::{self, Coolify, Item, pick};
 use super::inventory::age;
-use super::pages::{esc, pill};
+use super::pages::esc;
+use super::ui::{card, dot, empty, facts};
 use super::verify::parse_utc;
 use contract::model::valid_env_key;
 use serde_json::{Value, json};
@@ -24,7 +26,7 @@ pub struct History {
     pub deployments: Vec<Item>,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Variable {
     pub build: bool,
     pub runtime: bool,
@@ -43,7 +45,7 @@ pub async fn history(client: &Coolify, uuid: &str, skip: u64) -> Result<History,
     })
 }
 
-fn deployment(raw: &Value) -> Item {
+pub(super) fn deployment(raw: &Value) -> Item {
     let mut item = pick(raw, coolify::HISTORY);
     // Only the first line: picked apart, because `pick` drops the newlines that end it.
     if let Some(line) = raw["commit_message"].as_str().and_then(|m| m.lines().next()) {
@@ -82,21 +84,22 @@ pub async fn variables(client: &Coolify, uuid: &str) -> Result<BTreeMap<String, 
 }
 
 fn note(out: &mut String, what: &str, why: &str) {
-    let _ = write!(out, "<p class=\"note\">{what} unavailable: {}.</p>", esc(why));
+    let _ = write!(out, "<p class=\"note\">{what} alınamadı: {}.</p>", esc(why));
 }
 
 fn field<'a>(item: &'a Item, key: &str) -> &'a str {
     item.get(key).map_or("-", String::as_str)
 }
 
-fn status_of(item: &Item) -> String {
-    let status = field(item, "status");
-    let class = match status {
-        "finished" => "ok",
-        "failed" | "cancelled-by-user" => "bad",
-        _ => "warn",
-    };
-    pill(class, status)
+fn status_of(item: &Item) -> (&'static str, String) {
+    match field(item, "status") {
+        "finished" => ("ok", "Tamamlandı".into()),
+        "failed" => ("bad", "Başarısız".into()),
+        "cancelled-by-user" => ("mute", "İptal edildi".into()),
+        "in_progress" => ("warn", "Derleniyor".into()),
+        "queued" => ("warn", "Sırada".into()),
+        other => ("warn", other.to_owned()),
+    }
 }
 
 fn commit_of(item: &Item) -> String {
@@ -112,23 +115,23 @@ fn trigger(item: &Item) -> String {
     let mut out = if let Some(n) = pr {
         format!("PR #{n}")
     } else if on("is_webhook") {
-        "webhook".to_owned()
+        "git push".to_owned()
     } else if on("rollback") {
-        "rollback".to_owned()
+        "geri dönüş".to_owned()
     } else if on("is_api") {
         "API".to_owned()
     } else if on("is_mcp") {
         "MCP".to_owned()
     } else if item.contains_key("is_webhook") && item.contains_key("is_api") {
-        "manual".to_owned()
+        "elle".to_owned()
     } else {
         "-".to_owned()
     };
     if on("force_rebuild") {
-        out.push_str(", forced");
+        out.push_str(", önbelleksiz");
     }
     if on("restart_only") {
-        out.push_str(", restart only");
+        out.push_str(", yalnız yeniden başlatma");
     }
     out
 }
@@ -150,47 +153,60 @@ fn duration(item: &Item) -> String {
     }
 }
 
-pub fn deployments_tab(found: &Result<History, String>, skip: u64) -> String {
+pub fn deployments_tab(found: &Result<History, String>, skip: u64, now: i64) -> String {
     let mut out = String::new();
     let history = match found {
         Ok(history) => history,
         Err(why) => {
-            note(&mut out, "Deployment history", why);
+            note(&mut out, "Yayın geçmişi", why);
             return out;
         }
     };
     if history.deployments.is_empty() {
-        out.push_str("<p>No deployments here.</p>");
-    } else {
-        out.push_str(
-            "<table><tr><th>Status</th><th>Commit</th><th>Message</th><th>Started by</th>\
-             <th>Started (UTC)</th><th>Duration</th><th>Finished (UTC)</th></tr>",
-        );
-        for d in &history.deployments {
-            let message: String = field(d, "message").chars().take(MESSAGE_CHARS).collect();
-            let _ = write!(
-                out,
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                status_of(d),
-                commit_of(d),
-                esc(&message),
-                esc(&trigger(d)),
-                when(field(d, "created_at")),
-                esc(&duration(d)),
-                when(field(d, "finished_at")),
-            );
-        }
-        out.push_str("</table>");
+        return empty("Burada yayın yok.");
     }
+    out.push_str("<ul class=\"deploys\">");
+    for d in &history.deployments {
+        let message: String = field(d, "message").chars().take(MESSAGE_CHARS).collect();
+        let (class, word) = status_of(d);
+        // Both are set from the copy only (`copy.rs`).
+        let gone = if d.contains_key("gone") { " \u{b7} Coolify'dan silinmiş" } else { "" };
+        let log = d.get("log").map_or(String::new(), |href| {
+            format!(" \u{b7} <a href=\"{}\">Derleme kaydı</a>", esc(href))
+        });
+        let _ = write!(
+            out,
+            "<li class=\"{class}\"><div>{}<span class=\"grow\">{}</span>{}</div>\
+             <small title=\"{} UTC\">{} önce \u{b7} {} \u{b7} {}{gone}{log}</small></li>",
+            dot(class, &word),
+            esc(&message),
+            commit_of(d),
+            when(field(d, "created_at")),
+            esc(&age(field(d, "created_at"), now)),
+            esc(&duration(d)),
+            esc(&trigger(d)),
+        );
+    }
+    out.push_str("</ul>");
     let mut links = Vec::new();
     if skip > 0 {
         let back = skip.saturating_sub(PAGE);
-        links.push(format!("<a href=\"?tab=deployments&amp;skip={back}\">newer</a>"));
+        links.push(format!(
+            "<a class=\"btn\" href=\"?tab=deployments&amp;skip={back}\">Daha yeni</a>"
+        ));
     }
     if skip + PAGE < history.count {
-        links.push(format!("<a href=\"?tab=deployments&amp;skip={}\">older</a>", skip + PAGE));
+        links.push(format!(
+            "<a class=\"btn\" href=\"?tab=deployments&amp;skip={}\">Daha eski</a>",
+            skip + PAGE
+        ));
     }
-    let _ = write!(out, "<p>{} in total. {}</p>", history.count, links.join(" \u{b7} "));
+    let _ = write!(
+        out,
+        "<p class=\"pager\"><small>Toplam {} yayın</small>{}</p>",
+        history.count,
+        links.join("")
+    );
     out
 }
 
@@ -205,17 +221,16 @@ pub fn git_section(
     let repository = if repository.starts_with("https://") && !repository.contains('@') {
         super::customers::domain_link(repository)
     } else {
-        esc(repository)
+        format!("<span class=\"mono\">{}</span>", esc(repository))
     };
-    let mut out = format!("<h2>Git</h2><table><tr><th>Repository</th><td>{repository}</td></tr>");
-    let mut row = |label: &str, html: String| {
-        let _ = write!(out, "<tr><th>{label}</th><td>{html}</td></tr>");
-    };
-    row("Branch", esc(field(app, "git_branch")));
-    row("Base directory", esc(field(app, "base_directory")));
-    row("Build pack", esc(field(app, "build_pack")));
+    let mut rows = vec![
+        ("Depo", repository),
+        ("Dal", format!("<span class=\"mono\">{}</span>", esc(field(app, "git_branch")))),
+        ("Klasör", format!("<span class=\"mono\">{}</span>", esc(field(app, "base_directory")))),
+        ("Derleme yöntemi", esc(field(app, "build_pack"))),
+    ];
     if let Ok(Some(on)) = auto {
-        row("Auto-deploy", (if *on { "on" } else { "off" }).to_owned());
+        rows.push(("Otomatik yayın", (if *on { "Açık" } else { "Kapalı" }).to_owned()));
     }
     if let Ok(history) = history {
         // Previews are not what is live.
@@ -225,51 +240,70 @@ pub fn git_section(
             .filter(|d| d.get("pull_request_id").is_none_or(|n| n == "0"));
         let last = own.clone().next();
         let live = own.find(|d| d.get("status").is_some_and(|s| s == "finished"));
-        match live {
-            Some(d) => row("Live commit", format!("{} {}", commit_of(d), esc(field(d, "message")))),
-            None => row("Live commit", format!("no finished deployment in the last {PAGE}")),
-        }
+        rows.push((
+            "Yayındaki sürüm",
+            match live {
+                Some(d) => format!("{} {}", commit_of(d), esc(field(d, "message"))),
+                None => format!("Son {PAGE} yayın içinde tamamlanan yok"),
+            },
+        ));
         if let Some(d) = last.filter(|d| live.is_none_or(|l| !std::ptr::eq(*d, l))) {
-            row("Last attempt", format!("{} {}", status_of(d), commit_of(d)));
+            let (class, word) = status_of(d);
+            rows.push(("Son deneme", format!("{} {}", dot(class, &word), commit_of(d))));
         }
     }
-    out.push_str("</table>");
+    let mut out = facts(&rows);
     if let Err(why) = auto {
-        note(&mut out, "Auto-deploy setting", why);
+        note(&mut out, "Otomatik yayın ayarı", why);
     }
     if let Err(why) = history {
-        note(&mut out, "Deployment history", why);
+        note(&mut out, "Yayın geçmişi", why);
     }
-    out
+    card("Kaynak kod", "", &out)
 }
 
-pub fn environment_tab(found: &Result<BTreeMap<String, Variable>, String>) -> String {
-    let mut out = String::from("<p>Values are never shown here.</p>");
+/// The names with their flags; `buttons` draws what this viewer may do with one of them.
+pub fn environment_tab(
+    found: &Result<BTreeMap<String, Variable>, String>,
+    head: &str,
+    buttons: impl Fn(usize, &str, bool) -> String,
+) -> String {
+    let mut out = String::new();
     let variables = match found {
         Ok(variables) => variables,
         Err(why) => {
-            note(&mut out, "Environment variables", why);
-            return out;
+            note(&mut out, "Ortam değişkenleri", why);
+            // Writing goes through the platform, so it works while the list does not.
+            return card("Ortam değişkenleri", "", &format!("{head}{out}"));
         }
     };
-    let _ = write!(out, "<p>{} variables.</p>", variables.len());
     if variables.is_empty() {
-        return out;
+        out.push_str(&empty("Bu uygulamada ortam değişkeni yok."));
+    } else {
+        out.push_str("<ul class=\"rows\">");
+        for (index, (name, v)) in variables.iter().enumerate() {
+            let mut tags = String::new();
+            for (on, word) in
+                [(v.build, "derleme"), (v.runtime, "çalışma"), (v.preview, "önizleme")]
+            {
+                if on {
+                    let _ = write!(tags, "<span class=\"tag\">{word}</span>");
+                }
+            }
+            let _ = write!(
+                out,
+                "<li><span class=\"mono grow\">{}</span>{tags}{}</li>",
+                esc(name),
+                buttons(index, name, v.build)
+            );
+        }
+        out.push_str("</ul>");
     }
-    out.push_str("<table><tr><th>Name</th><th>Build</th><th>Runtime</th><th>Preview</th></tr>");
-    let yes = |on: bool| if on { "yes" } else { "-" };
-    for (name, v) in variables {
-        let _ = write!(
-            out,
-            "<tr><td class=\"mono\">{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            esc(name),
-            yes(v.build),
-            yes(v.runtime),
-            yes(v.preview)
-        );
-    }
-    out.push_str("</table>");
-    out
+    card(
+        "Ortam değişkenleri",
+        "Değerler güvenlik için hiçbir zaman gösterilmez.",
+        &format!("{head}{out}"),
+    )
 }
 
 #[cfg(test)]
@@ -308,16 +342,16 @@ mod tests {
 
     #[test]
     fn history_is_listed_in_order_paged_escaped_and_without_logs() {
-        let html = deployments_tab(&Ok(history_of(45)), 20);
+        let html = deployments_tab(&Ok(history_of(45)), 20, 0);
         assert!(html.find("bbbbbbb").unwrap() < html.find("aaaaaaa").unwrap());
-        assert!(html.contains("skip=40\">older") && html.contains("skip=0\">newer"));
-        assert!(html.contains("webhook") && html.contains("API") && html.contains("90 s"));
+        assert!(html.contains("skip=40\">Daha eski") && html.contains("skip=0\">Daha yeni"));
+        assert!(html.contains("git push") && html.contains("API") && html.contains("90 sn"));
         assert!(html.contains("fix &lt;b&gt;x") && !html.contains("<b>"));
         assert!(!html.contains("LOG-SECRET") && !html.contains("BODY-LINE"));
-        assert!(html.contains("<td>2026-12-21 10:00:00</td>") && !html.contains("000000Z"));
+        assert!(html.contains("title=\"2026-12-21 10:00:00 UTC\"") && !html.contains("000000Z"));
         assert_eq!(when("<soon>"), "&lt;soon&gt;");
-        assert!(!deployments_tab(&Ok(history_of(2)), 0).contains("older"));
-        assert!(deployments_tab(&Err("<x>".into()), 0).contains("unavailable: &lt;x&gt;"));
+        assert!(!deployments_tab(&Ok(history_of(2)), 0, 0).contains("Daha eski"));
+        assert!(deployments_tab(&Err("<x>".into()), 0, 0).contains("alınamadı: &lt;x&gt;"));
     }
 
     #[test]
@@ -330,10 +364,14 @@ mod tests {
         assert!(
             html.contains("href=\"https://github.com/a/b.git\"") && !html.contains("PW-SECRET")
         );
-        assert!(html.contains("Auto-deploy</th><td>on"));
-        assert!(html.contains("Live commit</th><td><span class=\"mono\" title=\"aaaaaaaaaaaa\">"));
-        assert!(html.contains("Last attempt") && html.contains("failed"));
+        assert!(html.contains("<dt>Otomatik yayın</dt><dd>Açık</dd>"));
+        assert!(
+            html.contains(
+                "<dt>Yayındaki sürüm</dt><dd><span class=\"mono\" title=\"aaaaaaaaaaaa\">"
+            )
+        );
+        assert!(html.contains("Son deneme") && html.contains("Başarısız"));
         let down = git_section(&app, &Err("timeout".into()), &Err("timeout".into()));
-        assert!(down.contains("unavailable: timeout") && !down.contains("Live commit"));
+        assert!(down.contains("alınamadı: timeout") && !down.contains("Yayındaki sürüm"));
     }
 }

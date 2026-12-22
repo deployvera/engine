@@ -153,6 +153,8 @@ async fn build_in<R: Runtime>(
                 cpus: build_limits.cpus,
                 args: &service.args,
                 target: service.target.as_deref(),
+                publish_directory: None,
+                spa: false,
             },
         };
         let _ = log.send(format!("building service {}", service.service));
@@ -184,7 +186,7 @@ async fn build_in<R: Runtime>(
         "images": images,
         "file": sanitized.file,
     });
-    store::set_release_compose(ctx.client, release, &stored).await.map_err(text)?;
+    store::set_release_compose(ctx.client, &workload.id, release, &stored).await.map_err(text)?;
     Ok(format!("compose:{}", &hash[..16]))
 }
 

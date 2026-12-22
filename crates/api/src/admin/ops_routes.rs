@@ -11,7 +11,7 @@ use super::workload_form::{self, WorkloadForm};
 use super::{Admin, Signed, failed, not_found, page, pages};
 use crate::access::{Scope, record};
 use crate::error::ApiError;
-use crate::{lifecycle, logs, releases, workloads};
+use crate::{lifecycle, logs, releases, tasks, workloads};
 use axum::Json;
 use axum::extract::{Extension, Form, Path, Query, State};
 use axum::http::{Method, StatusCode};
@@ -35,10 +35,10 @@ fn refusal(me: &Signed, status: StatusCode, why: &str, id: &str) -> Response {
     let back = if valid_workload_id(id) {
         format!("<a href=\"/workloads/{0}\">&larr; {0}</a>", pages::esc(id))
     } else {
-        "<a href=\"/workloads\">&larr; Workloads</a>".to_owned()
+        "<a href=\"/workloads\">&larr; Tüm kaynaklar</a>".to_owned()
     };
     let body = format!("<p>{back}</p><p class=\"bad\">{}</p>", pages::esc(why));
-    (status, Html(pages::layout("Refused", Some(super::viewer(me, "workloads")), &body)))
+    (status, Html(pages::layout("Reddedildi", Some(super::viewer(me, "workloads")), &body)))
         .into_response()
 }
 
@@ -84,7 +84,7 @@ async fn finish(
 /// A body for a `/v1` handler, built from JSON this module made itself; the message never carries
 /// the offending value.
 fn typed<T: DeserializeOwned>(value: Value) -> Result<T, ApiError> {
-    serde_json::from_value(value).map_err(|_| ApiError::bad_request("the form is not valid"))
+    serde_json::from_value(value).map_err(|_| ApiError::bad_request("form geçersiz"))
 }
 
 #[derive(Default, Deserialize)]
@@ -119,7 +119,7 @@ async fn run(
             let release = match form.release.trim() {
                 "" => json!({}),
                 text => {
-                    json!({ "release": text.parse::<i64>().map_err(|_| ApiError::bad_request("release must be a number"))? })
+                    json!({ "release": text.parse::<i64>().map_err(|_| ApiError::bad_request("sürüm numarası sayı olmalı"))? })
                 }
             };
             lifecycle::rollback(State(app), id, Some(Json(typed(release)?))).await.map(|_| ())
@@ -154,10 +154,10 @@ pub async fn action(
     if action == Action::Delete && outcome.is_ok() {
         audit(&admin, &me, &path, 200).await;
         let body = format!(
-            "<p>Workload {} was deleted.</p><p><a href=\"/workloads\">Workloads</a></p>",
+            "<p>{} silindi.</p><p><a href=\"/workloads\">Tüm kaynaklar</a></p>",
             pages::esc(&id)
         );
-        return page(&me, "workloads", "Deleted", &body);
+        return page(&me, "workloads", "Silindi", &body);
     }
     finish(&admin, &me, &id, &path, outcome.map(|()| notice_code(action))).await
 }
@@ -173,17 +173,17 @@ fn with_status(status: StatusCode, mut response: Response) -> Response {
 
 fn needs_write(me: &Signed, title: &str) -> Option<Response> {
     (!me.actor.allows(Scope::Write)).then(|| {
-        let body = "<p>This session's token lacks the write scope; the page is read-only.</p>";
+        let body = "<p>Bu oturumun anahtarında write yetkisi yok; sayfa salt okunur.</p>";
         with_status(StatusCode::FORBIDDEN, page(me, "workloads", title, body))
     })
 }
 
 /// `GET /workloads/new`.
 pub async fn create_page(Extension(me): Extension<Signed>) -> Response {
-    if let Some(response) = needs_write(&me, "New workload") {
+    if let Some(response) = needs_write(&me, "Yeni uygulama") {
         return response;
     }
-    page(&me, "workloads", "New workload", &workload_form::create_form(&me.csrf))
+    page(&me, "workloads", "Yeni uygulama", &workload_form::create_form(&me.csrf))
 }
 
 /// `POST /workloads/new`.
@@ -221,16 +221,16 @@ pub async fn edit_page(
         return Ok(not_found(&me));
     };
     if ops::is_automation(&id) {
-        let body = "<p>This workload belongs to the shadow-build automation: read-only here.</p>";
-        return Ok(with_status(StatusCode::FORBIDDEN, page(&me, "workloads", "Edit", body)));
+        let body = "<p>Bu uygulama deneme derlemesi otomasyonuna ait, burada salt okunur.</p>";
+        return Ok(with_status(StatusCode::FORBIDDEN, page(&me, "workloads", "Düzenle", body)));
     }
-    if let Some(response) = needs_write(&me, "Edit") {
+    if let Some(response) = needs_write(&me, "Düzenle") {
         return Ok(response);
     }
     Ok(page(
         &me,
         "workloads",
-        &format!("Edit {}", found.id),
+        &format!("{}: düzenle", found.id),
         &workload_form::edit_form(&me.csrf, &found),
     ))
 }
@@ -267,6 +267,7 @@ pub async fn edit(
         let update = workloads::update(
             State(admin.app.clone()),
             Extension(me.actor.clone()),
+            None,
             Path(id.clone()),
             body,
         );
@@ -312,7 +313,7 @@ pub async fn env_set(
     }
     let outcome = async {
         let scope = EnvScope::parse(&form.scope)
-            .ok_or_else(|| ApiError::bad_request("scope must be runtime, build or both"))?;
+            .ok_or_else(|| ApiError::bad_request("kapsam runtime, build veya both olmalı"))?;
         // Browsers send the line breaks of a text area as CRLF; a key file with those is broken.
         let value = form.value.replace("\r\n", "\n");
         releases::env_set_one(&admin.app, &id, key.clone(), value, scope).await?;
@@ -341,10 +342,105 @@ pub async fn env_remove(
     }
     let outcome = async {
         let client = admin.app.pool.get().await?;
+        releases::check_env_writable(&client, &id).await?;
         if !store::remove_env_var(&client, &id, &key).await? {
-            return Err(ApiError::not_found(format!("{id} has no variable {key:?}")));
+            return Err(ApiError::not_found(format!("{id} uygulamasında {key:?} değişkeni yok")));
         }
         Ok::<_, ApiError>("env_removed")
+    }
+    .await;
+    finish(&admin, &me, &id, &path, outcome).await
+}
+
+/// No `Debug`: a command may hold a secret.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct TaskForm {
+    name: String,
+    cron: String,
+    command: String,
+    timeout: String,
+    confirm: String,
+}
+
+/// `POST /workloads/{id}/tasks`: creates a task, or replaces the one with that name (which stays
+/// enabled or disabled as it was).
+pub async fn task_save(
+    State(admin): State<Admin>,
+    Extension(me): Extension<Signed>,
+    Path(id): Path<String>,
+    Form(form): Form<TaskForm>,
+) -> Response {
+    if !valid_workload_id(&id) {
+        return not_found(&me);
+    }
+    let name = form.name.trim().to_owned();
+    let path = if valid_workload_id(&name) {
+        format!("/workloads/{id}/tasks/{name}/save")
+    } else {
+        format!("/workloads/{id}/tasks/save")
+    };
+    if let Err(response) = gate(&admin, &me, &id, Scope::Write, Confirm::NotNeeded, &path).await {
+        return response;
+    }
+    let outcome = async {
+        let client = admin.app.pool.get().await?;
+        let existing = contract::tasks::list(&client, &id).await?;
+        drop(client);
+        let enabled = existing.iter().find(|t| t.name == name).is_none_or(|t| t.input.enabled);
+        let mut body = json!({
+            "cron": form.cron.trim(), "command": form.command.trim(), "enabled": enabled,
+        });
+        match form.timeout.trim() {
+            "" => {}
+            text => {
+                body["timeout_seconds"] = json!(text.parse::<u64>().map_err(|_| {
+                    ApiError::bad_request("zaman aşımı saniye olarak tam sayı olmalı")
+                })?);
+            }
+        }
+        let body = Json(typed(body)?);
+        let _ = tasks::put(State(admin.app.clone()), Path((id.clone(), name)), body).await?;
+        Ok::<_, ApiError>("task_saved")
+    }
+    .await;
+    finish(&admin, &me, &id, &path, outcome).await
+}
+
+/// `POST /workloads/{id}/tasks/{name}/{run|enable|disable|remove}`.
+pub async fn task_verb(
+    State(admin): State<Admin>,
+    Extension(me): Extension<Signed>,
+    Path((id, name, verb)): Path<(String, String, String)>,
+    Form(form): Form<TaskForm>,
+) -> Response {
+    let known = ["run", "enable", "disable", "remove"].contains(&verb.as_str());
+    if !known || !valid_workload_id(&id) || !valid_workload_id(&name) {
+        return not_found(&me);
+    }
+    let path = format!("/workloads/{id}/tasks/{name}/{verb}");
+    let scope = if verb == "run" { Scope::Deploy } else { Scope::Write };
+    let confirm = if verb == "remove" { Confirm::Typed(&form.confirm) } else { Confirm::NotNeeded };
+    if let Err(response) = gate(&admin, &me, &id, scope, confirm, &path).await {
+        return response;
+    }
+    let target = Path((id.clone(), name.clone()));
+    let app = State(admin.app.clone());
+    let outcome = async {
+        Ok::<_, ApiError>(match verb.as_str() {
+            "run" => tasks::run(app, target).await.map(|_| "task_run")?,
+            "remove" => tasks::remove(app, target).await.map(|_| "task_removed")?,
+            _ => {
+                let client = admin.app.pool.get().await?;
+                let enable = verb == "enable";
+                if !contract::tasks::set_enabled(&client, &id, &name, enable).await? {
+                    return Err(ApiError::not_found(format!(
+                        "{id} uygulamasında {name:?} görevi yok"
+                    )));
+                }
+                if enable { "task_enabled" } else { "task_disabled" }
+            }
+        })
     }
     .await;
     finish(&admin, &me, &id, &path, outcome).await
@@ -361,9 +457,9 @@ pub async fn logs_page(
     Path(id): Path<String>,
 ) -> Result<Response, Response> {
     let client = admin.app.pool.get().await.map_err(failed)?;
-    if store::get_workload(&client, &id).await.map_err(failed)?.is_none() {
+    let Some(found) = store::get_workload(&client, &id).await.map_err(failed)? else {
         return Ok(not_found(&me));
-    }
+    };
     drop(client);
     let query = logs_query(false).map_err(|error| failed(error.detail()))?;
     let (tail, note) =
@@ -378,9 +474,9 @@ pub async fn logs_page(
         };
     Ok(page(
         &me,
-        "workloads",
-        &format!("Logs of {id}"),
-        &ops_view::logs_page(&id, &tail, note.as_deref()),
+        "projects",
+        &format!("{id} logları"),
+        &ops_view::logs_page(&me.csrf, can(&me), &found, &tail, note.as_deref()),
     ))
 }
 

@@ -32,10 +32,11 @@ const FRESH: Duration = Duration::from_secs(60);
 const MIN_REFRESH: Duration = Duration::from_secs(5);
 /// After a failure the next page does not try again for this long (it would only wait 3 s again).
 const RETRY_AFTER: Duration = Duration::from_secs(10);
-const MAX_ITEMS: usize = 500;
+pub(super) const MAX_ITEMS: usize = 500;
+const NOT_CONFIGURED: &str = "Coolify tanımlı değil";
 /// Project environments and backup executions change slowly and cost one request each.
 const DETAIL_FRESH: Duration = Duration::from_secs(600);
-const DETAIL_CONCURRENCY: usize = 4;
+pub(super) const DETAIL_CONCURRENCY: usize = 4;
 
 pub type Item = BTreeMap<&'static str, String>;
 
@@ -67,6 +68,7 @@ pub const APPLICATION: &Allowed = &[
     ("ports_exposes", &["ports_exposes"]),
     ("base_directory", &["base_directory"]),
     ("dockerfile_location", &["dockerfile_location"]),
+    ("publish_directory", &["publish_directory"]),
 ];
 /// The one field the import reads of an environment variable: its name, never its value.
 pub const ENV_NAME: &Allowed = &[("key", &["key"])];
@@ -77,8 +79,10 @@ pub const ENV_FLAGS: &Allowed = &[
     ("runtime", &["is_runtime"]),
     ("preview", &["is_preview"]),
 ];
-/// One entry of an application's deployment history; never its `logs`.
+/// One entry of an application's deployment history; never its `logs` (the copy stores those
+/// scrubbed, `scrub.rs`).
 pub const HISTORY: &Allowed = &[
+    ("id", &["deployment_uuid"]),
     ("status", &["status"]),
     ("commit", &["commit"]),
     ("created_at", &["created_at"]),
@@ -116,6 +120,7 @@ pub const BACKUP: &Allowed = &[
     ("retention", &["database_backup_retention_amount_locally"]),
 ];
 pub const EXECUTION: &Allowed = &[
+    ("uuid", &["uuid"]),
     ("status", &["status"]),
     ("size", &["size"]),
     ("created_at", &["created_at"]),
@@ -205,16 +210,16 @@ pub struct Data {
 }
 
 impl Data {
-    /// " (5 min old)" for the page notes.
+    /// " (5 dk önce)" for the page notes.
     pub fn age(&self) -> String {
         let Some(secs) = self.taken.and_then(|at| at.elapsed().ok()).map(|age| age.as_secs())
         else {
             return String::new();
         };
         match secs {
-            0..120 => format!(" ({secs} s old)"),
-            120..7200 => format!(" ({} min old)", secs / 60),
-            _ => format!(" ({} h old)", secs / 3600),
+            0..120 => format!(" ({secs} sn önce)"),
+            120..7200 => format!(" ({} dk önce)", secs / 60),
+            _ => format!(" ({} saat önce)", secs / 3600),
         }
     }
 
@@ -250,14 +255,14 @@ impl Data {
 }
 
 /// Like `pick`, for an object already stored under the output names.
-fn kept(raw: &Value, allowed: &Allowed) -> Item {
+pub(super) fn kept(raw: &Value, allowed: &Allowed) -> Item {
     allowed
         .iter()
         .filter_map(|(out, _)| raw.get(out).and_then(scalar).map(|text| (*out, text)))
         .collect()
 }
 
-fn db_message(error: tokio_postgres::Error) -> String {
+pub(super) fn db_message(error: tokio_postgres::Error) -> String {
     error.as_db_error().map_or_else(|| error.to_string(), |db| db.message().to_owned())
 }
 
@@ -288,7 +293,7 @@ impl Config {
 }
 
 pub enum Fetched {
-    /// `COOLIFY_API_URL` / `COOLIFY_READ_TOKEN` are not set.
+    /// `COOLIFY_API_URL` / `COOLIFY_READ_TOKEN` are not set, and there is no stored copy.
     Disabled,
     Ok(Arc<Data>),
     /// The request failed or timed out; an older answer is passed on when there is one.
@@ -300,12 +305,17 @@ pub enum Fetched {
 }
 
 /// A backup schedule with its executions.
-type Schedule = (Item, Vec<Item>);
+pub(super) type Schedule = (Item, Vec<Item>);
 
+/// The instant is `None` for what came from the stored copy: shown, but asked again.
 #[derive(Default)]
 struct Details {
-    projects: std::collections::HashMap<String, (Instant, Vec<Item>)>,
-    backups: std::collections::HashMap<String, (Instant, Vec<Schedule>)>,
+    projects: std::collections::HashMap<String, (Option<Instant>, Vec<Item>)>,
+    backups: std::collections::HashMap<String, (Option<Instant>, Vec<Schedule>)>,
+}
+
+fn stale_detail(at: &Option<Instant>) -> bool {
+    at.is_none_or(|at| at.elapsed() >= DETAIL_FRESH)
 }
 
 #[derive(Default)]
@@ -348,6 +358,10 @@ impl Coolify {
         }
     }
 
+    pub fn enabled(&self) -> bool {
+        self.config.is_some()
+    }
+
     /// Keeps the last successful answer in the engine database.
     pub fn with_store(mut self, pool: Pool) -> Self {
         self.store = Some(pool);
@@ -372,6 +386,7 @@ impl Coolify {
                 data.taken = Duration::try_from_secs_f64(age.max(0.0))
                     .ok()
                     .and_then(|age| SystemTime::now().checked_sub(age));
+                self.seed_details(&data);
                 let mut cache = self.cache();
                 if cache.data.is_none() {
                     cache.data = Some((None, Arc::new(data)));
@@ -384,8 +399,32 @@ impl Coolify {
         }
     }
 
+    /// The first fetch after a start has time for a part of the details only. Without the stored
+    /// ones it would replace a complete copy with projects that have no environments.
+    fn seed_details(&self, data: &Data) {
+        let mut details = self.details();
+        for project in data.projects.iter().filter(|p| !p.environments.is_empty()) {
+            if let Some(uuid) = project.item.get("uuid") {
+                let known = (None, project.environments.clone());
+                details.projects.entry(uuid.clone()).or_insert(known);
+            }
+        }
+        let mut backups: BTreeMap<&String, Vec<Schedule>> = BTreeMap::new();
+        for b in &data.backups {
+            let schedule = (b.item.clone(), b.executions.clone());
+            backups.entry(&b.database).or_default().push(schedule);
+        }
+        for (uuid, schedules) in backups {
+            details.backups.entry(uuid.clone()).or_insert((None, schedules));
+        }
+    }
+
     async fn save(&self, data: &Data) {
         let Some(pool) = &self.store else { return };
+        // A Coolify that was emptied, or a token of another team, must not wipe the copy.
+        if data.projects.is_empty() && data.applications.is_empty() && data.databases.is_empty() {
+            return;
+        }
         let written = tokio::time::timeout(DB_TIMEOUT, async {
             let value = serde_json::to_value(data).map_err(|error| error.to_string())?;
             let client = pool.get().await.map_err(|error| error.to_string())?;
@@ -417,21 +456,71 @@ impl Coolify {
             .map_err(|error| error.without_url().to_string())?;
         if !response.status().is_success() {
             return Err(format!(
-                "Coolify answered {} for {}",
+                "Coolify {} yanıtı verdi ({})",
                 response.status(),
                 path.split('/').nth(1).unwrap_or("")
             ));
         }
-        response.json().await.map_err(|_| "Coolify sent something that is not JSON".to_owned())
+        response.json().await.map_err(|_| "Coolify JSON olmayan bir yanıt gönderdi".to_owned())
     }
 
     /// One more `GET` for the manual import (an application's variable names). Same token,
     /// timeout and redirect rules as every other call; the caller allow-lists what it keeps.
     pub async fn get_json(&self, path: &str) -> Result<Value, String> {
         let Some(config) = &self.config else {
-            return Err("Coolify is not configured".to_owned());
+            return Err(NOT_CONFIGURED.to_owned());
         };
         self.json(config, path).await
+    }
+
+    pub(super) async fn fetch_environments(&self, uuid: &str) -> Result<(), String> {
+        let raw = self.get_json(&format!("/projects/{uuid}")).await?;
+        let envs = raw.get("environments").map(|e| list(e, ENVIRONMENT)).unwrap_or_default();
+        self.details().projects.insert(uuid.to_owned(), (Some(Instant::now()), envs));
+        Ok(())
+    }
+
+    pub(super) async fn fetch_backups(&self, uuid: &str) -> Result<(), String> {
+        let raw = self.get_json(&format!("/databases/{uuid}/backups")).await?;
+        let schedules = raw
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(20)
+            .map(|s| {
+                let runs = s.get("executions").map(|e| list(e, EXECUTION)).unwrap_or_default();
+                (pick(s, BACKUP), runs)
+            })
+            .collect();
+        self.details().backups.insert(uuid.to_owned(), (Some(Instant::now()), schedules));
+        Ok(())
+    }
+
+    /// For the copy: the lists as they are now, or why there are none.
+    pub(super) async fn live(&self, min_age: Duration) -> Result<Arc<Data>, String> {
+        let config = self.config.as_ref().ok_or(NOT_CONFIGURED)?;
+        match self.load(config, min_age).await {
+            Fetched::Ok(data) => Ok(data),
+            Fetched::Failed(error, _) => Err(error),
+            _ => Err(NOT_CONFIGURED.to_owned()),
+        }
+    }
+
+    /// For the copy: whether the environments of a project have to be asked for again.
+    pub(super) fn environments_stale(&self, uuid: &str) -> bool {
+        self.details().projects.get(uuid).is_none_or(|(at, _)| stale_detail(at))
+    }
+
+    pub(super) fn environments(&self, uuid: &str) -> Vec<Item> {
+        self.details().projects.get(uuid).map(|(_, e)| e.clone()).unwrap_or_default()
+    }
+
+    pub(super) fn schedules_stale(&self, uuid: &str) -> bool {
+        self.details().backups.get(uuid).is_none_or(|(at, _)| stale_detail(at))
+    }
+
+    pub(super) fn schedules(&self, uuid: &str) -> Vec<Schedule> {
+        self.details().backups.get(uuid).map(|(_, s)| s.clone()).unwrap_or_default()
     }
 
     async fn fetch_all(&self, config: &Config) -> Result<Data, String> {
@@ -457,58 +546,19 @@ impl Coolify {
             project_items.iter().filter_map(|p| p.get("uuid").cloned()).collect();
         let db_ids: Vec<String> =
             data.databases.iter().filter_map(|d| d.get("uuid").cloned()).collect();
-        let stale = |at: &Instant| at.elapsed() >= DETAIL_FRESH;
-        let todo_projects: Vec<String> = project_ids
-            .iter()
-            .filter(|id| self.details().projects.get(*id).is_none_or(|(at, _)| stale(at)))
-            .cloned()
-            .collect();
-        let todo_dbs: Vec<String> = db_ids
-            .iter()
-            .filter(|id| self.details().backups.get(*id).is_none_or(|(at, _)| stale(at)))
-            .cloned()
-            .collect();
+        let todo_projects: Vec<String> =
+            project_ids.iter().filter(|id| self.environments_stale(id)).cloned().collect();
+        let todo_dbs: Vec<String> =
+            db_ids.iter().filter(|id| self.schedules_stale(id)).cloned().collect();
         let fill = async {
             futures_util::stream::iter(todo_projects)
-                .map(|uuid| async move {
-                    let found = self.json(config, &format!("/projects/{uuid}")).await.ok();
-                    (uuid, found)
-                })
-                .buffer_unordered(DETAIL_CONCURRENCY)
-                .for_each(|(uuid, found)| async move {
-                    if let Some(raw) = found {
-                        let envs = raw
-                            .get("environments")
-                            .map(|e| list(e, ENVIRONMENT))
-                            .unwrap_or_default();
-                        self.details().projects.insert(uuid, (Instant::now(), envs));
-                    }
+                .for_each_concurrent(DETAIL_CONCURRENCY, |uuid| async move {
+                    let _ = self.fetch_environments(&uuid).await;
                 })
                 .await;
             futures_util::stream::iter(todo_dbs)
-                .map(|uuid| async move {
-                    let found = self.json(config, &format!("/databases/{uuid}/backups")).await.ok();
-                    (uuid, found)
-                })
-                .buffer_unordered(DETAIL_CONCURRENCY)
-                .for_each(|(uuid, found)| async move {
-                    if let Some(raw) = found {
-                        let schedules = raw
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .take(20)
-                            .map(|s| {
-                                (
-                                    pick(s, BACKUP),
-                                    s.get("executions")
-                                        .map(|e| list(e, EXECUTION))
-                                        .unwrap_or_default(),
-                                )
-                            })
-                            .collect();
-                        self.details().backups.insert(uuid, (Instant::now(), schedules));
-                    }
+                .for_each_concurrent(DETAIL_CONCURRENCY, |uuid| async move {
+                    let _ = self.fetch_backups(&uuid).await;
                 })
                 .await;
         };
@@ -567,9 +617,15 @@ impl Coolify {
     }
 
     async fn get_with(self: &Arc<Self>, force: bool, wait: bool) -> Fetched {
-        let Some(config) = &self.config else { return Fetched::Disabled };
-        let min_age = if force { MIN_REFRESH } else { FRESH };
         self.restore().await;
+        // Coolify was switched off and its settings removed: what it last said stays.
+        let Some(config) = &self.config else {
+            return match stale(&self.cache()) {
+                Some(data) => Fetched::Failed(NOT_CONFIGURED.to_owned(), Some(data)),
+                None => Fetched::Disabled,
+            };
+        };
+        let min_age = if force { MIN_REFRESH } else { FRESH };
         let known = {
             let cache = self.cache();
             if let Some(data) = fresh(&cache, min_age) {
@@ -619,7 +675,7 @@ impl Coolify {
             Ok((Arc::new(Data { taken: Some(SystemTime::now()), ..data }), true))
         })
         .await
-        .unwrap_or_else(|_| Err("Coolify did not answer in time".to_owned()));
+        .unwrap_or_else(|_| Err("Coolify zamanında yanıt vermedi".to_owned()));
         match outcome {
             Ok((data, fetched)) => {
                 {
@@ -986,7 +1042,7 @@ mod tests {
             panic!("the stored copy is served at once, and never as fresh")
         };
         assert!(data.restored);
-        assert_eq!(data.age(), " (3 h old)");
+        assert_eq!(data.age(), " (3 saat önce)");
         assert_eq!(data.applications[0]["fqdn"], "https://shop.example.com");
         assert_eq!(data.projects[0].environments[0]["name"], "production");
         assert_eq!(data.backups[0].executions[0]["size"], "1234");

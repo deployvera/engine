@@ -10,7 +10,9 @@ name = "engine-migrate"
 path = "src/bin/migrate.rs"
 
 [dependencies]
+base64.workspace = true
 psl.workspace = true
+ring.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
 serde.workspace = true

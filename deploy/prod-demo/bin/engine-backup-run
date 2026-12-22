@@ -31,7 +31,8 @@
 #    every capability can be dropped; read-only root file system; 256 MiB; low CPU weight.
 #  - The unit's Nice= and IOSchedulingClass= only reach the docker client, not the container,
 #    hence --cpu-shares here.
-# The dump holds environment variables in clear text: anything that copies it off this machine
+# The dump holds environment variables (clear text unless ENGINE_SECRET_KEY_FILE is set, and that
+# key file is not in it): anything that copies it off this machine
 # must encrypt it first.
 set -eu
 umask 077

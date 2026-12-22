@@ -9,14 +9,16 @@
 //! Source code is built by Docker, not by this process, but a repository can still run any
 //! command in its build. Run builds on a machine that is allowed to do that.
 
+mod dockerfile;
 mod guard;
 mod prune;
+mod static_site;
 
 pub use prune::{BUILDER_PREFIX, prune_cache};
 
 pub mod compose;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -571,10 +573,10 @@ pub struct Build<'a> {
     pub strategy: Option<Strategy>,
     /// Scratch directory outside the context, for Railpack's plan files.
     pub scratch: &'a Path,
-    /// Variables available only while building, as BuildKit secrets: a Dockerfile reads one with
-    /// `RUN --mount=type=secret,id=NAME`, Railpack exposes them to its build steps. They are never
-    /// build arguments or image environment, never appear on a command line, and are masked in the
-    /// build output.
+    /// Variables available only while building, as BuildKit secrets: every `RUN` of a Dockerfile
+    /// sees them as environment variables, Railpack exposes them to its build steps. They are never
+    /// image environment, never appear on a command line, and are masked in the build output. A
+    /// build argument only where the Dockerfile itself declares the name with `ARG`.
     pub secrets: &'a [(String, String)],
     pub options: BuildOptions<'a>,
 }
@@ -589,6 +591,10 @@ pub struct BuildOptions<'a> {
     /// Dockerfile relative to the base directory. Selects the Dockerfile strategy when
     /// `strategy` is `None`.
     pub dockerfile: Option<&'a str>,
+    /// Serve this directory as a static site (`/` is the whole context). Always Railpack.
+    pub publish_directory: Option<&'a str>,
+    /// Static sites: unknown paths answer `index.html`.
+    pub spa: bool,
     pub memory_mb: Option<u64>,
     pub cpus: Option<f64>,
     /// `--build-arg`s of the Dockerfile strategy (a Compose service's `build.args`).
@@ -627,7 +633,11 @@ async fn build_inner(request: &Build<'_>, tools: &Tools, log: &Log) -> Result<St
         Some(relative) => Some(guard::resolve_inside(&base_dir, &relative, true)?),
         None => None,
     };
+    if options.publish_directory.is_some() && request.strategy == Some(Strategy::Dockerfile) {
+        return Err("a publish directory needs the Railpack strategy".into());
+    }
     let strategy = request.strategy.unwrap_or_else(|| match dockerfile {
+        _ if options.publish_directory.is_some() => Strategy::Railpack,
         Some(_) => Strategy::Dockerfile,
         None => detect(&base_dir),
     });
@@ -645,7 +655,9 @@ async fn build_inner(request: &Build<'_>, tools: &Tools, log: &Log) -> Result<St
             if let Some(builder) = builder {
                 docker.args(["--builder", builder]);
             }
-            if let Some(file) = &dockerfile {
+            let (rewritten, declared) =
+                add_variables(request, &base_dir, dockerfile.as_deref(), tools, log).await?;
+            if let Some(file) = rewritten.as_ref().or(dockerfile.as_ref()) {
                 docker.arg("-f").arg(file);
             }
             if let Some(target) = options.target {
@@ -657,14 +669,66 @@ async fn build_inner(request: &Build<'_>, tools: &Tools, log: &Log) -> Result<St
             for (key, value) in request.secrets {
                 let carrier = secret_env_name(key);
                 docker.arg("--secret").arg(format!("id={key},env={carrier}")).env(carrier, value);
+                if declared.contains(key) && !options.args.iter().any(|(name, _)| name == key) {
+                    // Without `=value` Docker reads it from its own environment.
+                    if changes_the_client(key) {
+                        let _ = log.send(format!("{key} is not passed as a build argument"));
+                    } else {
+                        docker.arg("--build-arg").arg(key).env(key, value);
+                    }
+                }
             }
             docker.arg(context);
             let masks = masks_for(request.secrets);
             run_masked(docker, "docker buildx build", log, tools, &masks).await?;
         }
-        Strategy::Railpack => railpack_build(request, context, builder, tools, log).await?,
+        Strategy::Railpack => {
+            let site = match options.publish_directory {
+                Some(publish) => static_site::prepare(&base_dir, publish, options.spa)?,
+                None => Vec::new(),
+            };
+            railpack_build(request, context, &site, builder, tools, log).await?;
+        }
     }
     Ok(strategy)
+}
+
+/// The rewritten Dockerfile that shows the build variables to every `RUN`, and the variables it
+/// declares with `ARG`. Neither when there are none, or when the file is not understood: it is then
+/// built as it is, never failed because of the rewrite.
+async fn add_variables(
+    request: &Build<'_>,
+    context: &Path,
+    dockerfile: Option<&Path>,
+    tools: &Tools,
+    log: &Log,
+) -> Result<(Option<PathBuf>, Vec<String>), String> {
+    if request.secrets.is_empty() {
+        return Ok((None, Vec::new()));
+    }
+    let hash = secrets_hash(&tools.secrets_key, request.secrets);
+    let keys: Vec<String> = request.secrets.iter().map(|(key, _)| key.clone()).collect();
+    let (context, scratch) = (context.to_path_buf(), request.scratch.to_path_buf());
+    let dockerfile = dockerfile.map(Path::to_path_buf);
+    let prepared = tokio::task::spawn_blocking(move || {
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        dockerfile::prepare(&context, dockerfile.as_deref(), &scratch, &keys, &hash)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(match prepared {
+        Ok((file, declared)) => (Some(file), declared),
+        Err(reason) => {
+            let _ = log.send(format!("build variables were not added to the Dockerfile: {reason}"));
+            (None, Vec::new())
+        }
+    })
+}
+
+/// A name that would steer the Docker client if it were in its environment.
+fn changes_the_client(name: &str) -> bool {
+    guard::host_sensitive(name)
+        || ["OTEL_", "EXPERIMENTAL_", "JAEGER_"].iter().any(|prefix| name.starts_with(prefix))
 }
 
 /// The BuildKit builder that carries the limits of this build: the workload's own, else the
@@ -757,6 +821,7 @@ fn prepare_command(
 async fn railpack_build(
     request: &Build<'_>,
     context: &str,
+    site: &[(&str, String)],
     builder: Option<&str>,
     tools: &Tools,
     log: &Log,
@@ -767,7 +832,11 @@ async fn railpack_build(
         plan.to_str().ok_or("scratch path is not valid UTF-8")?,
         info.to_str().ok_or("scratch path is not valid UTF-8")?,
     );
-    let prepare = prepare_command(tools, context, plan_arg, info_arg, request.secrets);
+    let mut prepare = prepare_command(tools, context, plan_arg, info_arg, request.secrets);
+    // After the build variables, so that the engine's own settings win.
+    for (name, value) in site {
+        prepare.arg("--env").arg(format!("{name}={value}"));
+    }
     let masks = masks_for(request.secrets);
     run_masked(prepare, "railpack prepare", log, tools, &masks).await?;
 

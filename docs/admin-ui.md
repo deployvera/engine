@@ -131,12 +131,14 @@ the JSON those functions take and refuse what is not even a number.
 
 | Where | What it does | Scope |
 |---|---|---|
-| `/workloads/new` | Create form: id, git URL + branch/tag/commit or image, build strategy, port, hosts, replicas (0 or 1). `POST /v1/workloads`. | `write` |
-| `/workloads/{id}/edit` | Edit form, prefilled: source, strategy, port, hosts. Sends only the fields that differ (`PATCH`); the rest of the spec is kept. Replicas are the start/stop buttons. A source URL shown without credentials is not re-sent unless changed. | `write` |
+| `/workloads/new` | Create form: id, git URL + branch/tag/commit or image, build strategy, static site (publish directory, SPA), port, hosts, replicas (0 or 1). `POST /v1/workloads`. | `write` |
+| `/workloads/{id}/edit` | Edit form, prefilled: source, strategy, static site, port, hosts. Sends only the fields that differ (`PATCH`); the rest of the spec is kept. Replicas are the start/stop buttons. A source URL shown without credentials is not re-sent unless changed. | `write` |
 | Deploy (optional ref) / Restart / Start | `lifecycle::deploy`, `restart`, `start`. | `deploy` |
 | Stop / Roll back (pick a release) | `lifecycle::stop`, `rollback`; **type the workload id**. | `deploy` |
 | Delete | `workloads::remove`; **type the workload id**. | `write` |
 | Environment | Names and scopes are listed, **values are never rendered**. "Save variable" adds or replaces one (write-only password input), "Remove variable" drops one (**type the id**). Both read the stored variables inside the handler, change one, and call `env_replace`, so the others are kept; values live only in that request's memory. | `write` |
+| Scheduled tasks (workload page) | List with cron, command, timeout and state; a form that creates or replaces a task by name (a replaced one stays enabled or disabled); enable, disable, remove (**type the workload id**); the last 10 runs with exit code and output. Not shown for Compose workloads. The post-deploy command is shown with the workload's details and set through the API. | `write` |
+| Run now | Queues one run of a task. | `deploy` |
 | `/workloads/{id}/logs` | The last 200 lines as text; `/static/logs.js` replaces them with the server-sent event stream `/workloads/{id}/logs/stream` (the `/v1` follow path, same origin). Without a script the page still shows the tail. | `read` |
 
 **Rules, enforced by the server (`admin/ops.rs::check`), not by what a page shows:**
@@ -156,12 +158,12 @@ the JSON those functions take and refuse what is not even a number.
    delete 200), the API's refusals (400, 404, 409, ...) and the console's own (403 scope or
    shadow, 400 missing confirmation). Paths are `/workloads/{id}/actions/{action}`,
    `/workloads/{id}/edit`, `/workloads/{id}/create`, `/workloads/{id}/env/set/{NAME}` and
-   `/workloads/{id}/env/remove/{NAME}`; the `workload_id` column is filled from them. A variable's
+   `/workloads/{id}/env/remove/{NAME}`, `/workloads/{id}/tasks/{name}/{verb}`; the `workload_id` column is filled from them. A variable's
    name is audited, its value never is, and a response or error never echoes one.
 6. After a success the browser is redirected to the workload page with `?done=<code>`; only a fixed
    list of codes has text, anything else shows nothing.
 
-Limits: forms are capped at 4096 bytes by the listener, so a variable value is at most about
+Limits: forms are capped at 4096 bytes by the listener (the task form at 8 KiB), so a variable value is at most about
 3.5 KB here (the API takes 16 KiB). Setting or removing a variable is read-modify-write, not atomic;
 with one operator that is fine. The log stream is checked at connect time only: it does not end
 when the session expires, only when the browser closes it or the slow-client cut-off of the `/v1`
@@ -267,7 +269,7 @@ outbound destination of `engine-api`, so if the unit restricts outbound traffic
 **Coolify** (`/coolify`) is a read-only view of Coolify's REST API v1, to check Coolify's own data
 from here. `COOLIFY_API_URL` (for example `http://10.0.1.1:8000/api/v1`; plain `http://` on a
 private address, the engine's HTTP client has no TLS) and `COOLIFY_READ_TOKEN` (create it in
-Coolify with the **`read`** permission only, never `read:sensitive`) are set together or not at
+Coolify with the **`read`** permission only; "The copy" below has the one exception, build logs) are set together or not at
 all; unset, the page and Doğrulama say Coolify is not configured. It is fetched when a page is
 opened (or `?refresh=1`, honoured at most every 5 s), and every 5 minutes by engine-api on its own
 (the first time at start), one fetch at a time, 20 s timeout (Coolify's `/databases` alone takes
@@ -279,7 +281,9 @@ Each successful answer is also stored in `engine.coolify_inventory` (contract 15
 allow-listed fields and nothing else. After a restart the pages show that copy with its age while
 Coolify is asked, and keep showing it if Coolify does not answer. A stored copy is never treated as
 current: Doğrulama does not compare it with the host and Import refuses to write from it. If the
-database read or write fails, it is logged and the pages work from memory. Endpoints (all `GET`):
+database read or write fails, it is logged and the pages work from memory. An answer with no
+project, application or database at all does not replace the copy, and with the two settings removed
+the pages keep showing it. Endpoints (all `GET`):
 `/servers`, `/projects`, `/projects/{uuid}`
 (environments), `/applications`, `/databases`, `/services`, `/databases/{uuid}/backups` (schedules
 with executions), `/deployments`. Their exact shapes were written from memory of Coolify's API and
@@ -316,7 +320,13 @@ scheduled: nothing happens unless the operator posts the form.
   with the reason; the Coolify project `DeployVera` (the platform itself) is listed apart and never
   ticked by default.
 - **Mapping.** `dockerfile` becomes strategy `dockerfile`; `nixpacks` and `railpack` become
-  `railpack`. Unsupported, with a code and a reason on the page: `static`, `dockercompose`,
+  `railpack`. A static site (build pack `static`, or `nixpacks`/`railpack` with `is_static`) becomes
+  `railpack` with `spec.publish_directory` (Coolify's publish directory, `/` when empty),
+  `spec.spa` (`is_spa`) and port 80; Coolify's custom nginx configuration and build commands are not
+  copied. The two switches are only on `GET /applications/{uuid}`, so the dry run reads one per
+  application; a row whose switches cannot be read is unsupported (`settings`). A `static` app with a
+  `package.json` is built by the engine, where Coolify serves it unbuilt.
+  Unsupported, with a code and a reason on the page: `dockercompose`,
   `dockerimage` (an image workload would need registry credentials), an unknown build pack,
   `unsupported_path` (a base directory or Dockerfile location that `builder::clean_relative_path`
   refuses; its message is shown), `git_url` (not an `https://` URL;
@@ -339,6 +349,39 @@ scheduled: nothing happens unless the operator posts the form.
   verb in its source and the integration test records every request a mock Coolify receives.
   Endpoint shapes, `ports_exposes`, `base_directory`, `dockerfile_location` and `/applications/{uuid}/envs`
   included, are from memory of Coolify's API and **unverified against a live Coolify**.
+
+### The copy (contract 20)
+
+`engine.admin_copy` holds what the pages otherwise ask Coolify live, so they stay complete once
+Coolify is switched off: the fields above per resource, deployment history (deployment uuid, status,
+commit, message, what started it, times), backup runs, the auto-deploy setting, the names and flags
+of variables, and the last traffic report of each window. The resource page asks Coolify first and
+uses the copy, with a note and its age, when there is no answer. A resource, deployment or backup
+run that Coolify stops returning is marked (`gone_at`) and kept.
+
+A copy is started with **Şimdi kopyala** on the Coolify page (`write` scope, audited) or every
+`COOLIFY_COPY_INTERVAL_MINUTES` (at least 15; unset or 0 is off, and a bad value stops the start).
+The page shows progress, counts, failures and the last result. It sends one request at a time with
+500 ms between them. The first run costs about one request per project and database, two per
+application, and one per 10 deployments. Once everything is copied a run costs one request per
+application, plus the settings and variable names when they are over an hour old and the environments
+and backups when they are over ten minutes old. Rows are keyed by Coolify's own ids, so a run can be repeated or
+cut off anywhere. Five failures in a row end a run; the next one carries on.
+
+- **Build logs need another token.** Coolify leaves `logs` out of its answer unless the token has
+  `read:sensitive` (read in the source of v4.7.13). With a `read` token the history is copied
+  without logs. To get them, set a `read:sensitive` token, run the copy, then put the `read` token
+  back and delete the other one: the history already copied is walked again and its logs are added.
+  While it is set, Coolify also sends variable values and passwords to engine-api, over plain HTTP
+  on the private network; the allow-lists drop them.
+- A log is stored without the entries Coolify marks as hidden, capped at 2 MiB (its first part and
+  its last 256 KB), and scrubbed (`admin/scrub.rs`): private keys, passwords in URLs, the values of
+  `UPPER_CASE=` assignments and of the application's own variables by name, `Bearer` values, known
+  token prefixes and long random words become `***`. It **cannot** recognise a short password
+  printed on its own, a lower-case hexadecimal key, or the later words of an unquoted value with
+  spaces. The log page (`/workloads/coolify/{uuid}/deployments/{deployment}`) therefore needs the
+  `admin` scope.
+- History is read up to 10,000 deployments per application. Owner names and e-mails are not copied.
 
 **Doğrulama** (`/verify`) compares Coolify with the host, on demand, and only reports (no fixing).
 Rules, each with a severity, the resource, a link and one line: Coolify says running but no
@@ -427,7 +470,8 @@ busiest-resources list to the resources with requests from it, counting only tho
 the report keeps countries per resource, so this needs no new data. It carries no client address
 and no city (the traffic endpoint has none). The engine keeps up to 250 countries per resource and in the totals; the
 engine used to keep ten, and the map shows only the countries the API sends. Fetched on
-demand, cached in memory for 5 minutes per range, 5 s timeout (10 s for 30 days), one request set
+demand, the last report of each range kept in `engine.admin_copy` and shown with its date when no
+newer one can be fetched, cached in memory for 5 minutes per range, 5 s timeout (10 s for 30 days), one request set
 at a time. None of these pages ever waits for Coolify or the traffic endpoint: a cold cache shows
 a loading note with a 3 s reload while the fetch runs in the background, and an old answer is
 shown while a new one is fetched.
@@ -535,6 +579,8 @@ application (`/workloads/coolify/{uuid}`) asks the DeployVera API to make the ch
   grant that lasts 10 minutes. It is kept only in your session in the engine's memory: not in a
   cookie, the page, the database or a log. Logout, expiry or a `LOCKED` answer drops it. The email
   and code are passed on and not kept.
+  With `DEPLOYVERA_ADMIN_NO_UNLOCK=true` this step is left out ([prod-install.md](prod-install.md));
+  only for a page that the VPN alone can reach.
 - **Controls** (admin scope only): Deploy, Restart, Stop (type the application's name), Start in the
   top bar; branch and auto-deploy under General; add, replace or remove a variable under
   Environment; Roll back under Deployments. Databases and services keep the container switches,

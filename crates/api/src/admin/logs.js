@@ -7,7 +7,7 @@
   var MAX = 400000;
   var source = new EventSource(pre.getAttribute('data-stream'));
   function say(text) { if (state) state.textContent = text; }
-  source.onopen = function () { pre.textContent = ''; say('Following live.'); };
+  source.onopen = function () { pre.textContent = ''; say('Canlı izleniyor.'); };
   source.onmessage = function (event) {
     var doc = document.documentElement;
     var atEnd = window.innerHeight + window.scrollY >= doc.scrollHeight - 40;
@@ -15,5 +15,5 @@
     if (pre.textContent.length > MAX) pre.textContent = pre.textContent.slice(-MAX / 2);
     if (atEnd) window.scrollTo(0, doc.scrollHeight);
   };
-  source.onerror = function () { say('Stream ended or unavailable; reload the page to try again.'); };
+  source.onerror = function () { say('Canlı akış kesildi. Tekrar denemek için sayfayı yenile.'); };
 })();

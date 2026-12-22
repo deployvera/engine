@@ -6,7 +6,7 @@
 //! plus a slow resync as a safety net. There is no per-container polling. Each pass compares
 //! wanted and existing state ([`plan`]) and runs the jobs that follow ([`work`]): build and deploy
 //! queued releases with a health-gated swap ([`swap`]), converge replicas and routes, and remove
-//! containers whose workload is gone.
+//! containers whose workload is gone. It also runs the workloads' scheduled tasks ([`tasks`]).
 //!
 //! One controller runs per database (a session advisory lock enforces it). It runs on one thread:
 //! jobs are futures polled together, not threads.
@@ -18,11 +18,13 @@ pub mod config;
 pub mod disk;
 pub mod facts;
 pub mod host;
+pub mod link;
 pub mod plan;
 pub mod runtime;
 pub mod sleep;
 mod stateful;
 pub mod swap;
+pub mod tasks;
 pub mod watch;
 pub mod work;
 
@@ -111,6 +113,7 @@ pub async fn run_with<R: Runtime>(
 
     let builds = Semaphore::new(config.build_concurrency);
     let ctx = Ctx { client: &client, runtime, config, builds: &builds };
+    tasks::recover(&ctx).await?;
     let mut in_flight: FuturesUnordered<Job<'_>> = FuturesUnordered::new();
     let mut busy: HashSet<String> = HashSet::new();
     let mut cooling: HashMap<String, Instant> = HashMap::new();
@@ -161,11 +164,32 @@ pub async fn run_with<R: Runtime>(
         }
         cooling.retain(|_, until| *until > Instant::now());
         let mut skip: HashSet<String> = busy.iter().chain(cooling.keys()).cloned().collect();
+        // Scheduled tasks first: a workload with a run must not be put to sleep below. A run is
+        // a job of no workload: it blocks no deploy.
+        let due = alongside(&mut in_flight, &mut ended, tasks::pass(&client));
+        let mut until_tick = None;
+        match watched("the scheduled task pass", SLOW_CALL, due).await {
+            Ok(found) => {
+                until_tick = found.next_minute;
+                for run in found.runs {
+                    let ctx = &ctx;
+                    in_flight.push(Box::pin(async move {
+                        tasks::run(ctx, run).await;
+                        (String::new(), false)
+                    }));
+                }
+            }
+            Err(error) => eprintln!("scheduled task pass failed: {error}"),
+        }
         if let Some(settings) = sleeping {
+            let reading =
+                alongside(&mut in_flight, &mut ended, tasks::busy_workloads(&client)).await;
+            let mut awake = busy.clone();
+            awake.extend(reading?);
             let pass = alongside(
                 &mut in_flight,
                 &mut ended,
-                sleep::pass(&client, settings, &snapshot, &busy),
+                sleep::pass(&client, settings, &snapshot, &awake),
             );
             match watched("the sleep pass", SLOW_CALL, pass).await {
                 Ok(found) => {
@@ -197,8 +221,23 @@ pub async fn run_with<R: Runtime>(
             &snapshot.routes,
             &skip,
         ));
+        if !skip.contains(link::JOB)
+            && link::out_of_sync(&snapshot.views, &snapshot.instances, &snapshot.link_networks)
+        {
+            actions.push(Action::SyncLinks);
+        }
         for action in actions {
             match action {
+                Action::SyncLinks => {
+                    busy.insert(link::JOB.to_owned());
+                    let ctx = &ctx;
+                    in_flight.push(Box::pin(async move {
+                        if let Err(error) = link::sync(ctx).await {
+                            eprintln!("bringing the database links in line failed: {error}");
+                        }
+                        (link::JOB.to_owned(), true)
+                    }));
+                }
                 Action::RemoveOrphan(id) if skip.contains(&id) => {} // being removed, or just failed
                 // Jobs, not awaited here: stopping containers takes long, and the loop would start
                 // nothing else meanwhile. `true`: a removal that failed is not retried at once.
@@ -258,7 +297,7 @@ pub async fn run_with<R: Runtime>(
                     cooling.insert(id, Instant::now() + CONVERGE_COOLDOWN);
                 }
             }
-            () = sleep(config.resync) => {}
+            () = sleep(until_tick.map_or(config.resync, |tick| tick.min(config.resync))) => {}
         }
     }
 }

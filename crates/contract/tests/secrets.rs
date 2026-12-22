@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+//! Encrypted values in a real Postgres (`ENGINE_TEST_DATABASE_URL`, CI sets it). The key is read
+//! once per process from the environment, so the test runs itself again with a key file; it works
+//! in its own database because the conversion touches every row.
+
+use contract::model::{EnvScope, EnvVar};
+use contract::{secret, store};
+use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
+use tokio_postgres::Client;
+
+const TEST: &str = "secrets_are_encrypted_in_the_database_and_opened_by_the_store";
+const URL: &str = "ENGINE_SECRETS_TEST_URL";
+const KEY_FILE: &str = "ENGINE_SECRET_KEY_FILE";
+const PASSWORD: &str = "s3cret-database-password";
+const TOKEN: &str = "ghs_secretstest0123456789";
+
+fn var(key: &str) -> EnvVar {
+    EnvVar { key: key.into(), value: PASSWORD.into(), scope: EnvScope::Both }
+}
+
+/// Every stored text of the three places, as one string.
+async fn stored(client: &Client) -> String {
+    client
+        .query_one(
+            "SELECT concat((SELECT string_agg(value, ' ') FROM engine.workload_env),
+                           (SELECT string_agg(compose::text, ' ') FROM engine.releases),
+                           (SELECT string_agg(git_token, ' ') FROM engine.release_credentials))",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+fn pinned() -> serde_json::Value {
+    serde_json::json!({
+        "hash": "h", "checkout": "1", "images": {"web": {"ref": "engine/app-web:1", "id": "x"}},
+        "file": {"services": {"web": {"environment": {"DB": PASSWORD}}}}
+    })
+}
+
+async fn all_readable(client: &Client, compose: i64, build: i64) {
+    let pairs = store::env_pairs(client, "app").await.unwrap();
+    assert_eq!(pairs, [("DB".into(), PASSWORD.into()), ("URL".into(), PASSWORD.to_owned())]);
+    assert_eq!(store::build_pairs(client, "app").await.unwrap(), pairs);
+    assert_eq!(store::release_compose(client, compose).await.unwrap().unwrap(), pinned());
+    assert_eq!(store::git_token(client, build).await.unwrap().as_deref(), Some(TOKEN));
+    let (images, checkouts) = store::compose_to_keep(client, 2).await.unwrap();
+    assert!(images.contains("engine/app-web:1") && checkouts.len() == 1, "cleanup needs no key");
+}
+
+/// First pass: no key. Writes clear rows and reads them.
+async fn without_a_key(client: &mut Client) {
+    contract::migrate(client).await.unwrap();
+    client
+        .batch_execute("INSERT INTO engine.workloads (id, image) VALUES ('app', 'x'), ('b', 'x')")
+        .await
+        .unwrap();
+    store::replace_env(client, "app", &[var("DB")]).await.unwrap();
+    store::set_env_var(client, "app", &var("URL")).await.unwrap();
+    let compose: i64 = client
+        .query_one(
+            "INSERT INTO engine.releases (workload_id, status, image)
+             VALUES ('app', 'superseded', 'compose:1') RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    store::set_release_compose(client, "app", compose, &pinned()).await.unwrap();
+    let build =
+        store::enqueue_build_with_token(client, "app", None, Some(TOKEN), None).await.unwrap().id;
+    all_readable(client, compose, build).await;
+    let text = stored(client).await;
+    assert_eq!((text.matches(PASSWORD).count(), text.matches(TOKEN).count()), (3, 1));
+    assert!(secret::convert(client, true).await.unwrap_err().contains("is not set"));
+}
+
+/// Second pass, in a process with the key.
+async fn with_a_key(client: &mut Client) {
+    let ids = client.query("SELECT id FROM engine.releases ORDER BY id", &[]).await.unwrap();
+    let (compose, build): (i64, i64) = (ids[0].get(0), ids[1].get(0));
+    // Clear rows stay readable; the step encrypts them once, and once only.
+    all_readable(client, compose, build).await;
+    assert_eq!(secret::convert(client, true).await.unwrap(), 4);
+    let sealed = stored(client).await;
+    assert!(!sealed.contains(PASSWORD) && !sealed.contains(TOKEN));
+    assert_eq!(secret::convert(client, true).await.unwrap(), 0);
+    assert_eq!(stored(client).await, sealed);
+    all_readable(client, compose, build).await;
+
+    // A row copied to another name or workload does not open, and the step refuses it whole.
+    for (workload, key) in [("app", "COPY"), ("b", "DB")] {
+        client
+            .execute(
+                "INSERT INTO engine.workload_env (workload_id, key, value, scope)
+                 SELECT $1, $2, value, scope FROM engine.workload_env
+                 WHERE workload_id = 'app' AND key = 'DB'",
+                &[&workload, &key],
+            )
+            .await
+            .unwrap();
+        let error = store::env_pairs(client, workload).await.unwrap_err();
+        assert!(error.to_string().contains("cannot be decrypted"), "{error}");
+        let before = stored(client).await;
+        assert!(secret::convert(client, false).await.is_err());
+        assert_eq!(stored(client).await, before, "nothing is half converted");
+        assert!(store::remove_env_var(client, workload, key).await.unwrap());
+    }
+
+    assert_eq!(secret::convert(client, false).await.unwrap(), 4);
+    assert_eq!(secret::convert(client, false).await.unwrap(), 0);
+    let text = stored(client).await;
+    assert_eq!((text.matches(PASSWORD).count(), text.matches(TOKEN).count()), (3, 1));
+    all_readable(client, compose, build).await;
+
+    // New writes of every kind are encrypted.
+    store::replace_env(client, "app", &[var("DB")]).await.unwrap();
+    store::set_env_var(client, "app", &var("URL")).await.unwrap();
+    store::set_release_compose(client, "app", compose, &pinned()).await.unwrap();
+    client.execute("DELETE FROM engine.release_credentials", &[]).await.unwrap();
+    let build =
+        store::enqueue_build_with_token(client, "app", None, Some(TOKEN), None).await.unwrap().id;
+    let shadow =
+        store::enqueue_shadow_with_token(client, "app", None, None, Some(TOKEN), 9).await.unwrap();
+    let text = stored(client).await;
+    assert!(!text.contains(PASSWORD) && !text.contains(TOKEN));
+    all_readable(client, compose, build).await;
+    let token = store::git_token(client, shadow.unwrap().id).await.unwrap();
+    assert_eq!(token.as_deref(), Some(TOKEN));
+}
+
+/// Third pass, in a process with a key that is not the one of the rows.
+async fn with_another_key(client: &mut Client) {
+    let error = store::env_pairs(client, "app").await.unwrap_err().to_string();
+    assert!(error.contains("another key") && !error.contains(PASSWORD), "{error}");
+    assert!(secret::convert(client, true).await.is_err());
+}
+
+#[tokio::test]
+async fn secrets_are_encrypted_in_the_database_and_opened_by_the_store() {
+    if let Ok(url) = std::env::var(URL) {
+        let mut client = contract::connect(&url).await.unwrap();
+        if std::env::var(KEY_FILE).unwrap().ends_with("-2") {
+            return with_another_key(&mut client).await;
+        }
+        return with_a_key(&mut client).await;
+    }
+    let Ok(url) = std::env::var("ENGINE_TEST_DATABASE_URL") else {
+        eprintln!("ENGINE_TEST_DATABASE_URL not set, skipped");
+        return;
+    };
+    let admin = contract::connect(&url).await.unwrap();
+    let name = format!("secrets_{}", std::process::id());
+    admin.batch_execute(&format!("DROP DATABASE IF EXISTS {name}")).await.unwrap();
+    admin.batch_execute(&format!("CREATE DATABASE {name}")).await.unwrap();
+    let (base, query) = url.split_once('?').map_or((url.as_str(), ""), |(b, q)| (b, q));
+    let (server, _) = base.rsplit_once('/').unwrap();
+    let separator = if query.is_empty() { "" } else { "?" };
+    let url = format!("{server}/{name}{separator}{query}");
+    let mut client = contract::connect(&url).await.unwrap();
+
+    without_a_key(&mut client).await;
+    let file = |n: u8| std::env::temp_dir().join(format!("{name}-{n}"));
+    for n in [1, 2] {
+        std::fs::write(file(n), format!("{n:02x}").repeat(32)).unwrap();
+        std::fs::set_permissions(file(n), std::fs::Permissions::from_mode(0o600)).unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(KEY_FILE, file(n))
+            .env(URL, &url)
+            .status()
+            .unwrap();
+        assert!(status.success(), "key {n}");
+    }
+    // The rows are encrypted now; this process has no key.
+    let error = store::env_pairs(&client, "app").await.unwrap_err().to_string();
+    assert!(error.contains("ENGINE_SECRET_KEY_FILE is not set"), "{error}");
+
+    let step = |argument: &str, key: Option<u8>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_engine-migrate"));
+        command.arg(argument).env("ENGINE_DATABASE_URL", &url).env_remove(KEY_FILE);
+        if let Some(n) = key {
+            command.env(KEY_FILE, file(n));
+        }
+        let output = command.output().unwrap();
+        let text = [output.stdout, output.stderr].concat();
+        (output.status.code(), String::from_utf8(text).unwrap())
+    };
+    assert_eq!(step("encrypt-secrets", None).0, Some(1));
+    assert_eq!(step("decrypt-secrets", Some(2)).0, Some(1));
+    assert_eq!(step("no-such-step", Some(1)).0, Some(2));
+    assert_eq!(step("decrypt-secrets", Some(1)), (Some(0), "decrypted 5 value(s)\n".into()));
+    assert_eq!(step("encrypt-secrets", Some(1)), (Some(0), "encrypted 5 value(s)\n".into()));
+
+    for n in [1, 2] {
+        std::fs::remove_file(file(n)).unwrap();
+    }
+    drop(client);
+    admin.batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)")).await.unwrap();
+}

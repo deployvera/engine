@@ -157,6 +157,57 @@ async fn builds_a_node_app_without_a_dockerfile_through_railpack() {
     remove_image(tag);
 }
 
+/// The whole path of a static site: Railpack plans it, the image's web server answers.
+#[tokio::test]
+async fn a_static_site_serves_its_publish_directory_and_hides_dotfiles() {
+    if !enabled("RAILPACK_TESTS") {
+        return;
+    }
+    let package = "{\"name\":\"site\",\"version\":\"1.0.0\",\"scripts\":{\"build\":\"mkdir dist && cp page.html dist/index.html && cp env dist/.env\"}}\n";
+    let repo = repository(&[("package.json", package), ("page.html", "home"), ("env", "SECRET=1")]);
+    let source = tempfile::tempdir().unwrap();
+    fetch(repo.path(), None, source.path()).await.unwrap();
+
+    let scratch = tempfile::tempdir().unwrap();
+    let tag = "engine-test/static-site:1";
+    let (log, _lines) = unbounded_channel();
+    let request = Build {
+        context: source.path(),
+        tag,
+        strategy: None,
+        scratch: scratch.path(),
+        secrets: &[],
+        options: BuildOptions {
+            publish_directory: Some("/dist"),
+            spa: true,
+            ..BuildOptions::default()
+        },
+    };
+    build(&request, &Tools::default(), &log).await.unwrap();
+
+    // Asked from inside the container: the test may itself run in one, without its ports.
+    let docker = |args: &[&str]| Command::new("docker").args(args).output().unwrap();
+    let name = "engine-test-static-site";
+    docker(&["rm", "-f", name]);
+    assert!(docker(&["run", "-d", "--name", name, "-e", "PORT=8080", tag]).status.success());
+    // Railpack's runtime image has no HTTP client, so one shares its network.
+    let network = format!("container:{name}");
+    let get = |path: &str| {
+        let url = format!("http://127.0.0.1:8080{path}");
+        let script = format!(
+            "for i in 1 2 3 4 5; do nc -z 127.0.0.1 8080 && break; sleep 1; done; wget -S -O - {url} 2>&1"
+        );
+        let out = docker(&["run", "--rm", "--network", &network, "busybox", "sh", "-c", &script]);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let (home, route, hidden) = (get("/"), get("/a/route"), get("/.env"));
+    docker(&["rm", "-f", name]);
+    remove_image(tag);
+    assert!(home.contains("200 OK") && home.contains("text/html"), "{home}");
+    assert!(home.contains("home") && route.contains("200 OK"), "{home}{route}");
+    assert!(hidden.contains("404") && !hidden.contains("SECRET"), "{hidden}");
+}
+
 #[tokio::test]
 async fn a_dockerfile_build_receives_secrets_and_the_log_never_shows_them() {
     if !enabled("DOCKER_TESTS") {
@@ -195,6 +246,82 @@ async fn a_dockerfile_build_receives_secrets_and_the_log_never_shows_them() {
     // The value is not in the image either: a secret mount leaves no layer content behind.
     let history = Command::new("docker").args(["history", "--no-trunc", tag]).output().unwrap();
     assert!(!String::from_utf8_lossy(&history.stdout).contains(value));
+    remove_image(tag);
+}
+
+/// A Dockerfile that mounts no secret still sees the variables, as it does on Coolify.
+#[tokio::test]
+async fn a_plain_dockerfile_sees_the_build_variables() {
+    if !enabled("DOCKER_TESTS") {
+        return;
+    }
+    // A line that differs on every run: nothing may come from an earlier run's cache.
+    let salt =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    // `PLAIN` is only used in RUN; `PUBLIC` is declared, the way Next.js projects do it.
+    let dockerfile = format!(
+        "FROM busybox\nRUN echo {salt}\nRUN echo plain=$PLAIN | tr a-y b-z\n\
+         ARG PUBLIC\nENV PUBLIC=$PUBLIC\n"
+    );
+    let plain = format!("FROM busybox\nRUN echo {salt} && test \"$PLAIN\" = first-value\n");
+    let repo = repository(&[
+        ("Dockerfile", &dockerfile),
+        ("plain.Dockerfile", &plain),
+        ("plain.Dockerfile.dockerignore", "secret.txt\n"),
+        ("secret.txt", "x"),
+    ]);
+    let source = tempfile::tempdir().unwrap();
+    fetch(repo.path(), None, source.path()).await.unwrap();
+    let tag = "engine-test/plain-variables:1";
+
+    let run = async |variables: &[(&str, &str)], options: BuildOptions<'static>| {
+        let secrets: Vec<(String, String)> =
+            variables.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let scratch = tempfile::tempdir().unwrap();
+        let (log, mut lines) = unbounded_channel();
+        let request = Build {
+            context: source.path(),
+            tag,
+            strategy: None,
+            scratch: scratch.path(),
+            secrets: &secrets,
+            options,
+        };
+        let result = build(&request, &Tools::default(), &log).await;
+        drop(log);
+        let mut output = String::new();
+        while let Some(line) = lines.recv().await {
+            output.push_str(&line);
+            output.push('\n');
+        }
+        result.unwrap_or_else(|error| panic!("{error}\n{output}"));
+        output
+    };
+    let docker = |args: &[&str]| {
+        let out = Command::new("docker").args(args).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // `tr` shifts the letters, so the value the step saw is not hidden by the log masking.
+    let first = [("PLAIN", "first-value"), ("PUBLIC", "public-value")];
+    let output = run(&first, BuildOptions::default()).await;
+    assert!(output.contains("qmbjo=gjstu-wbmvf"), "{output}");
+    let env = docker(&["image", "inspect", "--format", "{{.Config.Env}}", tag]);
+    assert!(env.contains("PUBLIC=public-value") && !env.contains("first-value"), "{env}");
+    let history = docker(&["history", "--no-trunc", tag]);
+    assert!(!history.contains("first-value"), "{history}");
+
+    let again = run(&first, BuildOptions::default()).await;
+    assert!(!again.contains("qmbjo=") && again.contains("CACHED"), "{again}");
+
+    let changed = [("PLAIN", "second-value"), ("PUBLIC", "public-value")];
+    let output = run(&changed, BuildOptions::default()).await;
+    assert!(output.contains("qmbjo=tfdpoe-wbmvf"), "{output}");
+
+    // A Dockerfile under its own name keeps its own ignore file.
+    let own = BuildOptions { dockerfile: Some("plain.Dockerfile"), ..BuildOptions::default() };
+    let output = run(&first, own).await;
+    assert!(!output.contains("not added"), "{output}");
     remove_image(tag);
 }
 

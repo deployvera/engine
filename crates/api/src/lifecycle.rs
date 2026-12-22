@@ -122,6 +122,9 @@ pub async fn deploy(
                     "ref and git_token can only be set for git sources",
                 ));
             }
+            if body.image.is_some() && workload.spec.database.is_some() {
+                return Err(ApiError::conflict("a database runs the engine's own image"));
+            }
             // Running a different image than the configured one is a change of the workload.
             if body.image.is_some() && !actor.allows(Scope::Write) {
                 return Err(ApiError::forbidden(Scope::Write.name()));

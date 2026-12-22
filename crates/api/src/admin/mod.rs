@@ -17,6 +17,7 @@ mod canvas;
 mod control;
 mod coolify;
 mod coolify_view;
+mod copy;
 mod customers;
 mod geomap;
 mod host;
@@ -30,11 +31,15 @@ mod ops_routes;
 mod ops_view;
 mod owners;
 mod pages;
+mod projects;
 mod resource;
+mod scrub;
 mod server;
 mod session;
+mod tasks_view;
 mod throttle;
 mod traffic;
+mod ui;
 mod verify;
 mod workload_form;
 
@@ -67,6 +72,8 @@ const COOKIE_NAME: &str = "engine_admin";
 const CLEAR_COOKIE: &str = "engine_admin=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0";
 /// Forms are tiny; the CSRF layer reads at most this much of a body.
 const FORM_LIMIT: usize = 4096;
+/// A task's command (up to 2048 bytes) grows when it is urlencoded.
+const TASK_FORM_LIMIT: usize = 8 * 1024;
 
 const CONTENT_SECURITY: &str = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; \
      form-action 'self'; frame-ancestors 'none'; connect-src 'self'; img-src 'self'";
@@ -92,6 +99,7 @@ pub struct Settings {
     hosts: Vec<String>,
     owners: Option<owners::Config>,
     coolify: Option<coolify::Config>,
+    copy_every: Option<std::time::Duration>,
     server_location: Option<geomap::Location>,
     protected: Vec<String>,
     actions: Option<control::Config>,
@@ -105,6 +113,12 @@ impl Settings {
     /// Turns the read-only Coolify explorer on (`COOLIFY_API_URL`, `COOLIFY_READ_TOKEN`).
     pub fn with_coolify(mut self, url: &str, token: &str) -> Result<Self, String> {
         self.coolify = Some(coolify::Config::new(url, token)?);
+        Ok(self)
+    }
+
+    /// `COOLIFY_COPY_INTERVAL_MINUTES`: runs the copy (`copy.rs`) on its own, too.
+    pub fn with_copy_interval(mut self, minutes: &str) -> Result<Self, String> {
+        self.copy_every = copy::parse_interval(minutes)?;
         Ok(self)
     }
 
@@ -122,8 +136,9 @@ impl Settings {
 
     /// Turns changes through the platform on (`DEPLOYVERA_ADMIN_ACTION_TOKEN`); call it after
     /// `with_owner_lookup`, whose address it sits next to.
-    pub fn with_admin_actions(mut self, token: &str) -> Result<Self, String> {
-        self.actions = Some(control::Config::new(self.owners.as_ref(), token)?);
+    /// `no_unlock` (`DEPLOYVERA_ADMIN_NO_UNLOCK`) skips the 2FA step; the platform must allow it.
+    pub fn with_admin_actions(mut self, token: &str, no_unlock: bool) -> Result<Self, String> {
+        self.actions = Some(control::Config::new(self.owners.as_ref(), token, no_unlock)?);
         Ok(self)
     }
 
@@ -175,6 +190,7 @@ pub fn settings(listen: &str, allowed_hosts: Option<&str>) -> Result<Settings, S
         hosts,
         owners: None,
         coolify: None,
+        copy_every: None,
         server_location: None,
         protected: Vec::new(),
         actions: None,
@@ -192,6 +208,7 @@ struct Admin {
     owners: Arc<owners::Owners>,
     coolify: Arc<coolify::Coolify>,
     traffic: Arc<traffic::Traffic>,
+    copier: Arc<copy::Copier>,
     server_location: Option<geomap::Location>,
 }
 
@@ -242,6 +259,13 @@ pub fn router(
         coolify::Coolify::new(settings.coolify.clone(), COOLIFY_TIMEOUT)
             .with_store(app.pool.clone()),
     );
+    let traffic = Arc::new(
+        traffic::Traffic::new(
+            settings.owners.as_ref().and_then(|config| config.sibling("traffic")),
+        )
+        .with_store(app.pool.clone()),
+    );
+    let copier = Arc::new(copy::Copier::new(coolify.clone(), traffic.clone(), app.pool.clone()));
     let admin = Admin {
         app,
         hosts: settings.hosts.clone().into(),
@@ -251,9 +275,8 @@ pub fn router(
         throttle: Arc::new(Mutex::new(Throttle::default())),
         owners: Arc::new(owners::Owners::new(settings.owners.clone(), OWNER_LOOKUP_TIMEOUT)),
         coolify,
-        traffic: Arc::new(traffic::Traffic::new(
-            settings.owners.as_ref().and_then(|config| config.sibling("traffic")),
-        )),
+        traffic,
+        copier,
         server_location: settings.server_location,
     };
     // Refresh now (the first click after a start is instant) and then every few minutes, so the
@@ -267,6 +290,15 @@ pub fn router(
                 coolify.get_now(false).await;
             }
         });
+        if let Some(every) = settings.copy_every {
+            let copier = admin.copier.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(every).await;
+                    copier.start();
+                }
+            });
+        }
     }
     let signed_in = Router::new()
         .route("/", get(canvas_page))
@@ -276,6 +308,7 @@ pub fn router(
         .route("/static/topology-layout.js", get(topology_layout_js))
         .route("/canvas.json", get(canvas_json))
         .route("/coolify", get(host_routes::coolify_page))
+        .route("/coolify/copy", post(copy::start))
         .route("/verify", get(host_routes::verify_page))
         .route("/server", get(host_routes::server_page))
         .route("/host", get(host_routes::host_page))
@@ -283,8 +316,11 @@ pub fn router(
         .route("/host/c/{id}", get(host_routes::container_page))
         .route("/host/actions", get(host_routes::actions_page).post(host_routes::post_action))
         .route("/import", get(import_routes::import_page).post(import_routes::import_post))
+        .route("/projects", get(projects::projects_page))
+        .route("/projects/{uuid}", get(projects::project_page))
         .route("/workloads", get(inventory_routes::workloads))
         .route("/workloads/coolify/{uuid}", get(resource::coolify_detail))
+        .route("/workloads/coolify/{uuid}/deployments/{deployment}", get(copy::log_page))
         .route("/workloads/coolify/{uuid}/unlock", post(control::unlock))
         .route("/workloads/coolify/{uuid}/control", post(control::control))
         .route(
@@ -299,6 +335,11 @@ pub fn router(
         .route("/workloads/{id}", get(workload))
         .route("/workloads/{id}/edit", get(ops_routes::edit_page).post(ops_routes::edit))
         .route("/workloads/{id}/actions/{action}", post(ops_routes::action))
+        .route(
+            "/workloads/{id}/tasks",
+            post(ops_routes::task_save).layer(DefaultBodyLimit::max(TASK_FORM_LIMIT)),
+        )
+        .route("/workloads/{id}/tasks/{name}/{verb}", post(ops_routes::task_verb))
         .route("/workloads/{id}/env/set", post(ops_routes::env_set))
         .route("/workloads/{id}/env/remove", post(ops_routes::env_remove))
         .route("/workloads/{id}/logs", get(ops_routes::logs_page))
@@ -415,6 +456,8 @@ async fn require_csrf(request: Request, next: Next) -> Response {
     let path = parts.uri.path();
     let limit = if path.starts_with("/workloads/coolify/") && path.ends_with("/env") {
         control::ENV_FORM_LIMIT
+    } else if path.starts_with("/workloads/") && path.ends_with("/tasks") {
+        TASK_FORM_LIMIT
     } else {
         FORM_LIMIT
     };
@@ -426,7 +469,7 @@ async fn require_csrf(request: Request, next: Next) -> Response {
 }
 
 fn server_error() -> Response {
-    let body = pages::layout("Error", None, "<p>The request could not be completed.</p>");
+    let body = pages::layout("Hata", None, "<p>İstek tamamlanamadı.</p>");
     (StatusCode::INTERNAL_SERVER_ERROR, Html(body)).into_response()
 }
 
@@ -444,12 +487,12 @@ fn page(me: &Signed, active: &str, title: &str, body: &str) -> Response {
 }
 
 fn not_found(me: &Signed) -> Response {
-    let body = pages::layout("Not found", Some(viewer(me, "")), "<p>There is nothing here.</p>");
+    let body = pages::layout("Bulunamadı", Some(viewer(me, "")), &ui::empty("Burada bir şey yok."));
     (StatusCode::NOT_FOUND, Html(body)).into_response()
 }
 
 async fn login_form() -> Response {
-    Html(pages::layout("Sign in", None, &pages::login_form(false))).into_response()
+    Html(pages::layout("Giriş", None, &pages::login_form(false))).into_response()
 }
 
 #[derive(Deserialize)]
@@ -460,9 +503,9 @@ struct LoginForm {
 /// Asks the source to come back later, without touching the database.
 fn too_many(refused: Refused) -> Response {
     let body = pages::layout(
-        "Sign in",
+        "Giriş",
         None,
-        "<p class=\"bad\">Too many sign-in attempts. Try again later.</p>",
+        "<p class=\"bad\">Çok fazla giriş denemesi oldu. Biraz sonra tekrar dene.</p>",
     );
     let headers = [(RETRY_AFTER, refused.retry_after_secs.to_string())];
     (StatusCode::TOO_MANY_REQUESTS, headers, Html(body)).into_response()
@@ -512,7 +555,7 @@ async fn login(
         audit_failure(&admin, source, name, status.as_u16(), note).await;
         // Held, not blocked: the runtime serves everything else meanwhile.
         tokio::time::sleep(delay).await;
-        let body = pages::layout("Sign in", None, &pages::login_form(true));
+        let body = pages::layout("Giriş", None, &pages::login_form(true));
         return (status, Html(body)).into_response();
     }
     let uncollected = admin.throttle().success(source);
@@ -529,7 +572,7 @@ async fn login(
         SESSION_LIFETIME.as_secs()
     );
     admin.sessions().insert(id, form.token, csrf, Instant::now());
-    ([(SET_COOKIE, cookie)], Redirect::to("/")).into_response()
+    ([(SET_COOKIE, cookie)], Redirect::to("/projects")).into_response()
 }
 
 async fn logout(State(admin): State<Admin>, Extension(me): Extension<Signed>) -> Response {
@@ -540,7 +583,7 @@ async fn logout(State(admin): State<Admin>, Extension(me): Extension<Signed>) ->
 
 async fn index(State(admin): State<Admin>, Extension(me): Extension<Signed>) -> Response {
     let (_, axum::Json(report)) = crate::status::status(State(admin.app)).await;
-    page(&me, "status", "Status", &pages::status(&report))
+    page(&me, "status", "Motor durumu", &pages::status(&report))
 }
 
 async fn favicon() -> Response {
@@ -586,7 +629,7 @@ async fn canvas_page(
     let view = inventory_routes::canvas_view(&admin, &entries, query).await;
     let mut body = inventory_routes::notes_html(&view.notes, view.loading);
     body.push_str(&canvas::page(&view.value, &view.filter));
-    Ok(page(&me, "canvas", "Canvas", &body))
+    Ok(page(&me, "canvas", "Harita", &body))
 }
 
 /// What the open board refreshes from every 30 s: the same JSON the page embeds.
@@ -614,7 +657,11 @@ async fn logs_js() -> Response {
 #[derive(Deserialize)]
 struct Done {
     done: Option<String>,
+    tab: Option<String>,
 }
+
+/// Runs of all of a workload's tasks shown on its page.
+const TASK_RUN_ROWS: i64 = 10;
 
 async fn workload(
     State(admin): State<Admin>,
@@ -628,12 +675,24 @@ async fn workload(
     };
     let env = store::env_entries(&client, &id).await.map_err(failed)?;
     let releases = store::list_releases(&client, &id, pages::RELEASE_ROWS).await.map_err(failed)?;
-    // The console under the details: only the buttons this session's token may use (ops_view).
+    let can = ops_routes::can(&me);
+    let tab = ops_view::Tab::parse(done.tab.as_deref(), done.done.as_deref());
+    let mut tasks = String::new();
+    if tab == ops_view::Tab::Tasks && found.spec.compose.is_none() {
+        let list = contract::tasks::list(&client, &id).await.map_err(failed)?;
+        let runs =
+            contract::tasks::runs(&client, &id, None, TASK_RUN_ROWS).await.map_err(failed)?;
+        tasks = tasks_view::section(&me.csrf, can, &id, &list, &runs);
+    }
     let notice = done.done.as_deref().and_then(ops::notice);
-    let mut body = notice.map(|text| format!("<p class=\"ok\">{text}</p>")).unwrap_or_default();
-    body.push_str(&pages::workload(&found, &env, &releases));
-    body.push_str(&ops_view::panel(&me.csrf, ops_routes::can(&me), &found, &env, &releases));
-    Ok(page(&me, "workloads", &found.id, &body))
+    let mut body = notice
+        .map(|text| format!("<p class=\"flash good\" role=\"status\">{text}</p>"))
+        .unwrap_or_default();
+    let now = inventory_routes::now();
+    body.push_str(&ops_view::workload_page(
+        &me.csrf, can, &found, &env, &releases, &tasks, tab, now,
+    ));
+    Ok(page(&me, "projects", &found.id, &body))
 }
 
 async fn release(
@@ -645,7 +704,7 @@ async fn release(
     let Some(found) = store::get_release(&client, &id, number).await.map_err(failed)? else {
         return Ok(not_found(&me));
     };
-    Ok(page(&me, "workloads", &format!("Release {number}"), &pages::release(&found)))
+    Ok(page(&me, "projects", &format!("Sürüm {number}"), &pages::release(&found)))
 }
 
 #[cfg(test)]
