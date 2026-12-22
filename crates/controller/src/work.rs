@@ -5,6 +5,7 @@
 
 use crate::compose_work;
 use crate::config::{Config, LOCAL_NODE};
+use crate::disk;
 use crate::plan::{self, RouteView, WorkloadView};
 use crate::runtime::{ComposeContainer, ContainerSpec, Instance, Runtime};
 use crate::swap::{Plan, retire, start_and_wait};
@@ -332,6 +333,14 @@ pub(crate) async fn fail_release(
     store::drop_git_token(client, release_id).await.map_err(text)
 }
 
+/// Measures the Docker root and decides what a build may do. The line is the release-log text for
+/// `Low` and `Refuse`. Nothing measured means nothing held back.
+async fn disk_check(min: u64, warn: u64) -> (disk::Verdict, Option<String>) {
+    let Some(space) = disk::measure().await else { return (disk::Verdict::Fine, None) };
+    let verdict = disk::verdict(space.free, min, warn);
+    (verdict, disk::message(verdict, space.free, min, warn))
+}
+
 /// The id and size of a built image, for the release record. A failed read leaves the value empty
 /// and says so in the controller's log; the build stands.
 async fn image_facts<R: Runtime>(runtime: &R, image: &str) -> (Option<String>, Option<i64>) {
@@ -351,6 +360,15 @@ async fn build_phase<R: Runtime>(
     pending: &Pending,
 ) -> Result<Option<String>, String> {
     let _permit = ctx.builds.acquire().await.map_err(text)?;
+    // Refused as `failed` (not kept queued): a queued release would be planned again every
+    // resync and wait on a disk nobody is freeing; `failed` tells the owner now and the live
+    // release keeps serving. Measured here, with the slot held, so the answer is current.
+    let policy = &ctx.config.policy;
+    let disk = disk_check(policy.min_free_bytes, policy.warn_free_bytes).await;
+    if let (disk::Verdict::Refuse, Some(reason)) = &disk {
+        fail_release(ctx.client, pending.id, reason).await?;
+        return Ok(None);
+    }
     if !claim_build(ctx.client, pending.id).await? {
         return Ok(None); // cancelled while it waited for a slot
     }
@@ -360,7 +378,12 @@ async fn build_phase<R: Runtime>(
         built = logged(
             ctx.client,
             pending.id,
-            |log| async move { build(ctx, workload, pending, &log).await },
+            |log| async move {
+                if let (disk::Verdict::Low, Some(line)) = disk {
+                    let _ = log.send(line);
+                }
+                build(ctx, workload, pending, &log).await
+            },
         ) => built,
         () = release_cancelled(ctx.client, pending.id) => {
             eprintln!("release {} was cancelled, its build was stopped", pending.id);
@@ -370,13 +393,14 @@ async fn build_phase<R: Runtime>(
     match built.map(|(image, _)| image) {
         Ok(image) => {
             let (digest, bytes) = image_facts(ctx.runtime, &image).await;
+            let warning = disk::image_warning(bytes).map(|line| line + "\n").unwrap_or_default();
             let kept = ctx
                 .client
                 .execute(
                     "UPDATE engine.releases SET status = 'built', image = $2, image_digest = $3,
-                         image_bytes = $4, built_node_id = $5
+                         image_bytes = $4, built_node_id = $5, log = log || $6
                      WHERE id = $1 AND status = 'building'",
-                    &[&pending.id, &image, &digest, &bytes, &LOCAL_NODE],
+                    &[&pending.id, &image, &digest, &bytes, &LOCAL_NODE, &warning],
                 )
                 .await
                 .map_err(text)?;
@@ -486,8 +510,8 @@ fn shadow_must_yield(normal_queued: i64) -> bool {
 /// Shadow builds run one at a time engine-wide.
 static ONE_SHADOW: Semaphore = Semaphore::const_new(1);
 
-/// Why a shadow build must not start now: a customer build is queued or building, or the host is
-/// loaded. Checked when the build would start; nothing waits or polls for it to clear.
+/// Why a shadow build must not start now: a customer build is queued or building, the host is
+/// loaded, or the disk is below the floor. Checked when the build would start; nothing waits or polls for it to clear.
 async fn shadow_skip_reason<R: Runtime>(ctx: &Ctx<'_, R>) -> Result<Option<&'static str>, String> {
     let (queued, building) = normal_builds(ctx.client).await?;
     if !shadow_may_start(queued, building) {
@@ -496,7 +520,13 @@ async fn shadow_skip_reason<R: Runtime>(ctx: &Ctx<'_, R>) -> Result<Option<&'sta
     let load = std::fs::read_to_string("/proc/loadavg")
         .map(|text| crate::facts::parse_loadavg(&text)[0])
         .unwrap_or(0.0); // no /proc (not Linux): not busy
-    Ok(host_loaded(load, ctx.config.policy.shadow_max_load).then_some("host_load"))
+    if host_loaded(load, ctx.config.policy.shadow_max_load) {
+        return Ok(Some("host_load"));
+    }
+    // A build that only measures must not eat the room a customer build needs.
+    let policy = &ctx.config.policy;
+    let (verdict, _) = disk_check(policy.min_free_bytes, policy.warn_free_bytes).await;
+    Ok((verdict == disk::Verdict::Refuse).then_some("low_disk"))
 }
 
 fn host_loaded(load: f64, max: f64) -> bool {
@@ -747,8 +777,14 @@ pub(crate) async fn prune_images<R: Runtime>(ctx: &Ctx<'_, R>) {
     };
     match keep {
         Ok(keep) => match ctx.runtime.prune_images(&keep).await {
-            Ok(0) => {}
-            Ok(removed) => eprintln!("removed {removed} unused image tag(s)"),
+            Ok(removed) if removed.is_empty() => {}
+            Ok(removed) => {
+                eprintln!("removed {} unused image tag(s)", removed.len());
+                // A rollback must not be offered a release whose image is gone.
+                if let Err(error) = store::mark_images_purged(ctx.client, &removed).await {
+                    eprintln!("cannot record the removed images: {error}");
+                }
+            }
             Err(error) => eprintln!("image cleanup failed: {error}"),
         },
         Err(error) => eprintln!("image cleanup skipped: {error}"),

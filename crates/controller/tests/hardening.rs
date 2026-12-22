@@ -149,7 +149,7 @@ async fn image_cleanup_removes_only_unlisted_engine_tags() {
     let runtime = DockerRuntime::connect().unwrap();
     let keep = HashSet::from(["engine/prune-test:2".to_owned(), IMAGE.to_owned()]);
     let removed = runtime.prune_images(&keep).await.unwrap();
-    assert!(removed >= 1);
+    assert!(removed.iter().any(|tag| tag == "engine/prune-test:1"));
     assert!(!docker(&["image", "inspect", "engine/prune-test:1"]).0, "the unlisted tag stays");
     assert!(docker(&["image", "inspect", "engine/prune-test:2"]).0, "the listed tag is gone");
     docker(&["rmi", "engine/prune-test:2"]);

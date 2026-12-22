@@ -187,6 +187,28 @@ pub async fn start(
     Ok(Json(set_replicas(&client, &id, 1).await?))
 }
 
+/// Why a rollback has no target. A release whose image was removed from the node to free disk
+/// space is named as such, so the owner knows to deploy that commit again instead of retrying.
+async fn no_rollback_target(
+    client: &Client,
+    id: &str,
+    requested: Option<i64>,
+) -> Result<ApiError, ApiError> {
+    if let Some(release) = requested {
+        let found = store::get_release(client, id, release).await?;
+        if found.is_some_and(|found| found.image_purged_at.is_some()) {
+            return Ok(ApiError::conflict(format!(
+                "the image of release {release} was removed from this node to free disk space; \
+                 deploy that commit again"
+            )));
+        }
+    }
+    Ok(ApiError::conflict(
+        "there is no earlier release to roll back to (an older release whose image was removed \
+         from the node to free disk space cannot be rolled back to; deploy it again)",
+    ))
+}
+
 /// Deploys the image of an earlier release again.
 pub async fn rollback(
     State(app): State<AppState>,
@@ -196,9 +218,9 @@ pub async fn rollback(
     let body = body.map(|Json(body)| body).unwrap_or_default();
     let client = app.pool.get().await?;
     let workload = load(&client, &id).await?;
-    let target = store::rollback_target(&client, &id, body.release)
-        .await?
-        .ok_or_else(|| ApiError::conflict("there is no earlier release to roll back to"))?;
+    let Some(target) = store::rollback_target(&client, &id, body.release).await? else {
+        return Err(no_rollback_target(&client, &id, body.release).await?);
+    };
     let image = target.image.ok_or_else(|| ApiError::conflict("that release has no image"))?;
     let _room = app.admission_lock.lock().await;
     admit_start(&app, &client, &workload).await?;

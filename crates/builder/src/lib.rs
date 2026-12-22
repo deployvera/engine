@@ -10,6 +10,9 @@
 //! command in its build. Run builds on a machine that is allowed to do that.
 
 mod guard;
+mod prune;
+
+pub use prune::{BUILDER_PREFIX, prune_cache};
 
 pub mod compose;
 
@@ -100,18 +103,6 @@ impl Default for Tools {
             secrets_key: Vec::new(),
         }
     }
-}
-
-/// Keeps the build cache of the Docker host under `limit_mb`, removing the least recently used
-/// records first. Unused records only: a build in progress keeps its own.
-pub async fn prune_cache(limit_mb: u64, tools: &Tools) -> Result<(), String> {
-    let (log, _unused) = tokio::sync::mpsc::unbounded_channel();
-    let mut docker = Command::new("docker");
-    docker.args(["buildx", "prune", "--force", "--keep-storage", &format!("{limit_mb}MB")]);
-    if let Some(builder) = &tools.builder {
-        docker.args(["--builder", builder]);
-    }
-    run(docker, "docker buildx prune", &log, tools).await
 }
 
 /// A Dockerfile (or Containerfile) in the source selects the Dockerfile strategy.
@@ -710,7 +701,7 @@ async fn limited_builder(
 
 /// `engine-build-<MiB>m-<millicpus>c`, 0 for "not limited".
 fn limited_builder_name(memory_mb: Option<u64>, cpus: Option<f64>) -> String {
-    format!("engine-build-{}m-{}c", memory_mb.unwrap_or(0), cpu_millis(cpus).unwrap_or(0))
+    format!("{BUILDER_PREFIX}-{}m-{}c", memory_mb.unwrap_or(0), cpu_millis(cpus).unwrap_or(0))
 }
 
 fn cpu_millis(cpus: Option<f64>) -> Option<u64> {
