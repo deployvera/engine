@@ -214,6 +214,38 @@ async fn the_import_is_a_dry_run_until_a_write_token_types_the_words_and_never_w
         "variable names are fetched at import, not for the dry run"
     );
 
+    // The resource page draws the container actions for an `admin` session only.
+    let snapshot = contract::host::Snapshot {
+        containers: vec![contract::host::Container {
+            id: "0123456789ab".into(),
+            name: format!("{a}-1"),
+            image: "repo/app:1".into(),
+            kind: contract::host::Kind::CoolifyApp,
+            resource_uuid: Some(a.clone()),
+            networks: Vec::new(),
+            ports: Vec::new(),
+            state: "running".into(),
+            health: None,
+            restarts: 0,
+            status: String::new(),
+            started_at: None,
+            cpu_percent: None,
+            mem_bytes: None,
+            mem_limit: None,
+            uses: Vec::new(),
+        }],
+        facts: None,
+        detail_age_secs: None,
+    };
+    contract::host::snapshot_put(&db, &snapshot).await.unwrap();
+    let boss = ui.session(&make(format!("ia{nonce:x}"), json!(["admin"])).await).await;
+    for (cookie, allowed) in [(&reader, false), (&writer, false), (&boss, true)] {
+        let path = format!("/workloads/coolify/{a}");
+        let page = ui.get(&path, cookie).await.text().await.unwrap();
+        assert_eq!(page.contains("action=\"/host/actions\""), allowed, "{page}");
+        assert!(!page.contains(ENV_VALUE) && !page.contains("<i>A</i>"));
+    }
+
     // Refusals write nothing: no write scope, no CSRF token, wrong words, nothing ticked, too many.
     let csrf = csrf_of(&page);
     let reader_csrf = csrf_of(&ui.get("/status", &reader).await.text().await.unwrap());

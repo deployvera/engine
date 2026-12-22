@@ -63,7 +63,7 @@ pub fn layout(title: &str, viewer: Option<Viewer>, body: &str) -> String {
     let head = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <title>{title} - engine</title><style>{STYLE}</style></head>"
+         <title>{title} - engine</title><link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\"><style>{STYLE}</style></head>"
     );
     let Some(viewer) = viewer else {
         return format!(

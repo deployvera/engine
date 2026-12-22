@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 //! The Workloads table (engine workloads and every Coolify application, database and service in
-//! one list) and the Coolify resource detail page. Pure functions
+//! one list). Pure functions
 //! over data the handlers already fetched; every text goes through `esc`, and Coolify data only
 //! arrives allow-listed (see `coolify::pick`), so no secret can be drawn here.
 
@@ -8,11 +8,11 @@ use super::coolify::{Data, Item};
 use super::coolify_view::status_pill;
 use super::owners::Owner;
 use super::pages::{esc, pill, source_line, state, state_pill};
-use super::traffic::{Report, Stat};
+use super::traffic::Report;
 use super::verify::parse_utc;
 use contract::host::Snapshot;
 use contract::model::Workload;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -166,6 +166,8 @@ pub fn rows(
 
 #[derive(Debug, Clone, Default)]
 pub struct Filter {
+    /// Exact customer code.
+    pub customer: String,
     pub kind: String,
     pub status: String,
     pub q: String,
@@ -182,6 +184,7 @@ pub fn apply(mut rows: Vec<Row>, filter: &Filter) -> Vec<Row> {
     let q = filter.q.trim().to_lowercase();
     rows.retain(|r| {
         (filter.kind.is_empty() || r.kind == filter.kind)
+            && (filter.customer.is_empty() || r.customer == filter.customer)
             && (filter.status.is_empty() || r.state == filter.status)
             && (q.is_empty() || haystack(r).contains(&q))
     });
@@ -233,7 +236,13 @@ pub fn deploy_cell(d: Option<&Deploy>, now: i64) -> String {
 }
 
 /// The table, its filter form, and sort links that keep the filter (all server-side, no script).
-pub fn workloads_page(rows: &[Row], filter: &Filter, now: i64, traffic_on: bool) -> String {
+pub fn workloads_page(
+    rows: &[Row],
+    customers: &BTreeSet<String>,
+    filter: &Filter,
+    now: i64,
+    traffic_on: bool,
+) -> String {
     let link = |col: &str, label: &str| {
         let desc = filter.sort == col && !filter.desc;
         let arrow = if filter.sort == col {
@@ -242,7 +251,8 @@ pub fn workloads_page(rows: &[Row], filter: &Filter, now: i64, traffic_on: bool)
             ""
         };
         format!(
-            "<th><a href=\"/workloads?kind={}&amp;status={}&amp;q={}&amp;sort={col}&amp;dir={}\">{label}{arrow}</a></th>",
+            "<th><a href=\"/workloads?customer={}&amp;kind={}&amp;status={}&amp;q={}&amp;sort={col}&amp;dir={}\">{label}{arrow}</a></th>",
+            esc(&filter.customer),
             esc(&filter.kind),
             esc(&filter.status),
             esc(&filter.q),
@@ -255,8 +265,14 @@ pub fn workloads_page(rows: &[Row], filter: &Filter, now: i64, traffic_on: bool)
             if value == current { " selected" } else { "" }
         )
     };
+    let mut owners = String::from("<option value=\"\">all customers</option>");
+    for code in customers {
+        let selected = if *code == filter.customer { " selected" } else { "" };
+        let _ = write!(owners, "<option value=\"{0}\"{selected}>{0}</option>", esc(code));
+    }
     let mut out = format!(
         "<form method=\"get\" action=\"/workloads\" class=\"find\">\
+         <select name=\"customer\">{owners}</select>\
          <select name=\"kind\">{}{}{}{}{}</select><select name=\"status\">{}{}{}{}</select>\
          <input name=\"q\" value=\"{}\" maxlength=\"80\" placeholder=\"search name, domain, customer, email\">\
          <input type=\"hidden\" name=\"sort\" value=\"{}\"><input type=\"hidden\" name=\"dir\" value=\"{}\">\
@@ -280,7 +296,7 @@ pub fn workloads_page(rows: &[Row], filter: &Filter, now: i64, traffic_on: bool)
     }
     let _ = write!(
         out,
-        "<table><tr>{}{}{}{}<th>Domains</th><th>Source</th>{}<th>Container</th>{}</tr>",
+        "<table><tr>{}{}{}{}<th>Domains</th><th>Source</th>{}<th>Container</th>{}<th></th></tr>",
         link("name", "Name"),
         link("kind", "Kind"),
         link("owner", "Owner"),
@@ -309,7 +325,7 @@ pub fn workloads_page(rows: &[Row], filter: &Filter, now: i64, traffic_on: bool)
         let _ = write!(
             out,
             "<tr><td><a class=\"mono\" href=\"{}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td class=\"mono\">{domains}</td>\
-             <td class=\"mono\">{}</td><td>{}</td><td>{container}</td>{traffic}</tr>",
+             <td class=\"mono\">{}</td><td>{}</td><td>{container}</td>{traffic}<td><a href=\"{}\">Manage</a></td></tr>",
             esc(&r.href),
             esc(&r.name),
             r.kind,
@@ -317,162 +333,11 @@ pub fn workloads_page(rows: &[Row], filter: &Filter, now: i64, traffic_on: bool)
             r.status_html,
             esc(&r.source),
             deploy_cell(r.deploy.as_ref(), now),
+            esc(&r.href),
         );
     }
     out.push_str("</table>");
     out
-}
-
-fn kv_table(item: &Item) -> String {
-    let mut out = String::from("<table>");
-    for (key, value) in item {
-        let _ = write!(out, "<tr><th>{}</th><td class=\"mono\">{}</td></tr>", esc(key), esc(value));
-    }
-    out.push_str("</table>");
-    out
-}
-
-fn traffic_cell(stat: Option<&Stat>) -> String {
-    match stat {
-        Some(s) => format!(
-            "<td>{}</td><td>{}</td><td>{}</td><td>{:.0} ms</td><td>{}</td>",
-            s.requests, s.s4xx, s.s5xx, s.avg_ms, s.unique_ips
-        ),
-        None => "<td>0</td><td>0</td><td>0</td><td>-</td><td>0</td>".to_owned(),
-    }
-}
-
-/// One Coolify resource: every allow-listed field, where it lives, deployments, backups, its
-/// containers, the owner and traffic over 1, 7 and 30 days (`None`: not available yet).
-pub fn coolify_detail(
-    uuid: &str,
-    data: &Data,
-    snapshot: &Snapshot,
-    owner: Option<&Owner>,
-    traffic: &[(u32, Option<&Report>)],
-    now: i64,
-) -> Option<(String, String)> {
-    let found = data
-        .applications
-        .iter()
-        .map(|i| ("application", i))
-        .chain(data.databases.iter().map(|i| ("database", i)))
-        .chain(data.services.iter().map(|i| ("service", i)))
-        .find(|(_, i)| i.get("uuid").is_some_and(|u| u == uuid))?;
-    let (kind, item) = found;
-    let name = item.get("name").cloned().unwrap_or_else(|| uuid.to_owned());
-    let mut out = format!(
-        "<p>{} {}</p>",
-        esc(kind),
-        status_pill(item.get("status").map_or("", String::as_str))
-    );
-    match owner {
-        Some(o) => {
-            let _ = write!(
-                out,
-                "<p>Owner: {} \u{b7} {} \u{b7} {}</p>",
-                esc(&o.customer),
-                esc(&o.email),
-                esc(&o.plan)
-            );
-        }
-        None => out.push_str("<p>Owner: sahibi bilinmiyor</p>"),
-    }
-    out.push_str("<h2>Fields</h2>");
-    out.push_str(&kv_table(item));
-    if let Some(env_id) = item.get("environment_id") {
-        for project in &data.projects {
-            for env in project.environments.iter().filter(|e| e.get("id") == Some(env_id)) {
-                let _ = write!(
-                    out,
-                    "<p>Project: {} / environment: {}</p>",
-                    esc(project.item.get("name").map_or("?", String::as_str)),
-                    esc(env.get("name").map_or("?", String::as_str))
-                );
-            }
-        }
-    }
-    let containers: Vec<_> =
-        snapshot.containers.iter().filter(|c| c.resource_uuid.as_deref() == Some(uuid)).collect();
-    out.push_str("<h2>Containers</h2>");
-    if containers.is_empty() {
-        out.push_str("<p>No container carries this uuid.</p>");
-    }
-    for c in containers {
-        let _ = write!(
-            out,
-            "<p><a class=\"mono\" href=\"/host/c/{}\">{}</a> {}</p>",
-            esc(&c.id),
-            esc(&c.name),
-            pill(super::host::state_look(c).0, &c.state)
-        );
-    }
-    let schedules: Vec<_> = data.backups.iter().filter(|b| b.database == uuid).collect();
-    if !schedules.is_empty() {
-        out.push_str("<h2>Backups</h2>");
-        for b in schedules {
-            out.push_str(&kv_table(&b.item));
-            out.push_str(
-                "<table><tr><th>Status</th><th>Size</th><th>Created</th><th>Finished</th></tr>",
-            );
-            for e in b.executions.iter().take(10) {
-                let cell = |k: &str| esc(e.get(k).map_or("-", String::as_str));
-                let _ = write!(
-                    out,
-                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                    cell("status"),
-                    cell("size"),
-                    cell("created_at"),
-                    cell("finished_at")
-                );
-            }
-            out.push_str("</table>");
-        }
-    }
-    if kind == "application" {
-        let mut deploys: Vec<_> = data
-            .deployments
-            .iter()
-            .filter(|d| d.get("application").is_some_and(|a| *a == name))
-            .collect();
-        deploys.sort_by(|a, b| b.get("created_at").cmp(&a.get("created_at")));
-        out.push_str("<h2>Deployments</h2>");
-        if deploys.is_empty() {
-            out.push_str("<p>None in Coolify's recent deployment list.</p>");
-        } else {
-            out.push_str(
-                "<table><tr><th>Status</th><th>Commit</th><th>Created</th><th>Age</th></tr>",
-            );
-            for d in deploys.iter().take(20) {
-                let cell = |k: &str| esc(d.get(k).map_or("-", String::as_str));
-                let _ = write!(
-                    out,
-                    "<tr><td>{}</td><td class=\"mono\">{}</td><td>{}</td><td>{}</td></tr>",
-                    cell("status"),
-                    esc(&d
-                        .get("commit")
-                        .map(|c| c.chars().take(7).collect::<String>())
-                        .unwrap_or_default()),
-                    cell("created_at"),
-                    esc(&age(d.get("created_at").map_or("", String::as_str), now))
-                );
-            }
-            out.push_str("</table>");
-        }
-    }
-    if kind != "database" {
-        out.push_str("<h2>Traffic</h2><table><tr><th>Range</th><th>Requests</th><th>4xx</th><th>5xx</th><th>Avg</th><th>Unique IPs</th></tr>");
-        for (days, report) in traffic {
-            let _ = write!(out, "<tr><th>{days} d</th>");
-            match report {
-                Some(r) => out.push_str(&traffic_cell(r.traffic.get(uuid))),
-                None => out.push_str("<td colspan=\"5\">not available</td>"),
-            }
-            out.push_str("</tr>");
-        }
-        out.push_str("</table>");
-    }
-    Some((name, out))
 }
 
 /// Emoji flag of an ISO 3166 code; a globe for anything else.
@@ -494,9 +359,10 @@ pub(super) fn bar(value: u64, max: u64) -> String {
 pub(super) mod tests {
     use super::*;
     use crate::admin::coolify::{APPLICATION, DATABASE, DEPLOYMENT, pick};
+    use crate::admin::traffic::Stat;
     use contract::host::{Container, Kind};
 
-    const A: &str = "aaaaaaaaaaaaaaaaaaaa1111";
+    pub(crate) const A: &str = "aaaaaaaaaaaaaaaaaaaa1111";
     const D: &str = "bbbbbbbbbbbbbbbbbbbb2222";
 
     pub(crate) fn data() -> Data {
@@ -525,7 +391,7 @@ pub(super) mod tests {
         }
     }
 
-    fn container() -> Container {
+    pub(crate) fn container() -> Container {
         Container {
             id: "0123456789ab".into(),
             name: format!("{A}-1"),
@@ -612,6 +478,7 @@ pub(super) mod tests {
             apply(
                 all(),
                 &Filter {
+                    customer: String::new(),
                     kind: kind.into(),
                     status: status.into(),
                     q: q.into(),
@@ -636,6 +503,7 @@ pub(super) mod tests {
     fn the_table_escapes_and_never_shows_secrets() {
         let html = workloads_page(
             &all(),
+            &BTreeSet::from(["DV-<1>".to_owned()]),
             &Filter::default(),
             parse_utc("2026-12-21 12:00:00").unwrap(),
             true,
@@ -650,29 +518,17 @@ pub(super) mod tests {
                 && html.contains("abcdef1")
                 && html.contains("href=\"/workloads/coolify/")
         );
-        assert!(html.contains("Req 24h"));
+        assert!(html.contains("Req 24h") && html.contains(">Manage</a>"));
+        assert!(html.contains("DV-&lt;1&gt;") && !html.contains("DV-<1>"), "the customer filter");
+        let only = |customer: &str| {
+            apply(all(), &Filter { customer: customer.into(), ..Filter::default() }).len()
+        };
+        assert_eq!((only("DV-1"), only("DV-")), (1, 0));
         assert!(
-            !workloads_page(&all(), &Filter::default(), 0, false).contains("Req 24h"),
+            !workloads_page(&all(), &BTreeSet::new(), &Filter::default(), 0, false)
+                .contains("Req 24h"),
             "blank when traffic is off"
         );
-    }
-
-    #[test]
-    fn the_detail_page_lists_deployments_containers_traffic_and_hides_secrets() {
-        let snap = Snapshot { containers: vec![container()], facts: None, detail_age_secs: None };
-        let r = report();
-        let (name, html) =
-            coolify_detail(A, &data(), &snap, owners().get(A), &[(1, Some(&r)), (7, None)], 0)
-                .unwrap();
-        assert_eq!(name, "shop <b>");
-        assert!(
-            html.contains("DV-1")
-                && html.contains("failed")
-                && html.contains("href=\"/host/c/0123456789ab\"")
-        );
-        assert!(html.contains("<td>200</td>") && html.contains("not available"));
-        assert!(!html.contains("KEY-SECRET") && !html.contains("pw@") && !html.contains("<b>"));
-        assert!(coolify_detail("nope", &data(), &snap, None, &[], 0).is_none());
     }
 
     #[test]

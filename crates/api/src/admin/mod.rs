@@ -28,6 +28,7 @@ mod ops_routes;
 mod ops_view;
 mod owners;
 mod pages;
+mod resource;
 mod server;
 mod session;
 mod throttle;
@@ -66,7 +67,7 @@ const CLEAR_COOKIE: &str = "engine_admin=; HttpOnly; SameSite=Strict; Path=/; Ma
 const FORM_LIMIT: usize = 4096;
 
 const CONTENT_SECURITY: &str = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; \
-     form-action 'self'; frame-ancestors 'none'; connect-src 'self'";
+     form-action 'self'; frame-ancestors 'none'; connect-src 'self'; img-src 'self'";
 
 /// The one script (drag to pan the Canvas), served from this listener behind the login.
 /// The owner lookup never holds a page longer than this.
@@ -80,6 +81,8 @@ const CANVAS_JS: &str = include_str!("canvas.js");
 const TOPOLOGY_JS: &str = include_str!("topology.js");
 const TOPOLOGY_LAYOUT_JS: &str = include_str!("topology-layout.js");
 const LOGS_JS: &str = include_str!("logs.js");
+/// The DeployVera mark, the same file the panel serves; reachable without a session.
+const FAVICON: &str = include_str!("favicon.svg");
 
 /// What `ENGINE_ADMIN_LISTEN` and `ENGINE_ADMIN_ALLOWED_HOSTS` say, already checked.
 pub struct Settings {
@@ -243,7 +246,7 @@ pub fn router(
         .route("/host/actions", get(host_routes::actions_page).post(host_routes::post_action))
         .route("/import", get(import_routes::import_page).post(import_routes::import_post))
         .route("/workloads", get(inventory_routes::workloads))
-        .route("/workloads/coolify/{uuid}", get(inventory_routes::coolify_detail))
+        .route("/workloads/coolify/{uuid}", get(resource::coolify_detail))
         .route("/access", get(inventory_routes::access))
         .route("/customers", get(inventory_routes::customers))
         .route("/customers/{code}", get(inventory_routes::customer))
@@ -263,6 +266,7 @@ pub fn router(
         .route_layer(middleware::from_fn_with_state(admin.clone(), require_session));
     Router::new()
         .route("/login", get(login_form).post(login))
+        .route("/favicon.svg", get(favicon))
         .merge(signed_in)
         .fallback(|| async { (StatusCode::NOT_FOUND, "not found") })
         .layer(DefaultBodyLimit::max(4096))
@@ -486,6 +490,10 @@ async fn logout(State(admin): State<Admin>, Extension(me): Extension<Signed>) ->
 async fn index(State(admin): State<Admin>, Extension(me): Extension<Signed>) -> Response {
     let (_, axum::Json(report)) = crate::status::status(State(admin.app)).await;
     page(&me, "status", "Status", &pages::status(&report))
+}
+
+async fn favicon() -> Response {
+    ([(CONTENT_TYPE, "image/svg+xml")], FAVICON).into_response()
 }
 
 async fn canvas_js() -> Response {
