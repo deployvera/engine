@@ -153,6 +153,8 @@ async fn build_in<R: Runtime>(
                 cpus: build_limits.cpus,
                 args: &service.args,
                 target: service.target.as_deref(),
+                publish_directory: None,
+                spa: false,
             },
         };
         let _ = log.send(format!("building service {}", service.service));

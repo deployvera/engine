@@ -130,6 +130,33 @@ async fn git_app_options_are_validated_stored_and_a_release_can_be_cancelled() {
     let (status, _) = call(&base, "DELETE", &format!("/v1/workloads/{hid}"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
+    // A static site: a directory inside the repository, never with a Dockerfile.
+    let sid = format!("s{nonce:x}");
+    for (source, spec) in [
+        (json!({}), json!({"publish_directory": "../x"})),
+        (json!({}), json!({"publish_directory": "a b"})),
+        (json!({}), json!({"publish_directory": "dist;id"})),
+        (json!({}), json!({"spa": true})),
+        (json!({}), json!({"publish_directory": "dist", "strategy": "dockerfile"})),
+        (json!({"dockerfile": "/Dockerfile.prod"}), json!({"publish_directory": "dist"})),
+    ] {
+        let body = create(&sid, git(source), spec.clone());
+        let (status, text) = call(&base, "POST", "/v1/workloads", Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{spec}: {text}");
+    }
+    let body = create(&sid, git(json!({})), json!({"publish_directory": "/dist", "spa": true}));
+    let (status, text) = call(&base, "POST", "/v1/workloads", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let shown: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(shown["spec"]["publish_directory"], "/dist");
+    assert_eq!(shown["spec"]["spa"], true);
+    // A later source change may not bring a Dockerfile back.
+    let patch = json!({"source": git(json!({"dockerfile": "/Dockerfile.prod"}))});
+    let (status, _) = call(&base, "PATCH", &format!("/v1/workloads/{sid}"), Some(patch)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(&base, "DELETE", &format!("/v1/workloads/{sid}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
     // A token: https git sources only, one printable word.
     let deploy = |id: &str| format!("/v1/workloads/{id}/deploy");
     for (workload, token) in

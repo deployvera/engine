@@ -48,6 +48,16 @@ async fn mock_coolify(apps: Apps, seen: Seen, db_uuid: String) -> String {
                     {"key": "DATABASE_URL", "value": ENV_VALUE, "real_value": ENV_VALUE},
                     {"key": "not a valid key", "value": "x"}
                 ]),
+                // One application's own page: where the static switches are.
+                p if p.starts_with("/applications/") => {
+                    let uuid = &p["/applications/".len()..];
+                    let apps = apps.lock().unwrap();
+                    let Some(app) = apps.iter().find(|app| app["uuid"] == uuid) else {
+                        return (StatusCode::NOT_FOUND, "no").into_response();
+                    };
+                    let settings = app.get("settings").cloned();
+                    json!({"settings": settings.unwrap_or(json!({"is_static": false, "is_spa": false}))})
+                }
                 _ => return (StatusCode::NOT_FOUND, "no").into_response(),
             };
             (StatusCode::OK, [("content-type", "application/json")], body.to_string())
@@ -157,6 +167,7 @@ async fn the_import_is_a_dry_run_until_a_write_token_types_the_words_and_never_w
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let uuid = |tag: char| format!("{}{nonce:x}", tag.to_string().repeat(6));
     let (a, b, c, p, d, l) = (uuid('a'), uuid('b'), uuid('c'), uuid('p'), uuid('d'), uuid('l'));
+    let (s, v) = (uuid('s'), uuid('v'));
     let apps: Apps = Arc::new(Mutex::new(vec![
         app(&a, "Shop <i>A</i>", 1, json!({})),
         app(&b, "Layout B", 1, json!({"build_pack": "dockerfile", "base_directory": "/a/../x"})),
@@ -166,7 +177,14 @@ async fn the_import_is_a_dry_run_until_a_write_token_types_the_words_and_never_w
             1,
             json!({"build_pack": "dockerfile", "base_directory": "/apps/x", "dockerfile_location": "/docker/Dockerfile.prod"}),
         ),
-        app(&c, "Static C", 1, json!({"build_pack": "static"})),
+        app(&c, "Compose C", 1, json!({"build_pack": "dockercompose"})),
+        app(&s, "Static S", 1, json!({"build_pack": "static"})),
+        app(
+            &v,
+            "Vite V",
+            1,
+            json!({"publish_directory": "/dist", "settings": {"is_static": true, "is_spa": true}}),
+        ),
         app(&p, "Platform P", 2, json!({})),
     ]));
     let seen: Seen = Arc::default();
@@ -200,13 +218,15 @@ async fn the_import_is_a_dry_run_until_a_write_token_types_the_words_and_never_w
     let (reader_name, writer_name) = (format!("ir{nonce:x}"), format!("iw{nonce:x}"));
     let reader = ui.session(&make(reader_name.clone(), json!(["read"])).await).await;
     let writer = ui.session(&make(writer_name.clone(), json!(["read", "write"])).await).await;
-    let ours = [a.as_str(), b.as_str(), c.as_str(), p.as_str(), l.as_str()];
+    let ours = [a.as_str(), b.as_str(), c.as_str(), p.as_str(), l.as_str(), s.as_str(), v.as_str()];
 
     // The dry run: every application mapped, platform apart, databases listed, nothing created.
     let page = ui.page(&reader, "", "Not supported yet").await;
     assert!(page.contains("Shop &lt;i&gt;A&lt;/i&gt;") && !page.contains("<i>A</i>"));
     assert!(page.contains(&format!("cf-{a}")) && page.contains("railpack"));
-    assert!(page.contains("unsupported_path") && page.contains("static:"));
+    assert!(
+        page.contains("unsupported_path") && page.contains("compose:") && page.contains("(SPA)")
+    );
     assert!(page.contains("standalone-postgresql") && page.contains("Platform resources"));
     assert!(!page.contains("name=\"confirm\""), "a read-only session cannot import");
     let page = ui.page(&writer, "", "Not supported yet").await;
@@ -264,8 +284,6 @@ async fn the_import_is_a_dry_run_until_a_write_token_types_the_words_and_never_w
         let page = response.text().await.unwrap();
         assert!(page.contains(shown), "{tab}: {page}");
         assert!(!page.contains(ENV_VALUE) && !page.contains(LOG_SECRET), "{tab}");
-        // The mock has no single-application route: a note, not a broken page.
-        assert_eq!(page.contains("Auto-deploy setting unavailable"), tab == "general");
     }
 
     // Refusals write nothing: no write scope, no CSRF token, wrong words, nothing ticked, too many.
@@ -350,7 +368,7 @@ async fn the_import_is_a_dry_run_until_a_write_token_types_the_words_and_never_w
         ui.post(&writer, form(&csrf, "import+3", &[&b, &c, "nosuchapplication0000000"])).await;
     let skipped = skipped.text().await.unwrap();
     assert!(skipped.contains("0 created, 0 updated, 3 skipped"), "{skipped}");
-    assert!(skipped.contains("unsupported_path") && skipped.contains("static"));
+    assert!(skipped.contains("unsupported_path") && skipped.contains("compose"));
     assert_eq!(row_count(&db, &[b.as_str(), c.as_str()]).await, 0);
 
     // Platform resources are imported only when somebody ticks them.
@@ -367,6 +385,22 @@ async fn the_import_is_a_dry_run_until_a_write_token_types_the_words_and_never_w
         .get(0);
     assert_eq!(source["base_directory"], "/apps/x");
     assert_eq!(source["dockerfile"], "/docker/Dockerfile.prod");
+
+    // Static sites keep their publish directory and SPA switch.
+    let sites = ui.post(&writer, form(&csrf, "import+2", &[&s, &v])).await.text().await.unwrap();
+    assert!(sites.contains("2 created"), "{sites}");
+    for (uuid, publish, spa) in [(&s, "/", None), (&v, "/dist", Some("true"))] {
+        let row = db
+            .query_one(
+                "SELECT spec->>'publish_directory', spec->>'spa', port FROM engine.workloads WHERE id = $1",
+                &[&format!("cf-{uuid}")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, Option<String>>(0).as_deref(), Some(publish));
+        assert_eq!(row.get::<_, Option<String>>(1).as_deref(), spa);
+        assert_eq!(row.get::<_, i32>(2), 80);
+    }
 
     // Coolify changes: the page says so, the workload stays as it is until the operator imports.
     apps.lock().unwrap()[0]["ports_exposes"] = json!("8080");

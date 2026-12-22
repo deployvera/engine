@@ -518,6 +518,8 @@ async fn build<R: Runtime>(
         options: BuildOptions {
             base_directory: base_directory.as_deref(),
             dockerfile: dockerfile.as_deref(),
+            publish_directory: workload.spec.publish_directory.as_deref(),
+            spa: workload.spec.spa,
             memory_mb: build_limits.memory_mb,
             cpus: build_limits.cpus,
             ..BuildOptions::default()

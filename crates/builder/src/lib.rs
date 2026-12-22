@@ -11,6 +11,7 @@
 
 mod guard;
 mod prune;
+mod static_site;
 
 pub use prune::{BUILDER_PREFIX, prune_cache};
 
@@ -589,6 +590,10 @@ pub struct BuildOptions<'a> {
     /// Dockerfile relative to the base directory. Selects the Dockerfile strategy when
     /// `strategy` is `None`.
     pub dockerfile: Option<&'a str>,
+    /// Serve this directory as a static site (`/` is the whole context). Always Railpack.
+    pub publish_directory: Option<&'a str>,
+    /// Static sites: unknown paths answer `index.html`.
+    pub spa: bool,
     pub memory_mb: Option<u64>,
     pub cpus: Option<f64>,
     /// `--build-arg`s of the Dockerfile strategy (a Compose service's `build.args`).
@@ -627,7 +632,11 @@ async fn build_inner(request: &Build<'_>, tools: &Tools, log: &Log) -> Result<St
         Some(relative) => Some(guard::resolve_inside(&base_dir, &relative, true)?),
         None => None,
     };
+    if options.publish_directory.is_some() && request.strategy == Some(Strategy::Dockerfile) {
+        return Err("a publish directory needs the Railpack strategy".into());
+    }
     let strategy = request.strategy.unwrap_or_else(|| match dockerfile {
+        _ if options.publish_directory.is_some() => Strategy::Railpack,
         Some(_) => Strategy::Dockerfile,
         None => detect(&base_dir),
     });
@@ -662,7 +671,13 @@ async fn build_inner(request: &Build<'_>, tools: &Tools, log: &Log) -> Result<St
             let masks = masks_for(request.secrets);
             run_masked(docker, "docker buildx build", log, tools, &masks).await?;
         }
-        Strategy::Railpack => railpack_build(request, context, builder, tools, log).await?,
+        Strategy::Railpack => {
+            let site = match options.publish_directory {
+                Some(publish) => static_site::prepare(&base_dir, publish, options.spa)?,
+                None => Vec::new(),
+            };
+            railpack_build(request, context, &site, builder, tools, log).await?;
+        }
     }
     Ok(strategy)
 }
@@ -757,6 +772,7 @@ fn prepare_command(
 async fn railpack_build(
     request: &Build<'_>,
     context: &str,
+    site: &[(&str, String)],
     builder: Option<&str>,
     tools: &Tools,
     log: &Log,
@@ -767,7 +783,11 @@ async fn railpack_build(
         plan.to_str().ok_or("scratch path is not valid UTF-8")?,
         info.to_str().ok_or("scratch path is not valid UTF-8")?,
     );
-    let prepare = prepare_command(tools, context, plan_arg, info_arg, request.secrets);
+    let mut prepare = prepare_command(tools, context, plan_arg, info_arg, request.secrets);
+    // After the build variables, so that the engine's own settings win.
+    for (name, value) in site {
+        prepare.arg("--env").arg(format!("{name}={value}"));
+    }
     let masks = masks_for(request.secrets);
     run_masked(prepare, "railpack prepare", log, tools, &masks).await?;
 

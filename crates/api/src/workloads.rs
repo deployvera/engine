@@ -116,6 +116,19 @@ fn check_source(source: &Source, allow_local: bool) -> Result<(), ApiError> {
     }
 }
 
+/// A static site's directory stays inside the repository, and nothing names a Dockerfile.
+fn check_static(spec: &Spec, source: Option<&Source>) -> Result<(), ApiError> {
+    let Some(publish) = &spec.publish_directory else { return Ok(()) };
+    builder::clean_relative_path(publish)
+        .map_err(|error| ApiError::bad_request(format!("publish_directory: {error}")))?;
+    if matches!(source, Some(Source::Git { dockerfile: Some(_), .. })) {
+        return Err(ApiError::bad_request(
+            "publish_directory cannot be combined with source.dockerfile",
+        ));
+    }
+    Ok(())
+}
+
 /// Hosts of a Compose workload's routes.
 fn compose_hosts(spec: &Spec) -> Vec<String> {
     spec.compose.as_ref().map(|compose| compose.hosts()).unwrap_or_default()
@@ -306,6 +319,7 @@ pub async fn create(
     if let Some(source) = &body.source {
         check_source(source, app.allow_local_sources)?;
     }
+    check_static(&body.spec, body.source.as_ref())?;
     let hosts = check_hosts(body.hosts)?;
     check_compose(&mut body.spec, body.source.as_ref(), &hosts, body.port)?;
     check_noindex_hosts(&body.spec, &hosts)?;
@@ -380,6 +394,7 @@ pub async fn update(
         let source = body.source.as_ref().or(current.source.as_ref());
         let hosts_now = hosts.as_ref().unwrap_or(&current.hosts);
         let port = body.port.or(current.port);
+        check_static(&spec, source)?;
         check_compose(&mut spec, source, hosts_now, port)?;
         check_noindex_hosts(&spec, hosts_now)?;
         ensure_hosts_free(&client, &id, &compose_hosts(&spec)).await?;

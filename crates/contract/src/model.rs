@@ -377,6 +377,14 @@ pub struct Spec {
     /// looking for a Dockerfile.
     #[serde(deserialize_with = "strategy_from_input")]
     pub strategy: Option<String>,
+    /// Static site: the directory of the repository (relative to the base directory, `/` is all
+    /// of it) that a web server in the container serves, after the build if there is a
+    /// `package.json`. Built with Railpack. Checked by `builder::clean_relative_path`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publish_directory: Option<String>,
+    /// Single page application: unknown paths answer `index.html` instead of 404.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub spa: bool,
     /// Run with a read-only root file system and a small in-memory `/tmp`. Off by default because
     /// many applications write next to their code.
     pub read_only: bool,
@@ -408,6 +416,8 @@ impl Default for Spec {
             limits: Limits::default(),
             drain_seconds: 5,
             strategy: None,
+            publish_directory: None,
+            spa: false,
             read_only: false,
             user: None,
             build: BuildLimits::default(),
@@ -482,6 +492,14 @@ impl Spec {
             .is_some_and(|s| !["dockerfile", "railpack", COMPOSE_STRATEGY].contains(&s))
         {
             return Err("strategy must be dockerfile, railpack or compose".into());
+        }
+        if self.spa && self.publish_directory.is_none() {
+            return Err("spa needs publish_directory".into());
+        }
+        if self.publish_directory.is_some()
+            && self.strategy.as_deref().is_some_and(|s| s != "railpack")
+        {
+            return Err("publish_directory needs the railpack strategy (or none)".into());
         }
         match (self.strategy.as_deref() == Some(COMPOSE_STRATEGY), &self.compose) {
             (true, None) => return Err("the compose strategy needs spec.compose".into()),
@@ -713,6 +731,17 @@ mod tests {
         assert!(tiny.validate().is_err());
         let unknown = Spec { strategy: Some("buildpacks".into()), ..Spec::default() };
         assert!(unknown.validate().is_err());
+    }
+
+    #[test]
+    fn a_static_site_is_built_with_railpack_and_spa_needs_a_directory() {
+        let spec = |json: &str| serde_json::from_str::<Spec>(json).unwrap().validate();
+        assert!(spec(r#"{"publish_directory":"dist","spa":true}"#).is_ok());
+        assert!(spec(r#"{"publish_directory":"/","strategy":"nixpacks"}"#).is_ok());
+        assert!(spec(r#"{"spa":true}"#).is_err());
+        assert!(spec(r#"{"publish_directory":"dist","strategy":"dockerfile"}"#).is_err());
+        let stored = serde_json::to_value(Spec::default()).unwrap();
+        assert!(stored.get("publish_directory").is_none() && stored.get("spa").is_none());
     }
 
     #[test]

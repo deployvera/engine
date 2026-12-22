@@ -6,7 +6,7 @@
 //! workload (0 replicas, no hosts) and its `engine.coolify_import` row together, or updates a
 //! changed one (source, port, strategy only). Nothing here runs by itself.
 
-use super::coolify::{self, Fetched};
+use super::coolify::{self, Data, Fetched};
 use super::host_routes::{LOADING, RELOAD_WHILE_LOADING, coolify_data, coolify_notes};
 use super::import::{self, Done, Mapping, Outcome, Plan, Proposal, State};
 use super::owners::Lookup;
@@ -17,6 +17,7 @@ use axum::extract::{Extension, Query, State as AxumState};
 use axum::http::{Method, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use contract::model::{Spec, valid_env_key};
+use futures_util::StreamExt;
 use serde::Deserialize;
 use std::collections::HashMap;
 use tokio_postgres::Client;
@@ -100,6 +101,7 @@ pub async fn import_page(
         let client = admin.app.pool.get().await.map_err(failed)?;
         mappings(&client).await.map_err(db_failed)?
     };
+    let data = with_static_flags(&admin, (*data).clone(), None).await;
     let plan = import::plan(&data, &resolved.owners, &known, admin.app.allow_local_sources);
     let body = import::page(&plan, &me.csrf, me.actor.allows(Scope::Write), &notes);
     Ok(page(&me, "import", "Import from Coolify", &body))
@@ -135,6 +137,47 @@ fn source_json(proposal: &Proposal) -> serde_json::Value {
     source
 }
 
+/// The list of applications does not say which are static sites: each one's own page does.
+/// Only the two switches are kept, on a copy of the items.
+async fn with_static_flags(admin: &Admin, mut data: Data, only: Option<&[String]>) -> Data {
+    let asked: Vec<String> = data
+        .applications
+        .iter()
+        .filter(|item| {
+            let pack = item.get("build_pack").map_or("", |v| v.trim()).to_ascii_lowercase();
+            ["nixpacks", "railpack", "static"].contains(&pack.as_str())
+        })
+        .filter_map(|item| item.get("uuid"))
+        .filter(|uuid| only.is_none_or(|only| only.contains(uuid)))
+        .cloned()
+        .collect();
+    let found: HashMap<String, Option<(bool, bool)>> = futures_util::stream::iter(asked)
+        .map(|uuid| async move {
+            let raw = admin.coolify.get_json(&format!("/applications/{uuid}")).await.ok();
+            let flags = raw.and_then(|raw| {
+                let is_static = raw["settings"]["is_static"].as_bool()?;
+                Some((is_static, raw["settings"]["is_spa"].as_bool().unwrap_or(false)))
+            });
+            (uuid, flags)
+        })
+        .buffer_unordered(coolify::DETAIL_CONCURRENCY)
+        .collect()
+        .await;
+    for item in &mut data.applications {
+        match item.get("uuid").and_then(|uuid| found.get(uuid)) {
+            Some(Some((is_static, is_spa))) => {
+                item.insert("is_static", is_static.to_string());
+                item.insert("is_spa", is_spa.to_string());
+            }
+            Some(None) => {
+                item.insert("settings_unknown", "true".into());
+            }
+            None => {}
+        }
+    }
+    data
+}
+
 /// A new workload (0 replicas, no hosts) and its mapping row in one statement.
 async fn create(
     client: &Client,
@@ -145,6 +188,8 @@ async fn create(
 ) -> Result<(), tokio_postgres::Error> {
     let spec = serde_json::to_value(Spec {
         strategy: Some(proposal.strategy.to_owned()),
+        publish_directory: proposal.publish_directory.clone(),
+        spa: proposal.spa,
         ..Spec::default()
     })
     .unwrap_or_default();
@@ -171,18 +216,27 @@ async fn create(
         .map(|_| ())
 }
 
-/// Source, port and strategy of a changed row; replicas, hosts and the rest of the spec stay.
+/// Source, port, strategy and static site of a changed row; replicas, hosts and the rest of the spec stay.
 async fn update(
     client: &Client,
     proposal: &Proposal,
     names: &[String],
     by: &str,
 ) -> Result<bool, tokio_postgres::Error> {
+    let mut site = serde_json::Map::new();
+    if let Some(publish) = &proposal.publish_directory {
+        site.insert("publish_directory".into(), publish.clone().into());
+    }
+    if proposal.spa {
+        site.insert("spa".into(), true.into());
+    }
+    let site = serde_json::Value::Object(site);
     let changed = client
         .execute(
             "WITH w AS (
                  UPDATE engine.workloads SET port = $2,
-                     spec = jsonb_set(spec, '{strategy}', to_jsonb($3::text)), source = $4,
+                     spec = (jsonb_set(spec, '{strategy}', to_jsonb($3::text))
+                         - 'publish_directory' - 'spa') || $8, source = $4,
                      generation = generation + 1, updated_at = now()
                  WHERE id = $1 RETURNING id)
              UPDATE engine.coolify_import SET spec_hash = $5, env_names = $6,
@@ -196,6 +250,7 @@ async fn update(
                 &proposal.hash,
                 &names,
                 &by,
+                &site,
             ],
         )
         .await?;
@@ -303,6 +358,7 @@ pub async fn import_post(
     };
     let client = admin.app.pool.get().await.map_err(failed)?;
     let known = mappings(&client).await.map_err(db_failed)?;
+    let data = with_static_flags(&admin, (*data).clone(), Some(&uuids)).await;
     let no_owners = HashMap::new();
     let plan: Plan = import::plan(&data, &no_owners, &known, admin.app.allow_local_sources);
     let mut done = Vec::with_capacity(uuids.len());
