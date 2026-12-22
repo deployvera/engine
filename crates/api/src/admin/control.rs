@@ -333,11 +333,13 @@ pub fn git_forms(uuid: &str, csrf: &str, branch: &str, auto: Option<bool>) -> St
     out
 }
 
-/// Environment tab: add or replace a variable, remove one. The value field is never filled in.
+/// Environment tab: add or replace a variable, remove one. The value field is never filled in;
+/// it is a masked textarea because a password input drops the line breaks of a PEM key.
 pub fn env_forms<'a>(uuid: &str, csrf: &str, names: impl Iterator<Item = &'a String>) -> String {
     let add = format!(
         "<input name=\"key\" required maxlength=\"128\" autocomplete=\"off\" placeholder=\"NAME\">\
-         <input type=\"password\" name=\"value\" autocomplete=\"off\" placeholder=\"value\">\
+         <textarea class=\"secret\" name=\"value\" rows=\"1\" autocomplete=\"off\" spellcheck=\"false\" \
+         placeholder=\"value (may have several lines)\" aria-label=\"Value\"></textarea>\
          <label><input type=\"checkbox\" name=\"build_time\" value=\"true\"> build time</label>{}",
         button("env_set", "Save")
     );
@@ -530,7 +532,9 @@ async fn params(admin: &Admin, uuid: &str, form: &ActionForm) -> Result<Value, &
         },
         "rollback" => json!({ "buildId": form.build_id }),
         "env_set" => {
-            json!({ "key": key()?, "value": form.value, "buildTime": form.build_time == "true" })
+            // A browser sends a textarea's line breaks as CRLF.
+            let value = form.value.replace("\r\n", "\n");
+            json!({ "key": key()?, "value": value, "buildTime": form.build_time == "true" })
         }
         "env_remove" => {
             let key = key()?;

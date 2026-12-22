@@ -284,6 +284,11 @@ async fn changes_go_to_the_platform_only_when_unlocked_allowed_and_confirmed() {
     assert_eq!(body["params"], json!({"key": "API_KEY", "value": long, "buildTime": true}));
     assert!(!page.contains(VALUE) && page.contains("check the application"), "{page}");
     assert!(!ui.page("environment").await.contains(VALUE));
+    // A key of several lines arrives with the line breaks a browser turns into CRLF, as LF.
+    ui.send("env", "action=env_set&key=PEM&value=-----BEGIN%0D%0Aabc%0D%0A-----END%0D%0A").await;
+    let body = last().unwrap().3;
+    assert_eq!(body["params"]["value"], "-----BEGIN\nabc\n-----END\n");
+    assert!(ui.page("environment").await.contains("<textarea class=\"secret\" name=\"value\""));
     // Other forms keep the small limit.
     let big = format!("csrf={}&action=deploy&branch={long}", ui.csrf);
     assert_eq!(ui.post(APP, "control", &big).await.status(), StatusCode::FORBIDDEN);
