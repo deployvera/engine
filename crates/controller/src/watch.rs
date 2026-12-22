@@ -112,6 +112,21 @@ impl<R: Runtime> Runtime for Watched<R> {
     async fn pin_image(&self, image: &str) -> Result<PinnedImage, String> {
         watched(format!("docker pull of {image}"), SLOW_CALL, self.0.pin_image(image)).await
     }
+    async fn ensure_link_network(&self, name: &str, subnet: &str) -> Result<(), String> {
+        let what = format!("docker creation of network {name}");
+        watched(what, SLOW_CALL, self.0.ensure_link_network(name, subnet)).await
+    }
+    async fn link_networks(&self) -> Result<Vec<String>, String> {
+        watched("docker list of link networks", SLOW_CALL, self.0.link_networks()).await
+    }
+    async fn join(&self, container: &str, network: &str, alias: &str) -> Result<(), String> {
+        let what = format!("docker connect of {container} to {network}");
+        watched(what, SLOW_CALL, self.0.join(container, network, alias)).await
+    }
+    async fn remove_link_network(&self, name: &str) -> Result<(), String> {
+        let what = format!("docker removal of network {name}");
+        watched(what, SLOW_CALL, self.0.remove_link_network(name)).await
+    }
     async fn network_subnets(&self) -> Result<Vec<(String, String)>, String> {
         watched("docker list of networks", SLOW_CALL, self.0.network_subnets()).await
     }

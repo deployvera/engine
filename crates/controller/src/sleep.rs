@@ -309,7 +309,7 @@ pub(crate) async fn start_and_check<R: Runtime>(
     timeout: Duration,
 ) -> Result<Instance, String> {
     let instance = if kept.running { kept.clone() } else { runtime.resume(kept).await? };
-    let port = instance.host_port.ok_or("the container publishes no port")?;
+    let port = probe.port(&instance).ok_or("the container publishes no port")?;
     let deadline = Instant::now() + timeout;
     loop {
         if !runtime.is_running(&instance.id).await {
@@ -356,6 +356,8 @@ mod tests {
             compose: None,
             client_ip_mode: Default::default(),
             stateful: false,
+            database: false,
+            links: Vec::new(),
         }
     }
 
@@ -437,6 +439,7 @@ mod tests {
     fn snapshot(running: bool) -> Snapshot {
         Snapshot {
             containers: vec![],
+            link_networks: Vec::new(),
             views: vec![view()],
             pending: HashSet::new(),
             instances: vec![Instance {
@@ -446,6 +449,7 @@ mod tests {
                 running,
                 host_port: Some(40_000),
                 address: None,
+                links: Vec::new(),
             }],
             routes: vec![],
         }
@@ -472,6 +476,7 @@ mod tests {
                 running: true,
                 host_port: Some(40_000 + n),
                 address: None,
+                links: Vec::new(),
             })
             .collect();
         let crowd = Snapshot {
@@ -480,6 +485,7 @@ mod tests {
             instances,
             routes: vec![],
             containers: vec![],
+            link_networks: Vec::new(),
         };
         let pass = choose(&settings(), &many, &crowd, &HashSet::new());
         assert_eq!(pass.steps.len(), MAX_CONCURRENT);

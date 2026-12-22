@@ -270,6 +270,8 @@ mod tests {
             compose: Some(routes()),
             client_ip_mode: Default::default(),
             stateful: false,
+            database: false,
+            links: Vec::new(),
         }
     }
 

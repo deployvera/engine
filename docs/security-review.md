@@ -145,14 +145,19 @@ same as without volumes.
 Open risks: no size limit (one workload can fill the disk of all); kept volumes of deleted
 workloads are only removed by an operator.
 
-## Managed databases (slice 1, [databases.md](databases.md))
+## Managed databases ([databases.md](databases.md))
 
-The password is a row of `workload_env` in clear text and an environment variable of the container
-(readable by root on the host). **This is accepted only until the first customer database:** engine
-dumps contain it, so it must be encrypted with a key outside the database before then. It is in no
-process argument, release log or API or admin answer (`crates/api/tests/databases.rs`,
-`crates/controller/tests/databases.rs`). The port is published on loopback, and nothing but the host
-reaches it. Open: no size limit on the volume and no backup from the engine yet.
+The password is a row of `workload_env` in clear text and an environment variable of the database
+container, and of a linked application's inside the connection URL (readable by root on the host).
+**This is accepted only until the first customer database:** engine dumps contain it, so it must be
+encrypted with a key outside the database before then. It is in no process argument of the
+database, release log or API or admin answer (`crates/api/tests/databases.rs`,
+`crates/controller/tests/databases.rs`). No port is published. A database is reached over one
+internal network per declared link; an application without a link does not reach it by name or
+address (same test). The engine has no owner concept: the platform must check that both sides of a
+link belong to one customer. Open: no size limit on the volume, no backup from the engine yet, and
+a transparent application's route with a link is not tested with the host step in place (only that
+its default route stays on `engine`).
 
 ## How the review closes
 

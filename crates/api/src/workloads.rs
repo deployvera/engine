@@ -93,6 +93,26 @@ fn check_database(
     Ok(())
 }
 
+/// Every linked id must be a managed database. Whether app and database belong to the same owner
+/// is the platform's to check; a runtime token at least stays within `dv-*`.
+async fn check_links(client: &Client, spec: &Spec, runtime_only: bool) -> Result<(), ApiError> {
+    for link in &spec.databases {
+        if runtime_only && !link.id.starts_with(RUNTIME_PREFIX) {
+            return Err(ApiError::forbidden_because(
+                "this token may only link databases named dv-*".to_owned(),
+            ));
+        }
+        let found = store::get_workload(client, &link.id).await?;
+        if !found.is_some_and(|workload| workload.spec.database.is_some()) {
+            return Err(ApiError::bad_request(format!(
+                "spec.databases: {:?} is not a managed database",
+                link.id
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The variables a new database starts with. The password is never echoed, also not in an error.
 fn database_env(spec: &Spec, password: Option<String>) -> Result<Vec<(String, String)>, ApiError> {
     let Some(database) = &spec.database else {
@@ -334,6 +354,9 @@ fn check_shadow_create(body: &CreateBody) -> Result<(), ApiError> {
     if !body.hosts.is_empty() {
         return refuse("a shadow workload cannot have hosts");
     }
+    if !body.spec.databases.is_empty() {
+        return refuse("a shadow workload cannot link databases");
+    }
     check_shadow_source(body.source.as_ref())
 }
 
@@ -382,6 +405,7 @@ pub async fn create(
     let _room = app.admission_lock.lock().await;
     ensure_hosts_free(&client, &body.id, &hosts).await?;
     ensure_hosts_free(&client, &body.id, &compose_hosts(&body.spec)).await?;
+    check_links(&client, &body.spec, runtime.is_some()).await?;
     if body.replicas > 0 {
         let after = app.node.footprint(&body.spec);
         app.node.admit(&client, &body.id, None, Footprint::default(), after).await?;
@@ -408,6 +432,7 @@ pub async fn create(
 pub async fn update(
     State(app): State<AppState>,
     Extension(actor): Extension<Actor>,
+    runtime: Option<Extension<RuntimeOnly>>,
     Path(id): Path<String>,
     Json(mut body): Json<PatchBody>,
 ) -> Result<Json<Workload>, ApiError> {
@@ -419,6 +444,11 @@ pub async fn update(
         }
         if body.source.is_some() {
             check_shadow_source(body.source.as_ref())?;
+        }
+        if body.spec.as_ref().is_some_and(|spec| !spec.databases.is_empty()) {
+            return Err(ApiError::forbidden_because(
+                "a shadow workload cannot link databases".to_owned(),
+            ));
         }
         if body.spec.as_ref().is_some_and(|spec| spec.compose.is_some()) {
             return Err(ApiError::forbidden_because(
@@ -462,6 +492,7 @@ pub async fn update(
         let port = body.port.or(current.port);
         check_compose(&mut spec, source, hosts_now, port)?;
         check_noindex_hosts(&spec, hosts_now)?;
+        check_links(&client, &spec, runtime.is_some()).await?;
         ensure_hosts_free(&client, &id, &compose_hosts(&spec)).await?;
         if body.spec.is_some() {
             body.spec = Some(spec);
@@ -506,6 +537,14 @@ pub async fn remove(
     axum::extract::Query(query): axum::extract::Query<RemoveQuery>,
 ) -> Result<StatusCode, ApiError> {
     let client = app.pool.get().await?;
+    let _room = app.admission_lock.lock().await; // no link can be added while we look
+    let linked = store::linked_by(&client, &id).await?;
+    if !linked.is_empty() {
+        return Err(ApiError::conflict(format!(
+            "this database is linked from {}: remove it from their spec.databases first",
+            linked.join(", ")
+        )));
+    }
     if query.purge {
         load(&client, &id).await?;
         store::request_compose_purge(&client, &id).await?;

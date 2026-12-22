@@ -9,8 +9,9 @@ use bollard::errors::Error as DockerError;
 use bollard::exec::{CreateExecOptions, StartExecResults};
 use bollard::models::{
     ContainerCreateBody, ContainerInspectResponse, ContainerSummaryNetworkSettings,
-    ContainerSummaryStateEnum, HostConfig, HostConfigLogConfig, Mount, MountType,
-    NetworkCreateRequest, PortBinding, RestartPolicy, RestartPolicyNameEnum, VolumeCreateRequest,
+    ContainerSummaryStateEnum, EndpointSettings, HostConfig, HostConfigLogConfig, Ipam, IpamConfig,
+    Mount, MountType, NetworkConnectRequest, NetworkCreateRequest, NetworkDisconnectRequest,
+    PortBinding, RestartPolicy, RestartPolicyNameEnum, VolumeCreateRequest,
 };
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectContainerOptions,
@@ -36,6 +37,10 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// loopback port. One shared network, not one per workload: Docker's default address pools hold
 /// only a few hundred networks, and every network costs a bridge device and firewall rules.
 pub const NETWORK: &str = "engine";
+
+/// Name prefix of the private network of one application and one database.
+pub const LINK_PREFIX: &str = "engine-link_";
+const LABEL_LINK: &str = "engine.link";
 
 const ICC_OPTION: &str = "com.docker.network.bridge.enable_icc";
 /// One health command inside a container.
@@ -90,6 +95,10 @@ pub struct ContainerSpec {
     pub command: Option<Vec<String>>,
     /// Size of `/dev/shm`; `None` keeps Docker's 64 MB.
     pub shm_bytes: Option<i64>,
+    /// Publish `container_port` on the host's loopback address (not databases).
+    pub publish: bool,
+    /// Link networks to join, where the container answers as its workload id. They must exist.
+    pub networks: Vec<String>,
 }
 
 /// A container of a Compose workload's project. These are not [`Instance`]s: they carry no
@@ -125,6 +134,8 @@ pub struct Instance {
     pub host_port: Option<u16>,
     /// `ip:port` of the container on the `engine` network (what the transparent hop dials).
     pub address: Option<String>,
+    /// The link networks the container is attached to.
+    pub links: Vec<String>,
 }
 
 impl Instance {
@@ -229,6 +240,23 @@ pub trait Runtime {
     /// Pulls the image when it is not here and returns what it resolved to.
     async fn pin_image(&self, _image: &str) -> Result<PinnedImage, String> {
         Err("this runtime has no images".into())
+    }
+    /// Creates the internal network of a link, unless it is there.
+    async fn ensure_link_network(&self, _name: &str, _subnet: &str) -> Result<(), String> {
+        Err("this runtime has no link networks".into())
+    }
+    /// Names of the link networks that exist.
+    async fn link_networks(&self) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+    /// Attaches a container to a link network under `alias`; succeeds when it already is.
+    async fn join(&self, _container: &str, _network: &str, _alias: &str) -> Result<(), String> {
+        Err("this runtime has no link networks".into())
+    }
+    /// Detaches every container, stopped ones too (one that still names a removed network cannot
+    /// start again), and removes the network.
+    async fn remove_link_network(&self, _name: &str) -> Result<(), String> {
+        Err("this runtime has no link networks".into())
     }
     /// `(network name, subnet)` of every Docker network, to cut a free subnet for a new project.
     async fn network_subnets(&self) -> Result<Vec<(String, String)>, String> {
@@ -541,6 +569,7 @@ impl Runtime for DockerRuntime {
             (LABEL_WORKLOAD.to_owned(), spec.workload.clone()),
             (LABEL_RELEASE.to_owned(), spec.release.to_string()),
         ]);
+        let publish = spec.publish.then(|| HashMap::from([(key.clone(), Some(vec![binding]))]));
         let body = ContainerCreateBody {
             image: Some(spec.image.clone()),
             env: Some(spec.env.iter().map(|(key, value)| format!("{key}={value}")).collect()),
@@ -549,7 +578,7 @@ impl Runtime for DockerRuntime {
             cmd: spec.command.clone(),
             exposed_ports: Some(vec![key.clone()]),
             host_config: Some(HostConfig {
-                port_bindings: Some(HashMap::from([(key.clone(), Some(vec![binding]))])),
+                port_bindings: publish,
                 restart_policy: Some(RestartPolicy {
                     name: Some(RestartPolicyNameEnum::UNLESS_STOPPED),
                     maximum_retry_count: None,
@@ -583,6 +612,13 @@ impl Runtime for DockerRuntime {
         };
         let options = CreateContainerOptionsBuilder::default().name(&spec.name).build();
         let created = self.docker.create_container(Some(options), body).await.map_err(describe)?;
+        // Joined before the start, so the process finds its database from the first moment.
+        for network in &spec.networks {
+            if let Err(error) = self.join(&created.id, network, &spec.workload).await {
+                let _ = self.remove(&created.id).await;
+                return Err(error);
+            }
+        }
         if let Err(error) =
             self.docker.start_container(&created.id, None::<StartContainerOptions>).await
         {
@@ -597,6 +633,7 @@ impl Runtime for DockerRuntime {
             running: true,
             host_port,
             address,
+            links: spec.networks.clone(),
         })
     }
 
@@ -692,6 +729,13 @@ impl Runtime for DockerRuntime {
                     address: published
                         .zip(address_on_network(&container.network_settings))
                         .map(|(port, ip)| format!("{ip}:{}", port.private_port)),
+                    links: container
+                        .network_settings
+                        .and_then(|settings| settings.networks)
+                        .into_iter()
+                        .flat_map(|networks| networks.into_keys())
+                        .filter(|name| name.starts_with(LINK_PREFIX))
+                        .collect(),
                 })
             })
             .collect())
@@ -803,6 +847,78 @@ impl Runtime for DockerRuntime {
             pinned.or(digests.first()).cloned().unwrap_or_else(|| image.to_owned())
         };
         Ok(PinnedImage { reference, id })
+    }
+
+    async fn ensure_link_network(&self, name: &str, subnet: &str) -> Result<(), String> {
+        let request = NetworkCreateRequest {
+            name: name.into(),
+            driver: Some("bridge".into()),
+            internal: Some(true), // no way out: the default route stays on `engine`
+            ipam: Some(Ipam {
+                config: Some(vec![IpamConfig {
+                    subnet: Some(subnet.into()),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            labels: Some(HashMap::from([
+                (LABEL_MANAGED.to_owned(), "true".to_owned()),
+                (LABEL_LINK.to_owned(), "true".to_owned()),
+            ])),
+            ..Default::default()
+        };
+        match self.docker.create_network(request).await {
+            Ok(_) => Ok(()),
+            Err(DockerError::DockerResponseServerError { status_code: 409, .. }) => Ok(()),
+            Err(error) => Err(format!("creating the network {name}: {error}")),
+        }
+    }
+
+    async fn link_networks(&self) -> Result<Vec<String>, String> {
+        let networks = self.docker.list_networks(None).await.map_err(describe)?;
+        Ok(networks
+            .into_iter()
+            .filter(|n| n.labels.as_ref().is_some_and(|labels| labels.contains_key(LABEL_LINK)))
+            .filter_map(|n| n.name)
+            .collect())
+    }
+
+    async fn join(&self, container: &str, network: &str, alias: &str) -> Result<(), String> {
+        let request = NetworkConnectRequest {
+            container: container.into(),
+            endpoint_config: Some(EndpointSettings {
+                aliases: Some(vec![alias.to_owned()]),
+                ..Default::default()
+            }),
+        };
+        match self.docker.connect_network(network, request).await {
+            Ok(()) => Ok(()),
+            Err(DockerError::DockerResponseServerError { status_code: 403, message })
+                if message.contains("already exists") =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(format!("joining the network {network}: {error}")),
+        }
+    }
+
+    async fn remove_link_network(&self, name: &str) -> Result<(), String> {
+        let filters = HashMap::from([("network", vec![name.to_owned()])]);
+        let options = ListContainersOptionsBuilder::default().all(true).filters(&filters).build();
+        let members = self.docker.list_containers(Some(options)).await.map_err(describe)?;
+        for container in members.into_iter().filter_map(|container| container.id) {
+            let request = NetworkDisconnectRequest { container, force: Some(true) };
+            match self.docker.disconnect_network(name, request).await {
+                Ok(()) => {}
+                Err(error) if is_not_found(&error) => {}
+                Err(error) => return Err(format!("leaving the network {name}: {error}")),
+            }
+        }
+        match self.docker.remove_network(name).await {
+            Ok(()) => Ok(()),
+            Err(error) if is_not_found(&error) => Ok(()),
+            Err(error) => Err(format!("removing the network {name}: {error}")),
+        }
     }
 
     async fn network_subnets(&self) -> Result<Vec<(String, String)>, String> {

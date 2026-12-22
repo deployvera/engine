@@ -414,24 +414,62 @@ impl Database {
         }
     }
 
-    /// The container command, `None` to keep the image's. Redis reads its configuration from
-    /// stdin, so the password is in no process argument; through the image's entrypoint, which
-    /// loads the modules. `maxmemory` leaves room for forks below the container's limit.
-    pub fn command(&self, memory_bytes: i64) -> Option<Vec<String>> {
-        match self.engine {
-            DatabaseEngine::Postgres => None,
-            DatabaseEngine::Redis => {
-                let script = format!(
-                    "exec docker-entrypoint.sh redis-server - <<EOF\n\
-                     requirepass $REDIS_PASSWORD\n\
-                     appendonly yes\n\
-                     dir /data\n\
-                     maxmemory {}\n\
-                     EOF\n",
-                    memory_bytes / 10 * 7
-                );
-                Some(vec!["sh".into(), "-c".into(), script])
+    /// The container command.
+    ///
+    /// Redis reads its configuration from stdin, so the password is in no process argument;
+    /// through the image's entrypoint, which loads the modules. `maxmemory` leaves room for forks
+    /// below the container's limit.
+    ///
+    /// Postgres: the image skips initialization as soon as `PG_VERSION` exists, so a volume whose
+    /// first `initdb` was killed would start and look healthy. A marker next to the data directory
+    /// is on disk from before that run until it has succeeded; finding it means the server never
+    /// listened, so the data directory is thrown away. The second `sync` keeps it from coming back
+    /// after a power cut. The engine names the data directory itself and writes nothing in an
+    /// image that cannot initialize: a marker next to a live database would delete it.
+    pub fn command(&self, memory_bytes: i64) -> Vec<String> {
+        let data = self.data_path();
+        let script = match self.engine {
+            DatabaseEngine::Postgres => {
+                // 16 keeps its files in the mount itself by default, which leaves the marker no
+                // place on the volume.
+                let pgdata = match self.version.as_str() {
+                    "16" => format!("{data}/pgdata"),
+                    version => format!("{data}/{version}/docker"),
+                };
+                format!(
+                    "set -e\ncommand -v docker-ensure-initdb.sh >/dev/null\n\
+                     export PGDATA={pgdata}\nmark=$PGDATA.initialising\n\
+                     if [ -e \"$mark\" ]; then rm -rf -- \"$PGDATA\"; fi\n\
+                     if [ ! -s \"$PGDATA/PG_VERSION\" ]; then\n\
+                     mkdir -p \"${{PGDATA%/*}}\"; : > \"$mark\"; sync\n\
+                     docker-ensure-initdb.sh postgres\n\
+                     rm \"$mark\"; sync\n\
+                     fi\n\
+                     exec docker-entrypoint.sh postgres\n"
+                )
             }
+            DatabaseEngine::Redis => format!(
+                "exec docker-entrypoint.sh redis-server - <<EOF\n\
+                 requirepass $REDIS_PASSWORD\n\
+                 appendonly yes\n\
+                 dir {data}\n\
+                 maxmemory {}\n\
+                 EOF\n",
+                memory_bytes / 10 * 7
+            ),
+        };
+        vec!["sh".into(), "-c".into(), script]
+    }
+
+    /// The connection URL of the database workload `host`. Passwords hold only characters that
+    /// need no escaping in a URL.
+    pub fn url(&self, host: &str, password: &str) -> String {
+        let port = self.port();
+        match self.engine {
+            DatabaseEngine::Postgres => {
+                format!("postgresql://postgres:{password}@{host}:{port}/postgres")
+            }
+            DatabaseEngine::Redis => format!("redis://default:{password}@{host}:{port}/0"),
         }
     }
 
@@ -484,6 +522,21 @@ pub struct Spec {
     /// Set for a managed database; fixed at creation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub database: Option<Database>,
+    /// Managed databases this workload can reach; it reaches no other.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub databases: Vec<DatabaseLink>,
+}
+
+pub const MAX_DATABASE_LINKS: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseLink {
+    /// Workload id of the database, also its host name on the private network.
+    pub id: String,
+    /// Variable the engine sets to the connection URL; unset only opens the network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
 }
 
 impl Default for Spec {
@@ -501,6 +554,7 @@ impl Default for Spec {
             client_ip_mode: ClientIpMode::default(),
             volumes: Vec::new(),
             database: None,
+            databases: Vec::new(),
         }
     }
 }
@@ -549,6 +603,34 @@ impl Spec {
         }
         if self.volumes != database.volumes() || self.user.as_deref() != Some(database.user()) {
             return Err("the engine sets a database's volumes and user: leave them out".into());
+        }
+        Ok(())
+    }
+
+    fn validate_links(&self) -> Result<(), String> {
+        if self.databases.is_empty() {
+            return Ok(());
+        }
+        if self.database.is_some() || self.compose.is_some() {
+            return Err("spec.databases is for single-container applications only".into());
+        }
+        if self.databases.len() > MAX_DATABASE_LINKS {
+            return Err(format!("at most {MAX_DATABASE_LINKS} databases per workload"));
+        }
+        let (mut ids, mut names) = (Vec::new(), Vec::new());
+        for link in &self.databases {
+            if !valid_workload_id(&link.id) || ids.contains(&&link.id) {
+                return Err("spec.databases: every id must be a workload id, used once".into());
+            }
+            ids.push(&link.id);
+            if let Some(name) = &link.env {
+                if !valid_env_key(name) || names.contains(&name) {
+                    return Err("spec.databases: env must be a variable name (not PORT), \
+                                used once"
+                        .into());
+                }
+                names.push(name);
+            }
         }
         Ok(())
     }
@@ -622,6 +704,7 @@ impl Spec {
         if let Some(database) = &self.database {
             self.validate_database(database)?;
         }
+        self.validate_links()?;
         Ok(())
     }
 }
@@ -972,7 +1055,7 @@ mod tests {
     #[test]
     fn redis_gets_its_password_from_the_environment_not_from_its_arguments() {
         let redis = Database { engine: DatabaseEngine::Redis, version: "8".into() };
-        let command = redis.command(100 << 20).unwrap();
+        let command = redis.command(100 << 20);
         assert!(command[2].contains("requirepass $REDIS_PASSWORD\n"), "{command:?}");
         assert!(command[2].contains("maxmemory 73400320\n"), "{command:?}");
     }

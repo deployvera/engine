@@ -32,6 +32,11 @@ impl Probe {
         }
     }
 
+    /// The port to probe; a health command needs none. `None`: it needs one that is not there.
+    pub(crate) fn port(&self, instance: &Instance) -> Option<u16> {
+        instance.host_port.or(matches!(self, Probe::Exec(_)).then_some(0))
+    }
+
     pub(crate) async fn passes<R: Runtime>(&self, runtime: &R, id: &str, port: u16) -> bool {
         match self {
             Probe::Http(path) => runtime.probe(port, path).await,
@@ -54,7 +59,7 @@ pub struct Plan {
     pub spec: ContainerSpec,
     pub probe: Probe,
     /// Blanked in the container output copied to the release log.
-    pub secret: Option<String>,
+    pub secrets: Vec<String>,
     pub timeout: Duration,
     pub interval: Duration,
     /// Failed probes in a row (after the start period) that end the wait early; 0: only the
@@ -74,7 +79,7 @@ pub async fn start_and_wait<R: Runtime>(
     let instance = runtime.start(&plan.spec).await?;
     // A container with data gets the time to close it, also when it is being thrown away.
     let grace = if plan.spec.volumes.is_empty() { Duration::ZERO } else { STOP_GRACE };
-    let Some(port) = instance.host_port else {
+    let Some(port) = plan.probe.port(&instance) else {
         // A container that already exited has no published port either; say what happened.
         let reason = if runtime.is_running(&instance.id).await {
             format!(
@@ -87,8 +92,7 @@ pub async fn start_and_wait<R: Runtime>(
         discard(runtime, &instance, plan, grace, log).await;
         return Err(reason);
     };
-    let _ =
-        log.send(format!("started {}, waiting for {} on port {port}", plan.spec.name, plan.probe));
+    let _ = log.send(format!("started {}, waiting for {}", plan.spec.name, plan.probe));
 
     let started = Instant::now();
     let grace_ends = started + plan.start_period;
@@ -138,10 +142,11 @@ async fn discard<R: Runtime>(
         let _ = log.send("--- container output ---".to_owned());
         for line in tail.lines() {
             // A server may quote a line of its configuration in an error.
-            let _ = log.send(match &plan.secret {
-                Some(secret) => line.replace(secret.as_str(), "***"),
-                None => line.to_owned(),
-            });
+            let _ = log.send(
+                plan.secrets
+                    .iter()
+                    .fold(line.to_owned(), |line, secret| line.replace(secret.as_str(), "***")),
+            );
         }
         let _ = log.send("--- end of container output ---".to_owned());
     }
@@ -197,6 +202,7 @@ mod tests {
                 running: true,
                 host_port: Some(40_000),
                 address: None,
+                links: Vec::new(),
             })
         }
         async fn stop(&self, id: &str, _grace: Duration) -> Result<(), String> {
@@ -236,9 +242,11 @@ mod tests {
                 volumes: vec![],
                 command: None,
                 shm_bytes: None,
+                publish: true,
+                networks: Vec::new(),
             },
             probe: Probe::Http("/".into()),
-            secret: None,
+            secrets: Vec::new(),
             timeout: Duration::from_millis(timeout_ms),
             interval: Duration::from_millis(5),
             retries: 0,
@@ -275,7 +283,7 @@ mod tests {
     async fn the_secret_is_blanked_in_the_copied_container_output() {
         let runtime = Fake::new(None, true);
         let (log, mut lines) = unbounded_channel();
-        let plan = Plan { secret: Some("boom".into()), ..plan(60) };
+        let plan = Plan { secrets: vec!["boom".into()], ..plan(60) };
         start_and_wait(&runtime, &plan, &log).await.unwrap_err();
         drop(log);
         let mut text = String::new();
@@ -306,6 +314,7 @@ mod tests {
             running: true,
             host_port: None,
             address: None,
+            links: Vec::new(),
         };
         retire(&runtime, &[old(1), old(0)], Duration::from_millis(1), &log).await;
         assert_eq!(*runtime.stopped.lock().unwrap(), ["c-1", "c-0"]);

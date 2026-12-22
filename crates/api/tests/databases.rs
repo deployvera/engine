@@ -147,6 +147,45 @@ async fn a_database_is_filled_in_guarded_and_its_password_is_never_returned() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(!contract::store::set_sleep_policy(&db, &pg, Some(60)).await.unwrap());
 
+    // Links: only to managed databases, only from applications, one variable each.
+    let app = format!("/v1/workloads/{plain}");
+    let link = |links: Value| json!({"spec": {"databases": links}});
+    for links in [
+        json!([{"id": plain}]),
+        json!([{"id": "nothing-here"}]),
+        json!([{"id": pg}, {"id": pg}]),
+        json!([{"id": pg, "env": "PORT"}]),
+        json!([{"id": pg, "env": "1X"}]),
+        json!([{"id": pg, "env": "URL"}, {"id": redis, "env": "URL"}]),
+    ] {
+        let (status, body) = api.call(Method::PATCH, &app, link(links.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{links} {body}");
+    }
+    let (status, _) = api
+        .call(
+            Method::PATCH,
+            &one,
+            json!({"spec": {"database": database,
+        "databases": [{"id": redis}]}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a database links to nothing");
+    let links = link(json!([{"id": pg, "env": "POSTGRES_URL"}, {"id": redis}]));
+    let (status, body) = api.call(Method::PATCH, &app, links).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // A linked database stays; nothing is deleted with it.
+    let (status, body) = api.call(Method::DELETE, &one, Value::Null).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.to_string().contains(&plain), "the answer names who links it: {body}");
+    let (status, body) = api.call(Method::PATCH, &app, link(json!([{"id": redis}]))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(api.call(Method::DELETE, &one, Value::Null).await.0, StatusCode::NO_CONTENT);
+    let (status, body) = api.call(Method::DELETE, &app, Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "the application goes without asking: {body}");
+    let create = json!({"id": pg, "replicas": 0, "spec": {"database": database},
+                        "password": PASSWORD});
+    assert_eq!(api.call(Method::POST, "/v1/workloads", create).await.0, StatusCode::CREATED);
+
     // Nothing the API or the admin UI answers holds the password.
     for path in
         [one.clone(), "/v1/workloads".into(), format!("{one}/env"), format!("{one}/releases")]
@@ -206,7 +245,7 @@ async fn a_database_is_filled_in_guarded_and_its_password_is_never_returned() {
         assert!(!seen.contains(PASSWORD) && !seen.contains(&generated[0].1));
     }
 
-    for id in [pg, redis, plain] {
+    for id in [pg, redis] {
         assert!(contract::store::delete_workload(&db, &id).await.unwrap());
     }
 }

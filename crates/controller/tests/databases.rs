@@ -2,18 +2,21 @@
 //! Managed databases against real Postgres and Docker (`ENGINE_TEST_DATABASE_URL` and
 //! `DOCKER_TESTS` set; CI sets both): every engine and Postgres major goes live on its official
 //! image, keeps its data over restart, redeploy and `kill -9`, gets its old container back after a
-//! start that fails, is not redeployed by converge passes, and its password shows up nowhere.
+//! start that fails, is not redeployed by converge passes, and its password shows up nowhere. An
+//! interrupted first initialization is done again, and only linked applications reach a database.
 
 mod common;
 
-use contract::model::{Database, DatabaseEngine, Source, Spec, Workload, volume_name};
-use contract::store::{self, NewWorkload};
+use contract::model::{
+    Database, DatabaseEngine, DatabaseLink, Source, Spec, Workload, volume_name,
+};
+use contract::store::{self, NewWorkload, WorkloadPatch};
 use controller::config::Config;
+use controller::link::network_name;
 use controller::runtime::{DockerRuntime, Instance, Runtime};
 use std::future::Future;
 use std::process::Command;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::{LocalSet, spawn_local};
 use tokio_postgres::Client;
 
@@ -83,38 +86,30 @@ fn write(database: &Database, container: &str, value: &str) {
     assert!(!answer.contains("ERR"), "{answer}");
 }
 
-/// Everything written, read over TCP on the published loopback port with the password: what a
-/// client does. `None` while the server does not answer.
-async fn read(database: &Database, port: u16, password: &str) -> Option<Vec<String>> {
-    match database.engine {
-        DatabaseEngine::Postgres => {
-            let url = format!(
-                "host=127.0.0.1 port={port} user=postgres password={password} dbname=postgres"
-            );
-            let (client, connection) =
-                tokio_postgres::connect(&url, tokio_postgres::NoTls).await.ok()?;
-            let connection = spawn_local(connection);
-            let rows = client.query("SELECT v FROM t ORDER BY ctid", &[]).await.ok()?;
-            let major = client.query_one("SHOW server_version", &[]).await.ok()?;
-            assert!(major.get::<_, String>(0).starts_with(&database.version));
-            connection.abort();
-            Some(rows.iter().map(|row| row.get(0)).collect())
-        }
+/// Everything written, read with the password over the container's own network address (loopback
+/// is trusted by the image; any other address wants the password). `None` while the server does
+/// not answer.
+fn read(database: &Database, container: &str, password: &str) -> Option<Vec<String>> {
+    let script = match database.engine {
+        DatabaseEngine::Postgres => format!(
+            "PGPASSWORD='{password}' psql -h \"$(hostname -i | cut -d' ' -f1)\" -U postgres -At \
+             -c 'SHOW server_version' -c 'SELECT v FROM t ORDER BY ctid'"
+        ),
         DatabaseEngine::Redis => {
-            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.ok()?;
-            let commands = format!("AUTH {password}\r\nLRANGE t 0 -1\r\nQUIT\r\n");
-            stream.write_all(commands.as_bytes()).await.ok()?;
-            let mut answer = String::new();
-            stream.read_to_string(&mut answer).await.ok()?;
-            // +OK, *<n>, then `$<len>` and the value for each, then +OK.
-            let mut lines = answer.lines();
-            if lines.next()? != "+OK" {
-                return None;
-            }
-            let count: usize = lines.next()?.strip_prefix('*')?.parse().ok()?;
-            Some(lines.skip(1).step_by(2).take(count).map(str::to_owned).collect())
+            format!("REDISCLI_AUTH='{password}' redis-cli --raw lrange t 0 -1")
         }
+    };
+    let output =
+        Command::new("docker").args(["exec", container, "sh", "-c", &script]).output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.status.success() || text.contains("ERR") || text.contains("NOAUTH") {
+        return None;
     }
+    let mut lines = text.lines().map(str::to_owned);
+    if database.engine == DatabaseEngine::Postgres {
+        assert!(lines.next()?.starts_with(&database.version), "{text}");
+    }
+    Some(lines.collect())
 }
 
 /// The values, once the only container of the workload is the running one of `release`.
@@ -131,8 +126,8 @@ async fn served(
         if only.release != release || !only.running {
             return None;
         }
-        let values = read(database, only.host_port?, password).await?;
-        Some((values, only.id.clone()))
+        assert_eq!(only.host_port, None, "a database publishes no port");
+        Some((read(database, &only.id, password)?, only.id.clone()))
     })
     .await
 }
@@ -160,6 +155,48 @@ async fn assert_password_hidden(client: &Client, id: &str, container: &str, pass
     }
 }
 
+/// A volume whose first initialization was killed: `PG_VERSION` is there, the rest is not.
+async fn interrupt_initdb(database: &Database, workload: &Workload) {
+    let volume = volume_name(&workload.id, "data");
+    let labels = [
+        "engine.managed=true".to_owned(),
+        format!("engine.workload={}", workload.id),
+        format!("engine.uid={}", workload.uid),
+    ];
+    let mut args = vec!["volume", "create"];
+    for label in &labels {
+        args.extend(["--label", label.as_str()]);
+    }
+    args.push(&volume);
+    docker(&args);
+    let path = &workload.spec.volumes[0].path;
+    let pgdata = match database.version.as_str() {
+        "16" => format!("{path}/pgdata"),
+        version => format!("{path}/{version}/docker"),
+    };
+    let command = database.command(1 << 29);
+    let name = format!("interrupted-{}", workload.id);
+    let mount = format!("{volume}:{path}");
+    let image = database.image();
+    let mut args = vec!["run", "-d", "--name", &name, "--user", "70:70", "-v", &mount];
+    args.extend(["-e", "POSTGRES_PASSWORD=never-the-real-one-0000", "--entrypoint", "sh", &image]);
+    args.extend(command[1..].iter().map(String::as_str));
+    docker(&args);
+    eventually("initdb to start", 60, || async {
+        let output = Command::new("docker")
+            .args(["exec", &name, "test", "-s", &format!("{pgdata}/PG_VERSION")])
+            .status()
+            .unwrap();
+        output.success().then_some(())
+    })
+    .await;
+    docker(&["kill", "--signal=KILL", &name]);
+    docker(&["rm", "-f", &name]);
+    let marker = format!("test -e {pgdata}.initialising && echo interrupted");
+    let found = docker(&["run", "--rm", "-v", &mount, &image, "sh", "-c", &marker]);
+    assert_eq!(found, "interrupted", "the run was not cut short in time");
+}
+
 async fn create(client: &Client, id: &str, database: &Database, password: &str) -> Workload {
     let mut spec = Spec { database: Some(database.clone()), ..Spec::default() };
     spec.health.interval_ms = 200;
@@ -182,7 +219,13 @@ async fn exercise(client: &Client, runtime: &DockerRuntime, database: &Database,
     let password = "Sx7-only_in.the~environment0";
     let what = format!("{:?} {}", database.engine, database.version);
     eprintln!("=== {what}");
-    create(client, id, database, password).await;
+    let workload = create(client, id, database, password).await;
+    // The deploy below must notice the unfinished volume and initialize it again: the password of
+    // the interrupted run would otherwise be the one in force, or the server would not let anyone
+    // in over the network.
+    if database.engine == DatabaseEngine::Postgres {
+        interrupt_initdb(database, &workload).await;
+    }
     let events = common::Watch::start(id);
     let deploy = |image: String| async move {
         store::enqueue_image(client, id, &image, "image").await.unwrap().id
@@ -260,6 +303,183 @@ async fn a_quoted_configuration_line_is_blanked(client: &Client, id: &str) {
     assert!(log.contains("***") && !log.contains(bad), "{log}");
 }
 
+const APP_IMAGE: &str = "engine-test/linked-app:1";
+
+/// An application that serves HTTP and has the database clients.
+fn build_app_image() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Dockerfile"),
+        "FROM postgres:18-alpine\n\
+         COPY --from=busybox:musl /bin/busybox /busybox\n\
+         ENTRYPOINT []\n\
+         CMD [\"/busybox\", \"httpd\", \"-f\", \"-p\", \"8080\", \"-h\", \"/tmp\"]\n",
+    )
+    .unwrap();
+    let out = docker(&["build", "-q", "-t", APP_IMAGE, dir.path().to_str().unwrap()]);
+    assert!(out.contains("sha256:"), "{out}");
+}
+
+async fn create_app(client: &Client, id: &str, links: &[(&str, Option<&str>)]) {
+    let mut spec = Spec { databases: link_list(links), ..Spec::default() };
+    spec.health.interval_ms = 200;
+    spec.drain_seconds = 0;
+    spec.validate().unwrap();
+    let new = NewWorkload {
+        id: id.to_owned(),
+        source: Some(Source::Image { image: APP_IMAGE.into() }),
+        port: Some(8080),
+        hosts: vec![],
+        spec,
+        replicas: 1,
+        node_id: None,
+    };
+    store::create_workload(client, &new).await.unwrap();
+}
+
+fn link_list(links: &[(&str, Option<&str>)]) -> Vec<DatabaseLink> {
+    links
+        .iter()
+        .map(|(id, env)| DatabaseLink { id: (*id).into(), env: env.map(str::to_owned) })
+        .collect()
+}
+
+async fn relink(client: &Client, id: &str, links: &[(&str, Option<&str>)]) {
+    let mut spec = store::get_workload(client, id).await.unwrap().unwrap().spec;
+    spec.databases = link_list(links);
+    let patch = WorkloadPatch { spec: Some(spec), ..WorkloadPatch::default() };
+    store::update_workload(client, id, &patch).await.unwrap();
+}
+
+async fn live(client: &Client, runtime: &DockerRuntime, id: &str, image: &str) -> String {
+    let release = store::enqueue_image(client, id, image, "image").await.unwrap().id;
+    wait_for_status(client, id, release, "live").await;
+    eventually(&format!("{id} to run alone"), 120, || async {
+        let found = containers(runtime, id).await;
+        let [only] = found.as_slice() else { return None };
+        (only.release == release && only.running).then(|| only.id.clone())
+    })
+    .await
+}
+
+fn succeeds(container: &str, script: &str) -> bool {
+    Command::new("docker")
+        .args(["exec", container, "sh", "-c", script])
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+/// Does `container` get a TCP connection to the database by name or by any of its addresses?
+fn reaches(container: &str, database: &str, addresses: &str) -> bool {
+    std::iter::once(database)
+        .chain(addresses.split_whitespace())
+        .any(|host| succeeds(container, &format!("nc -z -w 2 {host} 5432")))
+}
+
+const QUERY: &str = "psql \"$POSTGRES_URL\" -Atc 'select 1'";
+
+async fn links(client: &Client, runtime: &DockerRuntime, nonce: u128) {
+    eprintln!("=== links");
+    build_app_image();
+    let database = Database { engine: DatabaseEngine::Postgres, version: "18".into() };
+    let [db, app, other] = ["ldb", "lapp", "lother"].map(|name| format!("{name}-{nonce:x}"));
+    let password = "Zk3-linked_password.for~apps";
+    create(client, &db, &database, password).await;
+    create_app(client, &app, &[(&db, Some("POSTGRES_URL"))]).await;
+    create_app(client, &other, &[]).await;
+    let network = network_name(&app, &db);
+    let exists =
+        |name: &str| !docker(&["network", "ls", "-q", "-f", &format!("name={name}")]).is_empty();
+
+    // The application first: it gets its network and variable before the database runs.
+    let mut app_container = live(client, runtime, &app, APP_IMAGE).await;
+    let mut db_container = live(client, runtime, &db, &database.image()).await;
+    let outsider = live(client, runtime, &other, APP_IMAGE).await;
+    let addresses = |container: &str| {
+        docker(&[
+            "inspect",
+            "-f",
+            "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}",
+            container,
+        ])
+    };
+    assert!(succeeds(&app_container, QUERY), "the linked app connects by name");
+    assert!(!reaches(&outsider, &db, &addresses(&db_container)), "an unlinked app reached it");
+    let internal = docker(&["network", "inspect", "-f", "{{.Internal}}", &network]);
+    assert_eq!(internal, "true");
+    // Outgoing traffic, and with it the transparent hop, still goes through `engine`.
+    let gateway =
+        docker(&["network", "inspect", "-f", "{{(index .IPAM.Config 0).Gateway}}", "engine"]);
+    for container in [&app_container, &db_container] {
+        let route = docker(&["exec", container, "ip", "route", "show", "default"]);
+        assert!(route.starts_with(&format!("default via {gateway} ")), "{route}");
+        assert!(
+            !docker(&["inspect", "-f", "{{json .HostConfig.PortBindings}}", container])
+                .contains("5432")
+        );
+    }
+
+    // Both restarted: the names still resolve.
+    db_container = live(client, runtime, &db, &database.image()).await;
+    app_container = live(client, runtime, &app, APP_IMAGE).await;
+    eventually("the linked app to connect again", 30, || async {
+        succeeds(&app_container, QUERY).then_some(())
+    })
+    .await;
+
+    // A link added to running containers opens the path at once; the variable waits for a deploy.
+    relink(client, &other, &[(&db, None)]).await;
+    eventually("the new link", 30, || async {
+        succeeds(&outsider, &format!("nc -z -w 2 {db} 5432")).then_some(())
+    })
+    .await;
+    assert!(!succeeds(&outsider, "test -n \"$POSTGRES_URL\""));
+    // Two applications of one database are not on a network together.
+    assert!(!succeeds(&outsider, &format!("nc -z -w 2 {app} 8080")));
+    assert!(!succeeds(&app_container, &format!("nc -z -w 2 {other} 8080")));
+
+    // Unlinked: closed without a deploy, and the network is gone.
+    relink(client, &app, &[]).await;
+    eventually("the network to go", 30, || async { (!exists(&network)).then_some(()) }).await;
+    assert!(!reaches(&app_container, &db, &addresses(&db_container)), "still reachable");
+    app_container = live(client, runtime, &app, APP_IMAGE).await;
+    assert!(!succeeds(&app_container, "test -n \"$POSTGRES_URL\""));
+
+    // Passes change nothing further, and no release appears by itself.
+    let count = || async { store::list_releases(client, &db, 100).await.unwrap().len() };
+    let releases = count().await;
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(count().await, releases, "a recovery loop");
+
+    // A deleted application takes its network with it; the database keeps running.
+    let remaining = network_name(&other, &db);
+    assert!(exists(&remaining));
+    assert!(store::delete_workload(client, &other).await.unwrap());
+    eventually("its network to go", 60, || async { (!exists(&remaining)).then_some(()) }).await;
+    assert_eq!(containers(runtime, &db).await[0].id, db_container);
+
+    let releases: String = client
+        .query_one(
+            "SELECT coalesce(string_agg(r::text, ' '), '') FROM engine.releases r
+             WHERE workload_id IN ($1, $2)",
+            &[&app, &db],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(!releases.contains(password), "{releases}");
+    for id in [&app, &db] {
+        assert!(store::delete_workload(client, id).await.unwrap());
+        eventually("the orphan to go", 120, || async {
+            containers(runtime, id).await.is_empty().then_some(())
+        })
+        .await;
+    }
+    docker(&["volume", "rm", &volume_name(&db, "data")]);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn databases_go_live_keep_their_data_and_keep_their_password_to_themselves() {
     let (Ok(url), Ok(_)) =
@@ -310,6 +530,7 @@ async fn databases_go_live_keep_their_data_and_keep_their_password_to_themselves
                 .await;
                 docker(&["volume", "rm", &volume_name(&id, "data")]);
             }
+            links(&client, &runtime, now.as_nanos()).await;
             controller.abort();
         })
         .await;

@@ -1,10 +1,10 @@
 # Managed databases
 
 The engine runs Postgres and Redis as workloads of its own, so that databases can move off
-Coolify. Slice 1 is built. Slices 2 to 7 are the design and are not built; "not verified" marks
-what nobody has run.
+Coolify. Slices 1 (the databases) and 2 (links from applications) are built. Slices 3 to 7 are the
+design and are not built; "not verified" marks what nobody has run.
 
-## What slice 1 does
+## The database
 
 A database is a workload with `spec.database`:
 
@@ -41,12 +41,40 @@ image starts for `initdb` listens on the socket only.
   in the release and as the live image. Restart, rollback, start and crash recovery use that digest.
 - **Deploys have downtime:** the same stop-then-start as any workload with a volume. If the new
   container does not become healthy, the old one is started again.
-- The port is published on the host's loopback only, as for every workload. Without it the planner
-  would treat the workload as down and redeploy it over and over.
+- No port is published on the host. The planner takes a database's running container as its sign
+  of life (an application's is its upstream).
+- Postgres starts through a small wrapper: a volume whose first `initdb` was killed is emptied and
+  initialized again. Without it the image sees `PG_VERSION`, skips initialization and serves a
+  half-made cluster that looks healthy. A marker next to the data directory lasts from before the
+  first run until it succeeded, so nothing that ever listened is removed. The engine sets `PGDATA`
+  (16: `data/pgdata`; 18: `18/docker` under its mount). A database created by an earlier build of
+  slice 1 keeps its 16 files elsewhere; none was ever deployed.
 - The `engine` network must have `enable_icc=false`. An existing network without it stops every
   start on it until an operator recreates it.
 
-Nothing can connect to a database yet: apps get a path to it in slice 2.
+## Linking an application
+
+```json
+{"spec": {"databases": [{"id": "shop-db", "env": "POSTGRES_URL"}]}}
+```
+
+- At each deploy the engine sets `env` to `postgresql://postgres:…@shop-db:5432/postgres` (Redis:
+  `redis://default:…@shop-cache:6379/0`) in the container's environment. It is not stored with the
+  application, builds do not get it, it replaces a stored variable of the same name, and the
+  password is blanked in container output copied to the release log. Without `env` only the
+  network is opened.
+- Each link is its own internal network (`engine-link_<app>_<database>_default`, a /27 from
+  `ENGINE_COMPOSE_POOL`) with the two workloads on it. Two applications of one database cannot
+  reach each other through it, and nothing else reaches the database. Outgoing traffic still uses
+  `engine`.
+- **A new link** opens the network at once, on the running containers; the variable arrives with
+  the next deploy or restart. **A removed link** is closed at once; the running application still
+  has the variable until its next deploy. Deleting either side removes the network.
+- **Refused:** linking anything but a managed database, links on a database or a Compose workload,
+  more than 8, the same database or variable twice, `PORT` (400); deleting a linked database
+  (409, names the applications); a runtime token linking a database not named `dv-*` and a shadow
+  token linking anything (403).
+- A /16 pool holds 2048 /27 networks, shared with Compose projects.
 
 ## Credentials
 
@@ -60,7 +88,6 @@ copied into a release log has the password blanked.
 
 | # | Slice | Proving tests | Needs from the server |
 |---|---|---|---|
-| 2 | One internal bridge per database (`db-<id>_default`, a /27 from `ENGINE_COMPOSE_POOL`); apps declare `spec.databases: [{id, env?}]`; the engine builds the URL at deploy and never stores it with the app | Own app connects by name after restarting both; unlinked app fails by name and IP; a transparent app keeps its route | Free range in the pool |
 | 3 | Rotation: store the value, restart the database, `ALTER ROLE` over the local socket through stdin with statement logging off, redeploy linked apps | Old password refused; a crash between steps recovers | Nothing |
 | 4 | Local dumps (`pg_dump -Fc`, `redis-cli --rdb -`, not verified) daily and on demand to `/var/backups/engine/databases`, newest 7, never the last good one; `/v1/status` fails after 36 h without success | Large dump with flat memory; the free-space floor stops it; a killed dump leaves no "done" row | Backup directory; one healthcheck line; one offsite and one drill run with an engine database |
 | 5 | Restore into a new database (`restore_from`), then switch the link | Row counts match; a damaged file fails and leaves the source untouched | Nothing |

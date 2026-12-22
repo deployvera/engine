@@ -208,6 +208,19 @@ pub async fn delete_workload(client: &Client, id: &str) -> Result<bool, Error> {
     Ok(client.execute("DELETE FROM engine.workloads WHERE id = $1", &[&id]).await? > 0)
 }
 
+/// The workloads that link to the database `id`.
+pub async fn linked_by(client: &Client, id: &str) -> Result<Vec<String>, Error> {
+    let rows = client
+        .query(
+            "SELECT id FROM engine.workloads
+             WHERE spec->'databases' @> jsonb_build_array(jsonb_build_object('id', $1::text))
+             ORDER BY id",
+            &[&id],
+        )
+        .await?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
 /// Queues a build from the workload's source. `git_ref` overrides the configured ref.
 pub async fn enqueue_build(
     client: &Client,

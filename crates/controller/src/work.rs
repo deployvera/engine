@@ -6,6 +6,7 @@
 use crate::compose_work;
 use crate::config::{Config, LOCAL_NODE};
 use crate::disk;
+use crate::link;
 use crate::plan::{self, RouteView, WorkloadView};
 use crate::runtime::{ComposeContainer, ContainerSpec, Instance, Runtime};
 use crate::stateful;
@@ -55,6 +56,7 @@ pub struct Snapshot {
     pub routes: Vec<RouteView>,
     /// Containers of the Compose workloads (not in `instances`).
     pub containers: Vec<ComposeContainer>,
+    pub link_networks: Vec<String>,
 }
 
 pub async fn snapshot<R: Runtime>(client: &Client, runtime: &R) -> Result<Snapshot, String> {
@@ -92,7 +94,9 @@ pub async fn snapshot<R: Runtime>(client: &Client, runtime: &R) -> Result<Snapsh
         .collect();
     let views = workloads.iter().map(|w| view(w, latest.get(&w.id).cloned())).collect();
     let containers = runtime.compose_containers().await?;
-    Ok(Snapshot { views, pending, instances: runtime.list().await?, routes, containers })
+    let link_networks = runtime.link_networks().await?;
+    let instances = runtime.list().await?;
+    Ok(Snapshot { views, pending, instances, routes, containers, link_networks })
 }
 
 fn view(workload: &Workload, latest_release: Option<String>) -> WorkloadView {
@@ -108,6 +112,8 @@ fn view(workload: &Workload, latest_release: Option<String>) -> WorkloadView {
         compose: workload.spec.compose.as_ref().map(|compose| compose.routes.clone()),
         client_ip_mode: workload.spec.client_ip_mode,
         stateful: !workload.spec.volumes.is_empty(),
+        database: workload.spec.database.is_some(),
+        links: workload.spec.databases.iter().map(|link| link.id.clone()).collect(),
     }
 }
 
@@ -752,10 +758,12 @@ async fn deploy_phase<R: Runtime>(
     let health = &workload.spec.health;
     let memory_bytes = limits.memory_mb.and_then(|mb| i64::try_from(mb).ok()?.checked_mul(1 << 20));
     let database = workload.spec.database.as_ref();
-    let secret = database.and_then(|database| {
-        let key = database.password_key();
-        env.iter().find(|(name, _)| name == key).map(|(_, value)| value.clone())
-    });
+    let mut secrets: Vec<String> =
+        database.and_then(|database| link::password(database, &env)).into_iter().collect();
+    let networks = match link::attach(ctx, workload, &mut env, &mut secrets).await {
+        Ok(networks) => networks,
+        Err(reason) => return fail_release(ctx.client, pending.id, &reason).await,
+    };
     // A database is deployed from its major's tag once; restarts and recoveries reuse the digest.
     if database.is_some() && !image.contains('@') {
         image = match ctx.runtime.pull_latest(&image).await {
@@ -786,14 +794,16 @@ async fn deploy_phase<R: Runtime>(
                 .iter()
                 .map(|v| (volume_name(&workload.id, &v.name), v.path.clone()))
                 .collect(),
-            command: database.and_then(|database| {
+            command: database.map(|database| {
                 let default = i64::try_from(ctx.config.policy.default_memory_mb << 20);
                 database.command(memory_bytes.or(default.ok()).unwrap_or(i64::MAX))
             }),
             shm_bytes: database.map(|_| DATABASE_SHM_BYTES),
+            publish: database.is_none(),
+            networks,
         },
         probe: Probe::of(&workload.spec),
-        secret,
+        secrets,
         timeout: Duration::from_secs(health.timeout_seconds),
         interval: Duration::from_millis(health.interval_ms),
         retries: health.retries,
@@ -1037,7 +1047,7 @@ async fn converge<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &str) -> Result<(),
         sync_routes(client, workload_id, &[], &[]).await?;
     } else {
         let upstreams = plan::desired_upstreams(&view, &instances);
-        if upstreams.is_empty() {
+        if !plan::served(&view, &instances) {
             if view.latest_release.as_deref() == Some("live") && !workload.image.is_empty() {
                 eprintln!("{workload_id}: the container is gone, redeploying the live image");
                 store::enqueue_image(client, workload_id, &workload.image, "recovery")

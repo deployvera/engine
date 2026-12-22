@@ -111,6 +111,20 @@ async fn a_runtime_token_on_the_private_listener_reaches_dv_workloads_only() {
         private.call(runtime, "DELETE", &format!("/v1/workloads/{created}"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
+    // A runtime token links dv-* databases only, however the application is named.
+    let theirs = format!("db-{nonce:x}");
+    let create = json!({"id": theirs, "replicas": 0,
+                        "spec": {"database": {"engine": "redis", "version": "8"}}});
+    let (status, body) = public.call(ADMIN, "POST", "/v1/workloads", Some(create)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let link = json!({"spec": {"databases": [{"id": theirs, "env": "REDIS_URL"}]}});
+    let (status, _) = private.call(runtime, "PATCH", &ours_path, Some(link)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let create = json!({"id": format!("dv-{nonce:x}l"), "replicas": 0,
+                        "spec": {"databases": [{"id": theirs}]}});
+    let (status, _) = private.call(runtime, "POST", "/v1/workloads", Some(create)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
     // Anything not dv-* is 403 on every route that names it, even when it does not exist.
     for path in [
         other_path.clone(),

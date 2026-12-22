@@ -106,9 +106,12 @@ async fn replace<R: Runtime>(
     }
     // `start` refuses while any container that is not stopped mounts one of the volumes.
     let started = start_and_wait(ctx.runtime, plan, log).await?;
-    let upstream = started
-        .route_upstream(workload.spec.client_ip_mode)
-        .ok_or("the container has no published port")?;
+    let upstream = match started.route_upstream(workload.spec.client_ip_mode) {
+        Some(upstream) => upstream,
+        // A database publishes no port; it has no hosts, so no route is written.
+        None if workload.spec.database.is_some() => String::new(),
+        None => return Err("the container has no published port".into()),
+    };
     go_live(ctx.client, &workload.id, release, image, &upstream).await?;
     let _ = log.send("traffic moved to the new container".to_owned());
     Ok(())

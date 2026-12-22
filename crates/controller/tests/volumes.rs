@@ -350,6 +350,8 @@ async fn data_outlives_releases_restarts_crashes_and_the_workload() {
                 volumes: vec![(volume.clone(), "/data".into())],
                 command: None,
                 shm_bytes: None,
+                publish: true,
+                networks: Vec::new(),
             };
             let refused = runtime.start(&extra).await.unwrap_err();
             assert!(refused.contains("still in use"), "{refused}");

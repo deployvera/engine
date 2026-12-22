@@ -169,6 +169,8 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
   "version": "8"}` makes the workload a managed database. `POST` also takes a write-only
   `password`. The engine sets image, port, user, volume and health check; rules and refusals are in
   [databases.md](databases.md).
+- `spec.databases`: `[{"id": "<database workload>", "env": "POSTGRES_URL"}]` gives a workload a
+  private path to managed databases; `env` (optional) receives the connection URL at deploy.
 
 ### Volumes
 

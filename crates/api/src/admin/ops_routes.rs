@@ -267,6 +267,7 @@ pub async fn edit(
         let update = workloads::update(
             State(admin.app.clone()),
             Extension(me.actor.clone()),
+            None,
             Path(id.clone()),
             body,
         );

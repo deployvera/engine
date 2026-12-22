@@ -24,6 +24,10 @@ pub struct WorkloadView {
     pub client_ip_mode: ClientIpMode,
     /// Has volumes: only the current release's container may exist, and it must run.
     pub stateful: bool,
+    /// A managed database: no published port, no routes.
+    pub database: bool,
+    /// The databases it links to.
+    pub links: Vec<String>,
 }
 
 /// A route the controller wrote.
@@ -42,6 +46,8 @@ pub enum Action {
     Converge(String),
     /// Remove a container whose workload no longer exists.
     RemoveOrphan(String),
+    /// Make the link networks match the declared links.
+    SyncLinks,
     /// Take down the Compose project of a workload that no longer exists.
     RemoveComposeProject(String),
 }
@@ -97,6 +103,15 @@ fn routes_match(workload: &WorkloadView, upstreams: &[String], routes: &[RouteVi
         })
 }
 
+/// Is anything there to serve the workload? A database publishes no port, so it has no upstream:
+/// its running container is the answer (or every pass would redeploy it).
+pub fn served(workload: &WorkloadView, instances: &[Instance]) -> bool {
+    if workload.database {
+        return instances.iter().any(|i| i.workload == workload.id && i.running);
+    }
+    !desired_upstreams(workload, instances).is_empty()
+}
+
 fn needs_convergence(
     workload: &WorkloadView,
     instances: &[Instance],
@@ -116,7 +131,7 @@ fn needs_convergence(
         return true;
     }
     let upstreams = desired_upstreams(workload, instances);
-    if upstreams.is_empty() {
+    if !served(workload, instances) {
         // Nothing runs although the last release went live: the container is gone.
         return workload.latest_release.as_deref() == Some("live") && !workload.image.is_empty();
     }
@@ -165,6 +180,8 @@ mod tests {
             compose: None,
             client_ip_mode: ClientIpMode::Header,
             stateful: false,
+            database: false,
+            links: Vec::new(),
         }
     }
 
@@ -176,6 +193,7 @@ mod tests {
             running,
             host_port: Some(port),
             address: Some(format!("10.1.0.{}:3000", port % 200)),
+            links: Vec::new(),
         }
     }
 
