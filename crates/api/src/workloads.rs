@@ -243,7 +243,7 @@ fn overlap_keys(hosts: &[String]) -> (Vec<String>, Vec<String>) {
 /// A host belongs to one workload; routes written by hand for static setups are respected too.
 /// A wildcard `*.p` also conflicts with another owner's exact `x.p` (one label below `p`), and an
 /// exact `x.p` with another owner's `*.p`, so a wildcard cannot take over a name that is not its
-/// own. One workload may hold both.
+/// own. One workload may hold both. Callers hold `admission_lock` across this and the write.
 async fn ensure_hosts_free(client: &Client, id: &str, hosts: &[String]) -> Result<(), ApiError> {
     if hosts.is_empty() {
         return Ok(());
@@ -379,9 +379,9 @@ pub async fn create(
     check_noindex_hosts(&body.spec, &hosts)?;
 
     let client = app.pool.get().await?;
+    let _room = app.admission_lock.lock().await;
     ensure_hosts_free(&client, &body.id, &hosts).await?;
     ensure_hosts_free(&client, &body.id, &compose_hosts(&body.spec)).await?;
-    let _room = app.admission_lock.lock().await;
     if body.replicas > 0 {
         let after = app.node.footprint(&body.spec);
         app.node.admit(&client, &body.id, None, Footprint::default(), after).await?;
@@ -438,6 +438,7 @@ pub async fn update(
     let hosts = body.hosts.map(check_hosts).transpose()?;
 
     let client = app.pool.get().await?;
+    let _room = app.admission_lock.lock().await;
     if let Some(hosts) = &hosts {
         ensure_hosts_free(&client, &id, hosts).await?;
     }
@@ -466,7 +467,6 @@ pub async fn update(
             body.spec = Some(spec);
         }
     }
-    let _room = app.admission_lock.lock().await;
     if body.spec.is_some() || body.replicas.is_some() {
         let current = load(&client, &id).await?;
         let footprint = |replicas: i32, spec: &Spec| {

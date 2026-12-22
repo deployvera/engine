@@ -10,6 +10,7 @@ use contract::model::{EnvScope, EnvVar, Release, valid_build_key, valid_env_key}
 use contract::store;
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use tokio_postgres::Client;
 
 const DEFAULT_LIMIT: i64 = 20;
 const MAX_LIMIT: i64 = 100;
@@ -105,6 +106,56 @@ pub async fn env_keys(
     Ok(Json(serde_json::json!({ "keys": keys, "vars": vars })))
 }
 
+/// The workload, unless its variables are the engine's (a database). Every path that writes or
+/// removes a variable goes through here.
+pub(crate) async fn check_env_writable(client: &Client, id: &str) -> Result<(), ApiError> {
+    if load(client, id).await?.spec.database.is_some() {
+        return Err(ApiError::conflict("the engine manages a database's variables"));
+    }
+    Ok(())
+}
+
+fn checked_var(key: String, value: EnvValue) -> Result<EnvVar, ApiError> {
+    if !valid_env_key(&key) {
+        return Err(ApiError::bad_request(format!(
+            "{key:?} is not a valid variable name (PORT is set by the engine)"
+        )));
+    }
+    let (value, scope) = match value {
+        EnvValue::Plain(value) => (value, EnvScope::Runtime),
+        EnvValue::Scoped(ScopedValue { value, scope }) => (value, scope),
+    };
+    if scope.at_build() && !valid_build_key(&key) {
+        return Err(ApiError::bad_request(format!(
+            "{key:?} cannot be a build variable: it would change how the build tools run \
+             (PATH, HOME, DOCKER_*, BUILDKIT_*, ENGINE_*, GIT_* and similar are reserved)"
+        )));
+    }
+    if value.len() > MAX_ENV_VALUE {
+        return Err(ApiError::bad_request(format!("values may be at most {MAX_ENV_VALUE} bytes")));
+    }
+    Ok(EnvVar { key, value, scope })
+}
+
+/// Adds or changes one variable (the admin UI). One statement on that row, so two changes at the same
+/// moment do not undo each other.
+pub(crate) async fn env_set_one(
+    app: &AppState,
+    id: &str,
+    key: String,
+    value: String,
+    scope: EnvScope,
+) -> Result<(), ApiError> {
+    let var = checked_var(key, EnvValue::Scoped(ScopedValue { value, scope }))?;
+    let client = app.pool.get().await?;
+    check_env_writable(&client, id).await?;
+    let entries = store::env_entries(&client, id).await?;
+    if entries.len() >= MAX_ENV_VARS && !entries.iter().any(|(key, _)| *key == var.key) {
+        return Err(ApiError::bad_request(format!("at most {MAX_ENV_VARS} variables")));
+    }
+    Ok(store::set_env_var(&client, id, &var).await?)
+}
+
 /// Replaces all variables. Runtime ones reach the container at the next deploy or restart,
 /// build ones at the next build.
 pub async fn env_replace(
@@ -117,32 +168,10 @@ pub async fn env_replace(
     }
     let mut vars = Vec::with_capacity(body.vars.len());
     for (key, value) in body.vars {
-        if !valid_env_key(&key) {
-            return Err(ApiError::bad_request(format!(
-                "{key:?} is not a valid variable name (PORT is set by the engine)"
-            )));
-        }
-        let (value, scope) = match value {
-            EnvValue::Plain(value) => (value, EnvScope::Runtime),
-            EnvValue::Scoped(ScopedValue { value, scope }) => (value, scope),
-        };
-        if scope.at_build() && !valid_build_key(&key) {
-            return Err(ApiError::bad_request(format!(
-                "{key:?} cannot be a build variable: it would change how the build tools run \
-                 (PATH, HOME, DOCKER_*, BUILDKIT_*, ENGINE_*, GIT_* and similar are reserved)"
-            )));
-        }
-        if value.len() > MAX_ENV_VALUE {
-            return Err(ApiError::bad_request(format!(
-                "values may be at most {MAX_ENV_VALUE} bytes"
-            )));
-        }
-        vars.push(EnvVar { key, value, scope });
+        vars.push(checked_var(key, value)?);
     }
     let mut client = app.pool.get().await?;
-    if load(&client, &id).await?.spec.database.is_some() {
-        return Err(ApiError::conflict("the engine manages a database's variables"));
-    }
+    check_env_writable(&client, &id).await?;
     store::replace_env(&mut client, &id, &vars).await?;
     let keys: Vec<&String> = vars.iter().map(|var| &var.key).collect();
     Ok(Json(serde_json::json!({

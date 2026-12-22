@@ -92,6 +92,7 @@ pub struct Settings {
     owners: Option<owners::Config>,
     coolify: Option<coolify::Config>,
     server_location: Option<geomap::Location>,
+    protected: Vec<String>,
 }
 
 impl Settings {
@@ -109,6 +110,12 @@ impl Settings {
     pub fn with_server_location(mut self, value: &str) -> Result<Self, String> {
         self.server_location = Some(geomap::Location::parse(value)?);
         Ok(self)
+    }
+
+    /// `ENGINE_PROTECTED_RESOURCES`, already parsed (`contract::host::protected_from_env`).
+    pub fn with_protected_resources(mut self, uuids: Vec<String>) -> Self {
+        self.protected = uuids;
+        self
     }
 
     /// Turns the on-demand owner lookup on (`DEPLOYVERA_OWNER_LOOKUP_URL` and `_TOKEN`); without
@@ -154,13 +161,21 @@ pub fn settings(listen: &str, allowed_hosts: Option<&str>) -> Result<Settings, S
         }
         hosts.push(entry.to_ascii_lowercase());
     }
-    Ok(Settings { listen, hosts, owners: None, coolify: None, server_location: None })
+    Ok(Settings {
+        listen,
+        hosts,
+        owners: None,
+        coolify: None,
+        server_location: None,
+        protected: Vec::new(),
+    })
 }
 
 #[derive(Clone)]
 struct Admin {
     app: AppState,
     hosts: Arc<[String]>,
+    protected: Arc<[String]>,
     sessions: Arc<Mutex<Sessions>>,
     throttle: Arc<Mutex<Throttle>>,
     owners: Arc<owners::Owners>,
@@ -219,6 +234,7 @@ pub fn router(
     let admin = Admin {
         app,
         hosts: settings.hosts.clone().into(),
+        protected: settings.protected.clone().into(),
         sessions: Arc::new(Mutex::new(Sessions::default())),
         throttle: Arc::new(Mutex::new(Throttle::default())),
         owners: Arc::new(owners::Owners::new(settings.owners.clone(), OWNER_LOOKUP_TIMEOUT)),

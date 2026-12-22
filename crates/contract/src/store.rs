@@ -202,10 +202,9 @@ pub async fn update_workload(
     row.as_ref().map(to_workload).transpose()
 }
 
-/// Deletes the workload with its releases and variables, and the routes the controller wrote
-/// for it. The controller removes its containers afterwards. Returns whether it existed.
+/// Deletes the workload with its releases, variables and routes (the foreign keys cascade). The
+/// controller removes its containers afterwards. Returns whether it existed.
 pub async fn delete_workload(client: &Client, id: &str) -> Result<bool, Error> {
-    client.execute("DELETE FROM engine.routes WHERE workload_id = $1", &[&id]).await?;
     Ok(client.execute("DELETE FROM engine.workloads WHERE id = $1", &[&id]).await? > 0)
 }
 
@@ -234,28 +233,22 @@ pub async fn enqueue_build_with_token(
         "INSERT INTO engine.releases (workload_id, status, source_ref, client_request_id)
          VALUES ($1, 'queued', $2, $3) RETURNING {RELEASE_COLUMNS}"
     );
-    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 3] =
-        [&workload_id, &git_ref, &client_request_id];
     let Some(token) = git_token else {
-        return Ok(to_release(&client.query_one(&sql, &params).await?, None));
+        let row = client.query_one(&sql, &[&workload_id, &git_ref, &client_request_id]).await?;
+        return Ok(to_release(&row, None));
     };
-    client.batch_execute("BEGIN").await?;
-    let result = async {
-        let row = client.query_one(&sql, &params).await?;
-        store_git_token(client, row.get("id"), token).await?;
-        Ok::<_, tokio_postgres::Error>(row)
-    }
-    .await;
-    match result {
-        Ok(row) => {
-            client.batch_execute("COMMIT").await?;
-            Ok(to_release(&row, None))
-        }
-        Err(error) => {
-            let _ = client.batch_execute("ROLLBACK").await;
-            Err(error.into())
-        }
-    }
+    drop_expired_git_tokens(client).await?;
+    // One statement: the release never exists without its token, and a request that is dropped
+    // half-way leaves no open transaction on the pooled connection.
+    let sql = format!(
+        "WITH release AS ({sql}), token AS (
+             INSERT INTO engine.release_credentials (release_id, git_token, expires_at)
+             SELECT id, $4, now() + interval '{GIT_TOKEN_TTL}' FROM release
+         )
+         SELECT * FROM release"
+    );
+    let row = client.query_one(&sql, &[&workload_id, &git_ref, &client_request_id, &token]).await?;
+    Ok(to_release(&row, None))
 }
 
 /// Stops a queued or building normal release: it becomes `cancelled`, its token is deleted. The
@@ -280,18 +273,8 @@ pub async fn cancel_release(
     Ok(row.map(|row| to_release(&row, None)))
 }
 
-/// Inserts the token of a release and removes expired ones.
-async fn store_git_token(
-    client: &Client,
-    release_id: i64,
-    token: &str,
-) -> Result<(), tokio_postgres::Error> {
+async fn drop_expired_git_tokens(client: &Client) -> Result<(), Error> {
     client.execute("DELETE FROM engine.release_credentials WHERE expires_at < now()", &[]).await?;
-    let insert = format!(
-        "INSERT INTO engine.release_credentials (release_id, git_token, expires_at)
-         VALUES ($1, $2, now() + interval '{GIT_TOKEN_TTL}')"
-    );
-    client.execute(&insert, &[&release_id, &token]).await?;
     Ok(())
 }
 
@@ -317,7 +300,7 @@ const GIT_TOKEN_TTL: &str = "1 hour";
 /// a transaction-scoped advisory lock (two statements: under READ COMMITTED the second sees what
 /// a caller that held the lock before us committed), so the limit is exact.
 pub async fn enqueue_shadow(
-    client: &Client,
+    client: &mut Client,
     workload_id: &str,
     git_ref: Option<&str>,
     external: Option<&serde_json::Value>,
@@ -329,7 +312,7 @@ pub async fn enqueue_shadow(
 /// [`enqueue_shadow`] for a private repository: `git_token` is kept for an hour in
 /// `engine.release_credentials`, not on the release.
 pub async fn enqueue_shadow_with_token(
-    client: &Client,
+    client: &mut Client,
     workload_id: &str,
     git_ref: Option<&str>,
     external: Option<&serde_json::Value>,
@@ -343,27 +326,21 @@ pub async fn enqueue_shadow_with_token(
                 WHERE kind = 'shadow' AND status IN ('queued', 'building')) < $4
          RETURNING {RELEASE_COLUMNS}"
     );
-    client.batch_execute("BEGIN").await?;
-    let result = async {
-        client.execute("SELECT pg_advisory_xact_lock($1)", &[&SHADOW_QUEUE_LOCK]).await?;
-        let row = client.query_opt(&sql, &[&workload_id, &git_ref, &external, &max_queued]).await?;
-        if let (Some(row), Some(token)) = (&row, git_token) {
-            store_git_token(client, row.get("id"), token).await?;
-        }
-        Ok::<_, tokio_postgres::Error>(row)
+    drop_expired_git_tokens(client).await?;
+    // Rolls back when dropped: a pooled connection never goes back inside an open transaction.
+    let transaction = client.transaction().await?;
+    transaction.execute("SELECT pg_advisory_xact_lock($1)", &[&SHADOW_QUEUE_LOCK]).await?;
+    let row =
+        transaction.query_opt(&sql, &[&workload_id, &git_ref, &external, &max_queued]).await?;
+    if let (Some(row), Some(token)) = (&row, git_token) {
+        let insert = format!(
+            "INSERT INTO engine.release_credentials (release_id, git_token, expires_at)
+             VALUES ($1, $2, now() + interval '{GIT_TOKEN_TTL}')"
+        );
+        transaction.execute(&insert, &[&row.get::<_, i64>("id"), &token]).await?;
     }
-    .await;
-    match result {
-        Ok(row) => {
-            client.batch_execute("COMMIT").await?;
-            Ok(row.map(|row| to_release(&row, None)))
-        }
-        Err(error) => {
-            // A pooled connection must not go back inside an aborted transaction.
-            let _ = client.batch_execute("ROLLBACK").await;
-            Err(error.into())
-        }
-    }
+    transaction.commit().await?;
+    Ok(row.map(|row| to_release(&row, None)))
 }
 
 /// The repository token of a release, if one was given and has not expired.
@@ -429,6 +406,24 @@ pub async fn enqueue_image_keyed(
     Ok(to_release(&row, None))
 }
 
+/// The commit `image` was built from: a restart, a rollback and a recovery run the image of an
+/// older release, and their own `source_ref` says "restart" and the like.
+pub async fn commit_of_image(
+    client: &Client,
+    workload_id: &str,
+    image: &str,
+) -> Result<Option<String>, Error> {
+    let row = client
+        .query_opt(
+            "SELECT source_ref FROM engine.releases
+             WHERE workload_id = $1 AND image = $2 AND source_ref ~ '^[0-9a-f]{40,64}$'
+             ORDER BY id LIMIT 1",
+            &[&workload_id, &image],
+        )
+        .await?;
+    Ok(row.map(|row| row.get(0)))
+}
+
 /// The release a deploy request with this key already created, if any.
 pub async fn release_by_request_id(
     client: &Client,
@@ -473,7 +468,9 @@ pub async fn get_release(
 }
 
 /// The release a rollback would redeploy: `requested` when given (it must have run before),
-/// otherwise the most recent superseded one. A release whose image the pruner removed
+/// otherwise the most recent superseded one that ran another image than the live one (a restart
+/// supersedes a release too, and going back to it would change nothing). A release whose image the
+/// pruner removed
 /// (`image_purged_at`) is never offered: asking for it, or having only such releases, gives `None`
 /// here instead of a failed deploy later.
 pub async fn rollback_target(
@@ -485,7 +482,8 @@ pub async fn rollback_target(
         "SELECT {RELEASE_COLUMNS} FROM engine.releases
          WHERE workload_id = $1 AND kind = 'normal' AND COALESCE(image, '') <> ''
            AND image_purged_at IS NULL
-           AND (($2::bigint IS NULL AND status = 'superseded')
+           AND (($2::bigint IS NULL AND status = 'superseded'
+                 AND image <> (SELECT image FROM engine.workloads WHERE id = $1))
              OR ($2::bigint IS NOT NULL AND id = $2 AND status IN ('live', 'superseded')))
          ORDER BY id DESC LIMIT 1"
     );
@@ -573,8 +571,43 @@ pub async fn replace_env(
     Ok(())
 }
 
-/// Image tags that must survive cleanup: the newest `keep` releases of each workload (so a
-/// rollback still has its image) and every workload's live image.
+/// Adds or changes one variable and leaves the others alone.
+pub async fn set_env_var(client: &Client, workload_id: &str, var: &EnvVar) -> Result<(), Error> {
+    client
+        .execute(
+            "WITH changed AS (
+                 UPDATE engine.workloads SET generation = generation + 1, updated_at = now()
+                 WHERE id = $1 RETURNING id
+             )
+             INSERT INTO engine.workload_env (workload_id, key, value, scope)
+             SELECT id, $2, $3, $4 FROM changed
+             ON CONFLICT (workload_id, key)
+                 DO UPDATE SET value = EXCLUDED.value, scope = EXCLUDED.scope",
+            &[&workload_id, &var.key, &var.value, &var.scope.as_str()],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Removes one variable. Returns whether it existed.
+pub async fn remove_env_var(client: &Client, workload_id: &str, key: &str) -> Result<bool, Error> {
+    Ok(client
+        .execute(
+            "WITH gone AS (
+                 DELETE FROM engine.workload_env WHERE workload_id = $1 AND key = $2
+                 RETURNING workload_id
+             )
+             UPDATE engine.workloads SET generation = generation + 1, updated_at = now()
+             WHERE id IN (SELECT workload_id FROM gone)",
+            &[&workload_id, &key],
+        )
+        .await?
+        > 0)
+}
+
+/// Image tags that must survive cleanup: the newest `keep` different images of each workload (so a
+/// rollback still has its image) and every workload's live image. Restarts share the image of the
+/// release they copy and failed releases are no rollback target, so neither takes a place.
 pub async fn images_to_keep(
     client: &Client,
     keep: i64,
@@ -582,9 +615,11 @@ pub async fn images_to_keep(
     let rows = client
         .query(
             "SELECT image FROM (
-                 SELECT image, row_number() OVER (PARTITION BY workload_id ORDER BY id DESC) AS rank
+                 SELECT image,
+                        row_number() OVER (PARTITION BY workload_id ORDER BY max(id) DESC) AS rank
                  FROM engine.releases
-                 WHERE kind = 'normal' AND image IS NOT NULL AND image <> ''
+                 WHERE kind = 'normal' AND image <> '' AND status NOT IN ('failed', 'cancelled')
+                 GROUP BY workload_id, image
              ) recent WHERE rank <= $1
              UNION SELECT image FROM engine.workloads WHERE image <> ''",
             &[&keep],
@@ -638,15 +673,20 @@ pub async fn set_release_compose(
 pub type ComposeKeep = (HashSet<String>, HashSet<(String, String)>);
 
 /// Image tags and checkout ids of the Compose releases that must survive cleanup: the newest
-/// `keep` of each workload (a rollback needs both) and each workload's live release. Checkouts
+/// `keep` different ones of each workload (counted as in [`images_to_keep`]; a rollback needs both)
+/// and each workload's live release. Checkouts
 /// come as `(workload, checkout id)`.
 pub async fn compose_to_keep(client: &Client, keep: i64) -> Result<ComposeKeep, Error> {
     let rows = client
         .query(
             "SELECT workload_id, compose FROM (
                  SELECT workload_id, compose,
-                        row_number() OVER (PARTITION BY workload_id ORDER BY id DESC) AS rank
-                 FROM engine.releases WHERE kind = 'normal' AND compose IS NOT NULL
+                        dense_rank() OVER (PARTITION BY workload_id ORDER BY newest DESC) AS rank
+                 FROM (SELECT workload_id, compose,
+                              max(id) OVER (PARTITION BY workload_id, image) AS newest
+                       FROM engine.releases
+                       WHERE kind = 'normal' AND compose IS NOT NULL
+                         AND status NOT IN ('failed', 'cancelled')) runnable
              ) recent WHERE rank <= $1
              UNION SELECT r.workload_id, r.compose FROM engine.releases r
                  JOIN engine.workloads w ON w.current_release = r.id AND r.compose IS NOT NULL",

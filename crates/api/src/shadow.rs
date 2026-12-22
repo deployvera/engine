@@ -97,7 +97,7 @@ pub async fn create(
         builder::validate_ref(git_ref).map_err(ApiError::bad_request)?;
     }
     let external = body.external.as_ref().map(External::validated).transpose()?;
-    let client = app.pool.get().await?;
+    let mut client = app.pool.get().await?;
     let workload = load(&client, &id).await?;
     match &workload.source {
         None => return Err(ApiError::conflict("the workload has no git source to build")),
@@ -115,7 +115,7 @@ pub async fn create(
     }
     let token = body.git_token.as_ref().map(|Token(token)| token.as_str());
     let queued = store::enqueue_shadow_with_token(
-        &client,
+        &mut client,
         &id,
         body.git_ref.as_deref(),
         external.as_ref(),

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Keeps the build cache of every engine builder under one total cap.
 //!
 //! Each distinct pair of build limits gets its own `docker-container` builder

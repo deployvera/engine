@@ -533,6 +533,20 @@ async fn an_environment_value_is_stored_but_never_appears_in_any_response_or_aud
         .unwrap()
         .get(0);
     assert_eq!(stored, SECRET, "the value did reach the database");
+    // A key file keeps its lines, although a browser sends them as CRLF.
+    let pem = [("key", "PEM"), ("value", "line-1\r\nline-2"), ("scope", "runtime")];
+    env.ui.post(&path, &cookie, Some(&csrf), &pem).await;
+    let lines = env
+        .db
+        .query_one(
+            "DELETE FROM engine.workload_env WHERE workload_id = $1 AND key = 'PEM'
+             RETURNING value",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get::<_, String>(0);
+    assert_eq!(lines, "line-1\nline-2");
     // A bad name, a bad scope and an update of the same name: answered, never echoed.
     for fields in [
         [("key", "lower-case"), ("value", SECRET), ("scope", "runtime")],

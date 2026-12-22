@@ -150,6 +150,7 @@ step_deny() {
 step_audit() { tool cargo-audit cargo-audit; cargo audit --deny warnings; }
 step_secrets() {
   rm -rf /gate-share/history.git; cp -r /history.git /gate-share/history.git
+  cp /src/.gitleaksignore /gate-share/history.git/ # a mirror has no working tree to hold it
   docker run --rm -v /gate-share/history.git:/repo:ro ghcr.io/gitleaks/gitleaks:v8.30.1 git --no-banner --redact /repo
 }
 step_release() { # runs in the amd64 container

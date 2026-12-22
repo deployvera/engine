@@ -183,7 +183,7 @@ bağlanır (`10.x.y.z:3xxxx`), edge doğrudan oraya yönlendirir. Arada düğüm
 ### 3.5 Yerleştirme ve zamanlayıcı (denetleyici)
 
 - Kural bugünkü `pickServer()` ile aynı: en çok boş RAM, eşitlikte en az uygulama; artı
-  **boşaltılan (draining) sunucuya yerleştirme yok** (`crates/scheduler`, testli).
+  **boşaltılan (draining) sunucuya yerleştirme yok**. Kod ikinci sunucuyla yazılacak.
 - Birim hizmettir; hizmetin ilk iş yükü sunucuyu seçer, gerisi izler.
 - Uzlaştırma döngüsü: istenen durum (api yazar) ile gözlenen durum (ajanlar bildirir) arasındaki
   fark → komut. Döngü saatle değil olayla tetiklenir (`NOTIFY`, ajan olayı); ek olarak dakikada bir

@@ -3,13 +3,14 @@
 [![Deployed on DeployVera](https://raw.githubusercontent.com/deployvera/.github/main/badges/deployed-on-deployvera.svg)](https://deployvera.com/?utm_source=github&utm_medium=badge&utm_campaign=deployed-on&utm_content=deployvera-engine)
 
 A small platform engine for running customer apps on a handful of servers: a per-node agent,
-an edge router, a builder and a scheduler, glued together by a documented Postgres schema.
+an edge router and a builder, glued together by a documented Postgres schema.
 It is being built to replace Coolify at DeployVera, and is written so its source can be published.
 
 - **License:** [FSL-1.1-ALv2](LICENSE), source-available. You may read, run and change it, but not offer it to
   others as a commercial product or service that competes with it. Each version becomes Apache-2.0 two years
   after it is published.
-- **Status:** early. Nothing here is deployed to production.
+- **Status:** early. It runs one pilot app in production at DeployVera, beside Coolify; customer apps
+  have not moved yet.
 - **Docs:** [schema contract](docs/schema.md) · [provider plugins](docs/providers.md) ·
   [prior art](docs/prior-art.md) · [management API design](docs/management-api.md) · [managed databases](docs/databases.md) · [roadmap](docs/roadmap.md) ·
   [architecture (Turkish, full)](docs/tr/mimari.md) · [contributing](CONTRIBUTING.md) ·
@@ -38,8 +39,9 @@ flowchart LR
 | Agent: follows Docker events, writes container state to stdout and `engine.instances` | `crates/agent` | working |
 | Schema contract: versioned SQL, `engine-migrate`, version check | `crates/contract` | working |
 | Edge: renders `engine.routes` into Caddy's JSON config and reloads it on `NOTIFY` | `crates/edge` | working (first slice) |
-| Scheduler: placement rule (most free RAM, never onto a draining node) | `crates/scheduler` | rule and tests only |
-| Builder: BuildKit builds, push to the registry | `crates/builder` | design only |
+| Controller: builds, health-checks, swaps, rolls back, cleans up | `crates/controller` | working |
+| Management API and admin UI | `crates/api` | working |
+| Builder: Dockerfile, Railpack and Compose builds on BuildKit (images stay on the node) | `crates/builder` | working |
 
 Key decisions (details in the [Turkish architecture doc](docs/tr/mimari.md), section 9):
 

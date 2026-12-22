@@ -163,6 +163,36 @@ async fn a_database_is_filled_in_guarded_and_its_password_is_never_returned() {
         .unwrap();
     let cookie =
         login.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_owned();
+    let page = http
+        .get(format!("http://{authority}/workloads/{pg}"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let marker = "name=\"csrf\" value=\"";
+    let csrf = page.split(marker).nth(1).unwrap().split('"').next().unwrap().to_owned();
+    // The admin UI writes single variables; a database's are refused there too.
+    for (action, form) in [
+        ("set", "key=POSTGRES_PASSWORD&value=other-password-123456&scope=runtime".to_owned()),
+        ("remove", format!("key=POSTGRES_PASSWORD&confirm={pg}")),
+    ] {
+        let response = http
+            .post(format!("http://{authority}/workloads/{pg}/env/{action}"))
+            .header("Cookie", &cookie)
+            .header("Origin", format!("http://{authority}"))
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(format!("csrf={csrf}&{form}"))
+            .send()
+            .await
+            .unwrap();
+        let answer = response.text().await.unwrap();
+        api.seen.borrow_mut().push_str(&answer);
+    }
+    let after = env(pg.clone()).await;
+    assert!(after.contains(&pair("POSTGRES_PASSWORD", PASSWORD)), "the admin UI changed it");
     for path in [format!("/workloads/{pg}"), format!("/workloads/{pg}/edit"), "/workloads".into()] {
         let request = http.get(format!("http://{authority}{path}")).header("Cookie", &cookie);
         let response = request.send().await.unwrap();
