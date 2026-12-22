@@ -9,6 +9,7 @@
 mod access;
 pub mod admin;
 mod admission;
+mod backups;
 mod error;
 mod lifecycle;
 mod logs;
@@ -124,6 +125,13 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/workloads/{id}/tasks/{name}", put(tasks::put).delete(tasks::remove))
         .route("/v1/workloads/{id}/tasks/{name}/run", post(tasks::run))
         .route("/v1/workloads/{id}/tasks/{name}/runs", get(tasks::runs))
+        .route("/v1/workloads/{id}/backups", get(backups::list).post(backups::run))
+        .route(
+            "/v1/workloads/{id}/backups/schedule",
+            put(backups::put_schedule).delete(backups::delete_schedule),
+        )
+        .route("/v1/workloads/{id}/backups/{backup}/restore", post(backups::restore))
+        .route("/v1/workloads/{id}/databases/{database}/move", post(backups::move_link))
         .route("/v1/tokens", get(tokens::list).post(tokens::create))
         .route("/v1/tokens/{id}", delete(tokens::revoke))
         .route("/v1/audit", get(tokens::audit))

@@ -23,6 +23,7 @@ pub enum Tab {
     Danger,
     Deployments,
     Tasks,
+    Backups,
     Logs,
 }
 
@@ -34,9 +35,11 @@ impl Tab {
             (Some("danger"), _) => Tab::Danger,
             (Some("deployments"), _) => Tab::Deployments,
             (Some("tasks"), _) => Tab::Tasks,
+            (Some("backups"), _) => Tab::Backups,
             (None, Some("env_set" | "env_removed")) => Tab::Environment,
             (None, Some("deploy" | "restart" | "rollback")) => Tab::Deployments,
             (None, Some(code)) if code.starts_with("task_") => Tab::Tasks,
+            (None, Some(code)) if code.starts_with("backup_") => Tab::Backups,
             _ => Tab::General,
         }
     }
@@ -123,6 +126,9 @@ fn shell(csrf: &str, can: Can, w: &Workload, tab: Tab, content: &str) -> String 
     ];
     if w.spec.compose.is_none() {
         top.push((at("tasks"), "Zamanlanmış görevler", tab == Tab::Tasks));
+    }
+    if w.spec.database.is_some() {
+        top.push((at("backups"), "Yedekler", tab == Tab::Backups));
     }
     out.push_str(&links("tabbar", "Bölümler", &top));
     if !tab.is_setting() {
@@ -410,7 +416,8 @@ fn danger(csrf: &str, can: Can, w: &Workload) -> String {
     )
 }
 
-/// The page of one workload. `tasks` is the scheduled tasks tab, drawn by `tasks_view`.
+/// The page of one workload. `section` is the tasks or the backups tab, drawn by
+/// `tasks_view` and `backups_view`.
 #[allow(clippy::too_many_arguments)]
 pub fn workload_page(
     csrf: &str,
@@ -418,7 +425,7 @@ pub fn workload_page(
     w: &Workload,
     env: &[(String, EnvScope)],
     releases: &[Release],
-    tasks: &str,
+    section: &str,
     tab: Tab,
     now: i64,
 ) -> String {
@@ -426,7 +433,7 @@ pub fn workload_page(
         Tab::Environment => environment(csrf, can, w, env),
         Tab::Danger => danger(csrf, can, w),
         Tab::Deployments => deployments(csrf, can, w, releases, now),
-        Tab::Tasks => tasks.to_owned(),
+        Tab::Tasks | Tab::Backups => section.to_owned(),
         Tab::General | Tab::Logs => general(can, w),
     };
     shell(csrf, can, w, tab, &content)

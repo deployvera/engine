@@ -682,3 +682,160 @@ async fn scheduled_tasks_are_managed_from_the_workload_page() {
     assert_eq!(tasks, json!([]));
     env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
 }
+
+/// What the controller does with a queued backup or restore.
+async fn finish_backup_work(db: &tokio_postgres::Client, id: &str) {
+    db.execute(
+        "UPDATE engine.database_backups SET status = 'succeeded', started_at = now(),
+             finished_at = now(), bytes = 2048, sha256 = repeat('a', 64), items = 3
+         WHERE workload_id = $1 AND status = 'queued'",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "UPDATE engine.database_restores r SET status = 'succeeded', items = 3
+         FROM engine.database_backups b
+         WHERE b.id = r.backup_id AND b.workload_id = $1 AND r.status = 'queued'",
+        &[&id],
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn backups_are_run_restored_and_linked_through_the_api_and_the_page() {
+    let Some(env) = setup("127.0.0.49").await else { return };
+    let db = &env.db;
+    let nonce = nonce();
+    let [id, new, newer, app] = ["b", "n", "m", "a"].map(|p| format!("{p}{nonce:x}"));
+    let base = format!("/v1/workloads/{id}/backups");
+    let database = json!({"database": {"engine": "postgres", "version": "18"}});
+    env.call("POST", "/v1/workloads", Some(json!({"id": id, "spec": database}))).await;
+    env.make(&app, json!({"spec": {"databases": [{"id": id, "env": "DB_URL"}]}})).await;
+
+    // Not a database, unknown, or a bad schedule.
+    let (status, _) = env.call("GET", &format!("/v1/workloads/{app}/backups"), None).await;
+    assert_eq!(status, 400);
+    assert_eq!(env.call("POST", &format!("/v1/workloads/{app}/backups"), None).await.0, 400);
+    assert_eq!(env.call("GET", "/v1/workloads/not-there/backups", None).await.0, 404);
+    let schedule = format!("{base}/schedule");
+    for bad in [
+        json!({"cron": "@daily"}),
+        json!({"cron": "0 3 * * *", "keep": 0}),
+        json!({"cron": "0 3 * * *", "keep": 1000}),
+    ] {
+        assert_eq!(env.call("PUT", &schedule, Some(bad.clone())).await.0, 400, "{bad}");
+    }
+    let (status, set) = env.call("PUT", &schedule, Some(json!({"cron": "0 3 * * *"}))).await;
+    assert_eq!((status.as_u16(), &set["keep"], &set["enabled"]), (200, &json!(7), &json!(true)));
+
+    // One at a time; a failed one shows in the status and on the verification page.
+    let (status, asked) = env.call("POST", &base, None).await;
+    assert_eq!((status.as_u16(), &asked["status"]), (202, &json!("queued")));
+    assert_eq!(env.call("POST", &base, None).await.0, 409);
+    let restore = |backup: &Value| format!("{base}/{backup}/restore");
+    let into = |id: &str| Some(json!({ "id": id }));
+    assert_eq!(env.call("POST", &restore(&asked["id"]), into(&new)).await.0, 409, "not good");
+    db.execute(
+        "UPDATE engine.database_backups SET status = 'failed', error = 'disk full'
+         WHERE workload_id = $1",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    let (_, report) = env.call("GET", "/v1/status", None).await;
+    let problems = report["summary"]["backup_problems"].as_array().unwrap().clone();
+    let mine = problems.iter().find(|p| p["workload"] == json!(id)).unwrap();
+    assert_eq!((&mine["kind"], &mine["error"]), (&json!("failed"), &json!("disk full")));
+    let (name, cookie, csrf) = env.session("bk", json!(["read", "write"])).await;
+    let verify = env.ui.get("/verify", &cookie).await.text().await.unwrap();
+    assert!(verify.contains(&id) && verify.contains("disk full"));
+
+    // Restore: only a good backup, only into an id that is not taken.
+    let (_, asked) = env.call("POST", &base, None).await;
+    finish_backup_work(db, &id).await;
+    let good = restore(&asked["id"]);
+    for taken in [&id, &app] {
+        assert_eq!(env.call("POST", &good, into(taken)).await.0, 409, "{taken}");
+    }
+    for bad in ["../x", "UPPER", ""] {
+        assert_eq!(env.call("POST", &good, into(bad)).await.0, 400, "{bad}");
+    }
+    assert_eq!(env.call("POST", &restore(&json!(999_999_999)), into(&new)).await.0, 404);
+    let elsewhere = format!("/v1/workloads/{app}/backups/{}/restore", asked["id"]);
+    assert_eq!(env.call("POST", &elsewhere, into(&new)).await.0, 404, "another's backup");
+    let (status, made) = env.call("POST", &good, into(&new)).await;
+    assert_eq!(status, 202, "{made}");
+    assert_eq!(made["workload"]["spec"]["database"], database["database"]);
+    assert_eq!(made["restore"]["status"], "queued");
+    let password = |id: String| async move {
+        let pairs = contract::store::env_pairs(db, &id).await.unwrap();
+        pairs.into_iter().find(|(key, _)| key == "POSTGRES_PASSWORD").unwrap().1
+    };
+    assert_ne!(password(id.clone()).await, password(new.clone()).await);
+    let (_, releases) = env.call("GET", &format!("/v1/workloads/{new}/releases"), None).await;
+    assert_eq!(releases.as_array().unwrap().len(), 1, "its first deploy is queued");
+
+    // The link moves only to a finished restore of this very database.
+    let link = format!("/v1/workloads/{app}/databases/{id}/move");
+    let to = |id: &str| Some(json!({ "to": id }));
+    assert_eq!(env.call("POST", &link, to(&new)).await.0, 409, "not finished");
+    finish_backup_work(db, &id).await;
+    assert_eq!(env.call("POST", &link, to(&app)).await.0, 409);
+    assert_eq!(env.call("POST", &link, to(&id)).await.0, 409);
+    let (status, moved) = env.call("POST", &link, to(&new)).await;
+    assert_eq!(status, 200, "{moved}");
+    assert_eq!(moved["spec"]["databases"], json!([{"id": new, "env": "DB_URL"}]));
+    assert_eq!(env.call("POST", &link, to(&new)).await.0, 409, "moved already");
+    let back = format!("/v1/workloads/{app}/databases/{new}/move");
+    assert_eq!(env.call("POST", &back, to(&id)).await.0, 409, "the old one is no restore");
+
+    // The same from the page: buttons need the csrf token, restore and move the typed id.
+    let page = format!("/workloads/{id}");
+    let html = env.ui.get(&format!("{page}?tab=backups"), &cookie).await.text().await.unwrap();
+    for text in ["Yedekler", "Şimdi yedekle", "Yeni veritabanına geri yükle", "disk full"] {
+        assert!(html.contains(text), "{text}");
+    }
+    let run = format!("{page}/backups/run");
+    assert_eq!(env.ui.post(&run, &cookie, None, &[]).await.status(), 403);
+    assert_eq!(env.ui.post(&run, &cookie, Some(&csrf), &[]).await.status(), 303);
+    assert_eq!(env.audit(&name, &run, 303).await, 1);
+    finish_backup_work(db, &id).await;
+    let set = [("cron", "15 2 * * *"), ("keep", "3")];
+    let path = format!("{page}/backups/schedule");
+    assert_eq!(env.ui.post(&path, &cookie, Some(&csrf), &set).await.status(), 303);
+    let (_, all) = env.call("GET", &base, None).await;
+    assert_eq!(all["schedule"], json!({"cron": "15 2 * * *", "keep": 3, "enabled": true}));
+    let path = format!("{page}/backups/{}/restore", all["backups"][0]["id"]);
+    let untyped = [("target", newer.as_str())];
+    assert_eq!(env.ui.post(&path, &cookie, Some(&csrf), &untyped).await.status(), 400);
+    let typed = [("target", newer.as_str()), ("confirm", id.as_str())];
+    assert_eq!(env.ui.post(&path, &cookie, Some(&csrf), &typed).await.status(), 303);
+    finish_backup_work(db, &id).await;
+    let relink = json!({"spec": {"databases": [{"id": id, "env": "DB_URL"}]}});
+    env.call("PATCH", &format!("/v1/workloads/{app}"), Some(relink)).await;
+    let path = format!("{page}/backups/move");
+    let typed = [("target", newer.as_str()), ("app", app.as_str()), ("confirm", id.as_str())];
+    assert_eq!(env.ui.post(&path, &cookie, Some(&csrf), &typed).await.status(), 303);
+    let (_, shown) = env.call("GET", &format!("/v1/workloads/{app}"), None).await;
+    assert_eq!(shown["spec"]["databases"][0]["id"], json!(newer));
+    let path = format!("{page}/backups/unschedule");
+    assert_eq!(env.ui.post(&path, &cookie, Some(&csrf), &[]).await.status(), 303);
+    assert_eq!(env.call("DELETE", &schedule, None).await.0, 404);
+
+    // A reader sees everything and may do nothing.
+    let (_, cookie, csrf) = env.session("br", json!(["read"])).await;
+    assert_eq!(env.ui.post(&run, &cookie, Some(&csrf), &[]).await.status(), 403);
+
+    // The backups of a deleted database stay listed and can still be restored.
+    assert_eq!(env.call("DELETE", &format!("/v1/workloads/{id}"), None).await.0, 204);
+    let (status, left) = env.call("GET", &base, None).await;
+    assert_eq!((status.as_u16(), &left["schedule"]), (200, &Value::Null));
+    assert_eq!(left["backups"].as_array().unwrap().len(), 3);
+    let again = format!("r{nonce:x}");
+    assert_eq!(env.call("POST", &good, into(&again)).await.0, 202);
+    for id in [&app, &new, &newer, &again] {
+        env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
+    }
+}

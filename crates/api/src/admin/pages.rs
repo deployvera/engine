@@ -161,6 +161,25 @@ pub fn status(report: &Value) -> String {
                 ("Son 24 saatte başarısız", number(&releases["failed_last_day"])),
             ]),
         ));
+        let late = summary["backup_problems"].as_array().into_iter().flatten();
+        let rows: String = late
+            .map(|problem| {
+                let id = esc(problem["workload"].as_str().unwrap_or(""));
+                let word = if problem["kind"] == "failed" {
+                    "Yedek başarısız"
+                } else {
+                    "Yedek gecikti"
+                };
+                format!(
+                    "<li>{}<a class=\"grow\" href=\"/workloads/{id}?tab=backups\">{id}</a></li>",
+                    dot("bad", word)
+                )
+            })
+            .collect();
+        if !rows.is_empty() {
+            let list = format!("<ul class=\"rows\">{rows}</ul>");
+            out.push_str(&card("Veritabanı yedekleri", "", &list));
+        }
     }
     out
 }

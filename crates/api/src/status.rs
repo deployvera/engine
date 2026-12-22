@@ -109,7 +109,15 @@ async fn read(app: &AppState) -> Result<(i32, Beat, Beat, Value), String> {
         )
         .await
         .map_err(|error| error.to_string())?;
+    let schema = counts.get(0);
+    // They do not make the engine unhealthy (503): it still runs everything.
+    let backups = if schema >= contract::SCHEMA_VERSION {
+        contract::backups::problems(&client).await.map_err(|error| error.to_string())?
+    } else {
+        Vec::new()
+    };
     let summary = json!({
+        "backup_problems": backups,
         "workloads": counts.get::<_, i64>(1),
         "releases": {
             "queued": counts.get::<_, i64>(2),
@@ -119,7 +127,7 @@ async fn read(app: &AppState) -> Result<(i32, Beat, Beat, Value), String> {
             "shadow_queued": counts.get::<_, i64>(6),
         },
     });
-    Ok((counts.get(0), beat("controller"), beat("edge"), summary))
+    Ok((schema, beat("controller"), beat("edge"), summary))
 }
 
 #[cfg(test)]

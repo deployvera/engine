@@ -303,6 +303,15 @@ mod tests {
         assert_eq!(required_scope(&Method::PUT, "/v1/workloads/a/tasks/t"), Scope::Write);
         assert_eq!(required_scope(&Method::DELETE, "/v1/workloads/a/tasks/t"), Scope::Write);
         assert_eq!(required_scope(&get, "/v1/workloads/a/tasks/t/runs"), Scope::Read);
+        assert_eq!(required_scope(&get, "/v1/workloads/a/backups"), Scope::Read);
+        assert_eq!(required_scope(&post, "/v1/workloads/a/backups"), Scope::Write);
+        assert_eq!(required_scope(&Method::PUT, "/v1/workloads/a/backups/schedule"), Scope::Write);
+        assert_eq!(
+            required_scope(&Method::DELETE, "/v1/workloads/a/backups/schedule"),
+            Scope::Write
+        );
+        assert_eq!(required_scope(&post, "/v1/workloads/a/backups/3/restore"), Scope::Write);
+        assert_eq!(required_scope(&post, "/v1/workloads/a/databases/b/move"), Scope::Write);
         assert_eq!(required_scope(&get, "/v1/shadow/report"), Scope::Read);
         assert_eq!(required_scope(&post, "/v1/shadow/report"), Scope::Admin);
         assert_eq!(required_scope(&post, "/v1/workloads/a/shadow-builds/1"), Scope::Write);

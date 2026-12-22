@@ -13,6 +13,8 @@
 
 mod access;
 mod appinfo;
+mod backups_routes;
+mod backups_view;
 mod canvas;
 mod control;
 mod coolify;
@@ -312,6 +314,8 @@ pub fn router(
             post(ops_routes::task_save).layer(DefaultBodyLimit::max(TASK_FORM_LIMIT)),
         )
         .route("/workloads/{id}/tasks/{name}/{verb}", post(ops_routes::task_verb))
+        .route("/workloads/{id}/backups/{verb}", post(backups_routes::verb))
+        .route("/workloads/{id}/backups/{backup}/restore", post(backups_routes::restore))
         .route("/workloads/{id}/env/set", post(ops_routes::env_set))
         .route("/workloads/{id}/env/remove", post(ops_routes::env_remove))
         .route("/workloads/{id}/logs", get(ops_routes::logs_page))
@@ -649,12 +653,22 @@ async fn workload(
     let releases = store::list_releases(&client, &id, pages::RELEASE_ROWS).await.map_err(failed)?;
     let can = ops_routes::can(&me);
     let tab = ops_view::Tab::parse(done.tab.as_deref(), done.done.as_deref());
-    let mut tasks = String::new();
+    let mut section = String::new();
     if tab == ops_view::Tab::Tasks && found.spec.compose.is_none() {
         let list = contract::tasks::list(&client, &id).await.map_err(failed)?;
         let runs =
             contract::tasks::runs(&client, &id, None, TASK_RUN_ROWS).await.map_err(failed)?;
-        tasks = tasks_view::section(&me.csrf, can, &id, &list, &runs);
+        section = tasks_view::section(&me.csrf, can, &id, &list, &runs);
+    }
+    if tab == ops_view::Tab::Backups && found.spec.database.is_some() {
+        let schedule = contract::backups::schedule(&client, &id).await.map_err(failed)?;
+        let shown = backups_view::Shown {
+            schedule: schedule.as_ref(),
+            backups: &contract::backups::backups(&client, &id).await.map_err(failed)?,
+            restores: &contract::backups::restores(&client, &id).await.map_err(failed)?,
+            apps: &store::linked_by(&client, &id).await.map_err(failed)?,
+        };
+        section = backups_view::section(&me.csrf, can, &id, &shown);
     }
     let notice = done.done.as_deref().and_then(ops::notice);
     let mut body = notice
@@ -662,7 +676,7 @@ async fn workload(
         .unwrap_or_default();
     let now = inventory_routes::now();
     body.push_str(&ops_view::workload_page(
-        &me.csrf, can, &found, &env, &releases, &tasks, tab, now,
+        &me.csrf, can, &found, &env, &releases, &section, tab, now,
     ));
     Ok(page(&me, "projects", &found.id, &body))
 }
