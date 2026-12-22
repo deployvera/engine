@@ -4,6 +4,9 @@
 //! Configuration (environment):
 //! - `ENGINE_DATABASE_URL` (required): Postgres holding the engine schema.
 //! - `ENGINE_API_TOKEN` (required, at least 16 characters): bearer token every `/v1` call needs.
+//! - `ENGINE_SECRET_KEY_FILE`: file with the key (32 random bytes, hex or base64, mode 0600 or
+//!   0640) that encrypts environment values in the database. Unset: they are stored in clear text.
+//!   An unusable file stops the start. Give `engine-api` and `engine-controller` the same file.
 //! - `ENGINE_API_LISTEN`: listen address (default `127.0.0.1:8080`). The API has no TLS of its
 //!   own: put it behind the edge or keep it on a private network. `0.0.0.0`, `::` and public
 //!   addresses are refused at start-up.
@@ -60,6 +63,7 @@ async fn serve() -> Result<(), String> {
     };
     let allow_local = std::env::var("ENGINE_ALLOW_LOCAL_SOURCES").as_deref() == Ok("true");
 
+    contract::secret::check()?;
     let protected = contract::host::protected_from_env()?;
 
     // Checked before anything is opened, so a bad address stops the daemon at start-up.

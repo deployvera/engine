@@ -3,6 +3,7 @@
 //! The controller's own bookkeeping (build state, routes) lives in the controller crate.
 
 use crate::model::{EnvScope, EnvVar, Release, Source, Spec, Workload};
+use crate::secret;
 use std::collections::HashSet;
 use std::fmt;
 use tokio_postgres::error::SqlState;
@@ -209,6 +210,7 @@ pub async fn enqueue_build_with_token(
         let row = client.query_one(&sql, &[&workload_id, &git_ref, &client_request_id]).await?;
         return Ok(to_release(&row, None));
     };
+    let token = secret::seal(workload_id, secret::GIT_TOKEN, token).map_err(Error::Data)?;
     drop_expired_git_tokens(client).await?;
     // One statement: the release never exists without its token, and a request that is dropped
     // half-way leaves no open transaction on the pooled connection.
@@ -305,6 +307,7 @@ pub async fn enqueue_shadow_with_token(
     let row =
         transaction.query_opt(&sql, &[&workload_id, &git_ref, &external, &max_queued]).await?;
     if let (Some(row), Some(token)) = (&row, git_token) {
+        let token = secret::seal(workload_id, secret::GIT_TOKEN, token).map_err(Error::Data)?;
         let insert = format!(
             "INSERT INTO engine.release_credentials (release_id, git_token, expires_at)
              VALUES ($1, $2, now() + interval '{GIT_TOKEN_TTL}')"
@@ -319,12 +322,15 @@ pub async fn enqueue_shadow_with_token(
 pub async fn git_token(client: &Client, release_id: i64) -> Result<Option<String>, Error> {
     let row = client
         .query_opt(
-            "SELECT git_token FROM engine.release_credentials
-             WHERE release_id = $1 AND expires_at > now()",
+            "SELECT r.workload_id, c.git_token
+             FROM engine.release_credentials c JOIN engine.releases r ON r.id = c.release_id
+             WHERE c.release_id = $1 AND c.expires_at > now()",
             &[&release_id],
         )
         .await?;
-    Ok(row.map(|row| row.get(0)))
+    row.map(|row| secret::open(row.get(0), secret::GIT_TOKEN, row.get(1)))
+        .transpose()
+        .map_err(Error::Data)
 }
 
 /// Deletes the repository token of a release (it ended, or was skipped).
@@ -497,7 +503,13 @@ async fn pairs_where(
             &[&workload_id, &scopes],
         )
         .await?;
-    Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+    rows.iter()
+        .map(|row| {
+            let key: String = row.get(0);
+            let value = secret::open(workload_id, &key, row.get(1)).map_err(Error::Data)?;
+            Ok((key, value))
+        })
+        .collect()
 }
 
 /// Keys and values for the running container. Never expose the values through an API.
@@ -524,11 +536,12 @@ pub async fn replace_env(
         .execute("DELETE FROM engine.workload_env WHERE workload_id = $1", &[&workload_id])
         .await?;
     for var in vars {
+        let value = secret::seal(workload_id, &var.key, &var.value).map_err(Error::Data)?;
         transaction
             .execute(
                 "INSERT INTO engine.workload_env (workload_id, key, value, scope)
                  VALUES ($1, $2, $3, $4)",
-                &[&workload_id, &var.key, &var.value, &var.scope.as_str()],
+                &[&workload_id, &var.key, &value, &var.scope.as_str()],
             )
             .await?;
     }
@@ -545,6 +558,7 @@ pub async fn replace_env(
 
 /// Adds or changes one variable and leaves the others alone.
 pub async fn set_env_var(client: &Client, workload_id: &str, var: &EnvVar) -> Result<(), Error> {
+    let value = secret::seal(workload_id, &var.key, &var.value).map_err(Error::Data)?;
     client
         .execute(
             "WITH changed AS (
@@ -555,7 +569,7 @@ pub async fn set_env_var(client: &Client, workload_id: &str, var: &EnvVar) -> Re
              SELECT id, $2, $3, $4 FROM changed
              ON CONFLICT (workload_id, key)
                  DO UPDATE SET value = EXCLUDED.value, scope = EXCLUDED.scope",
-            &[&workload_id, &var.key, &var.value, &var.scope.as_str()],
+            &[&workload_id, &var.key, &value, &var.scope.as_str()],
         )
         .await?;
     Ok(())
@@ -625,18 +639,41 @@ pub async fn release_compose(
     release_id: i64,
 ) -> Result<Option<serde_json::Value>, Error> {
     let row = client
-        .query_opt("SELECT compose FROM engine.releases WHERE id = $1", &[&release_id])
+        .query_opt(
+            "SELECT workload_id, compose FROM engine.releases
+             WHERE id = $1 AND compose IS NOT NULL",
+            &[&release_id],
+        )
         .await?;
-    Ok(row.and_then(|row| row.get(0)))
+    let Some(row) = row else { return Ok(None) };
+    let mut compose: serde_json::Value = row.get(1);
+    if let Some(sealed) = compose["file"].as_str() {
+        let file = secret::open(row.get(0), secret::COMPOSE_FILE, sealed).map_err(Error::Data)?;
+        compose["file"] = serde_json::from_str(&file)
+            .map_err(|_| Error::Data(format!("Compose file of release {release_id}")))?;
+    }
+    Ok(Some(compose))
 }
 
+/// `compose.file` holds the workload's variables, so it alone is encrypted (as a JSON string);
+/// cleanup reads the rest without a key.
 pub async fn set_release_compose(
     client: &Client,
+    workload_id: &str,
     release_id: i64,
     compose: &serde_json::Value,
 ) -> Result<(), Error> {
+    let mut compose = compose.clone();
+    let file = compose["file"].to_string();
+    let sealed = secret::seal(workload_id, secret::COMPOSE_FILE, &file).map_err(Error::Data)?;
+    if sealed != file {
+        compose["file"] = sealed.into();
+    }
     client
-        .execute("UPDATE engine.releases SET compose = $2 WHERE id = $1", &[&release_id, compose])
+        .execute(
+            "UPDATE engine.releases SET compose = $3 WHERE id = $1 AND workload_id = $2",
+            &[&release_id, &workload_id, &compose],
+        )
         .await?;
     Ok(())
 }

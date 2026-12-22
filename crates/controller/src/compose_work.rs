@@ -184,7 +184,7 @@ async fn build_in<R: Runtime>(
         "images": images,
         "file": sanitized.file,
     });
-    store::set_release_compose(ctx.client, release, &stored).await.map_err(text)?;
+    store::set_release_compose(ctx.client, &workload.id, release, &stored).await.map_err(text)?;
     Ok(format!("compose:{}", &hash[..16]))
 }
 

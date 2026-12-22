@@ -14,7 +14,8 @@
 #
 # To restore for real: create an empty database, `pg_restore --no-owner -d NAME < DUMP`, run
 # engine-migrate against it (a dump from an older schema is brought up to date) and point
-# ENGINE_DATABASE_URL at it. See docs/operations.md.
+# ENGINE_DATABASE_URL at it. Encrypted values also need the key file (ENGINE_SECRET_KEY_FILE), which
+# is not in the dump; this rehearsal does not check it. See docs/operations.md.
 set -eu
 umask 077
 

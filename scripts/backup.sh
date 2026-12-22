@@ -9,8 +9,9 @@
 # Connection: the standard libpq variables (PGHOST, PGPORT, PGUSER, PGDATABASE, PGSSLMODE,
 # PGSSLROOTCERT, and PGPASSWORD or a ~/.pgpass file), so no password appears on a command line.
 #
-# The dump holds environment variables in clear text: it is created readable by its owner only,
-# and whatever copies it off the machine must encrypt it in transit and at rest.
+# The dump holds environment variables, in clear text unless ENGINE_SECRET_KEY_FILE is set: it is
+# created readable by its owner only, and whatever copies it off the machine must encrypt it in
+# transit and at rest. The key file is not part of it: back that up separately.
 set -eu
 umask 077
 
