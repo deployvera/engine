@@ -187,13 +187,19 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
         let h = response.headers();
         assert_eq!(
             h["content-security-policy"],
-            "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; connect-src 'self'"
+            "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; connect-src 'self'; img-src 'self'"
         );
         assert_eq!(h["x-content-type-options"], "nosniff");
         assert_eq!(h["referrer-policy"], "same-origin");
         assert_eq!(h["cache-control"], "no-store");
         assert_eq!(h["x-frame-options"], "DENY");
     }
+
+    // The favicon is the one asset without a session, linked from the sign-in page.
+    let icon = ui.get("/favicon.svg", None).await;
+    assert_eq!(icon.status(), StatusCode::OK);
+    assert_eq!(icon.headers()["content-type"], "image/svg+xml");
+    assert!(ui.get("/login", None).await.text().await.unwrap().contains("href=\"/favicon.svg\""));
 
     // A wrong Host (DNS rebinding) and a foreign Origin are refused before anything else.
     let rebound =

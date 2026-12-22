@@ -9,13 +9,13 @@ use super::traffic::{self, Fetched as Traffic};
 use super::{Admin, Signed, access, failed, inventory, not_found, page};
 use axum::extract::{Extension, Path, Query, State};
 use axum::response::Response;
-use contract::host::is_resource_uuid;
 use contract::store;
 use serde::Deserialize;
 use std::collections::HashMap;
 
 #[derive(Deserialize)]
 pub struct ListQuery {
+    customer: Option<String>,
     kind: Option<String>,
     status: Option<String>,
     q: Option<String>,
@@ -96,7 +96,9 @@ pub async fn workloads(
         None => (HashMap::new(), None),
     };
     let rows = inventory::rows(&list, data.as_deref(), &snapshot, &owners, traffic.as_deref());
+    let customers = rows.iter().map(|r| r.customer.clone()).filter(|c| !c.is_empty()).collect();
     let filter = inventory::Filter {
+        customer: capped(query.customer, 40),
         kind: capped(query.kind, 10),
         status: capped(query.status, 10),
         q: capped(query.q, 80),
@@ -108,53 +110,15 @@ pub async fn workloads(
     if me.actor.allows(crate::access::Scope::Write) {
         body.push_str("<p><a href=\"/workloads/new\">New workload</a></p>");
     }
-    body.push_str(&inventory::workloads_page(&shown, &filter, now(), traffic.is_some()));
+    body.push_str(&inventory::workloads_page(
+        &shown,
+        &customers,
+        &filter,
+        now(),
+        traffic.is_some(),
+    ));
     body.push_str(&pages::shadow_section(&shadow));
     Ok(page(&me, "workloads", "Workloads", &body))
-}
-
-pub async fn coolify_detail(
-    State(admin): State<Admin>,
-    Extension(me): Extension<Signed>,
-    Path(uuid): Path<String>,
-) -> Result<Response, Response> {
-    if !is_resource_uuid(&uuid) {
-        return Err(not_found(&me));
-    }
-    let found = admin.coolify.get_now(false).await;
-    let notes = coolify_notes(&found);
-    let loading = matches!(found, super::coolify::Fetched::Loading);
-    let Some(data) = coolify_data(&found) else {
-        return Ok(page(&me, "workloads", "Coolify resource", &loading_body(&notes, loading)));
-    };
-    let (snapshot, _) = current(&admin).await?;
-    let resolved = admin.owners.resolve(std::slice::from_ref(&uuid)).await;
-    let web = web_uuids(&data);
-    let reports: Vec<(u32, Option<std::sync::Arc<traffic::Report>>)> = traffic::RANGES
-        .iter()
-        .map(|days| match admin.traffic.get_now(&web, *days) {
-            Traffic::Ok(report) => (*days, Some(report)),
-            _ => (*days, None),
-        })
-        .collect();
-    let refs: Vec<(u32, Option<&traffic::Report>)> =
-        reports.iter().map(|(d, r)| (*d, r.as_deref())).collect();
-    let Some((name, html)) = inventory::coolify_detail(
-        &uuid,
-        &data,
-        &snapshot,
-        resolved.owners.get(&uuid),
-        &refs,
-        now(),
-    ) else {
-        return Err(not_found(&me));
-    };
-    let mut body = loading_body(&notes, false);
-    body.push_str(&html);
-    if reports.iter().any(|(_, r)| r.is_none()) && admin.traffic.enabled() {
-        body.push_str(RELOAD_WHILE_LOADING);
-    }
-    Ok(page(&me, "workloads", &name, &body))
 }
 
 #[derive(Deserialize)]
