@@ -703,6 +703,12 @@ async fn deploy_phase<R: Runtime>(
     let mut env = store::env_pairs(ctx.client, &workload.id).await.map_err(text)?;
     env.retain(|(key, _)| key != "PORT");
     env.push(("PORT".into(), port.to_string()));
+    // As Coolify does: an app may show or tag its own version. A value the customer set wins.
+    if let Some(commit) = &pending.source_ref
+        && !env.iter().any(|(key, _)| key == "SOURCE_COMMIT")
+    {
+        env.push(("SOURCE_COMMIT".into(), commit.clone()));
+    }
     let limits = &workload.spec.limits;
     let health = &workload.spec.health;
     let plan = Plan {
