@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::fmt::Display;
 use std::future::Future;
 use std::time::Duration;
+use tokio::fs::File;
 use tokio::time::{Instant, sleep};
 
 /// A Docker call or a step of the controller's own loop that takes longer than this is reported.
@@ -88,6 +89,19 @@ impl<R: Runtime> Runtime for Watched<R> {
     ) -> Result<Exec, String> {
         let what = format!("command {tag} in {id}");
         watched(what, timeout + SLOW_CALL, self.0.exec(id, command, tag, timeout)).await
+    }
+    async fn pipe(
+        &self,
+        id: &str,
+        command: &str,
+        tag: &str,
+        timeout: Duration,
+        input: Option<File>,
+        output: Option<File>,
+    ) -> Result<Exec, String> {
+        let what = format!("command {tag} in {id}");
+        let call = self.0.pipe(id, command, tag, timeout, input, output);
+        watched(what, timeout + SLOW_CALL, call).await
     }
     async fn kill_tagged(&self, id: &str, tag: &str) {
         watched(format!("stop of {tag} in {id}"), SLOW_CALL, self.0.kill_tagged(id, tag)).await

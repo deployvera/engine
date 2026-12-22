@@ -41,6 +41,9 @@ pub struct Policy {
     /// Below this (`ENGINE_WARN_FREE_GB`, default 25) a build runs but its log says the disk is
     /// low. Never below `min_free_bytes`. In bytes.
     pub warn_free_bytes: u64,
+    /// Where backups of managed databases go (`ENGINE_DATABASE_BACKUP_DIR`, an absolute path).
+    /// `None`: every backup and restore fails and says so.
+    pub backup_dir: Option<PathBuf>,
 }
 
 const GIB: u64 = 1 << 30;
@@ -62,6 +65,7 @@ impl Default for Policy {
             // documented 15 and 25 GiB.
             min_free_bytes: 0,
             warn_free_bytes: 0,
+            backup_dir: None,
         }
     }
 }
@@ -100,6 +104,15 @@ fn limit<T: std::str::FromStr>(name: &str, what: &str) -> Result<Option<T>, Stri
             value.parse().map(Some).map_err(|_| format!("{name} must be {what}"))
         }
         _ => Ok(None),
+    }
+}
+
+fn backup_dir() -> Result<Option<PathBuf>, String> {
+    match std::env::var_os("ENGINE_DATABASE_BACKUP_DIR").filter(|dir| !dir.is_empty()) {
+        Some(dir) if !std::path::Path::new(&dir).is_absolute() => {
+            Err("ENGINE_DATABASE_BACKUP_DIR must be an absolute path".into())
+        }
+        dir => Ok(dir.map(PathBuf::from)),
     }
 }
 
@@ -208,6 +221,7 @@ impl Config {
             compose_pool: std::env::var("ENGINE_COMPOSE_POOL").unwrap_or(defaults.compose_pool),
             min_free_bytes: number("ENGINE_MIN_FREE_GB", 15)?.saturating_mul(GIB),
             warn_free_bytes: number("ENGINE_WARN_FREE_GB", 25)?.saturating_mul(GIB),
+            backup_dir: backup_dir()?,
         };
         crate::compose::pool_range(&policy.compose_pool)?;
         Ok(Self {

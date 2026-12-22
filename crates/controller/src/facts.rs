@@ -151,7 +151,11 @@ pub async fn docker_root_df() -> Option<String> {
     )
     .await?;
     let root = parse_docker_info(&info).1?;
-    run("df", &["-P", "-B1", &root], COMMAND_TIMEOUT).await
+    df(&root).await
+}
+
+pub(crate) async fn df(path: &str) -> Option<String> {
+    run("df", &["-P", "-B1", path], COMMAND_TIMEOUT).await
 }
 
 pub async fn collect() -> Facts {
