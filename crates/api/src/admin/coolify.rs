@@ -362,7 +362,9 @@ impl Coolify {
                 })
                 .await;
         };
-        let _ = tokio::time::timeout(self.timeout, fill).await;
+        // A share of the whole budget: with all of it, a cold cache outlived `load`'s timeout and the
+        // lists above, already here, were thrown away with the details.
+        let _ = tokio::time::timeout(self.timeout / 4, fill).await;
         {
             let details = self.details();
             for item in project_items {
@@ -626,6 +628,28 @@ mod tests {
         let seen = hits.load(Ordering::SeqCst);
         assert!(matches!(coolify.get(false).await, Fetched::Failed(..)));
         assert_eq!(hits.load(Ordering::SeqCst), seen, "no new request within 10 s of a failure");
+    }
+
+    #[tokio::test]
+    async fn slow_details_never_cost_the_lists() {
+        let list = |body: Value| get(move || async move { Json(body) });
+        let slow = || get(|| async { std::future::pending::<Json<Value>>().await });
+        let app = Router::new()
+            .route("/api/v1/servers", list(serde_json::json!([])))
+            .route("/api/v1/services", list(serde_json::json!([])))
+            .route("/api/v1/databases", list(serde_json::json!([])))
+            .route("/api/v1/deployments", list(serde_json::json!([])))
+            .route("/api/v1/applications", list(app_json()))
+            .route("/api/v1/projects", list(serde_json::json!([{"uuid": "prj1", "name": "Shop"}])))
+            .route("/api/v1/projects/prj1", slow());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let Fetched::Ok(data) = client(&url, Duration::from_secs(2)).get(false).await else {
+            panic!("the lists had answered")
+        };
+        assert_eq!(data.applications.len(), 1);
+        assert!(data.projects[0].environments.is_empty(), "the slow part is left out");
     }
 
     #[tokio::test]
