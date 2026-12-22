@@ -9,7 +9,7 @@ use crate::disk;
 use crate::plan::{self, RouteView, WorkloadView};
 use crate::runtime::{ComposeContainer, ContainerSpec, Instance, Runtime};
 use crate::stateful;
-use crate::swap::{Plan, retire, start_and_wait};
+use crate::swap::{Plan, Probe, retire, start_and_wait};
 use crate::watch::watched;
 use builder::{Build, BuildOptions, Log, Strategy};
 use contract::model::{Source, Workload, volume_name};
@@ -25,6 +25,8 @@ use tokio_postgres::Client;
 const LOG_FLUSH_DELAY: Duration = Duration::from_millis(300);
 /// A build log can be large; keep the first part and say so.
 const MAX_LOG_BYTES: usize = 2 * 1024 * 1024;
+/// `/dev/shm` of a database: Postgres parallel queries need more than Docker's 64 MB.
+const DATABASE_SHM_BYTES: i64 = 256 << 20;
 const STOP_GRACE: Duration = Duration::from_secs(10);
 /// How often a shadow build looks for customer builds: while it waits to start, and while it runs.
 const SHADOW_POLL: Duration = Duration::from_secs(5);
@@ -710,7 +712,7 @@ async fn deploy_phase<R: Runtime>(
     workload: &Workload,
     pending: &Pending,
 ) -> Result<(), String> {
-    let Some(image) = pending.image.clone() else {
+    let Some(mut image) = pending.image.clone() else {
         return fail_release(ctx.client, pending.id, "the release has no image").await;
     };
     if let Some(spec) = &workload.spec.compose {
@@ -726,6 +728,23 @@ async fn deploy_phase<R: Runtime>(
     env.push(("PORT".into(), port.to_string()));
     let limits = &workload.spec.limits;
     let health = &workload.spec.health;
+    let memory_bytes = limits.memory_mb.and_then(|mb| i64::try_from(mb).ok()?.checked_mul(1 << 20));
+    let database = workload.spec.database.as_ref();
+    let secret = database.and_then(|database| {
+        let key = database.password_key();
+        env.iter().find(|(name, _)| name == key).map(|(_, value)| value.clone())
+    });
+    // A database is deployed from its major's tag once; restarts and recoveries reuse the digest.
+    if database.is_some() && !image.contains('@') {
+        image = match ctx.runtime.pull_latest(&image).await {
+            Ok(pinned) => pinned,
+            Err(reason) => return fail_release(ctx.client, pending.id, &reason).await,
+        };
+        ctx.client
+            .execute("UPDATE engine.releases SET image = $2 WHERE id = $1", &[&pending.id, &image])
+            .await
+            .map_err(text)?;
+    }
     let plan = Plan {
         spec: ContainerSpec {
             name: format!("engine-{}-r{}", workload.id, pending.id),
@@ -735,9 +754,7 @@ async fn deploy_phase<R: Runtime>(
             release: pending.id,
             container_port: port,
             env,
-            memory_bytes: limits
-                .memory_mb
-                .and_then(|mb| i64::try_from(mb).ok()?.checked_mul(1 << 20)),
+            memory_bytes,
             nano_cpus: limits.cpus.map(|cpus| (cpus * 1e9) as i64),
             read_only: workload.spec.read_only,
             user: workload.spec.user.clone(),
@@ -747,8 +764,14 @@ async fn deploy_phase<R: Runtime>(
                 .iter()
                 .map(|v| (volume_name(&workload.id, &v.name), v.path.clone()))
                 .collect(),
+            command: database.and_then(|database| {
+                let default = i64::try_from(ctx.config.policy.default_memory_mb << 20);
+                database.command(memory_bytes.or(default.ok()).unwrap_or(i64::MAX))
+            }),
+            shm_bytes: database.map(|_| DATABASE_SHM_BYTES),
         },
-        health_path: health.path.clone(),
+        probe: Probe::of(&workload.spec),
+        secret,
         timeout: Duration::from_secs(health.timeout_seconds),
         interval: Duration::from_millis(health.interval_ms),
         retries: health.retries,

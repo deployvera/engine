@@ -79,6 +79,12 @@ impl<R: Runtime> Runtime for Watched<R> {
     async fn probe(&self, port: u16, path: &str) -> bool {
         watched(format!("health probe of port {port}"), SLOW_CALL, self.0.probe(port, path)).await
     }
+    async fn exec(&self, id: &str, command: &[&str]) -> bool {
+        watched(format!("health command in {id}"), SLOW_CALL, self.0.exec(id, command)).await
+    }
+    async fn pull_latest(&self, image: &str) -> Result<String, String> {
+        watched(format!("docker pull of {image}"), SLOW_CALL, self.0.pull_latest(image)).await
+    }
     async fn log_tail(&self, id: &str, lines: usize) -> String {
         watched(format!("docker logs of {id}"), SLOW_CALL, self.0.log_tail(id, lines)).await
     }

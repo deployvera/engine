@@ -14,6 +14,7 @@
 
 use crate::plan::WorkloadView;
 use crate::runtime::{Instance, Runtime};
+use crate::swap::Probe;
 use crate::work::{Ctx, Snapshot};
 use contract::store::{self, SleepState};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -285,7 +286,8 @@ async fn wake<R: Runtime>(ctx: &Ctx<'_, R>, id: &str, start: bool) -> Result<(),
         if let Some(kept) = kept {
             let health = &workload.spec.health;
             let timeout = Duration::from_secs(health.timeout_seconds);
-            match start_and_check(ctx.runtime, &kept, &health.path, timeout).await {
+            let probe = Probe::of(&workload.spec);
+            match start_and_check(ctx.runtime, &kept, &probe, timeout).await {
                 Ok(instance) => upstream = instance.route_upstream(workload.spec.client_ip_mode),
                 Err(error) => {
                     // The normal planner finds no running container and redeploys the live image.
@@ -303,7 +305,7 @@ async fn wake<R: Runtime>(ctx: &Ctx<'_, R>, id: &str, start: bool) -> Result<(),
 pub(crate) async fn start_and_check<R: Runtime>(
     runtime: &R,
     kept: &Instance,
-    path: &str,
+    probe: &Probe,
     timeout: Duration,
 ) -> Result<Instance, String> {
     let instance = if kept.running { kept.clone() } else { runtime.resume(kept).await? };
@@ -313,7 +315,7 @@ pub(crate) async fn start_and_check<R: Runtime>(
         if !runtime.is_running(&instance.id).await {
             return Err("the container exited".into());
         }
-        if runtime.probe(port, path).await {
+        if probe.passes(runtime, &instance.id, port).await {
             return Ok(instance);
         }
         if Instant::now() >= deadline {

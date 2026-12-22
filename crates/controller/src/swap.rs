@@ -8,16 +8,53 @@
 
 use crate::runtime::{ContainerSpec, Instance, Runtime};
 use builder::Log;
+use contract::model::Spec;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
 pub(crate) const STOP_GRACE: Duration = Duration::from_secs(10);
 const LOG_TAIL_LINES: usize = 40;
 
+/// How a container is asked whether it is ready.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    /// GET this path on the published port.
+    Http(String),
+    /// Run this inside the container (databases).
+    Exec(&'static [&'static str]),
+}
+
+impl Probe {
+    pub(crate) fn of(spec: &Spec) -> Self {
+        match &spec.database {
+            Some(database) => Probe::Exec(database.probe()),
+            None => Probe::Http(spec.health.path.clone()),
+        }
+    }
+
+    pub(crate) async fn passes<R: Runtime>(&self, runtime: &R, id: &str, port: u16) -> bool {
+        match self {
+            Probe::Http(path) => runtime.probe(port, path).await,
+            Probe::Exec(command) => runtime.exec(id, command).await,
+        }
+    }
+}
+
+impl std::fmt::Display for Probe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Probe::Http(path) => write!(f, "GET {path}"),
+            Probe::Exec(command) => write!(f, "`{}`", command.join(" ")),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Plan {
     pub spec: ContainerSpec,
-    pub health_path: String,
+    pub probe: Probe,
+    /// Blanked in the container output copied to the release log.
+    pub secret: Option<String>,
     pub timeout: Duration,
     pub interval: Duration,
     /// Failed probes in a row (after the start period) that end the wait early; 0: only the
@@ -47,13 +84,11 @@ pub async fn start_and_wait<R: Runtime>(
         } else {
             "the container exited before it became healthy".to_owned()
         };
-        discard(runtime, &instance, grace, log).await;
+        discard(runtime, &instance, plan, grace, log).await;
         return Err(reason);
     };
-    let _ = log.send(format!(
-        "started {}, waiting for GET {} on port {port}",
-        plan.spec.name, plan.health_path
-    ));
+    let _ =
+        log.send(format!("started {}, waiting for {} on port {port}", plan.spec.name, plan.probe));
 
     let started = Instant::now();
     let grace_ends = started + plan.start_period;
@@ -61,28 +96,28 @@ pub async fn start_and_wait<R: Runtime>(
     let mut failures = 0u32;
     loop {
         if !runtime.is_running(&instance.id).await {
-            discard(runtime, &instance, grace, log).await;
+            discard(runtime, &instance, plan, grace, log).await;
             return Err("the container exited before it became healthy".into());
         }
-        if runtime.probe(port, &plan.health_path).await {
+        if plan.probe.passes(runtime, &instance.id, port).await {
             let _ = log.send("healthy".to_owned());
             return Ok(instance);
         }
         if Instant::now() >= grace_ends {
             failures += 1;
             if plan.retries > 0 && failures >= plan.retries {
-                discard(runtime, &instance, grace, log).await;
+                discard(runtime, &instance, plan, grace, log).await;
                 return Err(format!(
-                    "no healthy answer from GET {} after {failures} failed probes in a row",
-                    plan.health_path
+                    "no healthy answer from {} after {failures} failed probes in a row",
+                    plan.probe
                 ));
             }
         }
         if Instant::now() >= deadline {
-            discard(runtime, &instance, grace, log).await;
+            discard(runtime, &instance, plan, grace, log).await;
             return Err(format!(
-                "no healthy answer from GET {} within {} s",
-                plan.health_path,
+                "no healthy answer from {} within {} s",
+                plan.probe,
                 (plan.start_period + plan.timeout).as_secs()
             ));
         }
@@ -91,12 +126,22 @@ pub async fn start_and_wait<R: Runtime>(
 }
 
 /// Copies the container's last output into the log, then removes it.
-async fn discard<R: Runtime>(runtime: &R, instance: &Instance, grace: Duration, log: &Log) {
+async fn discard<R: Runtime>(
+    runtime: &R,
+    instance: &Instance,
+    plan: &Plan,
+    grace: Duration,
+    log: &Log,
+) {
     let tail = runtime.log_tail(&instance.id, LOG_TAIL_LINES).await;
     if !tail.trim().is_empty() {
         let _ = log.send("--- container output ---".to_owned());
         for line in tail.lines() {
-            let _ = log.send(line.to_owned());
+            // A server may quote a line of its configuration in an error.
+            let _ = log.send(match &plan.secret {
+                Some(secret) => line.replace(secret.as_str(), "***"),
+                None => line.to_owned(),
+            });
         }
         let _ = log.send("--- end of container output ---".to_owned());
     }
@@ -189,8 +234,11 @@ mod tests {
                 read_only: false,
                 user: None,
                 volumes: vec![],
+                command: None,
+                shm_bytes: None,
             },
-            health_path: "/".into(),
+            probe: Probe::Http("/".into()),
+            secret: None,
             timeout: Duration::from_millis(timeout_ms),
             interval: Duration::from_millis(5),
             retries: 0,
@@ -221,6 +269,20 @@ mod tests {
             text.push_str(&line);
         }
         assert!(text.contains("boom"));
+    }
+
+    #[tokio::test]
+    async fn the_secret_is_blanked_in_the_copied_container_output() {
+        let runtime = Fake::new(None, true);
+        let (log, mut lines) = unbounded_channel();
+        let plan = Plan { secret: Some("boom".into()), ..plan(60) };
+        start_and_wait(&runtime, &plan, &log).await.unwrap_err();
+        drop(log);
+        let mut text = String::new();
+        while let Some(line) = lines.recv().await {
+            text.push_str(&line);
+        }
+        assert!(text.contains("***") && !text.contains("boom"), "{text}");
     }
 
     #[tokio::test]

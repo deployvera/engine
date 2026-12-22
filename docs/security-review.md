@@ -145,6 +145,15 @@ same as without volumes.
 Open risks: no size limit (one workload can fill the disk of all); kept volumes of deleted
 workloads are only removed by an operator.
 
+## Managed databases (slice 1, [databases.md](databases.md))
+
+The password is a row of `workload_env` in clear text and an environment variable of the container
+(readable by root on the host). **This is accepted only until the first customer database:** engine
+dumps contain it, so it must be encrypted with a key outside the database before then. It is in no
+process argument, release log or API or admin answer (`crates/api/tests/databases.rs`,
+`crates/controller/tests/databases.rs`). The port is published on loopback, and nothing but the host
+reaches it. Open: no size limit on the volume and no backup from the engine yet.
+
 ## How the review closes
 
 1. Write the missing tests first (isolation, hostile builds) so each finding is reproducible.

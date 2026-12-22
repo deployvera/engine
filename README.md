@@ -11,7 +11,7 @@ It is being built to replace Coolify at DeployVera, and is written so its source
   after it is published.
 - **Status:** early. Nothing here is deployed to production.
 - **Docs:** [schema contract](docs/schema.md) · [provider plugins](docs/providers.md) ·
-  [prior art](docs/prior-art.md) · [management API design](docs/management-api.md) · [roadmap](docs/roadmap.md) ·
+  [prior art](docs/prior-art.md) · [management API design](docs/management-api.md) · [managed databases](docs/databases.md) · [roadmap](docs/roadmap.md) ·
   [architecture (Turkish, full)](docs/tr/mimari.md) · [contributing](CONTRIBUTING.md) ·
   [security policy](SECURITY.md)
 

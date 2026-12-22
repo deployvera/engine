@@ -165,6 +165,10 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
   `/run`, `/var/run` or anything below them, and not equal to or nested in another volume's path.
   No host paths, drivers or options. Refused (400) together with `spec.compose`. See
   [Volumes](#volumes).
+- `spec.database`: `{"engine": "postgres", "version": "16"|"18"}` or `{"engine": "redis",
+  "version": "8"}` makes the workload a managed database. `POST` also takes a write-only
+  `password`. The engine sets image, port, user, volume and health check; rules and refusals are in
+  [databases.md](databases.md).
 
 ### Volumes
 

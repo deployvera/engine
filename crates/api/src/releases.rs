@@ -140,7 +140,9 @@ pub async fn env_replace(
         vars.push(EnvVar { key, value, scope });
     }
     let mut client = app.pool.get().await?;
-    load(&client, &id).await?;
+    if load(&client, &id).await?.spec.database.is_some() {
+        return Err(ApiError::conflict("the engine manages a database's variables"));
+    }
     store::replace_env(&mut client, &id, &vars).await?;
     let keys: Vec<&String> = vars.iter().map(|var| &var.key).collect();
     Ok(Json(serde_json::json!({

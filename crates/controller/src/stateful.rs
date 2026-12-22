@@ -8,7 +8,7 @@
 
 use crate::runtime::{Instance, Runtime};
 use crate::sleep::start_and_check;
-use crate::swap::{Plan, STOP_GRACE, start_and_wait};
+use crate::swap::{Plan, Probe, STOP_GRACE, start_and_wait};
 use crate::work::{Ctx, go_live, sync_routes, text};
 use builder::Log;
 use contract::model::{Spec, Workload};
@@ -123,7 +123,8 @@ async fn go_back<R: Runtime>(ctx: &Ctx<'_, R>, id: &str, log: &Log) -> Result<()
     let Some(kept) = restore(ctx, &workload).await? else { return Ok(()) };
     let health = &workload.spec.health;
     let timeout = Duration::from_secs(health.timeout_seconds);
-    let healthy = start_and_check(ctx.runtime, &kept, &health.path, timeout).await;
+    let probe = Probe::of(&workload.spec);
+    let healthy = start_and_check(ctx.runtime, &kept, &probe, timeout).await;
     // Routed either way: it is the live release, and the only one there is.
     if let Some(upstream) = kept.route_upstream(workload.spec.client_ip_mode) {
         sync_routes(ctx.client, id, &workload.hosts, &[upstream]).await?;
