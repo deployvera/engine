@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: AGPL-3.0-only
+-- SPDX-License-Identifier: FSL-1.1-ALv2
 -- Engine schema contract, version 14: the node record and the release ledger of
 -- docs/multi-node.md (sections 3 and 4). Additive: new nullable or defaulted columns, one new
 -- row and one partial index; binaries of version 13 keep working and ignore them. Migrate before

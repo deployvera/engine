@@ -65,11 +65,11 @@ async fn the_shadow_queue_cap_is_exact_under_concurrent_callers() {
     for _ in 0..CALLERS {
         let (url, id, barrier) = (url.clone(), id.clone(), barrier.clone());
         callers.push(tokio::spawn(async move {
-            let client = contract::connect(&url).await.unwrap();
+            let mut client = contract::connect(&url).await.unwrap();
             let backend: i32 =
                 client.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
             barrier.wait().await;
-            let queued = store::enqueue_shadow(&client, &id, None, None, CAP).await.unwrap();
+            let queued = store::enqueue_shadow(&mut client, &id, None, None, CAP).await.unwrap();
             (backend, queued.is_some())
         }));
     }

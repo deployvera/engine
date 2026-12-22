@@ -155,12 +155,13 @@ async fn shadow_releases_stay_out_of_deploys_history_and_retention() {
     let _ = client
         .execute("DELETE FROM engine.releases WHERE kind = 'shadow' AND status IN ('queued', 'building')", &[])
         .await;
-    let first = store::enqueue_shadow(&client, id, Some("main"), None, 2).await.unwrap().unwrap();
+    let first =
+        store::enqueue_shadow(&mut client, id, Some("main"), None, 2).await.unwrap().unwrap();
     assert_eq!((first.kind.as_str(), first.status.as_str()), ("shadow", "queued"));
     assert_eq!(first.source_ref.as_deref(), Some("main"));
-    assert!(store::enqueue_shadow(&client, id, None, None, 2).await.unwrap().is_some());
-    assert!(store::enqueue_shadow(&client, id, None, None, 2).await.unwrap().is_none());
-    assert!(store::enqueue_shadow(&client, id, None, None, 0).await.unwrap().is_none());
+    assert!(store::enqueue_shadow(&mut client, id, None, None, 2).await.unwrap().is_some());
+    assert!(store::enqueue_shadow(&mut client, id, None, None, 2).await.unwrap().is_none());
+    assert!(store::enqueue_shadow(&mut client, id, None, None, 0).await.unwrap().is_none());
 
     assert!(store::delete_workload(&client, id).await.unwrap());
 }

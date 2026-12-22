@@ -135,7 +135,16 @@ async fn a_running_shadow_build_gives_way_to_a_customer_build() {
                 eprintln!("the controller stopped: {result:?}");
             });
 
-            let shadow = store::enqueue_shadow(&client, &id, None, None, 3).await.unwrap().unwrap();
+            let shadow = store::enqueue_shadow(
+                &mut contract::connect(&url).await.unwrap(),
+                &id,
+                None,
+                None,
+                3,
+            )
+            .await
+            .unwrap()
+            .unwrap();
             eventually("the shadow build to start", 60, || async {
                 (status_of(&client, &id, shadow.id).await == "building").then_some(())
             })

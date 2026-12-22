@@ -162,8 +162,15 @@ async fn a_shadow_release_is_built_measured_removed_and_never_run() {
             // A shadow build of a newer commit.
             commit(repo.path(), &dockerfile(2));
             let external = serde_json::json!({"status": "finished", "seconds": 7.5});
-            let shadow =
-                store::enqueue_shadow(&client, &id, None, Some(&external), 3).await.unwrap();
+            let shadow = store::enqueue_shadow(
+                &mut contract::connect(&url).await.unwrap(),
+                &id,
+                None,
+                Some(&external),
+                3,
+            )
+            .await
+            .unwrap();
             let shadow = shadow.expect("the queue is empty");
             assert_eq!((shadow.kind.as_str(), shadow.status.as_str()), ("shadow", "queued"));
             wait_for_status(&client, &id, shadow.id, "shadowed").await;
@@ -196,8 +203,26 @@ async fn a_shadow_release_is_built_measured_removed_and_never_run() {
 
             // A failing shadow build is recorded as failed; two queued at once both run.
             commit(repo.path(), BROKEN_BUILD);
-            let first = store::enqueue_shadow(&client, &id, None, None, 3).await.unwrap().unwrap();
-            let second = store::enqueue_shadow(&client, &id, None, None, 3).await.unwrap().unwrap();
+            let first = store::enqueue_shadow(
+                &mut contract::connect(&url).await.unwrap(),
+                &id,
+                None,
+                None,
+                3,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let second = store::enqueue_shadow(
+                &mut contract::connect(&url).await.unwrap(),
+                &id,
+                None,
+                None,
+                3,
+            )
+            .await
+            .unwrap()
+            .unwrap();
             wait_for_status(&client, &id, first.id, "failed").await;
             wait_for_status(&client, &id, second.id, "failed").await;
             let failed = store::get_release(&client, &id, first.id).await.unwrap().unwrap();

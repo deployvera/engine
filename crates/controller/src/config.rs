@@ -17,7 +17,9 @@ pub struct Policy {
     /// Releases per workload whose image is kept (the live one, and what a rollback needs).
     pub keep_images: i64,
     /// Releases per workload that keep their build and deploy log.
+    /// Newest release logs kept per workload; 0: all of them, forever.
     pub keep_release_logs: i64,
+    /// 0: audit entries are never deleted.
     pub audit_retention_days: i32,
     /// Build cache kept on the Docker host, in MB.
     pub build_cache_mb: u64,
@@ -49,8 +51,8 @@ impl Default for Policy {
             default_memory_mb: 512,
             pids_limit: 512,
             keep_images: 3,
-            keep_release_logs: 50,
-            audit_retention_days: 365,
+            keep_release_logs: 0,
+            audit_retention_days: 0,
             build_cache_mb: 5_120,
             housekeeping: Duration::from_secs(3600),
             stuck_after: Duration::from_secs(10 * 60),
@@ -196,9 +198,9 @@ impl Config {
                 .max(16),
             pids_limit: i64::try_from(number("ENGINE_PIDS_LIMIT", 512)?.max(16)).unwrap_or(512),
             keep_images: i64::try_from(number("ENGINE_KEEP_IMAGES", 3)?.max(1)).unwrap_or(3),
-            keep_release_logs: i64::try_from(number("ENGINE_KEEP_RELEASE_LOGS", 50)?).unwrap_or(50),
-            audit_retention_days: i32::try_from(number("ENGINE_AUDIT_RETENTION_DAYS", 365)?.max(1))
-                .unwrap_or(365),
+            keep_release_logs: i64::try_from(number("ENGINE_KEEP_RELEASE_LOGS", 0)?).unwrap_or(0),
+            audit_retention_days: i32::try_from(number("ENGINE_AUDIT_RETENTION_DAYS", 0)?)
+                .unwrap_or(0),
             build_cache_mb: number("ENGINE_BUILD_CACHE_MB", defaults.build_cache_mb)?,
             housekeeping: defaults.housekeeping,
             stuck_after: Duration::from_secs(number("ENGINE_STUCK_MINUTES", 10)?.max(1) * 60),

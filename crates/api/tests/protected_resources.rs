@@ -6,7 +6,7 @@ fn a_malformed_protected_resource_list_refuses_to_start() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_engine-api"))
         .env_clear()
         .env("ENGINE_DATABASE_URL", "postgres://nobody@127.0.0.1:1/none")
-        .env("ENGINE_API_TOKEN", "0123456789abcdef0123")
+        .env("ENGINE_API_TOKEN", "test-token-test-token")
         .env("ENGINE_PROTECTED_RESOURCES", "not-a-uuid")
         .output()
         .unwrap();

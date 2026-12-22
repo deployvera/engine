@@ -199,9 +199,23 @@ pub async fn run_with<R: Runtime>(
         ));
         for action in actions {
             match action {
-                Action::RemoveOrphan(container) => work::remove_orphan(runtime, &container).await,
+                Action::RemoveOrphan(id) if skip.contains(&id) => {} // being removed, or just failed
+                // Jobs, not awaited here: stopping containers takes long, and the loop would start
+                // nothing else meanwhile. `true`: a removal that failed is not retried at once.
+                Action::RemoveOrphan(id) => {
+                    busy.insert(id.clone());
+                    in_flight.push(Box::pin(async move {
+                        work::remove_orphan(runtime, &id).await;
+                        (id, true)
+                    }));
+                }
                 Action::RemoveComposeProject(id) => {
-                    work::remove_compose_project(&ctx, &id).await;
+                    busy.insert(id.clone());
+                    let ctx = &ctx;
+                    in_flight.push(Box::pin(async move {
+                        work::remove_compose_project(ctx, &id).await;
+                        (id, true)
+                    }));
                 }
                 Action::Release(id) => {
                     busy.insert(id.clone());

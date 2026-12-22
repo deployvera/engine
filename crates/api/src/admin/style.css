@@ -18,8 +18,8 @@ main{padding:24px;min-width:0}
 form{margin:0}
 button{font:inherit;color:var(--text);background:var(--card);border:1px solid var(--line2);border-radius:8px;padding:5px 12px;cursor:pointer}
 button:hover{border-color:var(--lime)}
-input{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line2);border-radius:8px;padding:8px 10px;width:100%}
-input:focus{outline:2px solid var(--lime);outline-offset:1px}
+input,textarea{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line2);border-radius:8px;padding:8px 10px;width:100%}
+input:focus,textarea:focus{outline:2px solid var(--lime);outline-offset:1px}
 table{border-collapse:separate;border-spacing:0;background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden;min-width:420px}
 th,td{padding:9px 16px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
 tr:last-child>th,tr:last-child>td{border-bottom:0}
@@ -65,7 +65,7 @@ a.node:hover{border-color:var(--lime)}
 .hgs{display:block;margin-bottom:8px;color:var(--mute);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .node.hc{position:static;margin-bottom:8px;min-height:110px}
 .ct{z-index:1}.ct[hidden]{display:none}
-form.act{display:inline-flex;gap:6px;margin:0 12px 10px 0}form.act input[name=confirm]{width:260px}
+form.act{display:inline-flex;gap:6px;margin:0 12px 10px 0}form.act input[name=confirm]{width:260px}form.act textarea{min-width:260px;resize:both}.secret{-webkit-text-security:disc}
 
 .zoomwrap{position:relative}
 .zoomctl{position:absolute;right:14px;bottom:14px;z-index:5;display:flex;gap:2px;padding:3px;background:var(--card);border:1px solid var(--line2);border-radius:10px;box-shadow:0 2px 10px #000a}

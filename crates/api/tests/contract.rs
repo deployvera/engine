@@ -109,6 +109,19 @@ async fn validates_input_queues_releases_and_never_returns_secrets() {
     let (status, _) =
         api.call("POST", "/v1/workloads", Some(create(&other, json!({"hosts": [host]})))).await;
     assert_eq!(status, StatusCode::CONFLICT);
+    // Asked for at the same moment, a host still goes to one workload only.
+    for round in 0..5 {
+        let wanted = |n: u32| {
+            let host = format!("r{round}.{id}.example.test");
+            Some(create(&format!("{id}r{round}{n}"), json!({"hosts": [host], "replicas": 0})))
+        };
+        let answers = futures_util::future::join_all(
+            (0..6).map(|n| api.call("POST", "/v1/workloads", wanted(n))),
+        )
+        .await;
+        let created = answers.iter().filter(|(status, _)| *status == StatusCode::CREATED).count();
+        assert_eq!(created, 1, "{answers:?}");
+    }
 
     // Reading and changing.
     let (_, listed) = api.call("GET", "/v1/workloads", None).await;
