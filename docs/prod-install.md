@@ -452,7 +452,7 @@ in one command. Script: `deploy/prod-demo/bin/engine-cutover` (POSIX sh; needs `
 *How.* The engine workload is a **draft**: a live release, no hosts, `replicas` 0. `switch` gives it
 the host and one replica, waits until the engine edge answers for that host (asked from inside the
 proxy container, because the firewall of step 14 lets only the proxy in), then writes **one** file,
-`$PROXY_DIR/engine-cutover-<workload>.yaml`: a Traefik router for that host with `priority: 100000`
+`$PROXY_DIR/engine-cutover-<workload>.yaml`: a Traefik router for that host with `priority: 10000000`
 (Traefik's automatic priority is the length of the rule, a few dozen) and the same certificate
 resolver as `engine-demo.yaml`, pointing at the edge. The highest priority wins, so that file alone moves
 the host to the engine, and deleting it alone moves it back; the old copy keeps running the whole time. The proxy reloads
@@ -474,7 +474,7 @@ and only travels through a pipe to `curl`).
 | `ENGINE_ENV` | `/etc/engine/engine.env` | where the three engine values are read |
 | `CUTOVER_CERT_RESOLVER` | read from `$PROXY_DIR/engine-demo.yaml` | certificate resolver name for the new router; none found = refuses |
 | `CUTOVER_HTTPS_PORT` | `443` | the proxy's https port on this host (the check connects to 127.0.0.1) |
-| `CUTOVER_PRIORITY` | `100000` | router priority; must beat the old router's automatic one (check its labels for an explicit `priority`) |
+| `CUTOVER_PRIORITY` | `10000000` | router priority; must beat the old router's automatic one (check its labels for an explicit `priority`) |
 | `CUTOVER_STATE_DIR` | `/var/lib/engine-cutover` | state files `<workload>.json` (0600): previous hosts and replicas, route file path, times; no secrets |
 | `CUTOVER_MIN_FREE_GB` | `ENGINE_MIN_FREE_GB` of `engine.env`, else `15` | refuse when the Docker root has less free disk |
 | `CUTOVER_DOCKER_ROOT` | `docker info` root dir | the path measured |
@@ -500,7 +500,7 @@ engine-cutover back   <workload-id>            # the way back, one step
    runs and reaches the edge (step 14 done)*; at least `ENGINE_MIN_FREE_GB` (15) free on the Docker root*.
 4. The host answers **2xx, 3xx, 401 or 403** through the proxy now, from the old copy, **without** a `Via ... Caddy` header*. Otherwise the
    way back could not be confirmed, or the two copies could not be told apart.
-5. The old copy has no explicit router `priority` of 100000 or more (`docker inspect` its labels). DNS and the certificate stay as
+5. The old copy has no explicit router `priority` of 10000000 or more (`docker inspect` its labels). DNS and the certificate stay as
    they are: the host already has a certificate from the same resolver, which the new router reuses.
 6. Do it in a quiet hour, one project, with the operator watching `engine-cutover status` and the site.
 
@@ -599,7 +599,7 @@ three daemons were not part of this list.
   Caddy as the first hop.
 - The demo repository URLs and ports, and that both build within the builder's 2 GiB.
 - The disk numbers above are estimates.
-- Step 20: `deploy/prod-demo/tests/cutover.sh` rehearses `engine-cutover` on a laptop against a real Traefik v3.6 and a real
+- Step 20: `deploy/prod-demo/tests/cutover.sh` rehearses `engine-cutover` on a laptop against a real Traefik v3.7 and a real
   Caddy 2, with a stand-in for the old copy and a **stand-in for the engine API** (no engine binary, no Postgres, no
   firewall, no certificate authority). Not seen on the server: Coolify's real labels and priority, the real edge's `Via` header
   (assumed from Caddy's default; if it is missing, `switch` undoes itself at its last step and nothing stays changed),

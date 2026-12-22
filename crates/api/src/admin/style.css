@@ -150,3 +150,5 @@ body:has(.zoomwrap,.cv) main>.zoomwrap,body:has(.zoomwrap,.cv) main>.cv.on{flex:
 .gmkey{display:flex;align-items:center;gap:4px;margin:0 0 14px;font-size:12px;color:var(--mute)}
 .gmkey i{display:inline-block;width:22px;height:10px;border-radius:2px}
 .gmtable{width:100%}.gmtable a{color:var(--text)}
+.cvsvc{position:absolute;border:1px solid var(--line2);border-radius:14px;background:rgba(190,242,100,.035);pointer-events:none}.cvsl{height:26px;padding:6px 12px;font-size:12px;font-weight:600;line-height:14px;color:var(--text)}
+.card.mini.edge{justify-content:flex-start;padding-top:10px}

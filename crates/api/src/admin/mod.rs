@@ -78,6 +78,7 @@ const COOLIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 const CANVAS_JS: &str = include_str!("canvas.js");
 const TOPOLOGY_JS: &str = include_str!("topology.js");
+const TOPOLOGY_LAYOUT_JS: &str = include_str!("topology-layout.js");
 const LOGS_JS: &str = include_str!("logs.js");
 
 /// What `ENGINE_ADMIN_LISTEN` and `ENGINE_ADMIN_ALLOWED_HOSTS` say, already checked.
@@ -231,6 +232,7 @@ pub fn router(
         .route("/status", get(index))
         .route("/static/canvas.js", get(canvas_js))
         .route("/static/topology.js", get(topology_js))
+        .route("/static/topology-layout.js", get(topology_layout_js))
         .route("/canvas.json", get(canvas_json))
         .route("/coolify", get(host_routes::coolify_page))
         .route("/verify", get(host_routes::verify_page))
@@ -540,6 +542,10 @@ async fn canvas_json(
 
 async fn topology_js() -> Response {
     ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], TOPOLOGY_JS).into_response()
+}
+
+async fn topology_layout_js() -> Response {
+    ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], TOPOLOGY_LAYOUT_JS).into_response()
 }
 
 async fn logs_js() -> Response {

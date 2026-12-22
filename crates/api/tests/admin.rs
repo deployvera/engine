@@ -163,6 +163,7 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
         "/workloads/x",
         "/status",
         "/static/canvas.js",
+        "/static/topology-layout.js",
     ] {
         let response = ui.get(path, None).await;
         assert!(
@@ -348,6 +349,9 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
     assert_eq!(script.status(), StatusCode::OK);
     assert_eq!(script.headers()["content-type"], "text/javascript; charset=utf-8");
     assert_eq!(script.headers()["x-content-type-options"], "nosniff");
+    let layout = ui.get("/static/topology-layout.js", Some(&cookie)).await;
+    assert_eq!(layout.status(), StatusCode::OK);
+    assert_eq!(layout.headers()["content-type"], "text/javascript; charset=utf-8");
     assert!(
         script.headers()["content-security-policy"].to_str().unwrap().contains("script-src 'self'")
     );

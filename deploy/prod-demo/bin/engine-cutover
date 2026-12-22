@@ -29,7 +29,8 @@
 #                          ENGINE_API_LISTEN, ENGINE_EDGE_LISTEN and ENGINE_MIN_FREE_GB are read from it; the token is never printed
 #   CUTOVER_CERT_RESOLVER  certificate resolver (default: read from $PROXY_DIR/engine-demo.yaml)
 #   CUTOVER_HTTPS_PORT     the proxy's https port on this host (default 443)
-#   CUTOVER_PRIORITY       router priority (default 100000; Traefik's automatic one is the rule's length)
+#   CUTOVER_PRIORITY       router priority (default 10000000; above the platform's web IP routers, 1000000 + rule length,
+#                          and below its free-plan websocket rule, 2000000000)
 #   CUTOVER_STATE_DIR      state files (default /var/lib/engine-cutover)
 #   CUTOVER_MIN_FREE_GB    refuse below this much free disk on the Docker root (default: ENGINE_MIN_FREE_GB
 #                          from engine.env, else 15)
@@ -59,7 +60,7 @@ fi
 
 STATE_DIR=${CUTOVER_STATE_DIR:-/var/lib/engine-cutover}
 HTTPS_PORT=${CUTOVER_HTTPS_PORT:-443}
-PRIORITY=${CUTOVER_PRIORITY:-100000}
+PRIORITY=${CUTOVER_PRIORITY:-10000000}
 MIN_FREE_GB=${CUTOVER_MIN_FREE_GB:-}
 WAIT=${CUTOVER_WAIT_SECS:-120}
 engine_env=${ENGINE_ENV:-/etc/engine/engine.env}

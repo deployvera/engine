@@ -66,7 +66,7 @@ async fn containers_start_locked_down_and_cannot_reach_each_other() {
     assert_eq!(inspect(&a.id, "{{.HostConfig.SecurityOpt}}"), "[no-new-privileges]");
     assert_eq!(inspect(&a.id, "{{.HostConfig.Memory}}"), (512u64 << 20).to_string());
     assert_eq!(inspect(&a.id, "{{.HostConfig.PidsLimit}}"), "512");
-    assert_eq!(inspect(&a.id, "{{.HostConfig.LogConfig.Type}}"), "local");
+    assert_eq!(inspect(&a.id, "{{.HostConfig.LogConfig.Type}}"), "json-file");
     assert_eq!(inspect(&a.id, "{{.HostConfig.LogConfig.Config}}"), "map[max-file:3 max-size:10m]");
     assert_eq!(inspect(&a.id, "{{.HostConfig.ReadonlyRootfs}}"), "false");
     assert_eq!(inspect(&c.id, "{{.HostConfig.ReadonlyRootfs}}"), "true");

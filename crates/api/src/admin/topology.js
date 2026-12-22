@@ -384,7 +384,7 @@
   }
   function resetLayout() {
     savedPos = {}; try { localStorage.removeItem(posKey); } catch (e) { /* none */ }
-    touched = false; if (mode !== 'edge') relayout(); reposition(); fit(mode === 'edge' ? MIN_Z : 0.35);
+    touched = false; if (mode !== 'edge') relayout(); reposition(); home();
   }
 
   // ---- camera ----
@@ -412,6 +412,22 @@
     apply();
   }
   function fit(min) { fitTo(bounds, min); }
+  // Opening view: all of it when that is readable, otherwise a readable zoom round the hub (the rest is a pan away;
+  // the fit button shows everything).
+  function fitZoom() { return Math.min(1.1, Math.max(MIN_Z, Math.min((view.clientWidth - 96) / Math.max(1, bounds.w), (view.clientHeight - 136) / Math.max(1, bounds.h)))); }
+  function home() {
+    var hub = geo && geo.cards.edge;
+    if (mode !== 'edge' || !hub || fitZoom() >= READ_Z) return fit(mode === 'edge' ? MIN_Z : 0.35);
+    cam.z = READ_Z;
+    cam.x = view.clientWidth / 2 - (hub.x + hub.w / 2) * READ_Z;
+    cam.y = 48 + (view.clientHeight - 136) / 2 - (hub.y + hub.h / 2) * READ_Z;
+    apply();
+  }
+  function focusCluster(id) {
+    var b = geo.boxes.filter(function (x) { return x.key === 'f:' + id; })[0] || geo.cards[id];
+    if (!b) return;
+    touched = true; fitTo({ x: b.x - 24, y: b.y - 24, w: b.w + 48, h: b.h + 48 }, 0.25);
+  }
   function fitMatches() {
     var q = query.trim().toLowerCase(); if (!q) return fit(MIN_Z);
     var x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9, any = false;
@@ -435,13 +451,11 @@
       || cam.x + bounds.x * cam.z > view.clientWidth - m || cam.y + bounds.y * cam.z > view.clientHeight - m;
   }
 
-  // ---- Edge view: a web. Edge in the middle; every customer (and every platform group) is a cluster on its own
-  // straight spoke. A cluster is the customer node, a "Projects" box fanned out from it and, one step further, a
-  // "Databases" box whose cards sit on the row of the app they are linked to. Fixed card sizes, no measuring, no
-  // live numbers in the ordering: the same data is always the same picture.
-  var MW = 196, MH = 44, CW = 206, CH = 50, EW = 180, EH = 44, TGAP = 5, PITCH = MH + TGAP;
-  var FPAD = 10, GUT = 60, GUT2 = 44, BLH = 22, BPAD = 8, BGAP = 14;
-  var SEP = 80, R0 = 300, RING_X = 1.3, ASTEP = 3 * Math.PI / 180, TAIL_PAD = 60;
+  // ---- Edge view: the hub in the middle, every customer (and every platform group) a cluster in a row on its left or
+  // right, joined to the hub by a soft curve. The layout itself is pure and lives in topology-layout.js (CvLayout);
+  // this file builds the cards and draws what it returns. Fixed card sizes, no measuring, no live numbers in the
+  // ordering: the same data is always the same picture.
+  var SZ = CvLayout.SIZE, MW = SZ.MW, CW = SZ.CW, EW = SZ.EW, TAIL_PAD = 60, READ_Z = 0.55;
   var collapsedKey = 'engine-canvas-collapsed', collapsed = {}, tree = null;
   try { (JSON.parse(localStorage.getItem(collapsedKey)) || []).slice(0, 2000).forEach(function (k) { collapsed[String(k)] = true; }); } catch (e) { /* none saved */ }
   function saveCollapsed() { try { localStorage.setItem(collapsedKey, JSON.stringify(Object.keys(collapsed))); } catch (e) { /* private mode */ } }
@@ -490,8 +504,7 @@
     svg.setAttribute('width', 1); svg.setAttribute('height', 1); svg.setAttribute('class', 'edges');
     world.appendChild(svg);
     var edgeNode = data.nodes.filter(function (n) { return n.type === 'edge'; })[0];
-    var list = planTree(), maxReq = 1, domain = {};
-    data.links.forEach(function (l) { if (l.lazy) domain[l.target] = true; });
+    var list = planTree(), maxReq = 1;
     list.forEach(function (c) { maxReq = Math.max(maxReq, c.req); });
     tree = { edge: edgeNode, custs: list };
     if (edgeNode) {
@@ -512,183 +525,58 @@
       });
     });
     treeLayout();
-    // Paths. Spoke: Edge to the customer node, drawn thicker the more traffic it carries. Fan: node to each of
-    // its cards. App to database: only where a link exists. Every one has a path of its own.
+    // Paths. Spoke: Edge to the customer card, drawn thicker the more traffic it carries. Project to database: only
+    // where a link exists. Every one has a path of its own; none is drawn from a customer to each of its projects,
+    // the frame and the blocks already say who belongs where.
     list.forEach(function (c) {
-      if (edgeNode) {
-        var w = 1.3 + 2.7 * Math.log(1 + c.req) / Math.log(1 + maxReq);
-        addPath(['edge', c.id].concat(c.items.map(function (n) { return n.id; })), function () { return geo.cards.edge && geo.cards[c.id] ? spokePath(geo.cards.edge, geo.cards[c.id]) : ''; });
-        var sp = edgeDefs[edgeDefs.length - 1].p;
-        sp.classList.add('spoke'); sp.style.setProperty('--w', w.toFixed(2) + 'px'); sp.style.setProperty('--a', (0.4 + 0.3 * w / 4).toFixed(2));
-      }
-      c.items.forEach(function (n) {
-        if (c.linked[n.id]) return;
-        addPath([c.id, n.id], function () { return geo.cards[c.id] && geo.cards[n.id] ? fanPath(geo.cards[c.id], geo.cards[n.id]) : ''; });
-        if (!domain[n.id]) edgeDefs[edgeDefs.length - 1].p.classList.add('stub');
-      });
+      if (!edgeNode) return;
+      var w = 1 + 1.5 * Math.log(1 + c.req) / Math.log(1 + maxReq);
+      addPath(['edge', c.id].concat(c.items.map(function (n) { return n.id; })), function () { return geo.paths['s:' + c.id] || ''; });
+      var sp = edgeDefs[edgeDefs.length - 1].p;
+      sp.classList.add('spoke'); sp.style.setProperty('--w', w.toFixed(2) + 'px'); sp.style.setProperty('--a', (0.2 + 0.3 * (w - 1) / 1.5).toFixed(2));
     });
     data.links.forEach(function (l) {
       if (l.lazy || !els.cards[l.source] || !els.cards[l.target]) return;
-      addPath([l.source, l.target], function () { return geo.cards[l.source] && geo.cards[l.target] ? edgePath(geo.cards[l.source], geo.cards[l.target]) : ''; });
+      addPath([l.source, l.target], function () { return geo.paths[l.source + '>' + l.target] || ''; });
     });
-  }
-  // ---- geometry helpers ----
-  function centre(r) { return [r.x + r.w / 2, r.y + r.h / 2]; }
-  function clipTo(r, p) {
-    var c = centre(r), dx = p[0] - c[0], dy = p[1] - c[1];
-    var k = Math.min(dx ? r.w / 2 / Math.abs(dx) : Infinity, dy ? r.h / 2 / Math.abs(dy) : Infinity);
-    return [c[0] + dx * k, c[1] + dy * k];
-  }
-  function spokePath(a, b) { return 'M' + clipTo(a, centre(b)) + 'L' + clipTo(b, centre(a)); }
-  // node -> card: leaves the node's side that faces the card; the start points are spread over the side so no two
-  // fans begin on the same pixel. The curves stay in the gutter between the node and its first column.
-  function fanPath(a, b) {
-    var right = b.x >= a.x + a.w - 1, ay = a.y + a.h / 2, by = b.y + b.h / 2, s = right ? 1 : -1;
-    var sx = right ? a.x + a.w : a.x, tx = right ? b.x : b.x + b.w, sy = ay + Math.max(-18, Math.min(18, (by - ay) * 0.12)), d = Math.abs(tx - sx) / 2;
-    return 'M' + [sx, sy] + 'C' + [sx + s * d, sy] + ' ' + [tx - s * d, by] + ' ' + [tx, by];
-  }
-  // A cluster in its own frame, node on the left (mirrored later when it sits left of the Edge). First column:
-  // the "Projects" box (or "Services" for platform groups) and, under it, the databases no app is linked to.
-  // Second column: the databases that are linked, each on the row of its app.
-  function clusterLayout(c) {
-    var apps = c.items.filter(function (n) { return n.type !== 'database'; });
-    var dbs = c.items.filter(function (n) { return n.type === 'database'; });
-    var loc = { cards: {}, blocks: [], W: 0, H: 0, nx: FPAD, ny: FPAD }, top = FPAD, bw = MW + 2 * BPAD;
-    c.linked = {};
-    if (!c.items.length) { loc.W = CW + 2 * FPAD; loc.H = CH + 2 * FPAD; return (c.loc = loc); }
-    function block(label, x, y, rows) { var h = BLH + rows * PITCH - TGAP + BPAD; loc.blocks.push({ label: label, x: x, y: y, w: bw, h: h }); return h; }
-    function card(n, x, y, row) { loc.cards[n.id] = { x: x + BPAD, y: y + BLH + row * PITCH }; }
-    var x1 = FPAD + CW + GUT, x2 = x1 + bw + GUT2, rowOf = {}, linkedTo = {}, used = {}, maxUsed = -1, y1 = top;
-    apps.forEach(function (n, i) { rowOf[n.id] = i; card(n, x1, top, i); });
-    var isDb = {}; dbs.forEach(function (d) { isDb[d.id] = true; });
-    data.links.forEach(function (l) {
-      if (!l.lazy && rowOf[l.source] !== undefined && isDb[l.target]) linkedTo[l.target] = Math.min(linkedTo[l.target] === undefined ? 1e9 : linkedTo[l.target], rowOf[l.source]);
-    });
-    var linked = dbs.filter(function (d) { return linkedTo[d.id] !== undefined; })
-      .sort(function (a, b) { return linkedTo[a.id] - linkedTo[b.id] || a.name.localeCompare(b.name); });
-    var orphans = dbs.filter(function (d) { return linkedTo[d.id] === undefined; });
-    if (apps.length) y1 = top + block(c.lane ? 'Services' : 'Projects', x1, top, apps.length);
-    if (orphans.length) {
-      var oy = apps.length ? y1 + BGAP : top;
-      orphans.forEach(function (d, i) { card(d, x1, oy, i); });
-      y1 = oy + block(linked.length ? 'Other databases' : 'Databases', x1, oy, orphans.length);
-    }
-    var y2 = top, end2 = 0;
-    linked.forEach(function (d) {
-      var r = linkedTo[d.id]; while (used[r]) r++;
-      used[r] = true; maxUsed = Math.max(maxUsed, r); c.linked[d.id] = true; card(d, x2, top, r);
-    });
-    if (linked.length) {
-      // the box starts at the first linked row, not at the top of the cluster
-      var minRow = Math.min.apply(null, Object.keys(used).map(Number));
-      y2 = top + minRow * PITCH; end2 = y2 + block('Databases', x2, y2, maxUsed - minRow + 1);
-    }
-    loc.W = (end2 ? x2 + bw : x1 + bw) + FPAD;
-    loc.H = Math.max(y1, end2) + FPAD;
-    loc.ny = top + Math.max(0, (y1 - top - CH) / 2);
-    return (c.loc = loc);
-  }
-  // ---- placement: first fit on growing circles ----
-  function overlaps(a, b, pad) { return a.x < b.x + b.w + pad && b.x < a.x + a.w + pad && a.y < b.y + b.h + pad && b.y < a.y + a.h + pad; }
-  function segHits(x0, y0, x1, y1, r, pad) {
-    var lo = 0, hi = 1, d = [x1 - x0, y1 - y0], o = [x0, y0], min = [r.x - pad, r.y - pad], max = [r.x + r.w + pad, r.y + r.h + pad];
-    for (var i = 0; i < 2; i++) {
-      if (d[i] === 0) { if (o[i] < min[i] || o[i] > max[i]) return false; continue; }
-      var t0 = (min[i] - o[i]) / d[i], t1 = (max[i] - o[i]) / d[i];
-      if (t0 > t1) { var t = t0; t0 = t1; t1 = t; }
-      lo = Math.max(lo, t0); hi = Math.min(hi, t1);
-      if (lo > hi) return false;
-    }
-    return true;
-  }
-  function frameAt(c, px, py) {
-    var l = c.loc, s = px >= 0 ? 1 : -1, ncx = s > 0 ? l.nx + CW / 2 : l.W - l.nx - CW / 2;
-    return { x: px - ncx, y: py - (l.ny + CH / 2), w: l.W, h: l.H, s: s, px: px, py: py };
-  }
-  // One ring round the Edge, clusters in order, each at the first angle where its frame keeps SEP from the frames
-  // before it and the Edge card, no spoke (its own or an earlier one) crosses a frame, and the ring is not yet
-  // full. The ring radius grows until every cluster fits. No input but the data's own shape: same data, same picture.
-  function ringAt(clusters, R, edgeBox) {
-    var placed = [], th = -Math.PI / 2, end = th + 2 * Math.PI;
-    for (var i = 0; i < clusters.length; i++) {
-      var c = clusters[i], hit = null;
-      for (; th < end && !hit; th += ASTEP / 2) {
-        var f = frameAt(c, R * RING_X * Math.cos(th), R * Math.sin(th)), ok = !overlaps(f, edgeBox, SEP);
-        for (var j = 0; ok && j < placed.length; j++) {
-          var o = placed[j];
-          ok = !overlaps(f, o, SEP) && !segHits(0, 0, o.px, o.py, f, 8) && !segHits(0, 0, f.px, f.py, o, 8);
-        }
-        if (ok) hit = f;
-      }
-      if (!hit) return null;
-      placed.push(hit);
-    }
-    return placed;
-  }
-  function place(clusters, hasEdge) {
-    var edgeBox = { x: -EW / 2, y: -EH / 2, w: EW, h: EH }, out = [], k;
-    if (!hasEdge) {
-      // no Edge on a filtered board: plain rows
-      var x = 0, y = 0, rowH = 0;
-      clusters.forEach(function (c) {
-        if (x > 0 && x + c.loc.W > 3200) { x = 0; y += rowH + SEP; rowH = 0; }
-        var f = frameAt(c, 0, 0); f.x = x; f.y = y; x += c.loc.W + SEP; rowH = Math.max(rowH, c.loc.H);
-        f.px = f.x + (f.s > 0 ? c.loc.nx + CW / 2 : c.loc.W - c.loc.nx - CW / 2); f.py = y + c.loc.ny + CH / 2; out.push(f);
-      });
-      return out;
-    }
-    var sum = 0;
-    clusters.forEach(function (c) { sum += Math.min(c.loc.W, c.loc.H) + SEP; });
-    var R = Math.max(R0, sum / (2 * Math.PI * RING_X));
-    for (k = 0; k < 400; k++, R *= 1.03) { out = ringAt(clusters, R, edgeBox); if (out) return out; }
-    return ringAt(clusters, R * 4, edgeBox) || [];
   }
   function treeLayout() {
-    geo = { zones: {}, cards: {}, boxes: [] };
-    var hasEdge = !!tree.edge;
-    tree.custs.forEach(clusterLayout);
-    if (hasEdge) geo.cards.edge = { x: -EW / 2, y: -EH / 2, w: EW, h: EH };
-    place(tree.custs, hasEdge).forEach(function (f, i) {
-      var c = tree.custs[i], l = c.loc, mx = function (x, w) { return f.s > 0 ? f.x + x : f.x + l.W - x - w; };
-      geo.cards[c.id] = { x: mx(l.nx, CW), y: f.y + l.ny, w: CW, h: CH };
-      c.items.forEach(function (n) { var q = l.cards[n.id]; geo.cards[n.id] = { x: mx(q.x, MW), y: f.y + q.y, w: MW, h: MH }; });
-      if (c.items.length) geo.boxes.push({ key: 'f:' + c.id, cls: 'cvcl', x: f.x, y: f.y, w: l.W, h: l.H });
-      l.blocks.forEach(function (b) { geo.boxes.push({ key: 'b:' + c.id + ':' + b.label, cls: 'cvblk', label: b.label, x: mx(b.x, b.w), y: f.y + b.y, w: b.w, h: b.h }); });
-    });
-    var x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-    geo.boxes.concat(Object.keys(geo.cards).map(function (id) { return geo.cards[id]; })).forEach(function (r) {
-      x0 = Math.min(x0, r.x); y0 = Math.min(y0, r.y); x1 = Math.max(x1, r.x + r.w); y1 = Math.max(y1, r.y + r.h);
-    });
+    var res = CvLayout.compute(tree.custs.map(function (c) { return { id: c.id, name: c.z.name, lane: c.lane, unk: c.unk, items: c.items }; }), data.links, !!tree.edge);
+    geo = { zones: {}, cards: res.cards, boxes: res.boxes, paths: {} };
+    if (res.hub) geo.cards.edge = res.hub;
+    Object.keys(res.routes).forEach(function (id) { geo.paths['s:' + id] = CvLayout.toPath(res.routes[id].segs); });
+    res.links.forEach(function (l) { geo.paths[l.id] = CvLayout.toPath(l.segs); });
     // breathing room round the picture, and a tail at the bottom for the floating toolbar
-    bounds = { x: x0 - 40, y: y0 - 40, w: x1 - x0 + 80, h: y1 - y0 + 80 + TAIL_PAD };
+    bounds = { x: res.bounds.x - 40, y: res.bounds.y - 40, w: res.bounds.w + 80, h: res.bounds.h + 80 + TAIL_PAD };
   }
   function repositionTree() {
     geo.boxes.forEach(function (b) {
       var e = els.groups[b.key];
-      if (!e) { e = els.groups[b.key] = el('div', b.cls); if (b.label) e.appendChild(el('div', 'cvbl', b.label)); world.insertBefore(e, svg); }
+      if (!e) { e = els.groups[b.key] = el('div', b.cls); if (b.label) e.appendChild(el('div', b.cls === 'cvsvc' ? 'cvsl' : 'cvbl', b.label)); world.insertBefore(e, svg); }
       e.style.cssText = 'left:' + b.x + 'px;top:' + b.y + 'px;width:' + b.w + 'px;height:' + b.h + 'px';
     });
     Object.keys(geo.cards).forEach(function (id) {
-      var r = geo.cards[id], c = els.cards[id]; if (c) { c.style.left = r.x + 'px'; c.style.top = r.y + 'px'; }
+      var r = geo.cards[id], c = els.cards[id];
+      if (c) { c.style.left = r.x + 'px'; c.style.top = r.y + 'px'; if (id === 'edge') c.style.height = r.h + 'px'; }
     });
     edgeDefs.forEach(function (e) { e.p.setAttribute('d', e.geom()); });
     drawEdges(); applyHighlight();
   }
   function toggleCollapse(id) {
     if (collapsed[id]) delete collapsed[id]; else collapsed[id] = true;
-    saveCollapsed(); rebuild(); if (!touched) fit(MIN_Z);
+    saveCollapsed(); rebuild(); if (!touched) home();
   }
   function setAllCollapsed(on) {
     tree.custs.forEach(function (c) { if (!c.lane) { if (on) collapsed[c.id] = true; else delete collapsed[c.id]; } });
-    saveCollapsed(); rebuild(); if (!touched) fit(MIN_Z);
+    saveCollapsed(); rebuild(); if (!touched) home();
   }
   function setMode(m) {
     if (m === mode) return;
     mode = m; try { localStorage.setItem(modeKey, m); } catch (e) { /* private mode */ }
     root.querySelectorAll('[data-z^="v-"]').forEach(function (b) { b.classList.toggle('on', b.dataset.z === 'v-' + m); });
-    storeKey = storeBase + (m === 'edge' ? ':edge' : '');
+    storeKey = storeBase + (m === 'edge' ? ':edge2' : '');
     touched = false; select(null); rebuild();
-    if (loadCam() && !offscreen()) { touched = true; apply(); } else fit(m === 'edge' ? MIN_Z : 0.35);
+    if (loadCam() && !offscreen()) { touched = true; apply(); } else home();
   }
 
   // ---- panel ----
@@ -704,7 +592,7 @@
     var x = el('button', 'px', '×'); x.type = 'button'; x.setAttribute('aria-label', 'Close'); x.onclick = function () { select(null); };
     h.appendChild(x); panel.appendChild(h);
     var s = el('div', 'pr'); s.appendChild(el('span', 'meta', n.type)); s.appendChild(dot(n.status)); s.appendChild(el('span', '', label(n.status))); panel.appendChild(s);
-    row(panel, 'Details', n.subtitle); row(panel, 'Group', n.context); row(panel, 'Owner', n.owner);
+    row(panel, 'Details', n.subtitle); row(panel, 'Service', n.service); row(panel, 'Group', n.context); row(panel, 'Owner', n.owner);
     row(panel, 'Requests 24h', n.req); row(panel, 'Requests 7d', n.req7); row(panel, '5xx 24h', n.err);
     (n.urls || []).forEach(function (u) {
       var a = el('a', 'mono', u.replace(/^https?:\/\//, ''));
@@ -749,7 +637,9 @@
     if (card && !e.target.closest('a')) {
       var t = Date.now();
       if (lastTap && lastTap.id === card.dataset.id && t - lastTap.t < 400 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 6) {
-        var n = nodesById[card.dataset.id]; if (n && n.link) location.assign(n.link);
+        var n = nodesById[card.dataset.id];
+        if (mode === 'edge' && String(card.dataset.id).indexOf('cust:') === 0) focusCluster(card.dataset.id);
+        else if (n && n.link) location.assign(n.link);
       }
       lastTap = { id: card.dataset.id, t: t, x: e.clientX, y: e.clientY };
       var r = cur.rel[card.dataset.id] || { x: 0, y: 0 };
@@ -837,7 +727,7 @@
       var k = b.dataset.z;
       if (k === 'in') zoomBy(1.2); else if (k === 'out') zoomBy(1 / 1.2);
       else if (k === 'reset') zoomAt(view.clientWidth / 2, view.clientHeight / 2, 1);
-      else if (k === 'fit') fit(MIN_Z); else if (k === 'refresh') refresh();
+      else if (k === 'fit') fit(MIN_Z); else if (k === 'home') home(); else if (k === 'refresh') refresh();
       else if (k === 'collapse-all') setAllCollapsed(true); else if (k === 'expand-all') setAllCollapsed(false);
       else if (k === 'v-edge') setMode('edge'); else if (k === 'v-zones') setMode('zones');
       else if (k === 'links') setLinks(!linksOn); else if (k === 'layout') resetLayout();
@@ -859,7 +749,7 @@
       .then(function (d) {
         data = d; rebuild();
         if (selected) select(nodesById[selected] ? selected : null);
-        if (!touched) fit(mode === 'edge' ? MIN_Z : 0.35);
+        if (!touched) home();
       })
       .catch(function () { /* keep what is drawn */ })
       .then(function () { busy = false; });
@@ -873,19 +763,18 @@
   window.addEventListener('resize', function () {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(function () {
-      var fm = mode === 'edge' ? MIN_Z : 0.35;
-      if (!touched) { if (mode !== 'edge') relayout(); reposition(); fit(fm); } else if (offscreen()) fit(fm);
+      if (!touched) { if (mode !== 'edge') relayout(); reposition(); home(); } else if (offscreen()) home();
     }, 150);
   });
 
   try { mode = new URLSearchParams(location.search).get('view') || localStorage.getItem(modeKey) || 'edge'; } catch (e) { /* default */ }
   if (mode !== 'zones') mode = 'edge';
-  storeKey = storeBase + (mode === 'edge' ? ':edge' : '');
+  storeKey = storeBase + (mode === 'edge' ? ':edge2' : '');
   root.querySelectorAll('[data-z^="v-"]').forEach(function (b) { b.classList.toggle('on', b.dataset.z === 'v-' + mode); });
   savedPos = loadPos();
   try { linksOn = localStorage.getItem(linksKey) !== '0'; } catch (e) { /* default on */ }
   setLinks(linksOn);
   rebuild();
-  if (loadCam() && !offscreen()) { touched = true; apply(); } else fit(mode === 'edge' ? MIN_Z : 0.35);
+  if (loadCam() && !offscreen()) { touched = true; apply(); } else home();
   window.addEventListener('pagehide', function () { save(); try { localStorage.setItem(posKey, JSON.stringify(savedPos)); } catch (e) { /* private mode */ } });
 })();
