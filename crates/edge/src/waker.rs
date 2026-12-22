@@ -227,6 +227,8 @@ impl Waker {
         for route in &mut routes {
             if entries.get(&route.host.to_ascii_lowercase()).is_some_and(|entry| entry.asleep) {
                 route.upstreams = vec![self.0.addr.clone()];
+                // The waker is a local service, not a container: it is served directly.
+                route.client_ip = Default::default();
             }
         }
         self.replace(entries);

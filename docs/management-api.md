@@ -114,6 +114,22 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
   colon, quote or backslash. The hash is part of `spec` and so visible to `read` tokens: it is a
   hash, but treat it as a secret. Other hosts and workloads get none of it, and a route whose edge
   options cannot be read is not served at all (it never falls back to "no password").
+- `spec.client_ip_mode`: `"header"` (default) or `"transparent"`; anything else is a 400. In header
+  mode the container's peer address is the host and the visitor is in `X-Forwarded-For`, which holds
+  the visitor's address only: the edge deletes whatever the client sent (Caddy runs with no trusted
+  proxies). In `transparent` mode the edge hands the request to a local hop (HAProxy, host network,
+  `ENGINE_HOP=true`) that connects to the container **from the visitor's address**, so
+  `getpeername`, an nginx `$remote_addr` or a per-IP rate limit see the visitor without reading a
+  header. `X-Forwarded-For` and `X-Real-IP` carry the visitor's address too. Limits: IPv4 visitors
+  only (an IPv6 or private-network visitor is served through the host's address, with the header
+  still right); web traffic only (raw TCP/UDP port slots are not covered); the host step in
+  [prod-install.md](prod-install.md) step 19 must be done, and **it fails closed**: while the host
+  rules are missing or the hop does not run the current configuration, the transparent workload's
+  hosts answer `503` (`Retry-After: 30`) and the edge logs `transparent client IP cannot be
+  served`; they are never served in header mode. A workload's routes then point at the container's
+  address on the `engine` network instead of its loopback port (visible in `engine.routes`); health
+  probes still go to the published loopback port. Changing the mode moves the routes within one
+  controller pass, without a new release.
 
 **Scopes.** `read` (every `GET` except tokens and audit), `deploy` (deploy, restart, rollback,
 stop, start, cancel a build, queue a shadow build), `write` (create, change, delete workloads; replace environment variables), `admin`

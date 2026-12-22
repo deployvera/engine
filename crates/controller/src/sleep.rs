@@ -285,7 +285,7 @@ async fn wake<R: Runtime>(ctx: &Ctx<'_, R>, id: &str, start: bool) -> Result<(),
             let health = &workload.spec.health;
             let timeout = Duration::from_secs(health.timeout_seconds);
             match start_and_check(ctx.runtime, &kept, &health.path, timeout).await {
-                Ok(instance) => upstream = instance.upstream(),
+                Ok(instance) => upstream = instance.route_upstream(workload.spec.client_ip_mode),
                 Err(error) => {
                     // The normal planner finds no running container and redeploys the live image.
                     eprintln!("{id}: the kept container did not wake up ({error}); redeploying");
@@ -350,6 +350,7 @@ mod tests {
             observed_generation: 2,
             current_release: Some(1),
             latest_release: Some("live".into()),
+            client_ip_mode: Default::default(),
         }
     }
 
@@ -438,6 +439,7 @@ mod tests {
                 release: 1,
                 running,
                 host_port: Some(40_000),
+                address: None,
             }],
             routes: vec![],
         }
@@ -463,6 +465,7 @@ mod tests {
                 release: 1,
                 running: true,
                 host_port: Some(40_000 + n),
+                address: None,
             })
             .collect();
         let crowd = Snapshot { views, pending: HashSet::new(), instances, routes: vec![] };

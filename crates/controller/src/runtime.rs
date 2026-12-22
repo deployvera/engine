@@ -7,8 +7,9 @@
 use bollard::Docker;
 use bollard::errors::Error as DockerError;
 use bollard::models::{
-    ContainerCreateBody, ContainerSummaryStateEnum, HostConfig, HostConfigLogConfig,
-    NetworkCreateRequest, PortBinding, RestartPolicy, RestartPolicyNameEnum,
+    ContainerCreateBody, ContainerInspectResponse, ContainerSummaryNetworkSettings,
+    ContainerSummaryStateEnum, HostConfig, HostConfigLogConfig, NetworkCreateRequest, PortBinding,
+    RestartPolicy, RestartPolicyNameEnum,
 };
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectContainerOptions,
@@ -16,7 +17,7 @@ use bollard::query_parameters::{
     LogsOptionsBuilder, RemoveContainerOptionsBuilder, RemoveImageOptions, StartContainerOptions,
     StopContainerOptionsBuilder,
 };
-use contract::model::is_engine_image;
+use contract::model::{ClientIpMode, is_engine_image};
 use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -85,11 +86,23 @@ pub struct Instance {
     pub running: bool,
     /// Port published on the host's loopback address.
     pub host_port: Option<u16>,
+    /// `ip:port` of the container on the `engine` network (what the transparent hop dials).
+    pub address: Option<String>,
 }
 
 impl Instance {
     pub fn upstream(&self) -> Option<String> {
         self.host_port.map(|port| format!("{HOST_ADDRESS}:{port}"))
+    }
+
+    /// The address the workload's routes point at. A transparent workload is routed to the
+    /// container's own address; without one it keeps the loopback upstream, which the edge
+    /// refuses for a transparent route (503, fail closed) rather than serving it as header mode.
+    pub fn route_upstream(&self, mode: ClientIpMode) -> Option<String> {
+        match mode {
+            ClientIpMode::Transparent => self.address.clone().or_else(|| self.upstream()),
+            ClientIpMode::Header => self.upstream(),
+        }
     }
 }
 
@@ -277,11 +290,40 @@ impl DockerRuntime {
         }
     }
 
-    async fn published_port(&self, id: &str, key: &str) -> Option<u16> {
-        let info = self.docker.inspect_container(id, None::<InspectContainerOptions>).await.ok()?;
-        let bindings = info.network_settings?.ports?.get(key)?.clone()?;
-        bindings.into_iter().find_map(|binding| binding.host_port?.parse().ok())
+    /// The published loopback port and the address on the `engine` network of a container.
+    async fn published(&self, id: &str) -> (Option<u16>, Option<String>) {
+        match self.docker.inspect_container(id, None::<InspectContainerOptions>).await {
+            Ok(info) => published_of(&info),
+            Err(_) => (None, None),
+        }
     }
+}
+
+/// The container's IPv4 address on the `engine` network.
+fn address_on_network(settings: &Option<ContainerSummaryNetworkSettings>) -> Option<String> {
+    let endpoint = settings.as_ref()?.networks.as_ref()?.get(NETWORK)?;
+    endpoint.ip_address.clone().filter(|ip| !ip.is_empty())
+}
+
+/// Host port and `ip:container-port` of the first published port of an inspected container. The
+/// port of an address comes from the container's side of the binding.
+fn published_of(info: &ContainerInspectResponse) -> (Option<u16>, Option<String>) {
+    let Some(settings) = info.network_settings.as_ref() else { return (None, None) };
+    let Some((key, host_port)) = settings.ports.iter().flatten().find_map(|(key, bindings)| {
+        let host_port =
+            bindings.iter().flatten().find_map(|b| b.host_port.as_ref()?.parse().ok())?;
+        Some((key, host_port))
+    }) else {
+        return (None, None);
+    };
+    let ip = settings
+        .networks
+        .as_ref()
+        .and_then(|networks| networks.get(NETWORK))
+        .and_then(|endpoint| endpoint.ip_address.clone())
+        .filter(|ip| !ip.is_empty());
+    let container_port = key.split('/').next().and_then(|port| port.parse::<u16>().ok());
+    (Some(host_port), ip.zip(container_port).map(|(ip, port)| format!("{ip}:{port}")))
 }
 
 impl Runtime for DockerRuntime {
@@ -345,13 +387,14 @@ impl Runtime for DockerRuntime {
             let _ = self.remove(&created.id).await;
             return Err(format!("starting container: {error}"));
         }
-        let host_port = self.published_port(&created.id, &key).await;
+        let (host_port, address) = self.published(&created.id).await;
         Ok(Instance {
             id: created.id,
             workload: spec.workload.clone(),
             release: spec.release,
             running: true,
             host_port,
+            address,
         })
     }
 
@@ -388,15 +431,8 @@ impl Runtime for DockerRuntime {
             .inspect_container(&instance.id, None::<InspectContainerOptions>)
             .await
             .map_err(describe)?;
-        let host_port = info
-            .network_settings
-            .and_then(|settings| settings.ports)
-            .into_iter()
-            .flatten()
-            .filter_map(|(_, bindings)| bindings)
-            .flatten()
-            .find_map(|binding| binding.host_port?.parse().ok());
-        Ok(Instance { running: true, host_port, ..instance.clone() })
+        let (host_port, address) = published_of(&info);
+        Ok(Instance { running: true, host_port, address, ..instance.clone() })
     }
 
     async fn inbound_connections(&self, id: &str, port: u16) -> Result<usize, String> {
@@ -431,16 +467,19 @@ impl Runtime for DockerRuntime {
             .into_iter()
             .filter_map(|container| {
                 let labels = container.labels?;
+                let published = container
+                    .ports
+                    .as_ref()
+                    .and_then(|ports| ports.iter().find(|port| port.public_port.is_some()));
                 Some(Instance {
                     id: container.id?,
                     workload: labels.get(LABEL_WORKLOAD)?.clone(),
                     release: labels.get(LABEL_RELEASE)?.parse().ok()?,
                     running: matches!(container.state, Some(ContainerSummaryStateEnum::RUNNING)),
-                    host_port: container
-                        .ports
-                        .unwrap_or_default()
-                        .iter()
-                        .find_map(|port| port.public_port),
+                    host_port: published.and_then(|port| port.public_port),
+                    address: published
+                        .zip(address_on_network(&container.network_settings))
+                        .map(|(port, ip)| format!("{ip}:{}", port.private_port)),
                 })
             })
             .collect())

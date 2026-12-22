@@ -87,6 +87,10 @@ async fn containers_start_locked_down_and_cannot_reach_each_other() {
     // right reason) but a neighbour's does not.
     let b_ip = inspect(&b.id, "{{(index .NetworkSettings.Networks \"engine\").IPAddress}}");
     assert!(!b_ip.is_empty());
+    // The address a transparent route points at: the container's own, on the engine network.
+    assert_eq!(b.address.as_deref(), Some(format!("{b_ip}:8080").as_str()));
+    let listed = runtime.list().await.unwrap();
+    assert_eq!(listed.iter().find(|i| i.id == b.id).unwrap().address, b.address);
     assert!(
         docker(&[
             "exec",

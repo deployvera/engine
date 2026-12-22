@@ -64,6 +64,7 @@ async fn only_the_hosts_of_a_workload_with_edge_options_get_them() {
         automatic_https: false,
         on_demand_ask: None,
         internal_ca: false,
+        hop: None,
     };
     let (document, skipped) = caddy::render(&routes, &options);
     assert!(!skipped.iter().any(|host| host.contains("edge-opts")));

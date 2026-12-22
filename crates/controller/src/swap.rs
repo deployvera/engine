@@ -149,6 +149,7 @@ mod tests {
                 release: spec.release,
                 running: true,
                 host_port: Some(40_000),
+                address: None,
             })
         }
         async fn stop(&self, id: &str, _grace: Duration) -> Result<(), String> {
@@ -238,6 +239,7 @@ mod tests {
             release,
             running: true,
             host_port: None,
+            address: None,
         };
         retire(&runtime, &[old(1), old(0)], Duration::from_millis(1), &log).await;
         assert_eq!(*runtime.stopped.lock().unwrap(), ["c-1", "c-0"]);

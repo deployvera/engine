@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Translates the routing table into Caddy's JSON configuration and loads it.
 
-use contract::model::Edge;
+use crate::hop::{self, Link};
+use contract::model::{ClientIpMode, Edge};
 use serde_json::{Value, json};
 use std::cmp::Ordering;
 
@@ -12,6 +13,8 @@ pub struct Route {
     pub host: String,
     pub upstreams: Vec<String>,
     pub edge: Edge,
+    /// `spec.client_ip_mode` of the owning workload (`Header` for a hand-written route).
+    pub client_ip: ClientIpMode,
 }
 
 impl Route {
@@ -20,6 +23,7 @@ impl Route {
             host: host.to_owned(),
             upstreams: upstreams.iter().map(|upstream| (*upstream).to_owned()).collect(),
             edge: Edge::default(),
+            client_ip: ClientIpMode::Header,
         }
     }
 }
@@ -36,6 +40,8 @@ pub struct Options {
     pub on_demand_ask: Option<String>,
     /// Sign with Caddy's own local CA instead of ACME (tests and private networks only).
     pub internal_ca: bool,
+    /// The transparent hop (`None`: no route may use it, transparent routes answer 503).
+    pub hop: Option<Link>,
 }
 
 fn upstream_is_valid(upstream: &str) -> bool {
@@ -63,6 +69,73 @@ fn match_order(a: &str, b: &str) -> Ordering {
     }
 }
 
+/// What answers a transparent route while the hop cannot be used.
+fn unavailable() -> Value {
+    json!({
+        "handler": "static_response",
+        "status_code": 503,
+        "headers": { "Retry-After": ["30"], "Cache-Control": ["no-store"] },
+        "body": "This site is temporarily unavailable.\n"
+    })
+}
+
+fn reverse_proxy(dials: &[String], extra_request_headers: Option<Value>) -> Value {
+    let upstreams: Vec<Value> = dials.iter().map(|dial| json!({ "dial": dial })).collect();
+    let mut handler = json!({
+        "handler": "reverse_proxy",
+        "upstreams": upstreams,
+        "load_balancing": {
+            "selection_policy": { "policy": "round_robin" },
+            "try_duration": "3s"
+        },
+        "health_checks": { "passive": { "fail_duration": "30s", "max_fails": 3 } },
+        // Caddy keeps an idle upstream connection for 2 minutes by default, and the
+        // controller reads every established connection as "somebody is connected".
+        "transport": { "protocol": "http", "keep_alive": { "idle_timeout": "30s" } }
+    });
+    if let Some(set) = extra_request_headers {
+        handler["headers"] = json!({ "request": { "set": set } });
+    }
+    handler
+}
+
+/// The handler that sends the request on. A header route dials its containers. A transparent
+/// route dials the hop with the token that names its containers (set, so a value sent by the
+/// client is replaced), and without a usable hop it answers 503: never the header-mode path.
+///
+/// No `trusted_proxies` anywhere (server or handler): Caddy is the first hop, so it deletes the
+/// client's `X-Forwarded-For` and sends its own, the peer address, which the hop reads.
+fn proxy_handler(route: &Route, options: &Options) -> Value {
+    match route.client_ip {
+        ClientIpMode::Header => reverse_proxy(&route.upstreams, None),
+        ClientIpMode::Transparent => {
+            match options
+                .hop
+                .as_ref()
+                .and_then(|link| Some((link, link.group_for(&route.upstreams)?)))
+            {
+                Some((link, group)) => reverse_proxy(
+                    std::slice::from_ref(&link.dial),
+                    Some(json!({ (hop::SIG_HEADER): [group.token] })),
+                ),
+                None => unavailable(),
+            }
+        }
+    }
+}
+
+/// The hosts of transparent routes that cannot be served through the hop right now.
+pub fn transparent_unavailable(routes: &[Route], options: &Options) -> Vec<String> {
+    routes
+        .iter()
+        .filter(|route| is_valid(route) && route.client_ip == ClientIpMode::Transparent)
+        .filter(|route| {
+            !options.hop.as_ref().is_some_and(|link| link.group_for(&route.upstreams).is_some())
+        })
+        .map(|route| route.host.clone())
+        .collect()
+}
+
 /// Builds the Caddy configuration. Returns it with the hosts of the routes that were skipped
 /// because they are invalid or duplicated. Output is deterministic (see [`match_order`]).
 pub fn render(routes: &[Route], options: &Options) -> (Value, Vec<String>) {
@@ -80,8 +153,6 @@ pub fn render(routes: &[Route], options: &Options) -> (Value, Vec<String>) {
     let routes: Vec<Value> = valid
         .iter()
         .map(|route| {
-            let upstreams: Vec<Value> =
-                route.upstreams.iter().map(|dial| json!({ "dial": dial })).collect();
             // Headers first, so that the 401 of the authentication carries them too.
             let mut handle: Vec<Value> = Vec::new();
             if route.edge.hides(&route.host) {
@@ -100,18 +171,7 @@ pub fn render(routes: &[Route], options: &Options) -> (Value, Vec<String>) {
                     }}
                 }));
             }
-            handle.push(json!({
-                    "handler": "reverse_proxy",
-                    "upstreams": upstreams,
-                    "load_balancing": {
-                        "selection_policy": { "policy": "round_robin" },
-                        "try_duration": "3s"
-                    },
-                    "health_checks": { "passive": { "fail_duration": "30s", "max_fails": 3 } },
-                    // Caddy keeps an idle upstream connection for 2 minutes by default, and the
-                    // controller reads every established connection as "somebody is connected".
-                    "transport": { "protocol": "http", "keep_alive": { "idle_timeout": "30s" } }
-            }));
+            handle.push(proxy_handler(route, options));
             json!({
                 "match": [{ "host": [route.host] }],
                 "handle": handle,
@@ -180,6 +240,7 @@ mod tests {
             automatic_https: false,
             on_demand_ask: None,
             internal_ca: false,
+            hop: None,
         }
     }
 
@@ -423,5 +484,111 @@ mod tests {
         let text = document.to_string();
         assert!(!text.contains("X-Robots-Tag") && !text.contains("authentication"));
         assert_eq!(handlers(&document, "a.example.com"), ["reverse_proxy"]);
+    }
+
+    const KEY: &str = "0123456789abcdef0123456789abcdef-test-key";
+
+    fn transparent(host: &str, upstreams: &[&str]) -> Route {
+        Route { client_ip: ClientIpMode::Transparent, ..Route::new(host, upstreams) }
+    }
+
+    fn with_hop(usable: bool) -> Options {
+        let state = hop::parse_state("subnet=172.30.0.0/16\ngateway=172.30.0.1\n").unwrap();
+        Options {
+            hop: Some(Link {
+                dial: "127.0.0.1:19180".into(),
+                key: hop::Key::from_secret(KEY).unwrap(),
+                state: usable.then_some(state),
+            }),
+            ..options()
+        }
+    }
+
+    fn proxy_of(document: &Value, host: &str) -> Value {
+        let routes = document["apps"]["http"]["servers"]["engine"]["routes"].as_array().unwrap();
+        let route = routes.iter().find(|r| r["match"][0]["host"][0] == host).unwrap();
+        route["handle"].as_array().unwrap().last().unwrap().clone()
+    }
+
+    #[test]
+    fn a_transparent_route_dials_the_hop_with_the_token_of_its_containers() {
+        let routes = [
+            transparent("t.example.com", &["172.30.0.6:3000", "172.30.0.5:3000"]),
+            route("h.example.com", &["127.0.0.1:40001"]),
+        ];
+        let options = with_hop(true);
+        let (document, skipped) = render(&routes, &options);
+        assert!(skipped.is_empty() && transparent_unavailable(&routes, &options).is_empty());
+
+        let proxy = proxy_of(&document, "t.example.com");
+        assert_eq!(proxy["handler"], "reverse_proxy");
+        assert_eq!(proxy["upstreams"], json!([{ "dial": "127.0.0.1:19180" }]));
+        let key = hop::Key::from_secret(KEY).unwrap();
+        let signed = proxy["headers"]["request"]["set"][hop::SIG_HEADER][0].as_str().unwrap();
+        let targets = ["172.30.0.5:3000".to_owned(), "172.30.0.6:3000".to_owned()];
+        assert!(hop::verify(&key, &targets, signed), "the token names exactly these containers");
+        assert!(!hop::verify(&key, &targets[..1], signed));
+        // the containers themselves are not in the Caddy document; the key never is
+        let text = document.to_string();
+        assert!(!text.contains("172.30.0.5") && !text.contains(KEY));
+        assert_eq!(text.matches(hop::SIG_HEADER).count(), 1, "only the transparent route");
+
+        // the header route is exactly what it was, with no hop header
+        let plain = proxy_of(&document, "h.example.com");
+        assert_eq!(plain["upstreams"], json!([{ "dial": "127.0.0.1:40001" }]));
+        assert!(plain.get("headers").is_none());
+    }
+
+    #[test]
+    fn the_public_server_never_trusts_forwarded_headers() {
+        // Caddy is the first hop: without trusted_proxies it replaces X-Forwarded-For with the
+        // peer address, which is what the hop reads. A trusted range here would let a client
+        // choose the address the container sees.
+        let routes = [transparent("t.example.com", &["172.30.0.5:3000"])];
+        for options in [with_hop(true), with_hop(false), options()] {
+            let (document, _) = render(&routes, &options);
+            let text = document.to_string();
+            for forbidden in ["trusted_proxies", "client_ip_headers", "X-Forwarded-For"] {
+                assert!(!text.contains(forbidden), "{forbidden}");
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_usable_hop_a_transparent_route_answers_503_and_never_falls_back() {
+        let routes = [
+            transparent("t.example.com", &["172.30.0.5:3000"]),
+            transparent("loopback.example.com", &["127.0.0.1:40001"]),
+            transparent("outside.example.com", &["10.9.9.9:80"]),
+            route("h.example.com", &["127.0.0.1:40002"]),
+        ];
+        // rules missing / hop not confirmed, hop switched off, and a route whose upstream is no
+        // container of the engine network (a loopback upstream, the header-mode address)
+        for options in [with_hop(false), options()] {
+            let (document, _) = render(&routes, &options);
+            for host in ["t.example.com", "loopback.example.com", "outside.example.com"] {
+                let handler = proxy_of(&document, host);
+                assert_eq!(handler["handler"], "static_response", "{host}");
+                assert_eq!(handler["status_code"], 503);
+            }
+            assert_eq!(proxy_of(&document, "h.example.com")["handler"], "reverse_proxy");
+            assert!(!document.to_string().contains("127.0.0.1:40001"));
+            assert_eq!(transparent_unavailable(&routes, &options).len(), 3);
+        }
+        let (document, _) = render(&routes, &with_hop(true));
+        assert_eq!(proxy_of(&document, "t.example.com")["handler"], "reverse_proxy");
+        assert_eq!(proxy_of(&document, "loopback.example.com")["status_code"], 503);
+        assert_eq!(proxy_of(&document, "outside.example.com")["status_code"], 503);
+    }
+
+    #[test]
+    fn auth_and_robots_still_come_before_the_hop() {
+        let mut locked = transparent("l.example.com", &["172.30.0.5:3000"]);
+        locked.edge = with_edge("x", true, true).edge;
+        let (document, _) = render(&[locked], &with_hop(false));
+        assert_eq!(
+            handlers(&document, "l.example.com"),
+            ["headers", "authentication", "static_response"]
+        );
     }
 }

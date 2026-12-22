@@ -331,6 +331,63 @@ have not been read, so how the copy should join them (and with which encryption)
 that after reading them. Until then the only copies are on this machine. The restore drill of
 [prod-demo.md](prod-demo.md) section 6 follows.
 
+**19. Transparent client IP (optional, per workload).** Gives a workload with
+`spec.client_ip_mode = "transparent"` the visitor's address as the peer address of its connections
+(per-IP rate limits that read `getpeername`). Skip it and nothing changes: the mode is then refused
+at the edge (those hosts answer 503), the default `header` mode does not need it.
+
+*Topology.* The hop trusts the address Caddy sees as the visitor, which is right only while Caddy
+is the first hop, that is, when it listens on 80/443 itself (after cutover). Behind another proxy
+(the demo's Traefik in front of the edge) Caddy sees that proxy and the container would not see
+the visitor; do not enable the mode there, or first decide which proxy ranges Caddy may trust
+(`trusted_proxies`, not part of this change; a test asserts it is not set).
+
+*What it changes on the host* (all of it removed by `apply.sh remove` and `systemctl disable`):
+policy routing (`ip rule pref 5110 fwmark 0x10000000/0x10000000 lookup 1530`, table 1530 holds
+`local 0.0.0.0/0 dev lo` and the engine subnet), one mangle chain `ENGINE_HOP_DIVERT` with one jump
+at position 1 of `mangle/PREROUTING`, one HAProxy container `engine-hop` in the host network (listens
+on `127.0.0.1:19180` and `:19181` only), three small files under `/var/lib/engine/hop`, `/run/engine-hop/ready`.
+Check first that the mark, the table and the preference are free: `ip rule; ip route show table all;
+iptables -t mangle -S`. If the platform's own transparent web IP runs on this host, its mark
+(`0x20000000`), table (1520) and preference (5100) differ; keep them different. IPv4 only: `apply.sh`
+refuses an `engine` network with IPv6.
+
+```sh
+cd /root/engine-install/transparent-ip      # ops/transparent-ip/ of the release
+install -m 0755 apply.sh /usr/local/sbin/engine-hop-apply
+install -m 0644 engine-hop-apply.service engine-hop-apply.timer engine-hop.service \
+  engine-hop-reload.path engine-hop-reload.service /etc/systemd/system/
+install -D -m 0644 90-engine-foreign.conf /etc/systemd/networkd.conf.d/90-engine-foreign.conf
+docker pull haproxy:3.2-alpine
+HOP_IMAGE=$(docker image inspect --format '{{index .RepoDigests 0}}' haproxy:3.2-alpine)
+printf 'ENGINE_HOP_IMAGE=%s\n' "$HOP_IMAGE" > /etc/engine/hop.env && chmod 0600 /etc/engine/hop.env
+install -d -o engine -g engine -m 0750 /var/lib/engine/hop
+# the secret: written once into the edge's environment, never printed
+printf 'ENGINE_HOP=true\nENGINE_HOP_KEY=%s\n' "$(openssl rand -hex 32)" >> /etc/engine/engine.env
+systemctl daemon-reload
+systemctl start engine-hop-apply.service && cat /run/engine-hop/ready      # subnet= and gateway=
+systemctl enable --now engine-hop-apply.timer engine-hop-reload.path
+systemctl restart engine-edge       # reads ENGINE_HOP; networkd's drop-in applies at its next restart
+```
+
+The edge starts the hop by itself: when the first transparent workload exists it writes
+`/var/lib/engine/hop/haproxy.cfg` and `targets.map`, the path unit starts or reloads `engine-hop`,
+and only after the hop reports that generation does the edge point Caddy at it.
+
+*Test (a throw-away workload of yours, then from outside the host):*
+`api -X PATCH $B/<id> -d '{"spec":{"client_ip_mode":"transparent"}}'` (the controller moves the
+routes within a pass); `curl -sS https://<host>/` against an app that prints its peer address
+(`getpeername`, or `ss -tn` inside the container) shows your address; with a forged header,
+`curl -H 'X-Forwarded-For: 6.6.6.6' ...`, it still shows yours. Fail-closed check: `engine-hop-apply remove`
+(or `systemctl stop engine-hop-apply.timer; rm /run/engine-hop/ready`), wait for the next edge
+sync (at most `ENGINE_EDGE_RESYNC_SECS`, 60 s) and the host answers `503`, with `transparent
+client IP is off` in the edge's journal; back to normal after `systemctl start engine-hop-apply`.
+Back to header mode: PATCH the spec back, or `ENGINE_HOP=` off and restart the edge.
+
+Rehearsal without the server: `ops/transparent-ip/tests/e2e.sh` runs the real configuration, rules
+and a container-like namespace in a privileged throw-away container (needs a kernel with
+`xt_socket`; not part of the gate). The unit files and the reload path are **not** exercised by it.
+
 ## Expected changes on the server
 
 | Kind | What |
@@ -341,6 +398,7 @@ that after reading them. Until then the only copies are on this machine. The res
 | Listening | `127.0.0.1:5433` (Postgres), `127.0.0.1:2019` (Caddy admin), `127.0.0.1:18080` (API), `<tailnet>:8081` (admin UI), `<proxy gateway>:8088` (edge), one `127.0.0.1:<ephemeral>` per running demo container. Nothing on a public address, nothing on 80/443, nothing on `127.0.0.1:8081` |
 | Reverse proxy | one file, `engine-demo.yaml`, in the proxy's dynamic directory; two per-host certificates through the existing resolver (two ACME orders) |
 | Firewall | chain `DV_ENGINE_EDGE_IN` and one jump to it at position 1 of INPUT (iptables); nothing else in the firewall changes |
+| Transparent client IP (step 19, optional) | `/usr/local/sbin/engine-hop-apply`, `engine-hop-apply.{service,timer}`, `engine-hop.service`, `engine-hop-reload.{path,service}`, `/etc/engine/hop.env`, `/etc/systemd/networkd.conf.d/90-engine-foreign.conf`, `/var/lib/engine/hop/`, `/run/engine-hop/ready`; two lines in `engine.env`; container `engine-hop` (HAProxy, host network, loopback ports 19180/19181); ip rule 5110, table 1530, mangle chain `ENGINE_HOP_DIVERT` |
 | Not changed | the platform's database, Coolify, Traefik's own configuration, the rest of the firewall, sysctl, cron, other timers, the proxy's networks |
 
 ## Disk
