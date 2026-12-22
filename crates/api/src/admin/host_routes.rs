@@ -80,7 +80,7 @@ pub async fn container_page(
     };
     let (owners, status) = owners_of(&admin, &snapshot).await;
     let owner = found.resource_uuid.as_ref().and_then(|uuid| owners.get(uuid));
-    let body = host::container_page(found, owner, status, &me.csrf);
+    let body = host::container_page(found, owner, status, &me.csrf, &admin.protected);
     Ok(page(&me, "host", &found.name, &body))
 }
 
@@ -299,8 +299,14 @@ pub async fn post_action(
         .then(|| snapshot.containers.iter().find(|c| c.id == form.container))
         .flatten();
     let recent = store::accepted_last_minute(&client, &me.actor.name).await.map_err(failed)?;
-    let decision =
-        host::decide(me.actor.allows(Scope::Admin), &form.action, found, &form.confirm, recent);
+    let decision = host::decide(
+        me.actor.allows(Scope::Admin),
+        &form.action,
+        found,
+        &form.confirm,
+        recent,
+        &admin.protected,
+    );
     match (decision, found) {
         (Decision::Accept, Some(container)) => {
             store::insert_action(

@@ -22,6 +22,9 @@
 //! - `ENGINE_SERVER_LOCATION`: where the server stands, `latitude,longitude` in decimal degrees
 //!   (for example `52.5,13.4`); the Erişim map draws a line from each country to it. Unset: no
 //!   lines. A value that is not a valid pair stops the start.
+//! - `ENGINE_PROTECTED_RESOURCES`: comma-separated Coolify resource uuids the admin UI never
+//!   starts, stops or restarts (unset: none). A malformed value stops the start. Give
+//!   `engine-controller` the same value.
 //! - `DEPLOYVERA_OWNER_LOOKUP_URL`, `DEPLOYVERA_OWNER_LOOKUP_TOKEN` (both or neither): where the
 //!   admin Host pages ask which DeployVera customer owns a Coolify resource (`http://` internal
 //!   address). Unset: the lookup is off.
@@ -53,11 +56,14 @@ async fn serve() -> Result<(), String> {
     };
     let allow_local = std::env::var("ENGINE_ALLOW_LOCAL_SOURCES").as_deref() == Ok("true");
 
+    let protected = contract::host::protected_from_env()?;
+
     // Checked before anything is opened, so a bad address stops the daemon at start-up.
     let admin = match std::env::var("ENGINE_ADMIN_LISTEN") {
         Ok(listen) => {
             let hosts = std::env::var("ENGINE_ADMIN_ALLOWED_HOSTS").ok();
-            let settings = api::admin::settings(&listen, hosts.as_deref())?;
+            let settings = api::admin::settings(&listen, hosts.as_deref())?
+                .with_protected_resources(protected);
             // Both or neither: a URL without its token (or the reverse) is a mistake, not "off".
             let lookup = (
                 std::env::var("DEPLOYVERA_OWNER_LOOKUP_URL"),

@@ -228,6 +228,13 @@ reason, enforced by the API and again by the controller, by container name first
 `tailnet`, and every container carrying the engine's own labels (engine workloads belong to the
 controller; use the management API).
 
+**Your own list.** If the platform itself runs as ordinary Coolify resources (a website, an API),
+put their resource uuids in `ENGINE_PROTECTED_RESOURCES` (comma separated) so one wrong click
+cannot take them down: every container of a listed resource is shown disabled ("part of the
+platform itself: act on it in Coolify") and refused. Set the same value for `engine-api` and
+`engine-controller` and restart both; either one alone still refuses, but only the API draws the
+buttons disabled. Unset or empty means none; a malformed entry stops the daemon at start-up.
+
 ### Which customer owns a container (on demand, nothing stored)
 
 The engine has no access to the DeployVera database and keeps no copy. When a Host page is rendered

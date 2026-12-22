@@ -180,8 +180,14 @@ pub const PROTECTED_NAMES: [&str; 5] =
 /// wrong `kind` in a snapshot cannot unprotect anything: `coolify`, `coolify-*` (the five named
 /// above and every other core container), `engine`, `engine-*` (the engine's own Postgres
 /// included), any name containing `tailscale` or `tailnet`, and every container carrying the
-/// engine's own labels (`Kind::Engine`, controlled by the controller).
-pub fn protected_reason(name: &str, kind: Kind) -> Option<&'static str> {
+/// engine's own labels (`Kind::Engine`, controlled by the controller). Besides these, every
+/// container of a resource the operator listed (`listed`, see [`protected_from_env`]).
+pub fn protected_reason(
+    name: &str,
+    kind: Kind,
+    resource_uuid: Option<&str>,
+    listed: &[String],
+) -> Option<&'static str> {
     let lower = name.trim_start_matches('/').to_ascii_lowercase();
     if PROTECTED_NAMES.contains(&lower.as_str()) || lower.starts_with("coolify-") {
         return Some("Coolify core container: stopping it takes the platform down");
@@ -195,7 +201,36 @@ pub fn protected_reason(name: &str, kind: Kind) -> Option<&'static str> {
     match kind {
         Kind::Engine => Some("engine workload: the controller owns it, use the management API"),
         Kind::CoolifyCore => Some("Coolify core container: stopping it takes the platform down"),
-        _ => None,
+        _ => resource_uuid
+            .filter(|uuid| listed.iter().any(|one| one == uuid))
+            .map(|_| "part of the platform itself: act on it in Coolify"),
+    }
+}
+
+/// The environment variable naming the Coolify resources the admin UI must never act on. Both
+/// `engine-api` and `engine-controller` read it, so either one alone still refuses.
+pub const PROTECTED_RESOURCES_VAR: &str = "ENGINE_PROTECTED_RESOURCES";
+
+/// Comma-separated Coolify resource uuids; empty is none.
+pub fn parse_protected(value: &str) -> Result<Vec<String>, String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            is_resource_uuid(entry).then(|| entry.to_owned()).ok_or_else(|| {
+                format!("{PROTECTED_RESOURCES_VAR}: {entry:?} is not a Coolify resource uuid")
+            })
+        })
+        .collect()
+}
+
+/// [`parse_protected`] of the variable; unset is none. A daemon stops on an error.
+pub fn protected_from_env() -> Result<Vec<String>, String> {
+    match std::env::var(PROTECTED_RESOURCES_VAR) {
+        Ok(value) => parse_protected(&value),
+        Err(std::env::VarError::NotPresent) => Ok(Vec::new()),
+        Err(_) => Err(format!("{PROTECTED_RESOURCES_VAR} is not valid text")),
     }
 }
 
@@ -437,11 +472,29 @@ mod tests {
             "my-tailnet-proxy",
             "/Coolify-DB",
         ] {
-            assert!(protected_reason(name, Kind::CoolifyApp).is_some(), "{name} must be protected");
+            assert!(
+                protected_reason(name, Kind::CoolifyApp, None, &[]).is_some(),
+                "{name} must be protected"
+            );
         }
-        assert!(protected_reason("anything", Kind::Engine).is_some());
-        assert!(protected_reason(UUID, Kind::CoolifyApp).is_none());
-        assert!(protected_reason("redis", Kind::System).is_none());
+        assert!(protected_reason("anything", Kind::Engine, None, &[]).is_some());
+        assert!(protected_reason(UUID, Kind::CoolifyApp, None, &[]).is_none());
+        assert!(protected_reason("redis", Kind::System, None, &[]).is_none());
+    }
+
+    #[test]
+    fn a_listed_resource_is_protected_and_only_that_one() {
+        let listed = parse_protected(&format!(" {UUID} ,")).unwrap();
+        assert_eq!(listed, [UUID]);
+        let reason = |uuid| protected_reason("web-1", Kind::CoolifyApp, uuid, &listed);
+        assert_eq!(reason(Some(UUID)), Some("part of the platform itself: act on it in Coolify"));
+        assert_eq!(reason(Some("zzzzzzzzzzzzzzzzzzzz9999")), None);
+        assert_eq!(reason(None), None);
+        assert!(parse_protected("").unwrap().is_empty());
+        for bad in ["short", "AAAAAAAAAAAAAAAAAAAA1111", "a;b", &format!("{UUID} {UUID}")] {
+            let error = parse_protected(&format!("{UUID},{bad}")).unwrap_err();
+            assert!(error.contains(PROTECTED_RESOURCES_VAR), "{error}");
+        }
     }
 
     #[test]

@@ -416,6 +416,7 @@ pub fn container_page(
     owner: Option<&Owner>,
     status: Lookup,
     csrf: &str,
+    listed: &[String],
 ) -> String {
     let (class, label) = state_look(container);
     let mut out = format!(
@@ -453,7 +454,7 @@ pub fn container_page(
     }
     out.push_str(owner_note(status));
     out.push_str("<h2>Actions</h2>");
-    if let Some(reason) = host::protected_reason(&container.name, container.kind) {
+    if let Some(reason) = protected(container, listed) {
         let _ = write!(
             out,
             "<p><span class=\"pill mute\">protected</span> {}</p>\
@@ -466,6 +467,12 @@ pub fn container_page(
         out.push_str(&action_form(container, action, csrf));
     }
     out
+}
+
+/// `contract::host::protected_reason` for a container of the snapshot.
+pub fn protected(container: &Container, listed: &[String]) -> Option<&'static str> {
+    let uuid = container.resource_uuid.as_deref();
+    host::protected_reason(&container.name, container.kind, uuid, listed)
 }
 
 /// The form that queues `action` through `/host/actions`; stop and restart ask for the typed name.
@@ -570,6 +577,7 @@ pub fn decide(
     container: Option<&Container>,
     confirm: &str,
     accepted_last_minute: i64,
+    listed: &[String],
 ) -> Decision {
     if !is_admin {
         return Decision::Refuse(403, "container actions need a token with the admin scope".into());
@@ -580,7 +588,7 @@ pub fn decide(
     let Some(container) = container else {
         return Decision::Refuse(404, "no such container in the latest snapshot".into());
     };
-    if let Some(reason) = host::protected_reason(&container.name, container.kind) {
+    if let Some(reason) = protected(container, listed) {
         return Decision::Refuse(403, format!("protected: {reason}"));
     }
     if action != "start" && confirm != container.name {
@@ -716,7 +724,7 @@ mod tests {
     fn decisions_enforce_scope_protection_confirmation_and_rate() {
         let app = container("web-app", Kind::CoolifyApp);
         let ok = |admin, action, c: Option<&Container>, confirm, recent| {
-            decide(admin, action, c, confirm, recent)
+            decide(admin, action, c, confirm, recent, &[])
         };
         assert_eq!(ok(true, "start", Some(&app), "", 0), Decision::Accept);
         assert_eq!(ok(true, "restart", Some(&app), "web-app", 9), Decision::Accept);
@@ -767,15 +775,23 @@ mod tests {
     #[test]
     fn the_container_page_disables_actions_for_protected_names() {
         let protected = container("coolify-db", Kind::CoolifyCore);
-        let page = container_page(&protected, None, Lookup::Ok, "c");
+        let page = container_page(&protected, None, Lookup::Ok, "c", &[]);
         assert!(
             page.contains("protected")
                 && page.contains("disabled")
                 && !page.contains("name=\"action\"")
         );
         let free = container("web-app", Kind::CoolifyApp);
-        let page =
-            container_page(&free, owners().get("aaaaaaaaaaaaaaaaaaaa1111"), Lookup::Ok, "c\"d");
+        let owners = owners();
+        let owner = owners.get("aaaaaaaaaaaaaaaaaaaa1111");
+        let listed = ["aaaaaaaaaaaaaaaaaaaa1111".to_owned()];
+        let page = container_page(&free, owner, Lookup::Ok, "c", &listed);
+        assert!(page.contains("part of the platform itself") && !page.contains("name=\"action\""));
+        assert!(matches!(
+            decide(true, "start", Some(&free), "", 0, &listed),
+            Decision::Refuse(403, _)
+        ));
+        let page = container_page(&free, owner, Lookup::Ok, "c\"d", &[]);
         assert!(
             page.contains("name=\"csrf\" value=\"c&quot;d\"") && page.contains("value=\"restart\"")
         );
