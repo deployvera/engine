@@ -140,7 +140,7 @@ pub async fn run_with(config: &Config, hosts: &Hosts, waker: Option<&Waker>) -> 
         .await
         .map_err(|error| error.to_string())?;
 
-    let http = reqwest::Client::new();
+    let http = http_client()?;
     // LISTEN is active before the first read, so no change can fall between the two.
     loop {
         let loaded = sync_once(&client, &http, config, hosts, waker).await?;
@@ -172,6 +172,12 @@ pub async fn run_with(config: &Config, hosts: &Hosts, waker: Option<&Waker>) -> 
             }
         }
     }
+}
+
+/// The client for Caddy's admin API. No connection is kept between requests: Caddy closes an idle
+/// one after 60 s, which is also the default resync, and a load sent into that close fails.
+fn http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder().pool_max_idle_per_host(0).build().map_err(|error| error.to_string())
 }
 
 /// Completes when the waker wants a workload woken; never without one.
@@ -248,5 +254,29 @@ mod tests {
         assert_eq!(mode(Some("header")).client_ip, ClientIpMode::Header);
         assert_eq!(mode(Some("transparent")).client_ip, ClientIpMode::Transparent);
         assert!(mode(Some("proxy")).upstreams.is_empty());
+    }
+
+    /// Caddy closes an idle admin connection after 60 s, the default resync interval, so a load
+    /// sent on a kept connection can meet the close. The stand-in closes on the second request.
+    #[tokio::test]
+    async fn a_load_never_reuses_a_connection_caddy_may_be_closing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let admin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut request = [0u8; 2048];
+                    let _ = stream.read(&mut request).await;
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+                    let _ = stream.read(&mut request).await;
+                });
+            }
+        });
+        let http = http_client().unwrap();
+        for _ in 0..2 {
+            caddy::apply(&http, &admin, &serde_json::json!({})).await.unwrap();
+        }
     }
 }
