@@ -254,9 +254,17 @@ async fn a_build_on_a_resource_limited_builder_loads_the_image_and_keeps_secrets
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&limits.stdout).trim(), "2147483648 128");
 
-    let dockerfile = "FROM busybox\n\
-        RUN --mount=type=secret,id=SECRET_TOKEN sh -c 'grep -q build-value-456 /run/secrets/SECRET_TOKEN && echo secret-received && echo leak-check:$(cat /run/secrets/SECRET_TOKEN)'\n";
-    let repo = repository(&[("Dockerfile", dockerfile)]);
+    // A line that differs on every run: BuildKit answers a step it has built before from its cache
+    // without running it, and then the log holds no output of the secret check below.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let dockerfile = format!(
+        "FROM busybox\n\
+        RUN echo run-{nonce}\n\
+        RUN --mount=type=secret,id=SECRET_TOKEN sh -c 'grep -q build-value-456 /run/secrets/SECRET_TOKEN && echo secret-received && echo leak-check:$(cat /run/secrets/SECRET_TOKEN)'\n"
+    );
+    let repo = repository(&[("Dockerfile", &dockerfile)]);
     let source = tempfile::tempdir().unwrap();
     fetch(repo.path(), None, source.path()).await.unwrap();
     let scratch = tempfile::tempdir().unwrap();
