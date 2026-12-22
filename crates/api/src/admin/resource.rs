@@ -16,7 +16,7 @@ use super::{Admin, Signed, customers, not_found, page};
 use crate::access::Scope;
 use axum::extract::{Extension, Path, Query, State};
 use axum::response::Response;
-use contract::host::{self, Container, Snapshot, is_resource_uuid};
+use contract::host::{Container, Snapshot, is_resource_uuid};
 use serde::Deserialize;
 use std::fmt::Write;
 
