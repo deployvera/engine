@@ -1,6 +1,6 @@
 # Managed databases
 
-The engine runs Postgres and Redis as workloads of its own, so that databases can move off
+The engine runs Postgres, Redis and Valkey as workloads of its own, so that databases can move off
 Coolify. Slices 1 (the databases) and 2 (links from applications) are built. Slices 3 to 7 are the
 design and are not built; "not verified" marks what nobody has run.
 
@@ -13,13 +13,16 @@ A database is a workload with `spec.database`:
  "limits": {"memory_mb": 1024}}}
 ```
 
-| | Postgres 16 | Postgres 18 | Redis 8 |
-|---|---|---|---|
-| Image | `postgres:16-alpine` | `postgres:18-alpine` | `redis:8-alpine` |
-| User (`uid:gid`) | `70:70` | `70:70` | `999:1000` |
-| Volume `data` mounted at | `/var/lib/postgresql/data` | `/var/lib/postgresql` | `/data` |
-| Port | 5432 | 5432 | 6379 |
-| Health command in the container | `pg_isready -h 127.0.0.1` | the same | `redis-cli ping` answers `PONG` |
+| | Postgres 16 | Postgres 18 | Redis 7, 7.2, 8 | Valkey 9 |
+|---|---|---|---|---|
+| Image | `postgres:16-alpine` | `postgres:18-alpine` | `redis:<version>-alpine` | `valkey/valkey:9-alpine` |
+| User (`uid:gid`) | `70:70` | `70:70` | `999:1000` | `999:1000` |
+| Volume `data` mounted at | `/var/lib/postgresql/data` | `/var/lib/postgresql` | `/data` | `/data` |
+| Port | 5432 | 5432 | 6379 | 6379 |
+| Health command in the container | `pg_isready -h 127.0.0.1` | the same | `redis-cli ping` answers `PONG` | `valkey-cli ping` |
+
+These are the families production runs. No MySQL, MariaDB or MongoDB. Valkey takes the same
+`REDIS_PASSWORD` and `redis://` URL.
 
 The two Postgres paths differ because the images do (`PGDATA` and `VOLUME`): mounted at
 `/var/lib/postgresql`, 16 would keep its data in an anonymous volume and lose it at the next deploy.
@@ -106,8 +109,8 @@ the same service** before linking them. Compose apps cannot link to a managed da
 
 - An app moves together with its databases: it has no private path to a database left on Coolify.
 - Postgres 16 and 18 (both are in production), official alpine images only.
-- Redis 8 only. Production has one Valkey 9 and three Redis 7 instances: **Valkey needs a decision
-  before it can move**, and the Redis 7 ones need a move to 8 (not rehearsed).
+- Redis 7, 7.2 and 8, Valkey 9 (production has `valkey:9-alpine`, `redis:7-alpine`, `redis:7.2`
+  and `redis:7.2-alpine`; the Debian `redis:7.2` one moves to the alpine image, not rehearsed).
 - No public databases. None in production is public.
 - The panel shows the connection URL from its own encrypted copy; the engine never returns it.
 - Redis data moves unless the owner says it is only a cache.

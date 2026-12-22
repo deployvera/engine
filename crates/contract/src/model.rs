@@ -340,6 +340,8 @@ fn validate_volumes(volumes: &[Volume]) -> Result<(), String> {
 pub enum DatabaseEngine {
     Postgres,
     Redis,
+    /// The fork of Redis: same protocol, variables and URL, its own image.
+    Valkey,
 }
 
 /// A managed database: the engine picks the image, port, user, volume, command and health check
@@ -348,7 +350,7 @@ pub enum DatabaseEngine {
 #[serde(deny_unknown_fields)]
 pub struct Database {
     pub engine: DatabaseEngine,
-    /// The major version: `16` or `18` (Postgres), `8` (Redis).
+    /// The image's version tag: `16`/`18` (Postgres), `7`/`7.2`/`8` (Redis), `9` (Valkey).
     pub version: String,
 }
 
@@ -362,7 +364,8 @@ impl Database {
     fn check_version(&self) -> Result<(), String> {
         let supported: &[&str] = match self.engine {
             DatabaseEngine::Postgres => &["16", "18"],
-            DatabaseEngine::Redis => &["8"],
+            DatabaseEngine::Redis => &["7", "7.2", "8"],
+            DatabaseEngine::Valkey => &["9"],
         };
         if supported.contains(&self.version.as_str()) {
             return Ok(());
@@ -370,18 +373,19 @@ impl Database {
         Err(format!("database.version must be {} for this engine", supported.join(" or ")))
     }
 
-    /// The official alpine image: the major's tag, pinned to a digest at deploy time.
+    /// The official alpine image: the version's tag, pinned to a digest at deploy time.
     pub fn image(&self) -> String {
         match self.engine {
             DatabaseEngine::Postgres => format!("postgres:{}-alpine", self.version),
             DatabaseEngine::Redis => format!("redis:{}-alpine", self.version),
+            DatabaseEngine::Valkey => format!("valkey/valkey:{}-alpine", self.version),
         }
     }
 
     pub fn port(&self) -> u16 {
         match self.engine {
             DatabaseEngine::Postgres => 5432,
-            DatabaseEngine::Redis => 6379,
+            DatabaseEngine::Redis | DatabaseEngine::Valkey => 6379,
         }
     }
 
@@ -389,7 +393,7 @@ impl Database {
     fn user(&self) -> &'static str {
         match self.engine {
             DatabaseEngine::Postgres => "70:70",
-            DatabaseEngine::Redis => "999:1000",
+            DatabaseEngine::Redis | DatabaseEngine::Valkey => "999:1000",
         }
     }
 
@@ -398,7 +402,7 @@ impl Database {
         match (self.engine, self.version.as_str()) {
             (DatabaseEngine::Postgres, "16") => "/var/lib/postgresql/data",
             (DatabaseEngine::Postgres, _) => "/var/lib/postgresql",
-            (DatabaseEngine::Redis, _) => "/data",
+            (DatabaseEngine::Redis | DatabaseEngine::Valkey, _) => "/data",
         }
     }
 
@@ -410,7 +414,7 @@ impl Database {
     pub fn password_key(&self) -> &'static str {
         match self.engine {
             DatabaseEngine::Postgres => "POSTGRES_PASSWORD",
-            DatabaseEngine::Redis => "REDIS_PASSWORD",
+            DatabaseEngine::Redis | DatabaseEngine::Valkey => "REDIS_PASSWORD",
         }
     }
 
@@ -428,6 +432,10 @@ impl Database {
     /// image that cannot initialize: a marker next to a live database would delete it.
     pub fn command(&self, memory_bytes: i64) -> Vec<String> {
         let data = self.data_path();
+        let server = match self.engine {
+            DatabaseEngine::Valkey => "valkey-server",
+            _ => "redis-server",
+        };
         let script = match self.engine {
             DatabaseEngine::Postgres => {
                 // 16 keeps its files in the mount itself by default, which leaves the marker no
@@ -448,8 +456,8 @@ impl Database {
                      exec docker-entrypoint.sh postgres\n"
                 )
             }
-            DatabaseEngine::Redis => format!(
-                "exec docker-entrypoint.sh redis-server - <<EOF\n\
+            DatabaseEngine::Redis | DatabaseEngine::Valkey => format!(
+                "exec docker-entrypoint.sh {server} - <<EOF\n\
                  requirepass $REDIS_PASSWORD\n\
                  appendonly yes\n\
                  dir {data}\n\
@@ -469,7 +477,9 @@ impl Database {
             DatabaseEngine::Postgres => {
                 format!("postgresql://postgres:{password}@{host}:{port}/postgres")
             }
-            DatabaseEngine::Redis => format!("redis://default:{password}@{host}:{port}/0"),
+            DatabaseEngine::Redis | DatabaseEngine::Valkey => {
+                format!("redis://default:{password}@{host}:{port}/0")
+            }
         }
     }
 
@@ -482,6 +492,11 @@ impl Database {
                 "sh",
                 "-c",
                 "REDISCLI_AUTH=\"$REDIS_PASSWORD\" redis-cli -h 127.0.0.1 ping | grep -qx PONG",
+            ],
+            DatabaseEngine::Valkey => &[
+                "sh",
+                "-c",
+                "REDISCLI_AUTH=\"$REDIS_PASSWORD\" valkey-cli -h 127.0.0.1 ping | grep -qx PONG",
             ],
         }
     }
@@ -1041,7 +1056,9 @@ mod tests {
         ] {
             assert!(database(&format!("{{{pg},{extra}}}")).validate().is_err(), "{extra}");
         }
-        for (engine, version) in [("postgres", "17"), ("postgres", "18.1"), ("redis", "7")] {
+        for (engine, version) in
+            [("postgres", "17"), ("postgres", "18.1"), ("redis", "6"), ("valkey", "8")]
+        {
             let json = format!(r#"{{"database":{{"engine":"{engine}","version":"{version}"}}}}"#);
             assert!(database(&json).validate().is_err(), "{engine} {version}");
         }
@@ -1050,6 +1067,23 @@ mod tests {
                 .is_err()
         );
         assert!(serde_json::to_value(Spec::default()).unwrap().get("database").is_none());
+    }
+
+    #[test]
+    fn the_redis_family_has_the_images_production_runs() {
+        for (engine, version, image, server) in [
+            (DatabaseEngine::Redis, "7", "redis:7-alpine", "redis-server"),
+            (DatabaseEngine::Redis, "7.2", "redis:7.2-alpine", "redis-server"),
+            (DatabaseEngine::Valkey, "9", "valkey/valkey:9-alpine", "valkey-server"),
+        ] {
+            let database = Database { engine, version: version.into() };
+            assert!(database.check_version().is_ok());
+            assert_eq!(database.image(), image);
+            let command = database.command(100 << 20).join(" ");
+            assert!(command.contains(&format!("docker-entrypoint.sh {server} - ")), "{command}");
+        }
+        let valkey = Database { engine: DatabaseEngine::Valkey, version: "8".into() };
+        assert!(valkey.check_version().is_err());
     }
 
     #[test]

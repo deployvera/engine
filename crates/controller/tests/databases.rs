@@ -75,7 +75,7 @@ fn write(database: &Database, container: &str, value: &str) {
             "-c",
             &format!("CREATE TABLE IF NOT EXISTS t (v text); INSERT INTO t VALUES ('{value}')"),
         ]),
-        DatabaseEngine::Redis => docker(&[
+        DatabaseEngine::Redis | DatabaseEngine::Valkey => docker(&[
             "exec",
             container,
             "sh",
@@ -95,7 +95,7 @@ fn read(database: &Database, container: &str, password: &str) -> Option<Vec<Stri
             "PGPASSWORD='{password}' psql -h \"$(hostname -i | cut -d' ' -f1)\" -U postgres -At \
              -c 'SHOW server_version' -c 'SELECT v FROM t ORDER BY ctid'"
         ),
-        DatabaseEngine::Redis => {
+        DatabaseEngine::Redis | DatabaseEngine::Valkey => {
             format!("REDISCLI_AUTH='{password}' redis-cli --raw lrange t 0 -1")
         }
     };
@@ -515,7 +515,10 @@ async fn databases_go_live_keep_their_data_and_keep_their_password_to_themselves
             for (engine, version, short) in [
                 (DatabaseEngine::Postgres, "16", "p16"),
                 (DatabaseEngine::Postgres, "18", "p18"),
+                (DatabaseEngine::Redis, "7", "r7"),
+                (DatabaseEngine::Redis, "7.2", "r72"),
                 (DatabaseEngine::Redis, "8", "r8"),
+                (DatabaseEngine::Valkey, "9", "v9"),
             ] {
                 let database = Database { engine, version: version.into() };
                 let id = format!("{short}-{:x}", now.as_nanos());
