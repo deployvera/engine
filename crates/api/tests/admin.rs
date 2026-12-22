@@ -245,7 +245,7 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
     let ok_before = audit_rows(&db, "bootstrap", 303).await;
     let signed_in = ui.login(TOKEN).await;
     assert_eq!(signed_in.status(), StatusCode::SEE_OTHER);
-    assert_eq!(signed_in.headers()["location"], "/");
+    assert_eq!(signed_in.headers()["location"], "/projects");
     let set_cookie = signed_in.headers()["set-cookie"].to_str().unwrap().to_owned();
     assert!(set_cookie.starts_with("engine_admin="), "{set_cookie}");
     for attribute in ["HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=28800"] {
@@ -295,14 +295,25 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
         "/".to_owned(),
         format!("/workloads/{id}"),
         format!("/workloads/{id}/releases/{number}"),
+        format!("/workloads/{id}?tab=environment"),
+        format!("/workloads/{id}?tab=deployments"),
+        "/projects".to_owned(),
     ] {
         let response = ui.get(&path, Some(&cookie)).await;
         assert_eq!(response.status(), StatusCode::OK, "{path}");
         assert!(response.headers()["content-type"].to_str().unwrap().starts_with("text/html"));
         pages.push((path, response.text().await.unwrap()));
     }
-    let [(_, status_page), (_, list_page), (_, canvas_page), (_, workload_page), (_, release_page)] =
-        &pages[..]
+    let [
+        (_, status_page),
+        (_, list_page),
+        (_, canvas_page),
+        (_, workload_page),
+        (_, release_page),
+        (_, env_page),
+        (_, deploys_page),
+        (_, projects_page),
+    ] = &pages[..]
     else {
         unreachable!()
     };
@@ -344,8 +355,10 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
     assert_eq!(json.status(), StatusCode::OK);
     assert!(json.text().await.unwrap().contains(&format!("engine:{id}")));
     assert!(!canvas_page.contains("<script>"));
-    assert!(workload_page.contains("API_KEY") && workload_page.contains("NPM_TOKEN"));
-    assert!(workload_page.contains("<td>build</td>") && workload_page.contains("<td>runtime</td>"));
+    assert!(env_page.contains("API_KEY") && env_page.contains("NPM_TOKEN"));
+    assert!(env_page.contains(">derleme</span>") && env_page.contains(">çalışma</span>"));
+    assert!(projects_page.contains(&format!("href=\"/workloads/{id}\"")));
+    assert_eq!(ui.get("/projects/not-a-uuid", Some(&cookie)).await.status(), StatusCode::NOT_FOUND);
     assert!(workload_page.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "source url escaped");
     assert!(release_page.contains("line one\n&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert!(release_page.contains("failed: &lt;script&gt;"));
@@ -355,7 +368,7 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
             assert!(!page.contains(secret), "{path} shows a secret");
         }
     }
-    assert!(workload_page.contains("ref-&lt;script&gt;"), "release source ref escaped");
+    assert!(deploys_page.contains("ref-&lt;script&gt;"), "release source ref escaped");
     let script = ui.get("/static/canvas.js", Some(&cookie)).await;
     assert_eq!(script.status(), StatusCode::OK);
     assert_eq!(script.headers()["content-type"], "text/javascript; charset=utf-8");

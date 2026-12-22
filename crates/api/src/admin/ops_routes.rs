@@ -453,9 +453,9 @@ pub async fn logs_page(
     Path(id): Path<String>,
 ) -> Result<Response, Response> {
     let client = admin.app.pool.get().await.map_err(failed)?;
-    if store::get_workload(&client, &id).await.map_err(failed)?.is_none() {
+    let Some(found) = store::get_workload(&client, &id).await.map_err(failed)? else {
         return Ok(not_found(&me));
-    }
+    };
     drop(client);
     let query = logs_query(false).map_err(|error| failed(error.detail()))?;
     let (tail, note) =
@@ -470,9 +470,9 @@ pub async fn logs_page(
         };
     Ok(page(
         &me,
-        "workloads",
-        &format!("Logs of {id}"),
-        &ops_view::logs_page(&id, &tail, note.as_deref()),
+        "projects",
+        &format!("{id} logları"),
+        &ops_view::logs_page(&me.csrf, can(&me), &found, &tail, note.as_deref()),
     ))
 }
 

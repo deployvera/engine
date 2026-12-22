@@ -3,7 +3,8 @@
 //! literal in this file goes through [`esc`] on its way into the page; there is no other way text
 //! gets in. Environment values are never passed to this module at all (only names and scopes).
 
-use contract::model::{EnvScope, Release, Source, Workload};
+use super::ui;
+use contract::model::{Release, Source, Workload};
 use serde_json::Value;
 
 /// Of a release log, the page shows at most this much from the end.
@@ -61,36 +62,27 @@ pub fn csrf_field(csrf: &str) -> String {
 pub fn layout(title: &str, viewer: Option<Viewer>, body: &str) -> String {
     let title = esc(title);
     let head = format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+        "<!doctype html><html lang=\"tr\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <title>{title} - engine</title><link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\"><style>{STYLE}</style></head>"
+         <title>{title} \u{b7} DeployVera motoru</title><link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\"><style>{STYLE}</style></head>"
     );
     let Some(viewer) = viewer else {
         return format!(
             "{head}<body><main class=\"login\"><h1>{title}</h1>{body}</main></body></html>"
         );
     };
-    let link = |key: &str, href: &str, label: &str| {
-        let on = if viewer.active == key { " class=\"on\"" } else { "" };
-        format!("<a href=\"{href}\"{on}>{label}</a>")
-    };
+    // A page with its own header brings its own heading; text cannot fake one, it is escaped.
+    let heading = if body.contains("<h1>") { String::new() } else { format!("<h1>{title}</h1>") };
     format!(
-        "{head}<body><div class=\"shell\"><aside class=\"side\"><div class=\"brand\"><span class=\"logo\"></span>engine</div>\
-         <nav>{}{}{}{}{}{}{}{}{}{}</nav></aside><div class=\"col\"><header class=\"top\">\
-         <form method=\"get\" action=\"/search\" class=\"find gsearch\"><input name=\"q\" type=\"search\" maxlength=\"80\" placeholder=\"search customer, domain, app\" aria-label=\"Search\"></form><span class=\"who\">{}</span><form method=\"post\" action=\"/logout\">{}\
-         <button>Sign out</button></form></header><main><h1>{title}</h1>{body}</main></div></div></body></html>",
-        link("status", "/status", "Status"),
-        link("canvas", "/", "Canvas"),
-        link("workloads", "/workloads", "Workloads"),
-        link("customers", "/customers", "Customers"),
-        link("host", "/host", "Host"),
-        link("server", "/server", "Sunucu"),
-        link("access", "/access", "Erişim"),
-        link("coolify", "/coolify", "Coolify"),
-        link("verify", "/verify", "Doğrulama"),
-        link("import", "/import", "İçe aktar"),
+        "{head}<body><div class=\"shell\"><aside class=\"side\"><a class=\"brand\" href=\"/projects\">\
+         <span class=\"logo\"></span>DeployVera motoru</a>{}</aside><div class=\"col\"><header class=\"top\">\
+         <form method=\"get\" action=\"/search\" class=\"gsearch\"><input name=\"q\" type=\"search\" maxlength=\"80\" placeholder=\"Müşteri, alan adı veya uygulama ara\" aria-label=\"Her yerde ara\"></form>\
+         <span class=\"who\">{}</span><form method=\"post\" action=\"/logout\">{}\
+         <button class=\"quiet\">{} Çıkış</button></form></header><main>{heading}{body}</main></div></div></body></html>",
+        ui::nav(viewer.active),
         esc(viewer.name),
-        csrf_field(viewer.csrf)
+        csrf_field(viewer.csrf),
+        ui::icon("out"),
     )
 }
 
@@ -120,11 +112,11 @@ pub fn release_pill(status: &str) -> String {
 }
 
 pub fn login_form(refused: bool) -> String {
-    let note = if refused { "<p class=\"bad\">The token was not accepted.</p>" } else { "" };
+    let note = if refused { "<p class=\"bad\">Bu anahtar kabul edilmedi.</p>" } else { "" };
     format!(
-        "{note}<form method=\"post\" action=\"/login\"><p>API token (read scope or more)</p>\
-         <p><input type=\"password\" name=\"token\" autocomplete=\"off\" required autofocus></p>\
-         <p><button>Sign in</button></p></form>"
+        "{note}<form method=\"post\" action=\"/login\"><p><label for=\"token\">API anahtarı</label></p>\
+         <p><input type=\"password\" id=\"token\" name=\"token\" autocomplete=\"off\" required autofocus></p>\
+         <p><button class=\"primary\">Giriş yap</button></p></form>"
     )
 }
 
@@ -189,8 +181,17 @@ pub fn state(workload: &Workload) -> String {
     }
 }
 
-fn release_link(workload: &str, release: i64) -> String {
-    format!("<a href=\"/workloads/{0}/releases/{1}\">{1}</a>", esc(workload), release)
+/// Colour and Turkish word of a workload's derived state.
+pub fn state_look(workload: &Workload) -> (&'static str, String) {
+    if workload.replicas == 0 {
+        ("mute", "Durmuş".into())
+    } else if workload.current_release.is_none() {
+        ("warn", "Henüz yayınlanmadı".into())
+    } else if workload.observed_generation < workload.generation {
+        ("warn", "Uygulanıyor".into())
+    } else {
+        ("ok", "Çalışıyor".into())
+    }
 }
 
 /// A URL or image reference without credentials (`user:password@` in front of the host).
@@ -210,100 +211,6 @@ pub fn source_line(source: Option<&Source>) -> String {
         }
         Some(Source::Image { image }) => format!("image {}", without_userinfo(image)),
     }
-}
-
-/// One workload: spec summary, hosts, variable names with their scope, release history.
-pub fn workload(workload: &Workload, env: &[(String, EnvScope)], releases: &[Release]) -> String {
-    let spec = &workload.spec;
-    let optional = |value: Option<String>| value.unwrap_or_else(|| "-".to_owned());
-    let rows = [
-        ("Source", source_line(workload.source.as_ref())),
-        ("Image", optional(Some(workload.image.clone()).filter(|image| !image.is_empty()))),
-        ("Port", optional(workload.port.map(|port| port.to_string()))),
-        ("Replicas", workload.replicas.to_string()),
-        ("Node", optional(workload.node_id.clone())),
-        (
-            "Generation",
-            format!("{} (observed {})", workload.generation, workload.observed_generation),
-        ),
-        ("Strategy", optional(spec.strategy.clone())),
-        (
-            "Static site",
-            optional(
-                spec.publish_directory
-                    .as_ref()
-                    .map(|dir| if spec.spa { format!("{dir} (SPA)") } else { dir.clone() }),
-            ),
-        ),
-        (
-            "Health check",
-            format!(
-                "{} (up to {} s, every {} ms)",
-                spec.health.path, spec.health.timeout_seconds, spec.health.interval_ms
-            ),
-        ),
-        ("Memory limit (MB)", optional(spec.limits.memory_mb.map(|mb| mb.to_string()))),
-        ("CPU limit", optional(spec.limits.cpus.map(|cpus| cpus.to_string()))),
-        ("Drain (s)", spec.drain_seconds.to_string()),
-        ("Read-only root", spec.read_only.to_string()),
-        ("Client IP", format!("{:?}", spec.client_ip_mode).to_lowercase()),
-        ("User", optional(spec.user.clone())),
-        (
-            "Post-deploy command",
-            optional(
-                spec.post_deploy
-                    .as_ref()
-                    .map(|step| format!("{} (up to {} s)", step.command, step.timeout_seconds)),
-            ),
-        ),
-        ("Hosts", optional(Some(workload.hosts.join(", ")).filter(|hosts| !hosts.is_empty()))),
-    ];
-    let mut out = format!(
-        "<table><tr><th>State</th><td>{}</td></tr>",
-        pill(state_pill(workload), &state(workload))
-    );
-    for (label, value) in rows {
-        out.push_str(&format!("<tr><th>{label}</th><td>{}</td></tr>", esc(&value)));
-    }
-    out.push_str("</table><h2>Environment variables</h2>");
-    out.push_str("<p>Names and scopes only; values are never shown.</p>");
-    if env.is_empty() {
-        out.push_str("<p>None.</p>");
-    } else {
-        out.push_str("<table><tr><th>Name</th><th>Scope</th></tr>");
-        for (key, scope) in env {
-            out.push_str(&format!("<tr><td>{}</td><td>{}</td></tr>", esc(key), scope.as_str()));
-        }
-        out.push_str("</table>");
-    }
-    out.push_str("<h2>Releases</h2>");
-    if releases.is_empty() {
-        out.push_str("<p>None.</p>");
-    } else {
-        out.push_str(
-            "<table><tr><th>Release</th><th>Status</th><th>Source</th><th>Image</th>\
-             <th>Created</th><th>Finished</th><th>Duration</th><th>Error</th></tr>",
-        );
-        for release in releases {
-            out.push_str(&format!(
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                release_link(&workload.id, release.id),
-                release_pill(&release.status),
-                esc(release.source_ref.as_deref().unwrap_or("-")),
-                esc(release.image.as_deref().unwrap_or("-")),
-                esc(&release.created_at),
-                esc(release.finished_at.as_deref().unwrap_or("-")),
-                esc(&release
-                    .finished_at
-                    .as_deref()
-                    .and_then(super::verify::parse_utc)
-                    .map_or_else(|| "-".to_owned(), |end| super::inventory::age(&release.created_at, end))),
-                esc(release.error.as_deref().unwrap_or("")),
-            ));
-        }
-        out.push_str("</table>");
-    }
-    out
 }
 
 /// The end of a log, cut at a character boundary, and whether anything was cut.

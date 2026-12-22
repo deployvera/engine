@@ -59,7 +59,7 @@ pub fn state_look(container: &Container) -> (&'static str, String) {
     (class, label)
 }
 
-fn megabytes(bytes: u64) -> String {
+pub fn megabytes(bytes: u64) -> String {
     if bytes >= 1 << 30 {
         format!("{:.1} GB", bytes as f64 / f64::from(1u32 << 30))
     } else {
@@ -69,17 +69,23 @@ fn megabytes(bytes: u64) -> String {
 
 /// The live part of a card: cpu, memory, restarts and Docker's status text.
 pub fn stats_line(container: &Container) -> String {
+    let usage = usage(container);
+    let gap = if usage.is_empty() { "" } else { " \u{b7} " };
+    format!("{usage}{gap}{}", container.status)
+}
+
+/// Processor, memory and restarts of a container, what is known of them.
+pub fn usage(container: &Container) -> String {
     let mut parts = Vec::new();
     if let Some(cpu) = container.cpu_percent {
-        parts.push(format!("cpu {cpu:.1}%"));
+        parts.push(format!("işlemci %{cpu:.1}"));
     }
     if let Some(mem) = container.mem_bytes {
         parts.push(megabytes(mem));
     }
     if container.restarts > 0 {
-        parts.push(format!("restarts {}", container.restarts));
+        parts.push(format!("{} kez yeniden başladı", container.restarts));
     }
-    parts.push(container.status.clone());
     parts.join(" \u{b7} ")
 }
 
@@ -481,7 +487,8 @@ pub fn action_form(container: &Container, action: &str, csrf: &str) -> String {
         String::new()
     } else {
         format!(
-            "<input name=\"confirm\" autocomplete=\"off\" required placeholder=\"type {} to confirm\">",
+            "<label>Onaylamak için <b class=\"mono\">{}</b> yaz\
+             <input name=\"confirm\" autocomplete=\"off\" required></label>",
             esc(&container.name)
         )
     };
@@ -489,15 +496,20 @@ pub fn action_form(container: &Container, action: &str, csrf: &str) -> String {
         "<form class=\"act\" method=\"post\" action=\"/host/actions\">{}\
          <input type=\"hidden\" name=\"container\" value=\"{}\">\
          <input type=\"hidden\" name=\"action\" value=\"{action}\">{field}\
-         <button>{}</button></form>",
+         <button{}>{}</button></form>",
         super::pages::csrf_field(csrf),
         esc(&container.id),
+        if action == "stop" { " class=\"danger\"" } else { "" },
         action_label(action),
     )
 }
 
-pub fn action_label(action: &str) -> String {
-    action[..1].to_uppercase() + &action[1..]
+pub fn action_label(action: &str) -> &'static str {
+    match action {
+        "restart" => "Yeniden başlat",
+        "stop" => "Durdur",
+        _ => "Başlat",
+    }
 }
 
 fn action_pill(status: &str) -> String {

@@ -30,12 +30,14 @@ mod ops_routes;
 mod ops_view;
 mod owners;
 mod pages;
+mod projects;
 mod resource;
 mod server;
 mod session;
 mod tasks_view;
 mod throttle;
 mod traffic;
+mod ui;
 mod verify;
 mod workload_form;
 
@@ -286,6 +288,8 @@ pub fn router(
         .route("/host/c/{id}", get(host_routes::container_page))
         .route("/host/actions", get(host_routes::actions_page).post(host_routes::post_action))
         .route("/import", get(import_routes::import_page).post(import_routes::import_post))
+        .route("/projects", get(projects::projects_page))
+        .route("/projects/{uuid}", get(projects::project_page))
         .route("/workloads", get(inventory_routes::workloads))
         .route("/workloads/coolify/{uuid}", get(resource::coolify_detail))
         .route("/workloads/coolify/{uuid}/unlock", post(control::unlock))
@@ -454,12 +458,12 @@ fn page(me: &Signed, active: &str, title: &str, body: &str) -> Response {
 }
 
 fn not_found(me: &Signed) -> Response {
-    let body = pages::layout("Not found", Some(viewer(me, "")), "<p>There is nothing here.</p>");
+    let body = pages::layout("Bulunamadı", Some(viewer(me, "")), &ui::empty("Burada bir şey yok."));
     (StatusCode::NOT_FOUND, Html(body)).into_response()
 }
 
 async fn login_form() -> Response {
-    Html(pages::layout("Sign in", None, &pages::login_form(false))).into_response()
+    Html(pages::layout("Giriş", None, &pages::login_form(false))).into_response()
 }
 
 #[derive(Deserialize)]
@@ -522,7 +526,7 @@ async fn login(
         audit_failure(&admin, source, name, status.as_u16(), note).await;
         // Held, not blocked: the runtime serves everything else meanwhile.
         tokio::time::sleep(delay).await;
-        let body = pages::layout("Sign in", None, &pages::login_form(true));
+        let body = pages::layout("Giriş", None, &pages::login_form(true));
         return (status, Html(body)).into_response();
     }
     let uncollected = admin.throttle().success(source);
@@ -539,7 +543,7 @@ async fn login(
         SESSION_LIFETIME.as_secs()
     );
     admin.sessions().insert(id, form.token, csrf, Instant::now());
-    ([(SET_COOKIE, cookie)], Redirect::to("/")).into_response()
+    ([(SET_COOKIE, cookie)], Redirect::to("/projects")).into_response()
 }
 
 async fn logout(State(admin): State<Admin>, Extension(me): Extension<Signed>) -> Response {
@@ -596,7 +600,7 @@ async fn canvas_page(
     let view = inventory_routes::canvas_view(&admin, &entries, query).await;
     let mut body = inventory_routes::notes_html(&view.notes, view.loading);
     body.push_str(&canvas::page(&view.value, &view.filter));
-    Ok(page(&me, "canvas", "Canvas", &body))
+    Ok(page(&me, "canvas", "Harita", &body))
 }
 
 /// What the open board refreshes from every 30 s: the same JSON the page embeds.
@@ -624,6 +628,7 @@ async fn logs_js() -> Response {
 #[derive(Deserialize)]
 struct Done {
     done: Option<String>,
+    tab: Option<String>,
 }
 
 /// Runs of all of a workload's tasks shown on its page.
@@ -641,19 +646,24 @@ async fn workload(
     };
     let env = store::env_entries(&client, &id).await.map_err(failed)?;
     let releases = store::list_releases(&client, &id, pages::RELEASE_ROWS).await.map_err(failed)?;
-    // The console under the details: only the buttons this session's token may use (ops_view).
-    let notice = done.done.as_deref().and_then(ops::notice);
-    let mut body = notice.map(|text| format!("<p class=\"ok\">{text}</p>")).unwrap_or_default();
-    body.push_str(&pages::workload(&found, &env, &releases));
-    body.push_str(&ops_view::panel(&me.csrf, ops_routes::can(&me), &found, &env, &releases));
-    if found.spec.compose.is_none() {
-        let tasks = contract::tasks::list(&client, &id).await.map_err(failed)?;
+    let can = ops_routes::can(&me);
+    let tab = ops_view::Tab::parse(done.tab.as_deref(), done.done.as_deref());
+    let mut tasks = String::new();
+    if tab == ops_view::Tab::Tasks && found.spec.compose.is_none() {
+        let list = contract::tasks::list(&client, &id).await.map_err(failed)?;
         let runs =
             contract::tasks::runs(&client, &id, None, TASK_RUN_ROWS).await.map_err(failed)?;
-        let can = ops_routes::can(&me);
-        body.push_str(&tasks_view::section(&me.csrf, can, &id, &tasks, &runs));
+        tasks = tasks_view::section(&me.csrf, can, &id, &list, &runs);
     }
-    Ok(page(&me, "workloads", &found.id, &body))
+    let notice = done.done.as_deref().and_then(ops::notice);
+    let mut body = notice
+        .map(|text| format!("<p class=\"flash good\" role=\"status\">{text}</p>"))
+        .unwrap_or_default();
+    let now = inventory_routes::now();
+    body.push_str(&ops_view::workload_page(
+        &me.csrf, can, &found, &env, &releases, &tasks, tab, now,
+    ));
+    Ok(page(&me, "projects", &found.id, &body))
 }
 
 async fn release(

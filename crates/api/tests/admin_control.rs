@@ -225,24 +225,34 @@ async fn changes_go_to_the_platform_only_when_unlocked_allowed_and_confirmed() {
 
     // Locked: the unlock form, no controls, and nothing is sent.
     let page = ui.page("general").await;
-    assert!(page.contains("Unlock changes") && !page.contains("value=\"deploy\""), "{page}");
-    assert!(ui.send("control", "action=deploy").await.contains("Write access is locked"));
+    assert!(
+        page.contains("Değişiklik kilidini aç") && !page.contains("value=\"deploy\""),
+        "{page}"
+    );
+    assert!(ui.send("control", "action=deploy").await.contains("Değişiklik kilidi kapalı"));
     assert_eq!(requests(), 0);
     // No CSRF token, no handler.
     let answer = ui.post(APP, "control", "action=deploy").await;
     assert_eq!(answer.status(), StatusCode::FORBIDDEN);
 
     let wrong = ui.send("unlock", "email=admin%40example.com&code=000000").await;
-    assert!(wrong.contains("Unlock refused") && wrong.contains("Unlock changes"), "{wrong}");
+    assert!(
+        wrong.contains("Kilit açılmadı") && wrong.contains("Değişiklik kilidini aç"),
+        "{wrong}"
+    );
     let page = ui.unlock().await;
     let (path, _, auth, body) = last().unwrap();
     assert_eq!(path, "/internal/engine/admin/unlock");
     assert_eq!(auth, format!("Bearer {SECRET}"));
     assert_eq!(body, json!({"email": "admin@example.com", "code": "123456"}));
-    assert!(page.contains("value=\"deploy\"") && page.contains("type shop to confirm"), "{page}");
-    assert!(page.contains("value=\"main\"") && page.contains("Turn auto-deploy off"));
-    assert!(!page.contains("Turn auto-deploy on") && !page.contains(GRANT));
-    assert!(!page.contains("123456"), "the code is not drawn again");
+    assert!(
+        page.contains("value=\"deploy\"") && page.contains("<b class=\"mono\">shop</b> yaz"),
+        "{page}"
+    );
+    assert!(!page.contains(GRANT) && !page.contains("123456"), "the code is not drawn again");
+    let page = ui.page("git").await;
+    assert!(page.contains("value=\"main\"") && page.contains("Otomatik yayını kapat"));
+    assert!(!page.contains("Otomatik yayını aç"));
 
     // Each control sends exactly the contract's body.
     for (route, fields, action, params) in [
@@ -282,7 +292,7 @@ async fn changes_go_to_the_platform_only_when_unlocked_allowed_and_confirmed() {
         ui.send("env", &format!("action=env_set&key=API_KEY&value={long}&build_time=true")).await;
     let body = last().unwrap().3;
     assert_eq!(body["params"], json!({"key": "API_KEY", "value": long, "buildTime": true}));
-    assert!(!page.contains(VALUE) && page.contains("check the application"), "{page}");
+    assert!(!page.contains(VALUE) && page.contains("uygulamayı kontrol et"), "{page}");
     assert!(!ui.page("environment").await.contains(VALUE));
     // A key of several lines arrives with the line breaks a browser turns into CRLF, as LF.
     ui.send("env", "action=env_set&key=PEM&value=-----BEGIN%0D%0Aabc%0D%0A-----END%0D%0A").await;
@@ -313,7 +323,10 @@ async fn changes_go_to_the_platform_only_when_unlocked_allowed_and_confirmed() {
 
     // A protected resource takes nothing, whatever the request says.
     let guarded = ui.get(&format!("/workloads/coolify/{GUARDED}")).await;
-    assert!(guarded.contains("Protected") && !guarded.contains("Unlock changes"), "{guarded}");
+    assert!(
+        guarded.contains("Korumalı") && !guarded.contains("Değişiklik kilidini aç"),
+        "{guarded}"
+    );
     let before = requests();
     for (route, fields) in [
         ("control", "action=deploy"),
@@ -337,19 +350,19 @@ async fn changes_go_to_the_platform_only_when_unlocked_allowed_and_confirmed() {
     state.lock().unwrap().locked = true;
     let other = Ui::start(&url, &admin, Some(&stub), &inventory).await;
     other.unlock().await;
-    assert!(other.send("control", "action=deploy").await.contains("Unlock changes"));
+    assert!(other.send("control", "action=deploy").await.contains("Değişiklik kilidini aç"));
     state.lock().unwrap().locked = false;
     state.lock().unwrap().expired = true;
-    assert!(other.unlock().await.contains("Unlock changes"));
+    assert!(other.unlock().await.contains("Değişiklik kilidini aç"));
     state.lock().unwrap().expired = false;
 
     // No platform configured: one line says why; a platform that is down breaks nothing.
     let off = Ui::start(&url, &admin, None, &inventory).await;
     let page = off.page("general").await;
-    assert!(page.contains("DEPLOYVERA_ADMIN_ACTION_TOKEN is not set"), "{page}");
+    assert!(page.contains("DEPLOYVERA_ADMIN_ACTION_TOKEN tanımlı değil"), "{page}");
     assert!(!page.contains("/unlock"));
     let down = Ui::start(&url, &admin, Some("http://127.0.0.1:1"), &inventory).await;
-    assert!(down.unlock().await.contains("Could not reach the platform"));
+    assert!(down.unlock().await.contains("ulaşılamadı, hiçbir şey değişmedi"));
 
     // Too many in a minute is refused.
     let off_limit = Ui::start(&url, &admin, Some(&stub), &inventory).await;
@@ -361,7 +374,7 @@ async fn changes_go_to_the_platform_only_when_unlocked_allowed_and_confirmed() {
     assert_eq!(answers[29], StatusCode::SEE_OTHER);
     assert_eq!(answers[30], StatusCode::TOO_MANY_REQUESTS);
 
-    // Slow: the result is unknown, and a second click meanwhile is not a second change.
+    // Slow: sonuç belli değil, and a second click meanwhile is not a second change.
     let slow = tokio::spawn({
         let ui = ui.clone();
         async move { ui.send("control", "action=restart").await }
@@ -372,8 +385,8 @@ async fn changes_go_to_the_platform_only_when_unlocked_allowed_and_confirmed() {
     let answer = ui.post(APP, "control", &format!("csrf={}&action=deploy", ui.csrf)).await;
     assert_eq!(answer.status(), StatusCode::SEE_OTHER);
     assert_eq!(requests(), before);
-    assert!(ui.page("general").await.contains("still running"));
-    assert!(slow.await.unwrap().contains("the result is unknown"));
+    assert!(ui.page("general").await.contains("hâlâ sürüyor"));
+    assert!(slow.await.unwrap().contains("sonuç belli değil"));
 
     let rows = db
         .query("SELECT path, status FROM engine.audit_log WHERE actor = $1", &[&name])

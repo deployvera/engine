@@ -79,7 +79,7 @@ pub fn last_deploy(data: &Data, name: &str) -> Option<Deploy> {
         })
 }
 
-fn domains_of(item: &Item) -> Vec<String> {
+pub fn domains_of(item: &Item) -> Vec<String> {
     item.get("fqdn")
         .map(|f| f.split(',').map(str::trim).filter(|d| !d.is_empty()).map(str::to_owned).collect())
         .unwrap_or_default()
@@ -210,10 +210,10 @@ pub fn age(created_at: &str, now: i64) -> String {
     let Some(then) = parse_utc(created_at) else { return "-".to_owned() };
     let secs = (now - then).max(0);
     match secs {
-        0..=119 => format!("{secs} s"),
-        120..=7199 => format!("{} min", secs / 60),
-        7200..=172_799 => format!("{} h", secs / 3600),
-        _ => format!("{} d", secs / 86_400),
+        0..=119 => format!("{secs} sn"),
+        120..=7199 => format!("{} dk", secs / 60),
+        7200..=172_799 => format!("{} saat", secs / 3600),
+        _ => format!("{} gün", secs / 86_400),
     }
 }
 
@@ -514,7 +514,7 @@ pub(super) mod tests {
                 && !html.contains("KEY-SECRET")
         );
         assert!(
-            html.contains("2 h")
+            html.contains("2 saat")
                 && html.contains("abcdef1")
                 && html.contains("href=\"/workloads/coolify/")
         );
@@ -534,9 +534,9 @@ pub(super) mod tests {
     #[test]
     fn ages_read_naturally() {
         let now = parse_utc("2026-12-21 12:00:00").unwrap();
-        assert_eq!(age("2026-12-21 11:59:30", now), "30 s");
-        assert_eq!(age("2026-12-21 11:00:00", now), "60 min");
-        assert_eq!(age("2026-12-19 12:00:00", now), "2 d");
+        assert_eq!(age("2026-12-21 11:59:30", now), "30 sn");
+        assert_eq!(age("2026-12-21 11:00:00", now), "60 dk");
+        assert_eq!(age("2026-12-19 12:00:00", now), "2 gün");
         assert_eq!(age("garbage", now), "-");
     }
 }

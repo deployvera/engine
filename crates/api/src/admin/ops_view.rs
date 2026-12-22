@@ -3,9 +3,11 @@
 //! server checks again in `ops::check`, so a hand-made POST gets the same 403), and an
 //! environment value is never an input of anything here: the forms only ever send values out.
 
-use super::ops;
-use super::pages::{csrf_field, esc};
+use super::pages::{self, csrf_field, esc};
+use super::ui::{card, crumbs, dialog, dot, empty, facts, icon, links};
+use super::{appinfo, customers, inventory, ops};
 use contract::model::{EnvScope, Release, Source, Workload};
+use std::fmt::Write;
 
 /// What the session's token may do.
 #[derive(Clone, Copy)]
@@ -14,137 +16,433 @@ pub struct Can {
     pub write: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    General,
+    Environment,
+    Danger,
+    Deployments,
+    Tasks,
+    Logs,
+}
+
+impl Tab {
+    /// The tab asked for, else the one the finished action (`done`) belongs to.
+    pub fn parse(tab: Option<&str>, done: Option<&str>) -> Self {
+        match (tab, done) {
+            (Some("environment"), _) => Tab::Environment,
+            (Some("danger"), _) => Tab::Danger,
+            (Some("deployments"), _) => Tab::Deployments,
+            (Some("tasks"), _) => Tab::Tasks,
+            (None, Some("env_set" | "env_removed")) => Tab::Environment,
+            (None, Some("deploy" | "restart" | "rollback")) => Tab::Deployments,
+            (None, Some(code)) if code.starts_with("task_") => Tab::Tasks,
+            _ => Tab::General,
+        }
+    }
+
+    fn is_setting(self) -> bool {
+        matches!(self, Tab::General | Tab::Environment | Tab::Danger)
+    }
+}
+
 pub(super) fn confirm_input(id: &str) -> String {
-    let id = esc(id);
     format!(
-        "<input name=\"confirm\" placeholder=\"type {id} to confirm\" autocomplete=\"off\" \
-         required aria-label=\"Type {id} to confirm\">"
+        "<label>Onaylamak için <b class=\"mono\">{}</b> yaz\
+         <input name=\"confirm\" autocomplete=\"off\" required></label>",
+        esc(id)
     )
 }
 
 pub(super) fn form(csrf: &str, action: &str, inner: &str) -> String {
     format!(
-        "<form method=\"post\" action=\"{action}\" class=\"ops-row\">{}{inner}</form>",
+        "<form method=\"post\" action=\"{action}\" class=\"act\">{}{inner}</form>",
         csrf_field(csrf)
     )
 }
 
-/// The releases a rollback may pick: ones that ran before and still have an image on the node.
-fn rollback_options(releases: &[Release], current: Option<i64>) -> String {
-    let mut out = "<option value=\"\">most recent superseded</option>".to_owned();
-    for release in releases {
-        let usable = release.kind == "normal"
-            && matches!(release.status.as_str(), "live" | "superseded")
-            && release.image.as_deref().is_some_and(|image| !image.is_empty())
-            && release.image_purged_at.is_none();
-        if usable && Some(release.id) != current {
-            out.push_str(&format!(
-                "<option value=\"{0}\">#{0} {1} {2}</option>",
-                release.id,
-                esc(&release.status),
-                esc(release.image.as_deref().unwrap_or(""))
-            ));
-        }
-    }
-    out
-}
-
-fn actions(csrf: &str, w: &Workload, releases: &[Release]) -> String {
+/// Deploy, restart, stop and start.
+fn actions(csrf: &str, w: &Workload) -> String {
     let base = format!("/workloads/{}/actions", esc(&w.id));
-    let git = matches!(w.source, Some(Source::Git { .. }));
-    let mut out = String::new();
-    let ref_input = if git {
-        "<input name=\"git_ref\" placeholder=\"branch, tag or commit (optional)\" maxlength=\"200\" autocomplete=\"off\">"
-    } else {
-        ""
-    };
-    out.push_str(&form(
-        csrf,
-        &format!("{base}/deploy"),
-        &format!("{ref_input}<button>Deploy</button>"),
-    ));
-    out.push_str(&form(csrf, &format!("{base}/restart"), "<button>Restart</button>"));
+    let post = |action: &str, inner: &str| form(csrf, &format!("{base}/{action}"), inner);
+    let mut out = String::from("<div class=\"acts\">");
     if w.replicas == 0 {
-        out.push_str(&form(csrf, &format!("{base}/start"), "<button>Start</button>"));
+        out.push_str(&post("start", &format!("<button>{} Başlat</button>", icon("play"))));
     } else {
-        let inner = format!("{}<button>Stop</button>", confirm_input(&w.id));
-        out.push_str(&form(csrf, &format!("{base}/stop"), &inner));
+        let restart = format!("<button>{} Yeniden başlat</button>", icon("restart"));
+        out.push_str(&post("restart", &restart));
+        let stop = format!("{}<button class=\"danger\">Durdur</button>", confirm_input(&w.id));
+        out.push_str(&dialog(
+            "stop",
+            "danger",
+            &format!("{} Durdur", icon("stop")),
+            "Uygulamayı durdur",
+            &format!("<p>Site, yeniden başlatılana kadar açılmaz.</p>{}", post("stop", &stop)),
+        ));
     }
-    let inner = format!(
-        "<select name=\"release\" aria-label=\"Release\">{}</select>{}<button>Roll back</button>",
-        rollback_options(releases, w.current_release),
-        confirm_input(&w.id)
-    );
-    out.push_str(&form(csrf, &format!("{base}/rollback"), &inner));
-    out
-}
-
-fn env_forms(csrf: &str, w: &Workload, env: &[(String, EnvScope)]) -> String {
-    let id = esc(&w.id);
-    let scopes = "<select name=\"scope\" aria-label=\"Scope\"><option>runtime</option><option>build</option><option>both</option></select>";
-    let set = format!(
-        "<input name=\"key\" placeholder=\"NAME\" required maxlength=\"100\" autocomplete=\"off\" aria-label=\"Name\">\
-         <textarea class=\"secret\" name=\"value\" rows=\"1\" placeholder=\"value (write-only, may have several lines)\" required autocomplete=\"off\" spellcheck=\"false\" aria-label=\"Value\"></textarea>\
-         {scopes}<button>Save variable</button>"
-    );
-    let mut out = form(csrf, &format!("/workloads/{id}/env/set"), &set);
-    if !env.is_empty() {
-        let names: String =
-            env.iter().map(|(key, _)| format!("<option>{}</option>", esc(key))).collect();
-        let remove = format!(
-            "<select name=\"key\" aria-label=\"Variable\">{names}</select>{}<button>Remove variable</button>",
-            confirm_input(&w.id)
-        );
-        out.push_str(&form(csrf, &format!("/workloads/{id}/env/remove"), &remove));
-    }
-    out.push_str("<p class=\"mute\">The value is stored and never shown again; a value is at most about 3.5 KB here (use the API for larger ones).</p>");
-    out
-}
-
-/// The control section under a workload's details.
-pub fn panel(
-    csrf: &str,
-    can: Can,
-    w: &Workload,
-    env: &[(String, EnvScope)],
-    releases: &[Release],
-) -> String {
-    let id = esc(&w.id);
-    let mut out = String::from("<h2>Console</h2><div class=\"ops\">");
-    out.push_str(&format!("<p><a href=\"/workloads/{id}/logs\">Logs</a></p>"));
-    if ops::is_automation(&w.id) {
-        out.push_str(
-            "<p>This workload belongs to the shadow-build automation: read-only here.</p></div>",
-        );
-        return out;
-    }
-    if can.deploy {
-        out.push_str(&actions(csrf, w, releases));
-    }
-    if can.write {
-        out.push_str(&format!("<p><a href=\"/workloads/{id}/edit\">Edit settings</a></p>"));
-        out.push_str(&env_forms(csrf, w, env));
-        let delete = format!("{}<button>Delete workload</button>", confirm_input(&w.id));
-        out.push_str(&form(csrf, &format!("/workloads/{id}/actions/delete"), &delete));
-    }
-    if !can.deploy && !can.write {
-        out.push_str("<p class=\"mute\">This session is read-only.</p>");
+    let face = format!("{} Yayınla", icon("deploy"));
+    if matches!(w.source, Some(Source::Git { .. })) {
+        let inner = "<label>Dal, etiket veya commit (boş bırakılırsa ayarlardaki dal)\
+             <input name=\"git_ref\" maxlength=\"200\" autocomplete=\"off\"></label>\
+             <button class=\"primary\">Yayınla</button>";
+        out.push_str(&dialog("deploy", "primary", &face, "Yayınla", &post("deploy", inner)));
+    } else {
+        out.push_str(&post("deploy", &format!("<button class=\"primary\">{face}</button>")));
     }
     out.push_str("</div>");
     out
 }
 
-/// The log page: the server-rendered tail, and the live stream when the script is allowed to run.
-pub fn logs_page(id: &str, tail: &str, note: Option<&str>) -> String {
-    let id = esc(id);
-    let note = note.map(|text| format!("<p class=\"bad\">{}</p>", esc(text))).unwrap_or_default();
-    format!(
-        "<p><a href=\"/workloads/{id}\">&larr; {id}</a></p>{note}\
-         <p class=\"mute\" id=\"logstate\">Last lines. Reload for newer ones; with scripts enabled this page follows the log live.</p>\
-         <pre id=\"log\" data-stream=\"/workloads/{id}/logs/stream\">{}</pre>\
-         <script src=\"/static/logs.js\"></script>",
-        esc(tail)
+/// Everything above the content of a tab: where it is, its state, the buttons, the tabs.
+fn shell(csrf: &str, can: Can, w: &Workload, tab: Tab, content: &str) -> String {
+    let id = esc(&w.id);
+    let mut out =
+        crumbs(&[(Some("/projects".to_owned()), "Projeler".to_owned()), (None, w.id.clone())]);
+    let (class, word) = pages::state_look(w);
+    let hosts: String =
+        w.hosts.iter().map(|h| customers::domain_link(&format!("https://{h}"))).collect();
+    let buttons =
+        if can.deploy && !ops::is_automation(&w.id) { actions(csrf, w) } else { String::new() };
+    let _ = write!(
+        out,
+        "<header class=\"head\"><div><h1>{id}</h1><p class=\"under\">{}{hosts}</p></div>{buttons}</header>",
+        dot(class, &word)
+    );
+    if ops::is_automation(&w.id) {
+        out.push_str(
+            "<p class=\"note\">Bu, deneme derlemelerinin kaydı. Buradan değiştirilemez.</p>",
+        );
+    } else if !can.deploy && !can.write {
+        out.push_str("<p class=\"note\">Bu oturum yalnız okuyabilir.</p>");
+    }
+    let at = |key: &str| format!("/workloads/{}?tab={key}", w.id);
+    let mut top = vec![
+        (at("general"), "Ayarlar", tab.is_setting()),
+        (at("deployments"), "Yayınlar", tab == Tab::Deployments),
+        (format!("/workloads/{}/logs", w.id), "Loglar", tab == Tab::Logs),
+    ];
+    if w.spec.compose.is_none() {
+        top.push((at("tasks"), "Zamanlanmış görevler", tab == Tab::Tasks));
+    }
+    out.push_str(&links("tabbar", "Bölümler", &top));
+    if !tab.is_setting() {
+        out.push_str(content);
+        return out;
+    }
+    let mut side = vec![
+        (at("general"), "Genel", tab == Tab::General),
+        (at("environment"), "Ortam değişkenleri", tab == Tab::Environment),
+    ];
+    if can.write && !ops::is_automation(&w.id) {
+        side.push((at("danger"), "Uygulamayı sil", tab == Tab::Danger));
+    }
+    let _ = write!(
+        out,
+        "<div class=\"split\">{}<div>{content}</div></div>",
+        links("sidemenu", "Ayarlar", &side)
+    );
+    out
+}
+
+fn general(can: Can, w: &Workload) -> String {
+    let spec = &w.spec;
+    let mono = |text: &str| format!("<span class=\"mono\">{}</span>", esc(text));
+    let source = match &w.source {
+        None => "Yok".to_owned(),
+        Some(Source::Git { url, git_ref, .. }) => format!(
+            "{} {}",
+            mono(&pages::without_userinfo(url)),
+            git_ref.as_deref().map_or_else(String::new, |r| format!("({})", esc(r)))
+        ),
+        Some(Source::Image { image }) => mono(&pages::without_userinfo(image)),
+    };
+    let mut rows = vec![("Kaynak", source)];
+    if let Some(strategy) = &spec.strategy {
+        rows.push(("Derleme yöntemi", esc(strategy)));
+    }
+    if let Some(dir) = &spec.publish_directory {
+        let spa = if spec.spa { " (tek sayfa uygulaması)" } else { "" };
+        rows.push(("Statik site klasörü", format!("{}{spa}", mono(dir))));
+    }
+    if let Some(port) = w.port {
+        rows.push(("Port", port.to_string()));
+    }
+    let health = &spec.health;
+    rows.push((
+        "Sağlık kontrolü",
+        format!("{} (en çok {} saniye)", mono(&health.path), health.timeout_seconds),
+    ));
+    if let Some(step) = &spec.post_deploy {
+        rows.push((
+            "Yayın sonrası komut",
+            format!("{} (en çok {} saniye)", mono(&step.command), step.timeout_seconds),
+        ));
+    }
+    let edit = if can.write && !ops::is_automation(&w.id) {
+        format!(
+            "<div class=\"acts\"><a class=\"btn\" href=\"/workloads/{}/edit\">Ayarları düzenle</a></div>",
+            esc(&w.id)
+        )
+    } else {
+        String::new()
+    };
+    let mut out = card("Özet", "", &format!("{edit}{}", facts(&rows)));
+    let none = || "Sınır yok".to_owned();
+    let mut limits = vec![
+        ("Bellek", spec.limits.memory_mb.map_or_else(none, |mb| format!("{mb} MB"))),
+        ("İşlemci", spec.limits.cpus.map_or_else(none, |cpus| format!("{cpus} çekirdek"))),
+        ("Kopya sayısı", w.replicas.to_string()),
+    ];
+    if let Some(node) = &w.node_id {
+        limits.push(("Sunucu", esc(node)));
+    }
+    out.push_str(&card("Kaynak sınırları", "", &facts(&limits)));
+    let more = facts(&[
+        ("İmaj", mono(&w.image)),
+        ("Sürüm sayacı", format!("{} (uygulanan {})", w.generation, w.observed_generation)),
+        ("Kapanış bekleme süresi", format!("{} saniye", spec.drain_seconds)),
+        ("Salt okunur dosya sistemi", (if spec.read_only { "Evet" } else { "Hayır" }).to_owned()),
+        ("Ziyaretçi IP modu", esc(&format!("{:?}", spec.client_ip_mode).to_lowercase())),
+        ("Kullanıcı", spec.user.as_deref().map_or_else(|| "Varsayılan".to_owned(), esc)),
+    ]);
+    let _ = write!(
+        out,
+        "<details class=\"more\"><summary>Diğer ayrıntılar</summary>{}</details>",
+        card("Diğer ayrıntılar", "", &more)
+    );
+    out
+}
+
+fn scope_word(scope: EnvScope) -> &'static str {
+    match scope.as_str() {
+        "build" => "derleme",
+        "runtime" => "çalışma",
+        _ => "derleme ve çalışma",
+    }
+}
+
+/// The fields of a variable; the value is never filled in.
+fn env_form(csrf: &str, id: &str, known: Option<(&str, EnvScope)>) -> String {
+    let name = match known {
+        Some((key, _)) => format!("<input type=\"hidden\" name=\"key\" value=\"{}\">", esc(key)),
+        None => "<label>Ad<input name=\"key\" required maxlength=\"100\" autocomplete=\"off\" \
+                 placeholder=\"API_KEY\"></label>"
+            .to_owned(),
+    };
+    let now = known.map_or("runtime", |(_, scope)| scope.as_str());
+    let options: String =
+        [("runtime", "Çalışırken"), ("build", "Derlerken"), ("both", "İkisinde de")]
+            .iter()
+            .map(|(value, label)| {
+                let on = if *value == now { " selected" } else { "" };
+                format!("<option value=\"{value}\"{on}>{label}</option>")
+            })
+            .collect();
+    let inner = format!(
+        "{name}<label>Yeni değer (en çok 3,5 KB)<textarea class=\"secret\" name=\"value\" rows=\"3\" \
+         required autocomplete=\"off\" spellcheck=\"false\"></textarea></label>\
+         <label>Ne zaman kullanılsın<select name=\"scope\">{options}</select></label>\
+         <button class=\"primary\">Kaydet</button>"
+    );
+    form(csrf, &format!("/workloads/{}/env/set", esc(id)), &inner)
+}
+
+fn environment(csrf: &str, can: Can, w: &Workload, env: &[(String, EnvScope)]) -> String {
+    let editable = can.write && !ops::is_automation(&w.id);
+    let mut out = String::new();
+    if editable {
+        let add = dialog(
+            "env-new",
+            "primary",
+            &format!("{} Değişken ekle", icon("plus")),
+            "Değişken ekle",
+            &format!(
+                "<p>Aynı adda bir değişken varsa değeri değişir.</p>{}",
+                env_form(csrf, &w.id, None)
+            ),
+        );
+        let _ = write!(out, "<div class=\"acts\">{add}</div>");
+    }
+    if env.is_empty() {
+        out.push_str(&empty("Bu uygulamada ortam değişkeni yok."));
+    } else {
+        out.push_str("<ul class=\"rows\">");
+        for (index, (key, scope)) in env.iter().enumerate() {
+            let mut buttons = String::new();
+            if editable {
+                buttons.push_str(&dialog(
+                    &format!("env-{index}"),
+                    "quiet",
+                    "Değiştir",
+                    &format!("{key} değerini değiştir"),
+                    &format!(
+                        "<p>Şu anki değer burada gösterilmez.</p>{}",
+                        env_form(csrf, &w.id, Some((key, *scope)))
+                    ),
+                ));
+                let remove = format!(
+                    "<input type=\"hidden\" name=\"key\" value=\"{}\">{}<button class=\"danger\">Sil</button>",
+                    esc(key),
+                    confirm_input(&w.id)
+                );
+                buttons.push_str(&dialog(
+                    &format!("env-del-{index}"),
+                    "quiet",
+                    "Sil",
+                    &format!("{key} silinsin mi?"),
+                    &form(csrf, &format!("/workloads/{}/env/remove", esc(&w.id)), &remove),
+                ));
+            }
+            let _ = write!(
+                out,
+                "<li><span class=\"mono grow\">{}</span><span class=\"tag\">{}</span>{buttons}</li>",
+                esc(key),
+                scope_word(*scope)
+            );
+        }
+        out.push_str("</ul>");
+    }
+    card(
+        "Ortam değişkenleri",
+        "Değerler güvenlik için hiçbir zaman gösterilmez. Değişiklik bir sonraki yayında veya yeniden başlatmada geçerli olur.",
+        &out,
     )
+}
+
+/// Class and Turkish word of a release status.
+pub(super) fn release_look(status: &str) -> (&'static str, String) {
+    match status {
+        "live" => ("ok", "Yayında".into()),
+        "succeeded" => ("ok", "Tamamlandı".into()),
+        "shadowed" => ("ok", "Deneme tamam".into()),
+        "superseded" => ("mute", "Eski sürüm".into()),
+        "cancelled" => ("mute", "İptal edildi".into()),
+        "queued" | "pending" => ("warn", "Sırada".into()),
+        "building" => ("warn", "Derleniyor".into()),
+        "deploying" => ("warn", "Yayınlanıyor".into()),
+        "running" => ("warn", "Çalışıyor".into()),
+        "failed" => ("bad", "Başarısız".into()),
+        other => ("warn", other.to_owned()),
+    }
+}
+
+/// Whether a rollback may pick this release: it ran before and its image is still on the node.
+fn can_go_back(release: &Release, current: Option<i64>) -> bool {
+    release.kind == "normal"
+        && matches!(release.status.as_str(), "live" | "superseded")
+        && release.image.as_deref().is_some_and(|image| !image.is_empty())
+        && release.image_purged_at.is_none()
+        && Some(release.id) != current
+}
+
+fn deployments(csrf: &str, can: Can, w: &Workload, releases: &[Release], now: i64) -> String {
+    if releases.is_empty() {
+        return empty("Henüz yayın yok.");
+    }
+    let id = esc(&w.id);
+    let mut out = String::from("<ul class=\"deploys\">");
+    for r in releases {
+        let (class, word) = release_look(&r.status);
+        let took = r
+            .finished_at
+            .as_deref()
+            .and_then(super::verify::parse_utc)
+            .map_or_else(String::new, |end| {
+                format!(" \u{b7} {} sürdü", esc(&inventory::age(&r.created_at, end)))
+            });
+        let error = r
+            .error
+            .as_deref()
+            .map_or_else(String::new, |e| format!("<p class=\"bad\">{}</p>", esc(e)));
+        let back = if can.deploy && !ops::is_automation(&w.id) && can_go_back(r, w.current_release)
+        {
+            let inner = format!(
+                "<input type=\"hidden\" name=\"release\" value=\"{}\">{}\
+                 <button class=\"danger\">Bu sürüme dön</button>",
+                r.id,
+                confirm_input(&w.id)
+            );
+            dialog(
+                &format!("back-{}", r.id),
+                "quiet",
+                "Bu sürüme dön",
+                &format!("{} numaralı sürüme dönülsün mü?", r.id),
+                &format!(
+                    "<p>Çalışan sürümün yerine bu sürüm geçer. Veritabanı eski haline dönmez.</p>{}",
+                    form(csrf, &format!("/workloads/{id}/actions/rollback"), &inner)
+                ),
+            )
+        } else {
+            String::new()
+        };
+        let _ = write!(
+            out,
+            "<li class=\"{class}\"><div>{}<span class=\"grow mono\">{}</span>{back}\
+             <a class=\"line\" href=\"/workloads/{id}/releases/{n}\">Derleme logu</a></div>\
+             <small title=\"{} UTC\">#{n} \u{b7} {} önce{took}</small>{error}</li>",
+            dot(class, &word),
+            esc(r.source_ref.as_deref().or(r.image.as_deref()).unwrap_or("")),
+            appinfo::when(&r.created_at),
+            esc(&inventory::age(&r.created_at, now)),
+            n = r.id,
+        );
+    }
+    out.push_str("</ul>");
+    out
+}
+
+fn danger(csrf: &str, can: Can, w: &Workload) -> String {
+    if !can.write || ops::is_automation(&w.id) {
+        return empty("Bu oturum uygulamayı silemez.");
+    }
+    let delete = format!("{}<button class=\"danger\">Sil</button>", confirm_input(&w.id));
+    let action = format!("/workloads/{}/actions/delete", esc(&w.id));
+    card(
+        "Uygulamayı sil",
+        "Uygulama durur ve kaydı silinir. Bu işlem geri alınamaz.",
+        &dialog(
+            "delete",
+            "danger",
+            "Uygulamayı sil",
+            &format!("{} silinsin mi?", w.id),
+            &form(csrf, &action, &delete),
+        ),
+    )
+}
+
+/// The page of one workload. `tasks` is the scheduled tasks tab, drawn by `tasks_view`.
+#[allow(clippy::too_many_arguments)]
+pub fn workload_page(
+    csrf: &str,
+    can: Can,
+    w: &Workload,
+    env: &[(String, EnvScope)],
+    releases: &[Release],
+    tasks: &str,
+    tab: Tab,
+    now: i64,
+) -> String {
+    let content = match tab {
+        Tab::Environment => environment(csrf, can, w, env),
+        Tab::Danger => danger(csrf, can, w),
+        Tab::Deployments => deployments(csrf, can, w, releases, now),
+        Tab::Tasks => tasks.to_owned(),
+        Tab::General | Tab::Logs => general(can, w),
+    };
+    shell(csrf, can, w, tab, &content)
+}
+
+/// The log page: the server-rendered tail, and the live stream when the script is allowed to run.
+pub fn logs_page(csrf: &str, can: Can, w: &Workload, tail: &str, note: Option<&str>) -> String {
+    let note = note.map(|text| format!("<p class=\"bad\">{}</p>", esc(text))).unwrap_or_default();
+    let content = format!(
+        "{note}<p class=\"hint\" id=\"logstate\">Son satırlar. Yenisi için sayfayı yenile.</p>\
+         <pre id=\"log\" data-stream=\"/workloads/{}/logs/stream\">{}</pre>\
+         <script src=\"/static/logs.js\"></script>",
+        esc(&w.id),
+        esc(tail)
+    );
+    shell(csrf, can, w, Tab::Logs, &content)
 }
 
 #[cfg(test)]
@@ -169,39 +467,47 @@ mod tests {
         }
     }
 
+    fn draw(can: Can, id: &str, env: &[(String, EnvScope)], tab: Tab) -> String {
+        workload_page("tok", can, &workload(id), env, &[], "", tab, 0)
+    }
+
+    const ALL: Can = Can { deploy: true, write: true };
+    const TABS: [Tab; 5] =
+        [Tab::General, Tab::Environment, Tab::Danger, Tab::Deployments, Tab::Tasks];
+
     #[test]
     fn a_read_session_sees_no_buttons_and_shadow_workloads_none_for_anyone() {
-        let read = panel("tok", Can { deploy: false, write: false }, &workload("app"), &[], &[]);
-        assert!(!read.contains("<form") && read.contains("read-only"));
-        let admin = Can { deploy: true, write: true };
-        let shadow = panel("tok", admin, &workload("shadow-1"), &[], &[]);
-        assert!(!shadow.contains("<form") && shadow.contains("shadow-build automation"));
-        let full = panel("tok", admin, &workload("app"), &[], &[]);
-        for needle in [
-            "/actions/deploy",
-            "/actions/stop",
-            "/actions/rollback",
-            "/actions/delete",
-            "/env/set",
-            "/edit",
-        ] {
-            assert!(full.contains(needle), "{needle}");
+        let env = [("KEY".to_owned(), EnvScope::Runtime)];
+        for tab in TABS {
+            let read = draw(Can { deploy: false, write: false }, "app", &env, tab);
+            assert!(!read.contains("<form") && read.contains("yalnız okuyabilir"));
+            assert!(!draw(ALL, "shadow-1", &env, tab).contains("<form"));
         }
-        assert!(!full.contains("/actions/start") && !full.contains("/env/remove"));
-        let deploy_only =
-            panel("tok", Can { deploy: true, write: false }, &workload("app"), &[], &[]);
-        assert!(
-            deploy_only.contains("/actions/restart") && !deploy_only.contains("/actions/delete")
-        );
-        assert!(!deploy_only.contains("/env/set"));
+        let general = draw(ALL, "app", &env, Tab::General);
+        assert!(general.contains("/actions/deploy") && general.contains("/actions/stop"));
+        assert!(general.contains("/edit") && !general.contains("/actions/start"));
+        assert!(draw(ALL, "app", &env, Tab::Danger).contains("/actions/delete"));
+        let deploy_only = Can { deploy: true, write: false };
+        assert!(draw(deploy_only, "app", &env, Tab::General).contains("/actions/restart"));
+        assert!(!draw(deploy_only, "app", &env, Tab::Danger).contains("/actions/delete"));
+        assert!(!draw(deploy_only, "app", &env, Tab::Environment).contains("/env/"));
     }
 
     #[test]
     fn env_values_are_inputs_only_and_names_are_escaped() {
-        let env = [("A\"><i>".to_owned(), EnvScope::Runtime)];
-        let html = panel("tok", Can { deploy: true, write: true }, &workload("app"), &env, &[]);
-        assert!(html.contains("class=\"secret\" name=\"value\"") && !html.contains("<i>"));
-        assert!(html.contains("/env/remove"));
+        let env = [("A\"><b>".to_owned(), EnvScope::Runtime)];
+        let html = draw(ALL, "app", &env, Tab::Environment);
+        assert!(html.contains("class=\"secret\" name=\"value\"") && !html.contains("\"><b>\""));
+        assert!(html.contains("A&quot;&gt;&lt;b&gt;"));
+        assert!(html.contains("/env/remove") && html.contains("/env/set"));
+    }
+
+    #[test]
+    fn a_finished_action_opens_the_tab_it_belongs_to() {
+        assert!(Tab::parse(None, Some("env_set")) == Tab::Environment);
+        assert!(Tab::parse(None, Some("task_run")) == Tab::Tasks);
+        assert!(Tab::parse(None, Some("stop")) == Tab::General);
+        assert!(Tab::parse(Some("danger"), Some("deploy")) == Tab::Danger);
     }
 
     #[test]
@@ -231,9 +537,8 @@ mod tests {
                 ..release(5, "superseded", "normal", "engine/x:5")
             },
         ];
-        let options = rollback_options(&list, Some(3));
-        assert!(options.contains("value=\"2\"") && !options.contains("value=\"3\""));
-        assert!(!options.contains("value=\"1\"") && !options.contains("value=\"4\""));
-        assert!(!options.contains("value=\"5\""), "an image the pruner removed is not offered");
+        let offered: Vec<i64> =
+            list.iter().filter(|r| can_go_back(r, Some(3))).map(|r| r.id).collect();
+        assert_eq!(offered, [2], "not the live one, a failed one, a trial or a pruned image");
     }
 }

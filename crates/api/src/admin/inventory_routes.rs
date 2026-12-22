@@ -23,7 +23,7 @@ pub struct ListQuery {
     dir: Option<String>,
 }
 
-fn now() -> i64 {
+pub(super) fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
@@ -33,7 +33,7 @@ fn capped(text: Option<String>, max: usize) -> String {
     text.unwrap_or_default().chars().filter(|c| !c.is_control()).take(max).collect()
 }
 
-fn resource_uuids(data: &super::coolify::Data) -> Vec<String> {
+pub(super) fn resource_uuids(data: &super::coolify::Data) -> Vec<String> {
     data.applications
         .iter()
         .chain(&data.databases)

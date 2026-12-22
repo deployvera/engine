@@ -109,21 +109,25 @@ pub fn check(id: &str, allowed: bool, needed: Scope, confirm: Confirm) -> Result
 /// Text of the green line after a successful redirect; unknown codes show nothing.
 pub fn notice(code: &str) -> Option<&'static str> {
     Some(match code {
-        "created" => "Workload created. Deploy it to build and start it.",
-        "edited" => "Changes saved. They reach the container at the next deploy or restart.",
-        "unchanged" => "Nothing was changed.",
-        "deploy" => "Deploy queued.",
-        "restart" => "Restart queued.",
-        "stop" => "Stopped.",
-        "start" => "Started.",
-        "rollback" => "Rollback queued.",
-        "env_set" => "Variable saved. Runtime variables apply at the next deploy or restart.",
-        "env_removed" => "Variable removed. The change applies at the next deploy or restart.",
-        "task_saved" => "Task saved.",
-        "task_enabled" => "Task enabled.",
-        "task_disabled" => "Task disabled.",
-        "task_removed" => "Task removed. A run in progress is not stopped.",
-        "task_run" => "Run queued. Reload to see its result.",
+        "created" => "Uygulama oluşturuldu. Çalışması için yayınla.",
+        "edited" => "Kaydedildi. Bir sonraki yayında veya yeniden başlatmada geçerli olur.",
+        "unchanged" => "Değişen bir şey yok.",
+        "deploy" => "Yayın sıraya alındı.",
+        "restart" => "Yeniden başlatma sıraya alındı.",
+        "stop" => "Durduruldu.",
+        "start" => "Başlatıldı.",
+        "rollback" => "Eski sürüme dönüş sıraya alındı.",
+        "env_set" => {
+            "Değişken kaydedildi. Bir sonraki yayında veya yeniden başlatmada geçerli olur."
+        }
+        "env_removed" => {
+            "Değişken silindi. Bir sonraki yayında veya yeniden başlatmada geçerli olur."
+        }
+        "task_saved" => "Görev kaydedildi.",
+        "task_enabled" => "Görev açıldı.",
+        "task_disabled" => "Görev kapatıldı.",
+        "task_removed" => "Görev silindi. Şu an çalışan varsa durmaz.",
+        "task_run" => "Görev sıraya alındı. Sonucu görmek için sayfayı yenile.",
         _ => return None,
     })
 }

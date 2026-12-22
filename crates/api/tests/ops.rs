@@ -176,7 +176,9 @@ async fn a_read_session_sees_no_buttons_and_the_server_refuses_what_it_posts_any
 
     let page = env.ui.get(&format!("/workloads/{id}"), &cookie).await.text().await.unwrap();
     assert!(
-        page.contains("read-only") && !page.contains("/actions/") && !page.contains("/env/set")
+        page.contains("yalnız okuyabilir")
+            && !page.contains("/actions/")
+            && !page.contains("/env/set")
     );
     assert!(page.contains(&format!("/workloads/{id}/logs")), "logs are a read");
     assert!(
@@ -267,7 +269,7 @@ async fn shadow_workloads_are_read_only_even_for_an_admin_session() {
 
     let page = env.ui.get(&format!("/workloads/{id}"), &cookie).await.text().await.unwrap();
     assert!(
-        page.contains("shadow-build automation")
+        page.contains("deneme derlemelerinin kaydı")
             && !page.contains("/actions/")
             && !page.contains("/env/set")
     );
@@ -322,16 +324,14 @@ async fn destructive_buttons_need_the_workload_id_typed_and_work_with_it() {
             env.ui.post(&path, &cookie, Some(&csrf), &fields).await
         }
     };
-    let page = env.ui.get(&format!("/workloads/{id}"), &cookie).await.text().await.unwrap();
-    for needle in [
-        "/actions/deploy",
-        "/actions/stop",
-        "/actions/rollback",
-        "/actions/delete",
-        "/env/set",
-        "/edit",
-        "/logs",
-    ] {
+    let mut page = String::new();
+    for tab in ["general", "environment", "danger", "deployments"] {
+        let path = format!("/workloads/{id}?tab={tab}");
+        page.push_str(&env.ui.get(&path, &cookie).await.text().await.unwrap());
+    }
+    for needle in
+        ["/actions/deploy", "/actions/stop", "/actions/delete", "/env/set", "/edit", "/logs"]
+    {
         assert!(page.contains(needle), "{needle}");
     }
 
@@ -482,7 +482,7 @@ async fn create_form_goes_through_the_api_checks() {
     );
     // No deploy scope: the page offers no deploy button and the server refuses one.
     let page = env.ui.get(&format!("/workloads/{id}"), &cookie).await.text().await.unwrap();
-    assert!(!page.contains("/actions/deploy") && page.contains("/actions/delete"));
+    assert!(!page.contains("/actions/deploy") && page.contains("tab=danger"));
     let deploy =
         env.ui.post(&format!("/workloads/{id}/actions/deploy"), &cookie, Some(&csrf), &[]).await;
     assert_eq!(deploy.status(), StatusCode::FORBIDDEN);
@@ -593,7 +593,8 @@ async fn an_environment_value_is_stored_but_never_appears_in_any_response_or_aud
     for body in &bodies {
         assert!(!body.contains(SECRET) && !body.contains("plain-1"), "a value leaked: {body}");
     }
-    let page = env.ui.get(&format!("/workloads/{id}"), &cookie).await.text().await.unwrap();
+    let path = format!("/workloads/{id}?tab=environment");
+    let page = env.ui.get(&path, &cookie).await.text().await.unwrap();
     assert!(page.contains("DB_PASSWORD"), "names are shown");
     let leaked: i64 = env
         .db
@@ -656,8 +657,9 @@ async fn scheduled_tasks_are_managed_from_the_workload_page() {
     assert_eq!(env.ui.post(&base, &cookie, None, &save).await.status(), StatusCode::FORBIDDEN);
     assert_eq!(env.ui.post(&base, &cookie, Some(&csrf), &save).await.status(), 303);
     assert_eq!(env.audit(&name, &format!("{base}/nightly/save"), 303).await, 1);
-    let page = env.ui.get(&format!("/workloads/{id}"), &cookie).await.text().await.unwrap();
-    assert!(page.contains("Scheduled tasks") && page.contains("echo a &amp;&amp; echo b"));
+    let page =
+        env.ui.get(&format!("/workloads/{id}?tab=tasks"), &cookie).await.text().await.unwrap();
+    assert!(page.contains("Zamanlanmış görevler") && page.contains("echo a &amp;&amp; echo b"));
 
     for (verb, fields) in [("disable", vec![]), ("run", vec![])] {
         let path = format!("{base}/nightly/{verb}");
@@ -667,8 +669,9 @@ async fn scheduled_tasks_are_managed_from_the_workload_page() {
     assert_eq!(env.ui.post(&base, &cookie, Some(&csrf), &save).await.status(), 303);
     let (_, tasks) = env.call("GET", &format!("/v1/workloads/{id}/tasks"), None).await;
     assert_eq!(tasks[0]["enabled"], false);
-    let page = env.ui.get(&format!("/workloads/{id}"), &cookie).await.text().await.unwrap();
-    assert!(page.contains("Last runs") && page.contains("manual"));
+    let page =
+        env.ui.get(&format!("/workloads/{id}?tab=tasks"), &cookie).await.text().await.unwrap();
+    assert!(page.contains("Son çalışmalar") && page.contains("elle"));
 
     let remove = format!("{base}/nightly/remove");
     let unconfirmed = env.ui.post(&remove, &cookie, Some(&csrf), &[]).await;

@@ -7,12 +7,14 @@
 use super::appinfo;
 use super::control::{self, Access, Outcome};
 use super::coolify::{Data, Item};
-use super::coolify_view::status_pill;
-use super::host::{action_form, action_label, age_line, protected, state_look};
+use super::host::{action_form, age_line, megabytes, protected, state_look, usage};
 use super::host_routes::{RELOAD_WHILE_LOADING, coolify_data, coolify_notes, current};
+use super::inventory::domains_of;
+use super::inventory_routes::now;
 use super::owners::Owner;
-use super::pages::{esc, pill};
+use super::pages::esc;
 use super::traffic::{self, Fetched as Traffic, Report, Stat};
+use super::ui::{card, crumbs, dialog, dot, empty, facts, icon, links, status_look};
 use super::{Admin, Signed, customers, not_found, page};
 use crate::access::Scope;
 use axum::extract::{Extension, Path, Query, State};
@@ -44,7 +46,7 @@ pub async fn coolify_detail(
         if matches!(found, super::coolify::Fetched::Loading) {
             body.push_str(RELOAD_WHILE_LOADING);
         }
-        return Ok(page(&me, "workloads", "Coolify resource", &body));
+        return Ok(page(&me, "workloads", "Kaynak", &body));
     };
     let (snapshot, snapshot_age) = current(&admin).await?;
     let resolved = admin.owners.resolve(std::slice::from_ref(&uuid)).await;
@@ -71,7 +73,7 @@ pub async fn coolify_detail(
         Asked::Nothing
     } else {
         match tab {
-            Tab::General => {
+            Tab::General | Tab::Git => {
                 let (auto, history) = tokio::join!(
                     appinfo::auto_deploy(client, &uuid),
                     appinfo::history(client, &uuid, 0)
@@ -80,7 +82,7 @@ pub async fn coolify_detail(
             }
             Tab::Deployments => Asked::History(appinfo::history(client, &uuid, skip).await, skip),
             Tab::Environment => Asked::Variables(appinfo::variables(client, &uuid).await),
-            Tab::Containers => Asked::Nothing,
+            Tab::Containers | Tab::Backups | Tab::Traffic => Asked::Nothing,
         }
     };
     let writer = me.actor.allows(Scope::Admin)
@@ -105,8 +107,8 @@ pub async fn coolify_detail(
     }
     let flash = admin.sessions().take_flash(&me.id, &uuid);
     if let Some((ok, message)) = &flash {
-        let class = if *ok { "note" } else { "bad" };
-        let _ = write!(body, "<p class=\"{class}\">{}</p>", esc(message));
+        let class = if *ok { "good" } else { "wrong" };
+        let _ = write!(body, "<p class=\"flash {class}\" role=\"status\">{}</p>", esc(message));
     }
     let view = View {
         uuid: &uuid,
@@ -126,20 +128,23 @@ pub async fn coolify_detail(
         return Err(not_found(&me));
     };
     body.push_str(&html);
-    let waiting = view.tab == Tab::General && reports.iter().any(|(_, r)| r.is_none());
+    let waiting = view.tab == Tab::Traffic && reports.iter().any(|(_, r)| r.is_none());
     // A reload would wipe a half typed code and the message of the last change.
     if waiting && admin.traffic.enabled() && flash.is_none() && !(writer && access != Access::Off) {
         body.push_str(RELOAD_WHILE_LOADING);
     }
-    Ok(page(&me, "workloads", &name, &body))
+    Ok(page(&me, "projects", &name, &body))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     General,
-    Containers,
-    Deployments,
+    Git,
     Environment,
+    Backups,
+    Traffic,
+    Deployments,
+    Containers,
 }
 
 /// What Coolify answered to the on-demand questions of the open tab (`appinfo`).
@@ -151,12 +156,36 @@ enum Asked {
 }
 
 impl Tab {
+    /// Key and label of every tab; the ones before Deployments share the settings side menu.
+    const ALL: [(Tab, &'static str, &'static str); 7] = [
+        (Tab::General, "general", "Genel"),
+        (Tab::Git, "git", "Git ve yayın"),
+        (Tab::Environment, "environment", "Ortam değişkenleri"),
+        (Tab::Backups, "backups", "Yedekler"),
+        (Tab::Traffic, "traffic", "Trafik"),
+        (Tab::Deployments, "deployments", "Yayınlar"),
+        (Tab::Containers, "containers", "Konteynerler"),
+    ];
+
     fn parse(text: Option<&str>) -> Self {
-        match text {
-            Some("containers") => Tab::Containers,
-            Some("deployments") => Tab::Deployments,
-            Some("environment") => Tab::Environment,
-            _ => Tab::General,
+        Self::ALL.iter().find(|(_, key, _)| Some(*key) == text).map_or(Tab::General, |t| t.0)
+    }
+
+    fn key(self) -> &'static str {
+        Self::ALL.iter().find(|t| t.0 == self).map_or("general", |t| t.1)
+    }
+
+    fn is_setting(self) -> bool {
+        !matches!(self, Tab::Deployments | Tab::Containers)
+    }
+
+    /// Whether a resource of this kind has the tab at all.
+    fn fits(self, kind: &str) -> bool {
+        match self {
+            Tab::General | Tab::Containers => true,
+            Tab::Git | Tab::Environment | Tab::Deployments => kind == "application",
+            Tab::Backups => kind == "database",
+            Tab::Traffic => kind != "database",
         }
     }
 }
@@ -188,59 +217,56 @@ impl<'a> View<'a> {
     }
 }
 
-/// Coolify's project and environment of a resource.
-fn place<'a>(data: &'a Data, item: &Item) -> Option<(&'a str, &'a str)> {
+/// Address of the project page and name of the environment of a resource.
+fn place(data: &Data, item: &Item) -> Option<(String, String)> {
     let id = item.get("environment_id")?;
     data.projects.iter().find_map(|project| {
         let env = project.environments.iter().find(|e| e.get("id") == Some(id))?;
-        let name = |i: &'a Item| i.get("name").map_or("?", String::as_str);
-        Some((name(&project.item), name(env)))
+        let uuid = project.item.get("uuid")?;
+        Some((format!("/projects/{uuid}?env={id}"), env.get("name").cloned().unwrap_or_default()))
     })
 }
 
 /// The action bar of one container: protected ones show disabled buttons and the reason.
 fn actions(container: &Container, csrf: Option<&str>, listed: &[String]) -> String {
-    if let Some(reason) = protected(container, listed) {
-        return format!(
-            "<div class=\"actions\"><span class=\"pill mute\">protected</span> \
-             <span class=\"note\">{}</span><button disabled>Restart</button>\
-             <button disabled>Stop</button><button disabled>Start</button></div>",
-            esc(reason)
-        );
+    if protected(container, listed).is_some() {
+        return format!("<p class=\"lockline\">{} {PROTECTED}</p>", icon("lock"));
     }
     let Some(csrf) = csrf else {
-        return "<p class=\"note\">Container actions need a token with the admin scope.</p>"
+        return "<p class=\"note\">İşlem yapmak için yönetici yetkili anahtarla giriş yap.</p>"
             .to_owned();
     };
-    let mut out = String::from("<div class=\"actions\">");
-    for action in ["restart", "stop"] {
-        let _ = write!(
-            out,
-            "<details><summary>{}</summary>{}</details>",
-            action_label(action),
-            action_form(container, action, csrf)
-        );
+    let mut out = String::from("<div class=\"acts\">");
+    if container.state == "running" {
+        for (action, class, label) in
+            [("restart", "", "Yeniden başlat"), ("stop", "danger", "Durdur")]
+        {
+            out.push_str(&dialog(
+                &format!("{action}-{}", esc(&container.id)),
+                class,
+                &format!("{} {label}", icon(action)),
+                &format!("{label}: {}", container.name),
+                &action_form(container, action, csrf),
+            ));
+        }
+    } else {
+        out.push_str(&action_form(container, "start", csrf));
     }
-    out.push_str(&action_form(container, "start", csrf));
     out.push_str("</div>");
     out
 }
 
+const PROTECTED: &str = "Korumalı: platformun kendi parçası, buradan durdurulamaz.";
+
 /// The switches that go through the controller: one container here, more on their own tab.
 fn switches(out: &mut String, view: &View, containers: &[&Container]) {
     match containers[..] {
-        [] if view.protected.iter().any(|one| one == view.uuid) => out.push_str(
-            "<p class=\"note\">Protected: part of the platform itself: act on it in Coolify.</p>",
-        ),
-        [] => out.push_str("<p class=\"note\">No container carries this uuid.</p>"),
-        [one] => out.push_str(&actions(one, view.csrf, view.protected)),
-        _ => {
-            let _ = write!(
-                out,
-                "<p class=\"note\">{} containers: <a href=\"?tab=containers\">actions per container</a></p>",
-                containers.len()
-            );
+        [] if view.protected.iter().any(|one| one == view.uuid) => {
+            let _ = write!(out, "<p class=\"lockline\">{} {PROTECTED}</p>", icon("lock"));
         }
+        [] => {}
+        [one] => out.push_str(&actions(one, view.csrf, view.protected)),
+        _ => out.push_str("<a class=\"btn\" href=\"?tab=containers\">Konteynerleri yönet</a>"),
     }
 }
 
@@ -263,189 +289,213 @@ fn render(view: &View) -> Option<(String, String)> {
         .filter(|c| c.resource_uuid.as_deref() == Some(uuid))
         .collect();
 
-    let customer = match view.owner {
-        Some(o) if customers::code_ok(&o.customer) => {
-            format!("<a href=\"/customers/{0}\">{0}</a>", esc(&o.customer))
-        }
-        Some(o) => esc(&o.customer),
-        None => "sahibi bilinmiyor".to_owned(),
-    };
-    let project = place(data, item)
-        .map_or_else(|| "-".to_owned(), |(p, e)| format!("{} ({})", esc(p), esc(e)));
-    let mut out = format!(
-        "<div class=\"reshead\"><div><p class=\"note\">{customer} / {project} / {}</p>\
-         <p>{} {}</p>",
-        esc(&name),
-        esc(kind),
-        status_pill(item.get("status").map_or("", String::as_str))
-    );
-    let domains: Vec<String> = item
-        .get("fqdn")
-        .map(|f| f.split(',').map(str::trim).filter(|d| !d.is_empty()).collect::<Vec<_>>())
-        .unwrap_or_default()
-        .into_iter()
-        .map(customers::domain_link)
-        .collect();
-    if !domains.is_empty() {
-        let _ = write!(out, "<p>{}</p>", domains.join(" \u{b7} "));
+    // A tab this kind does not have (an old link) opens the first one.
+    let tab = if view.tab.fits(kind) { view.tab } else { Tab::General };
+    let customer = view.owner.map(|o| if o.email.is_empty() { &o.customer } else { &o.email });
+    let mut steps = vec![(Some("/projects".to_owned()), "Projeler".to_owned())];
+    if let Some((href, env)) = place(data, item) {
+        let project = customer.cloned().unwrap_or_else(|| "Proje".to_owned());
+        steps.push((Some(href.clone()), project));
+        steps.push((Some(href), env));
     }
-    out.push_str("</div>");
+    steps.push((None, name.clone()));
+    let mut out = crumbs(&steps);
+    let status = item.get("status").map_or("", String::as_str);
+    let (class, word) = status_look(status);
+    let _ = write!(
+        out,
+        "<header class=\"head\"><div><h1>{}</h1><p class=\"under\">{}{}</p></div>",
+        esc(&name),
+        dot(class, &word),
+        domains_of(item).iter().map(|d| customers::domain_link(d)).collect::<String>()
+    );
     let platform = view.writer(kind).filter(|_| view.access != Access::Off);
     if let Some(csrf) = platform {
-        let tab = match view.tab {
-            Tab::General => "general",
-            Tab::Containers => "containers",
-            Tab::Deployments => "deployments",
-            Tab::Environment => "environment",
-        };
-        out.push_str(&control::bar(uuid, &name, csrf, tab, view.access));
+        let stopped = status.starts_with("exited") || status.starts_with("stopped");
+        out.push_str(&control::bar(uuid, &name, csrf, tab.key(), view.access, stopped));
     } else {
-        if view.writer(kind).is_some() {
-            out.push_str(control::OFF_NOTE);
-        }
         switches(&mut out, view, &containers);
     }
-    out.push_str("</div>");
-
-    out.push_str("<nav class=\"tabs res\">");
-    let mut tabs =
-        vec![(Tab::General, "general", "General"), (Tab::Containers, "containers", "Containers")];
-    if kind == "application" {
-        tabs.push((Tab::Deployments, "deployments", "Deployments"));
-        tabs.push((Tab::Environment, "environment", "Environment"));
+    out.push_str("</header>");
+    if view.writer(kind).is_some() && view.access == Access::Off {
+        out.push_str(control::OFF_NOTE);
     }
-    for (tab, key, label) in tabs {
-        let on = if tab == view.tab { " class=\"on\"" } else { "" };
-        let _ = write!(out, "<a{on} href=\"?tab={key}\">{label}</a>");
-    }
-    out.push_str("</nav>");
 
-    match view.tab {
-        Tab::General => general(&mut out, view, kind, item),
-        Tab::Containers => container_list(&mut out, view, &containers),
-        Tab::Deployments | Tab::Environment => match view.asked {
-            Asked::History(found, skip) => {
-                out.push_str(&appinfo::deployments_tab(found, *skip));
-                if let Some(csrf) = platform {
-                    match view.rollback {
-                        Some(found) => out.push_str(&control::rollback_section(uuid, csrf, found)),
-                        None => out.push_str(
-                            "<p class=\"note\">Unlock changes above to see roll back options.</p>",
-                        ),
-                    }
-                }
+    let mut top = vec![("?tab=general".to_owned(), "Ayarlar", tab.is_setting())];
+    let mut side = Vec::new();
+    for (one, key, label) in Tab::ALL.into_iter().filter(|(one, ..)| one.fits(kind)) {
+        let list = if one.is_setting() { &mut side } else { &mut top };
+        list.push((format!("?tab={key}"), label, one == tab));
+    }
+    out.push_str(&links("tabbar", "Bölümler", &top));
+    if tab.is_setting() {
+        let _ = write!(out, "<div class=\"split\">{}<div>", links("sidemenu", "Ayarlar", &side));
+    }
+    let open = platform.filter(|_| view.access == Access::Open);
+    match (tab, view.asked) {
+        (Tab::General, _) => general(&mut out, view, kind, item, &containers),
+        (Tab::Git, Asked::Git(auto, history)) => {
+            out.push_str(&appinfo::git_section(item, auto, history));
+            if let Some(csrf) = open {
+                let branch = item.get("git_branch").map_or("", String::as_str);
+                let auto = auto.as_ref().ok().copied().flatten();
+                out.push_str(&control::git_forms(uuid, csrf, branch, auto));
+            } else if platform.is_some() {
+                out.push_str(&control::locked_note("Dalı ve otomatik yayını değiştirmek"));
             }
-            Asked::Variables(found) => {
-                out.push_str(&appinfo::environment_tab(found));
-                if let Some(csrf) = platform {
-                    if view.access == Access::Open {
-                        let names = found.iter().flat_map(|variables| variables.keys());
-                        out.push_str(&control::env_forms(uuid, csrf, names));
-                    } else {
-                        out.push_str(
-                            "<p class=\"note\">Unlock changes above to edit variables.</p>",
-                        );
-                    }
+        }
+        (Tab::Environment, Asked::Variables(found)) => {
+            let head = match (open, platform) {
+                (Some(csrf), _) => {
+                    format!("<div class=\"acts\">{}</div>", control::env_add(uuid, csrf))
                 }
+                (None, Some(_)) => control::locked_note("Değişken eklemek veya değiştirmek"),
+                _ => String::new(),
+            };
+            out.push_str(&appinfo::environment_tab(found, &head, |index, name, build| {
+                open.map_or(String::new(), |csrf| control::env_row(uuid, csrf, index, name, build))
+            }));
+        }
+        (Tab::Backups, _) => backups(&mut out, view),
+        (Tab::Traffic, _) => visits(&mut out, view),
+        (Tab::Deployments, Asked::History(found, skip)) => {
+            out.push_str(&appinfo::deployments_tab(found, *skip, now()));
+            match (platform, view.rollback) {
+                (Some(csrf), Some(found)) => {
+                    out.push_str(&control::rollback_section(uuid, csrf, found));
+                }
+                (Some(_), None) => out.push_str(&control::locked_note("Eski sürüme dönmek")),
+                _ => {}
             }
-            Asked::Nothing | Asked::Git(..) => {}
-        },
+        }
+        (Tab::Containers, _) => container_list(&mut out, view, &containers),
+        _ => {}
+    }
+    if tab.is_setting() {
+        out.push_str("</div></div>");
     }
     Some((name, out))
 }
 
-fn general(out: &mut String, view: &View, kind: &str, item: &Item) {
-    match view.owner {
-        Some(o) => {
-            let _ = write!(
-                out,
-                "<p>Owner: {} \u{b7} {} \u{b7} {}</p>",
-                esc(&o.customer),
-                esc(&o.email),
-                esc(&o.plan)
-            );
-        }
-        None => out.push_str("<p>Owner: sahibi bilinmiyor</p>"),
+fn general(out: &mut String, view: &View, kind: &str, item: &Item, containers: &[&Container]) {
+    let owner = match view.owner {
+        Some(o) if customers::code_ok(&o.customer) => format!(
+            "<a class=\"line\" href=\"/customers/{0}\">{0}</a> {1}",
+            esc(&o.customer),
+            esc(&o.email)
+        ),
+        Some(o) => format!("{} {}", esc(&o.customer), esc(&o.email)),
+        None => "Sahibi bilinmiyor".to_owned(),
+    };
+    let mut rows = vec![("Müşteri", owner)];
+    if let Some(plan) = view.owner.map(|o| &o.plan).filter(|plan| !plan.is_empty()) {
+        rows.push(("Paket", esc(plan)));
     }
+    let kind = match kind {
+        "application" => "Uygulama",
+        "database" => "Veritabanı",
+        _ => "Hizmet",
+    };
+    rows.push(("Tür", kind.to_owned()));
+    let limit = |key: &str| item.get(key).filter(|v| *v != "0").map(|v| esc(v));
+    for (key, label) in [("limits_memory", "Bellek sınırı"), ("limits_cpus", "İşlemci sınırı")]
+    {
+        if let Some(value) = limit(key) {
+            rows.push((label, value));
+        }
+    }
+    if let [one] = containers {
+        rows.push(("Şu anki kullanım", esc(&usage(one))));
+    }
+    out.push_str(&card("Özet", "", &facts(&rows)));
     if let Asked::Git(auto, history) = view.asked {
         out.push_str(&appinfo::git_section(item, auto, history));
-        if let Some(csrf) = view.writer(kind) {
-            match view.access {
-                Access::Open => {
-                    let branch = item.get("git_branch").map_or("", String::as_str);
-                    let auto = auto.as_ref().ok().copied().flatten();
-                    out.push_str(&control::git_forms(view.uuid, csrf, branch, auto));
-                }
-                Access::Locked => out.push_str(
-                    "<p class=\"note\">Unlock changes above to edit branch or auto-deploy.</p>",
-                ),
-                Access::Off => {}
-            }
-        }
     }
-    out.push_str("<h2>Fields</h2>");
-    out.push_str(&kv_table(item));
-    let schedules: Vec<_> = view.data.backups.iter().filter(|b| b.database == view.uuid).collect();
-    if !schedules.is_empty() {
-        out.push_str("<h2>Backups</h2>");
-        for b in schedules {
-            out.push_str(&kv_table(&b.item));
-            out.push_str(
-                "<table><tr><th>Status</th><th>Size</th><th>Created</th><th>Finished</th></tr>",
+    let _ = write!(
+        out,
+        "<details class=\"more\"><summary>Coolify'daki tüm alanlar</summary>{}</details>",
+        kv_table(item)
+    );
+}
+
+fn backups(out: &mut String, view: &View) {
+    let mut found = view.data.backups.iter().filter(|b| b.database == view.uuid).peekable();
+    if found.peek().is_none() {
+        out.push_str(&card(
+            "Yedekler",
+            "",
+            &empty("Bu veritabanı için Coolify'da yedek planı yok."),
+        ));
+    }
+    for b in found {
+        let field = |key: &str| esc(b.item.get(key).map_or("-", String::as_str));
+        let on = b.item.get("enabled").is_some_and(|v| v == "true");
+        let mut html = facts(&[
+            ("Durum", if on { dot("ok", "Açık") } else { dot("mute", "Kapalı") }),
+            ("Sıklık", format!("<span class=\"mono\">{}</span>", field("frequency"))),
+            ("Saklanan yedek", field("retention")),
+        ]);
+        html.push_str("<ul class=\"rows\">");
+        for e in b.executions.iter().take(10) {
+            let cell = |k: &str| e.get(k).map_or("-", String::as_str);
+            let (class, word) = match cell("status") {
+                "success" => ("ok", "Alındı"),
+                "failed" => ("bad", "Başarısız"),
+                other => ("warn", other),
+            };
+            let size = cell("size").parse().map_or_else(|_| "-".to_owned(), megabytes);
+            let _ = write!(
+                html,
+                "<li>{}<span class=\"grow\">{} UTC</span><small>{size}</small></li>",
+                dot(class, word),
+                appinfo::when(cell("created_at")),
             );
-            for e in b.executions.iter().take(10) {
-                let cell = |k: &str| esc(e.get(k).map_or("-", String::as_str));
-                let _ = write!(
-                    out,
-                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                    cell("status"),
-                    cell("size"),
-                    cell("created_at"),
-                    cell("finished_at")
-                );
-            }
-            out.push_str("</table>");
         }
-    }
-    if kind != "database" {
-        out.push_str("<h2>Traffic</h2><table><tr><th>Range</th><th>Requests</th><th>4xx</th><th>5xx</th><th>Avg</th><th>Unique IPs</th></tr>");
-        for (days, report) in view.traffic {
-            let _ = write!(out, "<tr><th>{days} d</th>");
-            match report {
-                Some(r) => out.push_str(&traffic_cell(r.traffic.get(view.uuid))),
-                None => out.push_str("<td colspan=\"5\">not available</td>"),
-            }
-            out.push_str("</tr>");
-        }
-        out.push_str("</table>");
+        html.push_str("</ul>");
+        out.push_str(&card("Yedekler", "", &html));
     }
 }
 
-fn container_list(out: &mut String, view: &View, containers: &[&Container]) {
-    let _ = write!(out, "<p>{}</p>", age_line(view.snapshot_age));
-    if containers.is_empty() {
-        out.push_str("<p>No container carries this uuid.</p>");
+fn visits(out: &mut String, view: &View) {
+    let mut html = String::from(
+        "<table><tr><th>Süre</th><th>İstek</th><th>4xx</th><th>5xx</th><th>Ortalama</th><th>Farklı IP</th></tr>",
+    );
+    for (days, report) in view.traffic {
+        let _ = write!(html, "<tr><th>{days} gün</th>");
+        match report {
+            Some(r) => html.push_str(&traffic_cell(r.traffic.get(view.uuid))),
+            None => html.push_str("<td colspan=\"5\">Henüz gelmedi</td>"),
+        }
+        html.push_str("</tr>");
     }
+    html.push_str("</table>");
+    out.push_str(&card("Trafik", "", &html));
+}
+
+fn container_list(out: &mut String, view: &View, containers: &[&Container]) {
+    if containers.is_empty() {
+        out.push_str(&empty("Bu kaynağın çalışan ya da durmuş konteyneri yok."));
+        return;
+    }
+    // With one container, or with platform access, the buttons at the top already act on it.
+    let platform = view.access != Access::Off
+        && view.data.applications.iter().any(|a| a.get("uuid").is_some_and(|u| u == view.uuid));
     for c in containers {
         let (class, label) = state_look(c);
-        let _ = write!(
-            out,
-            "<h2><a class=\"mono\" href=\"/host/c/{}\">{}</a></h2><p>{} \
-             <span class=\"mono\">{}</span> <span class=\"meta\">{}</span></p>",
-            esc(&c.id),
-            esc(&c.name),
-            pill(class, &label),
-            esc(&c.image),
-            esc(&c.status)
-        );
-        // With one container the bar at the top already acts on it.
-        // With platform access the bar above is the way to act on an application.
-        let platform = view.access != Access::Off
-            && view.data.applications.iter().any(|a| a.get("uuid").is_some_and(|u| u == view.uuid));
+        let mut html = facts(&[
+            ("Durum", dot(class, &label)),
+            ("Kullanım", esc(&usage(c))),
+            ("İmaj", format!("<span class=\"mono\">{}</span>", esc(&c.image))),
+            ("Docker", esc(&c.status)),
+        ]);
         if containers.len() > 1 && !platform {
-            out.push_str(&actions(c, view.csrf, view.protected));
+            html.push_str(&actions(c, view.csrf, view.protected));
         }
+        let title =
+            format!("<a class=\"mono\" href=\"/host/c/{}\">{}</a>", esc(&c.id), esc(&c.name));
+        out.push_str(&card(&title, "", &html));
     }
+    let _ = write!(out, "<p class=\"hint\">{}</p>", age_line(view.snapshot_age));
 }
 
 fn kv_table(item: &Item) -> String {
@@ -501,7 +551,10 @@ mod tests {
         let html = page(vec![container()], Tab::General, Some("c"));
         assert!(html.contains("href=\"/customers/DV-1\"") && html.contains("shop &lt;b&gt;"));
         assert!(html.contains("href=\"https://a.example.com\""));
-        assert!(html.contains("<td>200</td>") && html.contains("not available"));
+        let traffic = page(vec![container()], Tab::Traffic, Some("c"));
+        assert!(traffic.contains("<td>200</td>") && traffic.contains("Henüz gelmedi"));
+        // A tab an application does not have falls back to the first one.
+        assert!(page(vec![container()], Tab::Backups, None).contains("<h2>Özet</h2>"));
         assert!(
             html.contains("?tab=deployments")
                 && html.contains("?tab=environment")
@@ -517,19 +570,19 @@ mod tests {
     fn actions_are_the_host_forms_and_only_for_admin_on_unprotected_containers() {
         let html = page(vec![container()], Tab::General, Some("c\"d"));
         assert!(html.contains("action=\"/host/actions\"") && html.contains("value=\"c&quot;d\""));
-        for action in ["start", "stop", "restart"] {
+        for action in ["stop", "restart"] {
             assert!(html.contains(&format!("name=\"action\" value=\"{action}\"")), "{action}");
         }
         assert_eq!(html.matches("name=\"confirm\"").count(), 2, "stop and restart");
 
         let reader = page(vec![container()], Tab::General, None);
-        assert!(!reader.contains("<form") && reader.contains("admin scope"));
+        assert!(!reader.contains("<form") && reader.contains("yönetici yetkili anahtarla"));
 
         let mut core = container();
         core.name = "coolify-proxy".into();
         core.kind = Kind::CoolifyCore;
         let locked = page(vec![core], Tab::General, Some("c"));
-        assert!(locked.contains("protected") && !locked.contains("<form"));
+        assert!(locked.contains("Korumalı") && !locked.contains("<form"));
 
         let mut second = container();
         second.id = "ba9876543210".into();

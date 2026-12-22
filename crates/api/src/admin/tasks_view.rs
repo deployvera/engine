@@ -2,89 +2,108 @@
 //! The scheduled tasks on a workload page: the list with its buttons, the form, the last runs.
 
 use super::ops;
-use super::ops_view::{Can, confirm_input, form};
-use super::pages::{esc, release_pill};
+use super::ops_view::{Can, confirm_input, form, release_look};
+use super::pages::esc;
+use super::ui::{card, dialog, dot, empty, icon};
 use contract::tasks::{Run, Task};
+use std::fmt::Write;
 
-fn buttons(csrf: &str, can: Can, id: &str, task: &Task) -> String {
-    let base = format!("/workloads/{id}/tasks/{}", esc(&task.name));
+fn buttons(csrf: &str, can: Can, id: &str, index: usize, task: &Task) -> String {
+    let base = format!("/workloads/{}/tasks/{}", esc(id), esc(&task.name));
     let mut out = String::new();
     if can.deploy {
-        out.push_str(&form(csrf, &format!("{base}/run"), "<button>Run now</button>"));
+        out.push_str(&form(csrf, &format!("{base}/run"), "<button>Şimdi çalıştır</button>"));
     }
     if can.write {
         let (verb, label) =
-            if task.input.enabled { ("disable", "Disable") } else { ("enable", "Enable") };
-        let button = format!("<button>{label}</button>");
+            if task.input.enabled { ("disable", "Kapat") } else { ("enable", "Aç") };
+        let button = format!("<button class=\"quiet\">{label}</button>");
         out.push_str(&form(csrf, &format!("{base}/{verb}"), &button));
-        let remove = format!("{}<button>Remove task</button>", confirm_input(id));
-        out.push_str(&form(csrf, &format!("{base}/remove"), &remove));
+        let remove = format!("{}<button class=\"danger\">Sil</button>", confirm_input(id));
+        out.push_str(&dialog(
+            &format!("task-del-{index}"),
+            "quiet",
+            "Sil",
+            &format!("{} silinsin mi?", task.name),
+            &form(csrf, &format!("{base}/remove"), &remove),
+        ));
     }
     out
 }
 
+const NEW: &str = "<label>Ad<input name=\"name\" required maxlength=\"40\" autocomplete=\"off\"></label>\
+     <label>Zaman (cron, UTC)<input name=\"cron\" placeholder=\"*/15 * * * *\" required maxlength=\"100\" autocomplete=\"off\"></label>\
+     <label>Komut<input name=\"command\" required maxlength=\"2048\" autocomplete=\"off\" spellcheck=\"false\"></label>\
+     <label>En uzun süre, saniye<input name=\"timeout\" placeholder=\"300\" inputmode=\"numeric\" autocomplete=\"off\"></label>\
+     <button class=\"primary\">Kaydet</button>";
+
 pub fn section(csrf: &str, can: Can, id: &str, tasks: &[Task], runs: &[Run]) -> String {
     let editable = !ops::is_automation(id);
     let can = Can { deploy: can.deploy && editable, write: can.write && editable };
-    let id = esc(id);
-    let mut out = String::from("<h2>Scheduled tasks</h2><div class=\"ops\">");
-    if tasks.is_empty() {
-        out.push_str("<p>None.</p>");
-    } else {
-        out.push_str(
-            "<table><tr><th>Name</th><th>Cron (UTC)</th><th>Command</th><th>Timeout</th>\
-             <th>Enabled</th><th></th></tr>",
-        );
-        for task in tasks {
-            out.push_str(&format!(
-                "<tr><td>{}</td><td>{}</td><td><code>{}</code></td><td>{} s</td><td>{}</td><td>{}</td></tr>",
-                esc(&task.name),
-                esc(&task.input.cron),
-                esc(&task.input.command),
-                task.input.timeout_seconds,
-                if task.input.enabled { "yes" } else { "no" },
-                buttons(csrf, can, &id, task),
-            ));
-        }
-        out.push_str("</table>");
-    }
+    let mut list = String::new();
     if can.write {
-        let inner = "<input name=\"name\" placeholder=\"name\" required maxlength=\"40\" autocomplete=\"off\" aria-label=\"Task name\">\
-             <input name=\"cron\" placeholder=\"*/15 * * * *\" required maxlength=\"100\" autocomplete=\"off\" aria-label=\"Cron expression in UTC\">\
-             <input name=\"command\" placeholder=\"command\" required maxlength=\"2048\" autocomplete=\"off\" spellcheck=\"false\" aria-label=\"Command\">\
-             <input name=\"timeout\" placeholder=\"timeout in seconds (300)\" inputmode=\"numeric\" autocomplete=\"off\" aria-label=\"Timeout in seconds\">\
-             <button>Save task</button>";
-        out.push_str(&form(csrf, &format!("/workloads/{id}/tasks"), inner));
-        out.push_str(
-            "<p class=\"mute\">A name that exists replaces that task. The command runs with \
-             /bin/sh in the running container.</p>",
+        let add = dialog(
+            "task-new",
+            "primary",
+            &format!("{} Görev ekle", icon("plus")),
+            "Görev ekle",
+            &format!(
+                "<p>Komut, çalışan konteynerin içinde /bin/sh ile çalışır. Aynı adda bir görev varsa yerine geçer.</p>{}",
+                form(csrf, &format!("/workloads/{}/tasks", esc(id)), NEW)
+            ),
         );
+        let _ = write!(list, "<div class=\"acts\">{add}</div>");
     }
-    if !runs.is_empty() {
-        out.push_str(
-            "<h3>Last runs</h3><table><tr><th>Task</th><th>Started by</th><th>Status</th>\
-             <th>Requested</th><th>Finished</th><th>Exit</th><th>Output</th></tr>",
-        );
-        for run in runs {
-            let error = run.error.as_deref().map(|e| format!("<p class=\"bad\">{}</p>", esc(e)));
-            let output = (!run.output.is_empty()).then(|| {
-                format!("<details><summary>show</summary><pre>{}</pre></details>", esc(&run.output))
-            });
-            out.push_str(&format!(
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}{}</td></tr>",
-                esc(&run.task),
-                esc(&run.trigger),
-                release_pill(&run.status),
-                esc(&run.requested_at),
-                esc(run.finished_at.as_deref().unwrap_or("-")),
-                run.exit_code.map_or_else(|| "-".to_owned(), |code| code.to_string()),
-                error.unwrap_or_default(),
-                output.unwrap_or_default(),
-            ));
+    if tasks.is_empty() {
+        list.push_str(&empty("Zamanlanmış görev yok."));
+    } else {
+        list.push_str("<ul class=\"rows\">");
+        for (index, task) in tasks.iter().enumerate() {
+            let state =
+                if task.input.enabled { dot("ok", "Açık") } else { dot("mute", "Kapalı") };
+            let _ = write!(
+                list,
+                "<li>{state}<span class=\"grow\"><b>{}</b> <code>{}</code><br>\
+                 <small>{} UTC \u{b7} en çok {} saniye</small></span>{}</li>",
+                esc(&task.name),
+                esc(&task.input.command),
+                esc(&task.input.cron),
+                task.input.timeout_seconds,
+                buttons(csrf, can, id, index, task),
+            );
         }
-        out.push_str("</table>");
+        list.push_str("</ul>");
     }
-    out.push_str("</div>");
+    let mut out = card("Zamanlanmış görevler", "", &list);
+    if runs.is_empty() {
+        return out;
+    }
+    let mut last = String::from("<ul class=\"rows\">");
+    for run in runs {
+        let (class, word) = release_look(&run.status);
+        let error = run.error.as_deref().map(|e| format!("<p class=\"bad\">{}</p>", esc(e)));
+        let output = (!run.output.is_empty()).then(|| {
+            format!("<details><summary>Çıktı</summary><pre>{}</pre></details>", esc(&run.output))
+        });
+        let trigger = match run.trigger.as_str() {
+            "schedule" => "zamanlayıcı",
+            "manual" => "elle",
+            other => other,
+        };
+        let code = run.exit_code.map_or_else(String::new, |c| format!(" \u{b7} çıkış kodu {c}"));
+        let _ = write!(
+            last,
+            "<li>{}<span class=\"grow\">{} <small>{} UTC \u{b7} {}{code}</small>{}{}</span></li>",
+            dot(class, &word),
+            esc(&run.task),
+            super::appinfo::when(&run.requested_at),
+            esc(trigger),
+            error.unwrap_or_default(),
+            output.unwrap_or_default(),
+        );
+    }
+    last.push_str("</ul>");
+    out.push_str(&card("Son çalışmalar", "", &last));
     out
 }
 
@@ -111,7 +130,7 @@ mod tests {
             assert!(html.contains(needle), "{needle}");
         }
         assert!(html.contains("name=\"csrf\""));
-        assert!(!html.contains("<b>") && !html.contains("<script>"));
+        assert!(html.contains("echo &lt;b&gt;") && !html.contains("<script>"));
         let read = Can { deploy: false, write: false };
         assert!(!section("tok", read, "app", std::slice::from_ref(&task), &[]).contains("<form"));
         assert!(!section("tok", all, "shadow-1", &[task], &[]).contains("<form"));
