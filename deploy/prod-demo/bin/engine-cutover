@@ -70,8 +70,8 @@ trap 'echo "interrupted: run  engine-cutover back $id  to be sure nothing is lef
 
 die() { echo "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
-# rj <json file> <ruby expression on d (the parsed document) and a (the third argument)>
-rj() { ruby -rjson -e 'd = JSON.parse(File.read(ARGV[0])); a = ARGV[2]; puts(eval(ARGV[1]))' "$1" "$2" "${3:-}"; }
+# rj <json file> <jq filter; $a is the third argument>
+rj() { jq -r --arg a "${3:-}" "$2" "$1"; }
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 envval() { sed -n "s/^$1=//p" "$engine_env" | tail -n 1; }
 
@@ -129,24 +129,23 @@ wait_for() {
 # --- state file --------------------------------------------------------------------------------
 load_state() {
   [ -f "$state_file" ] || return 1
-  S_HOST=$(rj "$state_file" 'd["host"]'); S_PHASE=$(rj "$state_file" 'd["phase"]')
-  S_PREV_HOSTS=$(rj "$state_file" 'd["previous"]["hosts"].join(" ")')
-  S_PREV_REPLICAS=$(rj "$state_file" 'd["previous"]["replicas"]')
-  S_BASE=$(rj "$state_file" 'd["baseline_code"]'); S_BASE_SIZE=$(rj "$state_file" 'd["baseline_size"]'); S_PATH=$(rj "$state_file" 'd["probe_path"]')
-  S_STARTED=$(rj "$state_file" 'd["started_at"]'); S_SWITCHED=$(rj "$state_file" 'd["switched_at"].to_s')
+  S_HOST=$(rj "$state_file" '.host'); S_PHASE=$(rj "$state_file" '.phase')
+  S_PREV_HOSTS=$(rj "$state_file" '.previous.hosts | join(" ")')
+  S_PREV_REPLICAS=$(rj "$state_file" '.previous.replicas')
+  S_BASE=$(rj "$state_file" '.baseline_code'); S_BASE_SIZE=$(rj "$state_file" '.baseline_size'); S_PATH=$(rj "$state_file" '.probe_path')
+  S_STARTED=$(rj "$state_file" '.started_at'); S_SWITCHED=$(rj "$state_file" '.switched_at // ""')
 }
 # save_state <phase>: from the S_* variables; atomic; mode 0600; nothing secret in it.
 save_state() {
   S_PHASE=$1
   install -d -m 0700 "$STATE_DIR"
-  ruby -rjson -e '
-    h, ph, pr, base, bsize, path, started, switched, route, phase = ARGV
-    puts JSON.pretty_generate(workload: ENV["CUT_ID"], host: h, phase: phase,
-      previous: { hosts: ph.split, replicas: pr.to_i }, baseline_code: base, baseline_size: bsize.to_i, probe_path: path,
-      route_file: route, started_at: started, switched_at: (switched.empty? ? nil : switched),
-      updated_at: Time.now.utc.strftime("%FT%TZ"))' \
-    "$S_HOST" "$S_PREV_HOSTS" "$S_PREV_REPLICAS" "$S_BASE" "$S_BASE_SIZE" "$S_PATH" "$S_STARTED" "${S_SWITCHED:-}" \
-    "$route_file" "$S_PHASE" > "$state_file.tmp"
+  jq -n --arg h "$S_HOST" --arg ph "$S_PREV_HOSTS" --arg pr "$S_PREV_REPLICAS" --arg base "$S_BASE" --arg bsize "${S_BASE_SIZE:-0}" \
+    --arg path "$S_PATH" --arg started "$S_STARTED" --arg switched "${S_SWITCHED:-}" --arg route "$route_file" --arg phase "$S_PHASE" '
+    { workload: env.CUT_ID, host: $h, phase: $phase,
+      previous: { hosts: ($ph | split(" ") | map(select(. != ""))), replicas: ($pr | tonumber) },
+      baseline_code: $base, baseline_size: ($bsize | tonumber), probe_path: $path, route_file: $route,
+      started_at: $started, switched_at: (if $switched == "" then null else $switched end),
+      updated_at: (now | todate) }' > "$state_file.tmp"
   mv "$state_file.tmp" "$state_file"
 }
 
@@ -154,7 +153,7 @@ save_state() {
 route_file=${PROXY_DIR:-}/engine-cutover-$id.yaml
 load_config() {
   fail_cfg=""
-  for t in curl docker ruby; do command -v "$t" >/dev/null 2>&1 || fail_cfg="$fail_cfg $t"; done
+  for t in curl docker jq; do command -v "$t" >/dev/null 2>&1 || fail_cfg="$fail_cfg $t"; done
   [ -z "$fail_cfg" ] || die "missing tool(s):$fail_cfg"
   [ -n "${PROXY_DIR:-}" ] && [ -d "$PROXY_DIR" ] && [ -w "$PROXY_DIR" ] || die "PROXY_DIR is not a writable directory (${PROXY_DIR:-unset})"
   [ -n "${PROXY_CONTAINER:-}" ] || die "PROXY_CONTAINER is not set"
@@ -183,16 +182,16 @@ preflight() {
   resume=$1
   say "checks:"
   code=$(api GET /v1/status)
-  if [ "$code" = 200 ] && [ "$(rj "$tmp/api.out" 'd["healthy"]')" = true ]; then ok "engine /v1/status: every check ok"
+  if [ "$code" = 200 ] && [ "$(rj "$tmp/api.out" '.healthy')" = true ]; then ok "engine /v1/status: every check ok"
   else bad "engine /v1/status answers $code (not healthy, or the API is not reachable)"; fi
 
   code=$(api GET "/v1/workloads/$id")
   if [ "$code" != 200 ]; then bad "workload $id: the API answers $code"; return 0; fi
   cp "$tmp/api.out" "$tmp/wl.json"
-  W_HOSTS=$(rj "$tmp/wl.json" 'd["hosts"].join(" ")'); W_REPLICAS=$(rj "$tmp/wl.json" 'd["replicas"]')
-  W_PORT=$(rj "$tmp/wl.json" 'd["port"].to_s'); W_MODE=$(rj "$tmp/wl.json" '(d.dig("spec","client_ip_mode") || "header")')
-  W_PATH=$(rj "$tmp/wl.json" '(d.dig("spec","health","path") || "/")')
-  W_COMPOSE=$(rj "$tmp/wl.json" 'd.dig("spec","compose") ? "yes" : "no"')
+  W_HOSTS=$(rj "$tmp/wl.json" '.hosts | join(" ")'); W_REPLICAS=$(rj "$tmp/wl.json" '.replicas')
+  W_PORT=$(rj "$tmp/wl.json" '.port // ""'); W_MODE=$(rj "$tmp/wl.json" '.spec.client_ip_mode // "header"')
+  W_PATH=$(rj "$tmp/wl.json" '.spec.health.path // "/"')
+  W_COMPOSE=$(rj "$tmp/wl.json" 'if .spec.compose then "yes" else "no" end')
   ok "workload $id exists (port ${W_PORT:-none}, replicas $W_REPLICAS, hosts: ${W_HOSTS:-none}, client_ip_mode $W_MODE)"
   [ -n "$W_PORT" ] && ok "it has a port" || bad "it has no port"
   [ "$W_COMPOSE" = no ] && ok "single container (no Compose)" || bad "a Compose workload: this step moves single stateless containers only"
@@ -205,12 +204,12 @@ preflight() {
 
   code=$(api GET "/v1/workloads/$id/releases?limit=50")
   rel=none
-  [ "$code" != 200 ] || rel=$(rj "$tmp/api.out" 'r = d.select { |x| x["kind"] == "normal" }.max_by { |x| x["id"] }; r ? "#{r["status"]} #{r["image"].to_s.empty? ? "noimage" : "image"}" : "none"')
+  [ "$code" != 200 ] || rel=$(rj "$tmp/api.out" '[.[] | select(.kind == "normal")] | max_by(.id) | if . == null then "none" else "\(.status) \(if (.image // "") == "" then "noimage" else "image" end)" end')
   case $rel in "live image" | "built image") ok "latest release: $rel" ;; *) bad "latest release is '$rel': needs a live (or built) release with an image" ;; esac
 
   code=$(api GET /v1/workloads)
   if [ "$code" = 200 ]; then
-    other=$(rj "$tmp/api.out" 'd.reject { |w| w["id"] == ENV["CUT_ID"] }.flat_map { |w| w["hosts"] + (w.dig("spec","compose","routes") || []).flat_map { |r| r["hosts"] || [] } }.select { |x| x == a || (x.start_with?("*.") && a.end_with?(x[1..]) && a.count(".") == x.count(".")) }.first.to_s' "$host" 2>/dev/null) || other=""
+    other=$(rj "$tmp/api.out" 'def dots: [scan("[.]")] | length; [.[] | select(.id != env.CUT_ID) | .hosts[], (.spec.compose.routes[]?.hosts[]?) | select(. == $a or (startswith("*.") and (.[1:] as $t | $a | endswith($t)) and dots == ($a | dots)))][0] // ""' "$host" 2>/dev/null) || other=""
     [ -z "$other" ] && ok "no other engine workload routes $host" || bad "$host is already routed by another engine workload ($other)"
   else bad "cannot list workloads (API answers $code)"; fi
   mine=$(grep -l "Host(\`$host\`)" "$PROXY_DIR"/engine-*.yaml 2>/dev/null | grep -v "/engine-cutover-$id.yaml\$" || true)
@@ -271,11 +270,8 @@ http:
         servers:
           - url: "http://$EDGE"
 EOF
-  ruby -ryaml -e '
-    doc = YAML.safe_load(File.read(ARGV[0]), permitted_classes: [], aliases: false)
-    names = doc["http"]["routers"].keys + doc["http"]["services"].keys
-    abort "bad name" unless names.all? { |n| n.start_with?("engine-cutover-") } && doc["http"]["routers"].size == 1
-    abort "bad entry point" unless doc["http"]["routers"].values.all? { |r| r["entryPoints"] == ["https"] }' "$_t" \
+  grep -q "^    engine-cutover-$id:\$" "$_t" && [ "$(grep -c '^      rule: ' "$_t")" = 1 ] \
+    && [ "$(grep -A1 '^      entryPoints:' "$_t" | tail -n 1)" = "        - https" ] \
     || { rm -f "$_t"; return 1; }
   mv "$_t" "$route_file"
 }
@@ -320,13 +316,13 @@ do_back() {
   else say "no host known: the answer was not checked"; fi
   if [ -f "$route_file" ]; then rm -f "$route_file"; say "removed $route_file"; fi
   # 3. the engine workload goes back to what the state file says (a draft when there is none).
-  hosts_json=$(printf '%s' "${S_PREV_HOSTS:-}" | ruby -rjson -e 'puts JSON.generate(STDIN.read.split)')
+  hosts_json=$(jq -cn --arg h "${S_PREV_HOSTS:-}" '$h | split(" ") | map(select(. != ""))')
   body="{\"hosts\":$hosts_json,\"replicas\":${S_PREV_REPLICAS:-0}}"
   code=$(api GET "/v1/workloads/$id")
   if [ "$code" = 404 ]; then say "workload $id does not exist in the engine: nothing to reset"
   elif [ "$code" != 200 ]; then say "WARNING: the engine API answers $code; the workload was NOT reset (run back again)"; rc=3
   else
-    cur=$(rj "$tmp/api.out" '"#{d["hosts"].join(" ")}|#{d["replicas"]}"')
+    cur=$(rj "$tmp/api.out" '"\(.hosts | join(" "))|\(.replicas)"')
     if [ "$cur" = "${S_PREV_HOSTS:-}|${S_PREV_REPLICAS:-0}" ]; then say "engine workload already has hosts=[${S_PREV_HOSTS:-}] replicas=${S_PREV_REPLICAS:-0}"
     else
       code=$(api PATCH "/v1/workloads/$id" "$body")
@@ -406,7 +402,7 @@ case $cmd in
     else say "  state: no state file in $STATE_DIR"; fi
     [ -f "$route_file" ] && say "  route file: present ($route_file)" || say "  route file: absent"
     code=$(api GET "/v1/workloads/$id")
-    if [ "$code" = 200 ]; then say "  engine: hosts=[$(rj "$tmp/api.out" 'd["hosts"].join(" ")')] replicas=$(rj "$tmp/api.out" 'd["replicas"]') image=$(rj "$tmp/api.out" 'd["image"].to_s.empty? ? "none" : "set"')"
+    if [ "$code" = 200 ]; then say "  engine: hosts=[$(rj "$tmp/api.out" '.hosts | join(" ")')] replicas=$(rj "$tmp/api.out" '.replicas') image=$(rj "$tmp/api.out" 'if (.image // "") == "" then "none" else "set" end')"
     else say "  engine: the API answers $code"; fi
     h=${S_HOST:-$host}
     if [ -n "$h" ]; then

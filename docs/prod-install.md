@@ -447,7 +447,7 @@ timer and the reload path are **not** exercised by either: they have never run o
 **20. Moving one project (traffic step; optional, per project, one at a time).** Moves ONE stateless
 project from the old runtime (Coolify) to the engine without stopping the old copy, and moves it back
 in one command. Script: `deploy/prod-demo/bin/engine-cutover` (POSIX sh; needs `curl`, `docker`,
-`ruby`, root). It never starts, stops or edits the old copy and never touches Coolify.
+`jq`, root). It never starts, stops or edits the old copy and never touches Coolify.
 
 *How.* The engine workload is a **draft**: a live release, no hosts, `replicas` 0. `switch` gives it
 the host and one replica, waits until the engine edge answers for that host (asked from inside the
