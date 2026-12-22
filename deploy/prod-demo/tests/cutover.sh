@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 # Rehearses bin/engine-cutover on this machine with throw-away Docker objects named gate-cutover-*
 # (a network, four containers) and one background process. Needs docker, curl, ruby, python3 and
-# the images traefik:v3.6, caddy:2 and python:3.13-slim-trixie (pulled if missing). Not part of the gate.
+# the images traefik:v3.7, caddy:2 and python:3.13-slim-trixie (pulled if missing). Not part of the gate.
 #
 # REAL: Traefik v3.6 (file provider directory watched; the old copy has a Docker-label router, as
 # Coolify's apps do), Caddy 2 as the edge (same `reverse_proxy` handler, so the same `Via` header),
@@ -36,9 +36,11 @@ web() { # name body [extra docker args]
     sh -c "mkdir -p /s && echo $_b > /s/index.html && exec python3 -m http.server 8000 -d /s" >/dev/null
 }
 web gate-cutover-app ENGINE-COPY
+# The priority is the highest the platform's web IP routers had on the server (2026-12-22).
 web gate-cutover-coolify COOLIFY-COPY --label traefik.enable=true \
   --label "traefik.http.routers.coolify-app.rule=Host(\`$HOST\`)" \
   --label traefik.http.routers.coolify-app.entrypoints=https --label traefik.http.routers.coolify-app.tls=true \
+  --label traefik.http.routers.coolify-app.priority=1000076 \
   --label traefik.http.services.coolify-app.loadbalancer.server.port=8000
 cat > "$S/caddy.json" <<'EOF'
 {"admin":{"listen":":2019"},"apps":{"http":{"servers":{"engine":{"listen":[":8088"],"automatic_https":{"disable":true},"routes":[]}}}}}
@@ -48,7 +50,7 @@ docker create --name gate-cutover-edge --network "$NET" --ip 10.213.0.20 -p "127
 docker cp "$S/caddy.json" gate-cutover-edge:/c.json && docker start gate-cutover-edge >/dev/null
 "$here/../bin/render-route" demo-hello.example.com demo-mcp.example.com 10.213.0.20:8088 "$S/dyn/engine-demo.yaml" >/dev/null
 docker run -d --name gate-cutover-traefik --network "$NET" -p "127.0.0.1:$HTTPSPORT:443" \
-  -v /var/run/docker.sock:/var/run/docker.sock:ro -v "$S/dyn:/dyn" traefik:v3.6 \
+  -v /var/run/docker.sock:/var/run/docker.sock:ro -v "$S/dyn:/dyn" traefik:v3.7 \
   --entrypoints.http.address=:80 --entrypoints.https.address=:443 \
   --providers.docker=true --providers.docker.exposedbydefault=false --providers.docker.network="$NET" \
   --providers.file.directory=/dyn --providers.file.watch=true \
@@ -119,7 +121,7 @@ run switch web $HOST
 t "switch succeeded" "[ $rc = 0 ]"
 t "the response body changed to the engine's" "wait_body ENGINE-COPY"
 t "state file exists, mode 0600, phase switched, no token" "[ \"\$(ls -l '$S/state/web.json' | cut -c1-10)\" = -rw------- ] && grep -q '\"phase\": \"switched\"' '$S/state/web.json' && ! grep -q "$TOK" '$S/state/web.json'"
-t "route file present with a high priority" "grep -q 'priority: 100000' '$S/dyn/engine-cutover-web.yaml'"
+t "route file present with a high priority" "grep -q 'priority: 10000000\$' '$S/dyn/engine-cutover-web.yaml'"
 t "the old copy is still running" "coolify_running"
 t "engine workload has the host and one replica" "[ \"\$(wl web)\" = 'hosts=[\"$HOST\"] replicas=1' ]"
 echo "--- state file:"; sed 's/^/    /' "$S/state/web.json"
