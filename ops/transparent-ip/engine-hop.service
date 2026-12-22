@@ -16,6 +16,9 @@ ConditionPathExists=/var/lib/engine/hop/haproxy.cfg
 Type=simple
 EnvironmentFile=/etc/engine/hop.env
 ExecStartPre=-/usr/bin/docker rm -f engine-hop
+# Refuse to start when another process (the platform's own web IP proxy, for one) holds a port of
+# haproxy.cfg: the health check could be answered by the wrong HAProxy. See docs/prod-install.md step 19.
+ExecStartPre=/usr/local/sbin/engine-hop-apply check-ports
 ExecStart=/usr/bin/docker run --rm --name engine-hop \
   --network host --user 0:0 --cap-drop ALL --cap-add NET_ADMIN --cap-add DAC_READ_SEARCH \
   --read-only --tmpfs /tmp:size=8m --security-opt no-new-privileges \

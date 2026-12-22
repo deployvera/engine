@@ -16,7 +16,7 @@
 //!   "transparent"` (docs/prod-install.md, `ops/transparent-ip/`). Needs `ENGINE_HOP_KEY` (32+
 //!   characters, a secret). Optional: `ENGINE_HOP_DIR` (default `/var/lib/engine/hop`),
 //!   `ENGINE_HOP_STATE` (`/run/engine-hop/ready`), `ENGINE_HOP_STATE_MAX_AGE_SECS` (300),
-//!   `ENGINE_HOP_LISTEN` (`127.0.0.1:19180`), `ENGINE_HOP_HEALTH_LISTEN` (`127.0.0.1:19181`);
+//!   `ENGINE_HOP_LISTEN` (`127.0.0.1:19280`), `ENGINE_HOP_HEALTH_LISTEN` (`127.0.0.1:19281`);
 //!   loopback only. Off: transparent routes answer 503.
 //! - `ENGINE_SLEEP=true`: scale to zero (docs/scale-to-zero.md). Off by default; when off, no
 //!   listener is opened and nothing else changes. `ENGINE_WAKER_LISTEN`: where the waker listens

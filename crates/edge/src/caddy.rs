@@ -496,7 +496,7 @@ mod tests {
         let state = hop::parse_state("subnet=172.30.0.0/16\ngateway=172.30.0.1\n").unwrap();
         Options {
             hop: Some(Link {
-                dial: "127.0.0.1:19180".into(),
+                dial: "127.0.0.1:19280".into(),
                 key: hop::Key::from_secret(KEY).unwrap(),
                 state: usable.then_some(state),
             }),
@@ -522,7 +522,7 @@ mod tests {
 
         let proxy = proxy_of(&document, "t.example.com");
         assert_eq!(proxy["handler"], "reverse_proxy");
-        assert_eq!(proxy["upstreams"], json!([{ "dial": "127.0.0.1:19180" }]));
+        assert_eq!(proxy["upstreams"], json!([{ "dial": "127.0.0.1:19280" }]));
         let key = hop::Key::from_secret(KEY).unwrap();
         let signed = proxy["headers"]["request"]["set"][hop::SIG_HEADER][0].as_str().unwrap();
         let targets = ["172.30.0.5:3000".to_owned(), "172.30.0.6:3000".to_owned()];
