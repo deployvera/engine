@@ -44,6 +44,10 @@ async fn platform(
         state.seen.push(entry);
         (state.expired, state.locked)
     };
+    // The owner and traffic lookups share the address; they know nothing here.
+    if !uri.path().contains("/admin/") {
+        return Json(json!({})).into_response();
+    }
     if uri.path().ends_with("/unlock") {
         if body["code"] != "123456" {
             return (Code::UNAUTHORIZED, Json(json!({"error": "INVALID"}))).into_response();

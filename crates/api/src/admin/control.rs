@@ -209,6 +209,9 @@ impl Control {
         timeout: Duration,
     ) -> Outcome {
         let Some(config) = &self.config else { return Outcome::Failed(404, UNREACHABLE.into()) };
+        // A variable value being sent: an answer that repeats it is not shown. Very short values
+        // ("1", "true") would match ordinary sentences.
+        let secret = params["value"].as_str().filter(|v| v.len() >= 6).map(str::to_owned);
         let body = json!({ "uuid": uuid, "action": action, "params": params }).to_string();
         if body.len() > MAX_REQUEST {
             return Outcome::Failed(413, "The value is too large.".into());
@@ -219,7 +222,16 @@ impl Control {
             Err((status, why)) => return Outcome::Failed(status, why),
         };
         let code = reply["error"].as_str().unwrap_or("").to_owned();
-        let said = reply["message"].as_str().map(clean).filter(|m| !m.is_empty());
+        // Looked at before the text is cut to one line, or half a long value would slip through.
+        let said = reply["message"]
+            .as_str()
+            .map(|message| match &secret {
+                Some(value) if message.contains(value.as_str()) => {
+                    "The platform answered; check the application.".to_owned()
+                }
+                _ => clean(message),
+            })
+            .filter(|m| !m.is_empty());
         let why = match status {
             200 if reply["ok"] == true => {
                 let data = reply["data"].take();
@@ -608,12 +620,6 @@ async fn perform(
         }
         Outcome::Done(message, _) => (303, true, message),
         Outcome::Failed(status, why) => (status, false, why),
-    };
-    // Belt and braces: a message that repeats the value is not shown.
-    let message = if !form.value.is_empty() && message.contains(&form.value) {
-        "The platform answered; check the application.".to_owned()
-    } else {
-        message
     };
     if ok || status >= 500 {
         admin.coolify.refresh().await;
