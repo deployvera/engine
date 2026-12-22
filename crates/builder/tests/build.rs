@@ -249,6 +249,82 @@ async fn a_dockerfile_build_receives_secrets_and_the_log_never_shows_them() {
     remove_image(tag);
 }
 
+/// A Dockerfile that mounts no secret still sees the variables, as it does on Coolify.
+#[tokio::test]
+async fn a_plain_dockerfile_sees_the_build_variables() {
+    if !enabled("DOCKER_TESTS") {
+        return;
+    }
+    // A line that differs on every run: nothing may come from an earlier run's cache.
+    let salt =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    // `PLAIN` is only used in RUN; `PUBLIC` is declared, the way Next.js projects do it.
+    let dockerfile = format!(
+        "FROM busybox\nRUN echo {salt}\nRUN echo plain=$PLAIN | tr a-y b-z\n\
+         ARG PUBLIC\nENV PUBLIC=$PUBLIC\n"
+    );
+    let plain = format!("FROM busybox\nRUN echo {salt} && test \"$PLAIN\" = first-value\n");
+    let repo = repository(&[
+        ("Dockerfile", &dockerfile),
+        ("plain.Dockerfile", &plain),
+        ("plain.Dockerfile.dockerignore", "secret.txt\n"),
+        ("secret.txt", "x"),
+    ]);
+    let source = tempfile::tempdir().unwrap();
+    fetch(repo.path(), None, source.path()).await.unwrap();
+    let tag = "engine-test/plain-variables:1";
+
+    let run = async |variables: &[(&str, &str)], options: BuildOptions<'static>| {
+        let secrets: Vec<(String, String)> =
+            variables.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let scratch = tempfile::tempdir().unwrap();
+        let (log, mut lines) = unbounded_channel();
+        let request = Build {
+            context: source.path(),
+            tag,
+            strategy: None,
+            scratch: scratch.path(),
+            secrets: &secrets,
+            options,
+        };
+        let result = build(&request, &Tools::default(), &log).await;
+        drop(log);
+        let mut output = String::new();
+        while let Some(line) = lines.recv().await {
+            output.push_str(&line);
+            output.push('\n');
+        }
+        result.unwrap_or_else(|error| panic!("{error}\n{output}"));
+        output
+    };
+    let docker = |args: &[&str]| {
+        let out = Command::new("docker").args(args).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // `tr` shifts the letters, so the value the step saw is not hidden by the log masking.
+    let first = [("PLAIN", "first-value"), ("PUBLIC", "public-value")];
+    let output = run(&first, BuildOptions::default()).await;
+    assert!(output.contains("qmbjo=gjstu-wbmvf"), "{output}");
+    let env = docker(&["image", "inspect", "--format", "{{.Config.Env}}", tag]);
+    assert!(env.contains("PUBLIC=public-value") && !env.contains("first-value"), "{env}");
+    let history = docker(&["history", "--no-trunc", tag]);
+    assert!(!history.contains("first-value"), "{history}");
+
+    let again = run(&first, BuildOptions::default()).await;
+    assert!(!again.contains("qmbjo=") && again.contains("CACHED"), "{again}");
+
+    let changed = [("PLAIN", "second-value"), ("PUBLIC", "public-value")];
+    let output = run(&changed, BuildOptions::default()).await;
+    assert!(output.contains("qmbjo=tfdpoe-wbmvf"), "{output}");
+
+    // A Dockerfile under its own name keeps its own ignore file.
+    let own = BuildOptions { dockerfile: Some("plain.Dockerfile"), ..BuildOptions::default() };
+    let output = run(&first, own).await;
+    assert!(!output.contains("not added"), "{output}");
+    remove_image(tag);
+}
+
 #[tokio::test]
 async fn a_railpack_build_step_sees_the_build_variables() {
     if !enabled("RAILPACK_TESTS") {
