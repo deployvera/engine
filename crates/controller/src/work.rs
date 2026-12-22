@@ -25,6 +25,8 @@ use tokio_postgres::Client;
 const LOG_FLUSH_DELAY: Duration = Duration::from_millis(300);
 /// A build log can be large; keep the first part and say so.
 const MAX_LOG_BYTES: usize = 2 * 1024 * 1024;
+/// Of a longer log the end is stored too: that is where the error is.
+const LOG_TAIL_BYTES: usize = 256 * 1024;
 const STOP_GRACE: Duration = Duration::from_secs(10);
 /// How often a shadow build looks for customer builds: while it waits to start, and while it runs.
 const SHADOW_POLL: Duration = Duration::from_secs(5);
@@ -251,9 +253,29 @@ async fn process<R: Runtime>(
     watched(what, stuck, deploy_phase(ctx, &workload, &pending)).await
 }
 
-/// Appends the lines of `rx` to the release's log, a batch at a time.
+/// The end of `text`, at most `limit` bytes, from the start of a line where there is one.
+fn log_tail(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    let end = &text[text.ceil_char_boundary(text.len() - limit)..];
+    end.split_once('\n').map_or(end, |(_, lines)| if lines.is_empty() { end } else { lines })
+}
+
+async fn append_log(client: &Client, release_id: i64, text: &str) {
+    let appended = client
+        .execute("UPDATE engine.releases SET log = log || $2 WHERE id = $1", &[&release_id, &text])
+        .await;
+    if let Err(error) = appended {
+        eprintln!("cannot write the log of release {release_id}: {error}");
+    }
+}
+
+/// Appends the lines of `rx` to the release's log, a batch at a time: the first [`MAX_LOG_BYTES`]
+/// as they come, and the last [`LOG_TAIL_BYTES`] of what follows at the end.
 pub(crate) async fn flush_log(client: &Client, release_id: i64, mut rx: UnboundedReceiver<String>) {
     let mut written = 0usize;
+    let mut tail = String::new();
     while let Some(first) = rx.recv().await {
         let mut batch = first + "\n";
         sleep(LOG_FLUSH_DELAY).await;
@@ -262,21 +284,14 @@ pub(crate) async fn flush_log(client: &Client, release_id: i64, mut rx: Unbounde
             batch.push('\n');
         }
         if written >= MAX_LOG_BYTES {
+            tail = log_tail(&(tail + &batch), LOG_TAIL_BYTES).to_owned();
             continue;
         }
         written += batch.len();
-        if written >= MAX_LOG_BYTES {
-            batch.push_str("[log truncated]\n");
-        }
-        let appended = client
-            .execute(
-                "UPDATE engine.releases SET log = log || $2 WHERE id = $1",
-                &[&release_id, &batch],
-            )
-            .await;
-        if let Err(error) = appended {
-            eprintln!("cannot write the log of release {release_id}: {error}");
-        }
+        append_log(client, release_id, &batch).await;
+    }
+    if !tail.is_empty() {
+        append_log(client, release_id, &format!("[log truncated, its end follows]\n{tail}")).await;
     }
 }
 
@@ -726,9 +741,8 @@ async fn deploy_phase<R: Runtime>(
     env.push(("PORT".into(), port.to_string()));
     // As Coolify does: an app may show or tag its own version. A value the customer set wins.
     if !env.iter().any(|(key, _)| key == "SOURCE_COMMIT")
-        && let Some(commit) = store::commit_of_image(ctx.client, &workload.id, &image)
-            .await
-            .map_err(text)?
+        && let Some(commit) =
+            store::commit_of_image(ctx.client, &workload.id, &image).await.map_err(text)?
     {
         env.push(("SOURCE_COMMIT".into(), commit));
     }
@@ -835,15 +849,19 @@ pub async fn housekeeping<R: Runtime>(ctx: &Ctx<'_, R>) {
     let policy = &ctx.config.policy;
     prune_images(ctx).await;
     compose_work::housekeeping(ctx).await;
-    match store::trim_release_logs(ctx.client, policy.keep_release_logs).await {
-        Ok(0) => {}
-        Ok(count) => eprintln!("emptied the log of {count} old release(s)"),
-        Err(error) => eprintln!("release log cleanup failed: {error}"),
+    if policy.keep_release_logs > 0 {
+        match store::trim_release_logs(ctx.client, policy.keep_release_logs).await {
+            Ok(0) => {}
+            Ok(count) => eprintln!("emptied the log of {count} old release(s)"),
+            Err(error) => eprintln!("release log cleanup failed: {error}"),
+        }
     }
-    match store::purge_audit(ctx.client, policy.audit_retention_days).await {
-        Ok(0) => {}
-        Ok(count) => eprintln!("deleted {count} old audit entr(ies)"),
-        Err(error) => eprintln!("audit cleanup failed: {error}"),
+    if policy.audit_retention_days > 0 {
+        match store::purge_audit(ctx.client, policy.audit_retention_days).await {
+            Ok(0) => {}
+            Ok(count) => eprintln!("deleted {count} old audit entr(ies)"),
+            Err(error) => eprintln!("audit cleanup failed: {error}"),
+        }
     }
     if let Err(error) = builder::prune_cache(policy.build_cache_mb, &ctx.config.tools).await {
         eprintln!("build cache cleanup failed: {error}");
@@ -1024,6 +1042,7 @@ async fn converge<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &str) -> Result<(),
 
 #[cfg(test)]
 mod tests {
+    use super::log_tail;
     use super::{error_class, host_loaded, shadow_may_start, shadow_must_yield};
 
     #[test]
@@ -1058,5 +1077,13 @@ mod tests {
             "output_limit"
         );
         assert_eq!(error_class("disk full"), "other");
+    }
+
+    #[test]
+    fn the_end_of_a_long_log_starts_at_a_line_and_never_inside_a_character() {
+        assert_eq!(log_tail("short\n", 10), "short\n");
+        assert_eq!(log_tail("one\ntwo\nthree\n", 9), "three\n");
+        assert_eq!(log_tail("ğğğğ", 3), "ğ");
+        assert_eq!(log_tail("0123456789\n", 5), "6789\n");
     }
 }

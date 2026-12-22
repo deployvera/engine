@@ -84,7 +84,7 @@ fn env_forms(csrf: &str, w: &Workload, env: &[(String, EnvScope)]) -> String {
     let scopes = "<select name=\"scope\" aria-label=\"Scope\"><option>runtime</option><option>build</option><option>both</option></select>";
     let set = format!(
         "<input name=\"key\" placeholder=\"NAME\" required maxlength=\"100\" autocomplete=\"off\" aria-label=\"Name\">\
-         <input name=\"value\" type=\"password\" placeholder=\"value (write-only)\" required autocomplete=\"new-password\" aria-label=\"Value\">\
+         <textarea class=\"secret\" name=\"value\" rows=\"1\" placeholder=\"value (write-only, may have several lines)\" required autocomplete=\"off\" spellcheck=\"false\" aria-label=\"Value\"></textarea>\
          {scopes}<button>Save variable</button>"
     );
     let mut out = form(csrf, &format!("/workloads/{id}/env/set"), &set);
@@ -200,7 +200,7 @@ mod tests {
     fn env_values_are_inputs_only_and_names_are_escaped() {
         let env = [("A\"><i>".to_owned(), EnvScope::Runtime)];
         let html = panel("tok", Can { deploy: true, write: true }, &workload("app"), &env, &[]);
-        assert!(html.contains("type=\"password\"") && !html.contains("<i>"));
+        assert!(html.contains("class=\"secret\" name=\"value\"") && !html.contains("<i>"));
         assert!(html.contains("/env/remove"));
     }
 

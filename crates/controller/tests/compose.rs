@@ -204,6 +204,16 @@ async fn a_two_service_stack_routes_only_web_refuses_privileged_stops_starts_and
                 "{inspected}"
             );
 
+            // A deploy that names a ref builds that one, not the configured branch.
+            git(repo.path(), &["branch", "first"]);
+            commit(repo.path(), 2, "");
+            let asked = store::enqueue_build(&client, &id, Some("first")).await.unwrap();
+            wait_for_status(&client, &id, asked.id, "live").await;
+            let upstream = upstream_of(&client, &host).await.unwrap();
+            let page =
+                reqwest::get(format!("http://{upstream}/")).await.unwrap().text().await.unwrap();
+            assert_eq!(page.trim(), "version-1");
+
             // A file asking for `privileged` is refused; the old release keeps serving.
             commit(repo.path(), 2, "    privileged: true\n");
             let bad = store::enqueue_build(&client, &id, None).await.unwrap();

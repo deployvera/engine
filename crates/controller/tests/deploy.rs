@@ -224,7 +224,11 @@ async fn builds_swaps_survives_a_bad_release_restarts_and_stops() {
             assert_eq!(page(&restarted).await.trim(), "version-2");
             let built = store::get_release(&client, &id, second.id).await.unwrap().unwrap();
             let told = page(&format!("{restarted}/commit")).await;
-            assert_eq!(Some(told.trim()), built.source_ref.as_deref(), "a restart keeps the commit");
+            assert_eq!(
+                Some(told.trim()),
+                built.source_ref.as_deref(),
+                "a restart keeps the commit"
+            );
 
             // Stopping removes the containers and the route; deleting leaves nothing behind.
             let stop = WorkloadPatch { replicas: Some(0), ..WorkloadPatch::default() };

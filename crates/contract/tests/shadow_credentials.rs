@@ -29,7 +29,7 @@ async fn a_shadow_token_is_kept_apart_expires_and_goes_with_its_release() {
     store::create_workload(&client, &new).await.unwrap();
 
     const TOKEN: &str = "ghs_storetoken0123456789";
-    let release = store::enqueue_shadow_with_token(&client, &id, None, None, Some(TOKEN), 1000)
+    let release = store::enqueue_shadow_with_token(&mut client, &id, None, None, Some(TOKEN), 1000)
         .await
         .unwrap()
         .unwrap();
@@ -58,10 +58,10 @@ async fn a_shadow_token_is_kept_apart_expires_and_goes_with_its_release() {
         .await
         .unwrap();
     assert!(store::git_token(&client, release.id).await.unwrap().is_none());
-    let plain = store::enqueue_shadow(&client, &id, None, None, 1000).await.unwrap().unwrap();
+    let plain = store::enqueue_shadow(&mut client, &id, None, None, 1000).await.unwrap().unwrap();
     assert!(store::git_token(&client, plain.id).await.unwrap().is_none());
     // The next token queued sweeps the expired one.
-    let again = store::enqueue_shadow_with_token(&client, &id, None, None, Some(TOKEN), 1000)
+    let again = store::enqueue_shadow_with_token(&mut client, &id, None, None, Some(TOKEN), 1000)
         .await
         .unwrap()
         .unwrap();
@@ -88,7 +88,7 @@ async fn a_shadow_token_is_kept_apart_expires_and_goes_with_its_release() {
     assert!(live.is_err());
 
     // Deleting the workload takes its releases and their tokens along.
-    let held = store::enqueue_shadow_with_token(&client, &id, None, None, Some(TOKEN), 1000)
+    let held = store::enqueue_shadow_with_token(&mut client, &id, None, None, Some(TOKEN), 1000)
         .await
         .unwrap()
         .unwrap();
