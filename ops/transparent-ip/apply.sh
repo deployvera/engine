@@ -19,7 +19,10 @@
 # file is deleted and those hosts answer 503, they never fall back to header mode.
 #
 #   apply.sh           set up, verify, write the state file
-#   apply.sh remove    delete the rules, the chain and the state file
+#   apply.sh remove    delete the rules, the chain and the state file (only what carries this
+#                      script's own mark, table, preference and chain name)
+#   apply.sh check-ports   before the hop starts: fail if another process already holds a port the
+#                      hop's haproxy.cfg binds (engine-hop.service runs it as ExecStartPre)
 #
 # Settings (environment or /etc/engine/hop.env): ENGINE_HOP_NETWORK (default engine),
 # ENGINE_HOP_FWMARK (0x10000000), ENGINE_HOP_TABLE (1530), ENGINE_HOP_RULE_PREF (5110),
@@ -44,19 +47,41 @@ log() { echo "engine-hop-apply: $*" >&2; }
 
 remove_state() { rm -f "$state"; }
 
+case $mark in 0x[0-9a-fA-F]*) ;; *) log "ENGINE_HOP_FWMARK must be hexadecimal"; exit 2 ;; esac
+case $table$pref in '' | *[!0-9]*) log "ENGINE_HOP_TABLE and ENGINE_HOP_RULE_PREF must be numbers"; exit 2 ;; esac
+# The table is flushed by "remove": never a reserved one (0 unspec, 253 default, 254 main, 255 local).
+case $table in 0 | 253 | 254 | 255) log "ENGINE_HOP_TABLE $table is a system table"; exit 2 ;; esac
+
 if [ "${1:-}" = remove ]; then
   remove_state
   while ipt -t mangle -C PREROUTING -j "$chain" 2>/dev/null; do ipt -t mangle -D PREROUTING -j "$chain"; done
   ipt -t mangle -F "$chain" 2>/dev/null || true
   ipt -t mangle -X "$chain" 2>/dev/null || true
-  while ip -4 rule show pref "$pref" 2>/dev/null | grep -q "lookup $table"; do ip -4 rule del pref "$pref"; done
+  # Scoped like the rule was added: another rule at the same preference is not ours to delete.
+  while ip -4 rule show pref "$pref" 2>/dev/null | grep -q "fwmark $mark/$mark lookup $table"; do
+    ip -4 rule del pref "$pref" fwmark "$mark/$mark" lookup "$table"
+  done
   ip -4 route flush table "$table" 2>/dev/null || true
   echo "removed the transparent client IP rules"
   exit 0
 fi
 
-case $mark in 0x[0-9a-fA-F]*) ;; *) log "ENGINE_HOP_FWMARK must be hexadecimal"; exit 2 ;; esac
-case $table$pref in '' | *[!0-9]*) log "ENGINE_HOP_TABLE and ENGINE_HOP_RULE_PREF must be numbers"; exit 2 ;; esac
+if [ "${1:-}" = check-ports ]; then
+  # Another HAProxy (the platform's own web IP proxy) that is not started with noreuseport could
+  # share a port with the hop and answer the health check in its place. Refuse instead.
+  cfg=${ENGINE_HOP_DIR:-/var/lib/engine/hop}/haproxy.cfg
+  command -v ss >/dev/null || { log "ss is missing"; exit 1; }
+  [ -r "$cfg" ] || { log "$cfg not found"; exit 1; }
+  busy=0
+  for port in $(sed -n 's/^[[:space:]]*bind[[:space:]]\{1,\}[^[:space:]]*:\([0-9]*\).*/\1/p' "$cfg"); do
+    if [ -n "$(ss -ltnH "sport = :$port")" ]; then
+      log "port $port is already bound by another process; the hop will not start (look: ss -ltnp 'sport = :$port')"
+      busy=1
+    fi
+  done
+  exit $busy
+fi
+
 for tool in iptables iptables-restore ip; do
   command -v "$tool" >/dev/null || { log "$tool is missing"; remove_state; exit 1; }
 done

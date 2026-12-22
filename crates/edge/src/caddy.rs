@@ -28,7 +28,7 @@ impl Route {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Options {
     /// Caddy listen addresses, e.g. `[":80", ":443"]`.
     pub listen: Vec<String>,
@@ -42,6 +42,10 @@ pub struct Options {
     pub internal_ca: bool,
     /// The transparent hop (`None`: no route may use it, transparent routes answer 503).
     pub hop: Option<Link>,
+    /// Canonical CIDR ranges of the front proxies whose `X-Forwarded-For` Caddy believes
+    /// (`ENGINE_TRUSTED_PROXIES`, see [`crate::trusted`]). Empty: nobody (header mode only; it
+    /// must stay empty when the hop is used).
+    pub trusted_proxies: Vec<String>,
 }
 
 fn upstream_is_valid(upstream: &str) -> bool {
@@ -103,11 +107,24 @@ fn reverse_proxy(dials: &[String], extra_request_headers: Option<Value>) -> Valu
 /// route dials the hop with the token that names its containers (set, so a value sent by the
 /// client is replaced), and without a usable hop it answers 503: never the header-mode path.
 ///
-/// No `trusted_proxies` anywhere (server or handler): Caddy is the first hop, so it deletes the
-/// client's `X-Forwarded-For` and sends its own, the peer address, which the hop reads.
+/// By default no `trusted_proxies` anywhere (server or handler): Caddy is the first hop, so it
+/// deletes the client's `X-Forwarded-For` and sends its own, the peer address, which the hop reads.
+/// Only a header route behind our own front proxy sets them (`Options::trusted_proxies`): Caddy
+/// then works out the visitor (rightmost address that is not a trusted proxy, or the peer itself
+/// when the peer is not trusted) and the app gets exactly `X-Forwarded-For: <visitor>` and
+/// `X-Real-IP: <visitor>`, both set here so no client or proxy value survives. Caddy would
+/// otherwise keep a trusted peer's list and append the proxy, and never sets `X-Real-IP` at all.
 fn proxy_handler(route: &Route, options: &Options) -> Value {
     match route.client_ip {
-        ClientIpMode::Header => reverse_proxy(&route.upstreams, None),
+        ClientIpMode::Header => reverse_proxy(
+            &route.upstreams,
+            (!options.trusted_proxies.is_empty()).then(|| {
+                json!({
+                    "X-Real-IP": ["{http.vars.client_ip}"],
+                    "X-Forwarded-For": ["{http.vars.client_ip}"]
+                })
+            }),
+        ),
         ClientIpMode::Transparent => {
             match options
                 .hop
@@ -191,6 +208,15 @@ pub fn render(routes: &[Route], options: &Options) -> (Value, Vec<String>) {
             }
         }}}}
     });
+    if !options.trusted_proxies.is_empty() {
+        let server = &mut document["apps"]["http"]["servers"]["engine"];
+        server["trusted_proxies"] =
+            json!({ "source": "static", "ranges": options.trusted_proxies });
+        // Walk X-Forwarded-For from the right, skipping our own proxies: the visitor is the
+        // first address that is not one of them, so a value the visitor prepended is ignored.
+        server["trusted_proxies_strict"] = json!(1);
+        server["client_ip_headers"] = json!(["X-Forwarded-For"]);
+    }
     if let Some(endpoint) = on_demand {
         let mut policy = json!({ "on_demand": true });
         if options.internal_ca {
@@ -241,6 +267,7 @@ mod tests {
             on_demand_ask: None,
             internal_ca: false,
             hop: None,
+            ..Default::default()
         }
     }
 
@@ -496,7 +523,7 @@ mod tests {
         let state = hop::parse_state("subnet=172.30.0.0/16\ngateway=172.30.0.1\n").unwrap();
         Options {
             hop: Some(Link {
-                dial: "127.0.0.1:19180".into(),
+                dial: "127.0.0.1:19280".into(),
                 key: hop::Key::from_secret(KEY).unwrap(),
                 state: usable.then_some(state),
             }),
@@ -522,7 +549,7 @@ mod tests {
 
         let proxy = proxy_of(&document, "t.example.com");
         assert_eq!(proxy["handler"], "reverse_proxy");
-        assert_eq!(proxy["upstreams"], json!([{ "dial": "127.0.0.1:19180" }]));
+        assert_eq!(proxy["upstreams"], json!([{ "dial": "127.0.0.1:19280" }]));
         let key = hop::Key::from_secret(KEY).unwrap();
         let signed = proxy["headers"]["request"]["set"][hop::SIG_HEADER][0].as_str().unwrap();
         let targets = ["172.30.0.5:3000".to_owned(), "172.30.0.6:3000".to_owned()];
@@ -552,6 +579,35 @@ mod tests {
                 assert!(!text.contains(forbidden), "{forbidden}");
             }
         }
+    }
+
+    fn trusting(ranges: &[&str]) -> Options {
+        Options { trusted_proxies: ranges.iter().map(|r| (*r).to_owned()).collect(), ..options() }
+    }
+
+    #[test]
+    fn trusted_proxies_render_on_the_server_and_only_when_set() {
+        let routes = [route("a.example.com", &["10.0.0.1:80"])];
+        let (document, _) = render(&routes, &trusting(&["10.0.0.0/8", "fd00::/48"]));
+        let server = &document["apps"]["http"]["servers"]["engine"];
+        assert_eq!(
+            server["trusted_proxies"],
+            json!({ "source": "static", "ranges": ["10.0.0.0/8", "fd00::/48"] })
+        );
+        assert_eq!(server["trusted_proxies_strict"], json!(1));
+        assert_eq!(server["client_ip_headers"], json!(["X-Forwarded-For"]));
+        // the app gets exactly the visitor in both headers, never a value a client or proxy chose
+        let set = &proxy_of(&document, "a.example.com")["headers"]["request"]["set"];
+        for header in ["X-Real-IP", "X-Forwarded-For"] {
+            assert_eq!(set[header], json!(["{http.vars.client_ip}"]), "{header}");
+        }
+
+        let (plain, _) = render(&routes, &options());
+        let text = plain.to_string();
+        for absent in ["trusted_proxies", "client_ip_headers", "X-Real-IP", "X-Forwarded-For"] {
+            assert!(!text.contains(absent), "{absent}");
+        }
+        assert_eq!(plain, render(&routes, &trusting(&[])).0, "empty list is today's document");
     }
 
     #[test]

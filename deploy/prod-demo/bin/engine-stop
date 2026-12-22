@@ -4,6 +4,13 @@
 # firewall chain, its jump and its units (the proxy then cannot reach the edge, which is stopped anyway).
 #   engine-stop [--remove-route]
 # --remove-route also deletes the proxy route file (the demo hosts then answer 404 from the proxy).
+#
+# Step 19 (transparent client IP): stopping engine.target also stops the hop's units (they are
+# PartOf it: engine-hop.service, the apply timer, the reload path), so nothing re-adds rules and the
+# edge, now stopped, serves nothing. The host rules themselves (ip rule, route table, mangle chain
+# ENGINE_HOP_DIVERT) are deliberately LEFT in place: stop must stay reversible and cheap, and the
+# rules only touch packets that carry the hop's own mark. engine-remove, or `engine-hop-apply
+# remove`, takes them away.
 set -eu
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
 # Hosts moved by bin/engine-cutover go back to their old copy first: a route file must never point at a stopped edge.

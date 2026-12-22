@@ -143,7 +143,10 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
 - `spec.client_ip_mode`: `"header"` (default) or `"transparent"`; anything else is a 400. In header
   mode the container's peer address is the host and the visitor is in `X-Forwarded-For`, which holds
   the visitor's address only: the edge deletes whatever the client sent (Caddy runs with no trusted
-  proxies). In `transparent` mode the edge hands the request to a local hop (HAProxy, host network,
+  proxies; Caddy sets no `X-Real-IP` of its own, so a client's passes through). Behind the
+  platform's own proxy the operator sets `ENGINE_TRUSTED_PROXIES` (header mode only, see
+  [prod-install.md](prod-install.md) step 16): the app then gets exactly `X-Forwarded-For` and
+  `X-Real-IP` = the visitor, from any other peer the peer's own address. In `transparent` mode the edge hands the request to a local hop (HAProxy, host network,
   `ENGINE_HOP=true`) that connects to the container **from the visitor's address**, so
   `getpeername`, an nginx `$remote_addr` or a per-IP rate limit see the visitor without reading a
   header. `X-Forwarded-For` and `X-Real-IP` carry the visitor's address too. Limits: IPv4 visitors

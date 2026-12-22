@@ -3,19 +3,36 @@
 # Removes the engine from this host. Deliberately separate from engine-stop. Keeps the database
 # volume and the dumps unless told otherwise.
 #   engine-remove [--delete-data]
-# Touches only: the route file, the edge firewall chain DV_ENGINE_EDGE_IN and its jump, engine-* units and slice, the engine user, /opt/engine, /etc/engine,
-# /var/lib/engine, containers named engine-* or labelled engine.managed, the engine-build builder,
-# images tagged engine/*. Never `docker system prune`, never a builder that is not named engine-*.
+# Touches only: the route file, the edge firewall chain DV_ENGINE_EDGE_IN and its jump, engine-*
+# units and slice, the engine user, /opt/engine, /etc/engine, /var/lib/engine, containers named
+# engine-* or labelled engine.managed, the engine-build builder, images tagged engine/*, and the
+# step 19 pieces (engine-hop-* units, ip rule/table/mangle chain scoped by the engine's own mark,
+# table and chain name, the networkd drop-in 90-engine-foreign.conf, the ENGINE_HOP lines).
+# Never `docker system prune`, never a builder that is not named engine-*.
 set -eu
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
 "$(dirname "$0")/engine-stop" --remove-route   # also removes the edge firewall chain, jump and units
 systemctl disable engine.target 2>/dev/null || true
 systemctl disable --now engine-backup.timer 2>/dev/null || true   # step 18; the dumps stay
+# Step 19 (transparent client IP), in this order: stop the units (the timer must not re-add the
+# rules), take the rules away (needs /etc/engine/hop.env for a custom mark, so before /etc/engine
+# goes), remove the hop container, then the files. A host that never ran step 19 passes through.
+systemctl disable --now engine-hop-apply.timer engine-hop-reload.path engine-hop.service 2>/dev/null || true
+if [ -x /usr/local/sbin/engine-hop-apply ]; then /usr/local/sbin/engine-hop-apply remove ||
+  echo "WARNING: engine-hop-apply remove failed; check 'ip rule' and 'iptables -t mangle -S' by hand" >&2; fi
+docker rm -f engine-hop 2>/dev/null || true
+rm -f /etc/systemd/system/engine-hop-apply.service /etc/systemd/system/engine-hop-apply.timer \
+  /etc/systemd/system/engine-hop.service /etc/systemd/system/engine-hop-reload.path \
+  /etc/systemd/system/engine-hop-reload.service /usr/local/sbin/engine-hop-apply \
+  /etc/systemd/networkd.conf.d/90-engine-foreign.conf
+rmdir /run/engine-hop 2>/dev/null || true
+[ ! -f /etc/engine/engine.env ] || sed -i '/^ENGINE_HOP/d' /etc/engine/engine.env
 rm -rf /etc/systemd/system/engine.slice /etc/systemd/system/engine.target \
   /etc/systemd/system/engine-controller.service.d /etc/systemd/system/engine-api.service.d \
   /etc/systemd/system/engine-edge.service.d /etc/systemd/system/engine-controller.service \
   /etc/systemd/system/engine-api.service /etc/systemd/system/engine-edge.service \
   /etc/systemd/system/engine-backup.service /etc/systemd/system/engine-backup.timer \
+  /etc/systemd/system/engine.target.wants \
   /usr/local/sbin/engine-backup-run /usr/local/libexec/engine
 systemctl daemon-reload
 docker rm -f engine-caddy engine-postgres 2>/dev/null || true

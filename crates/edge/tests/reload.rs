@@ -26,6 +26,7 @@ fn options() -> Options {
         on_demand_ask: None,
         internal_ca: false,
         hop: None,
+        ..Default::default()
     }
 }
 

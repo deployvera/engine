@@ -16,8 +16,12 @@
 //!   "transparent"` (docs/prod-install.md, `ops/transparent-ip/`). Needs `ENGINE_HOP_KEY` (32+
 //!   characters, a secret). Optional: `ENGINE_HOP_DIR` (default `/var/lib/engine/hop`),
 //!   `ENGINE_HOP_STATE` (`/run/engine-hop/ready`), `ENGINE_HOP_STATE_MAX_AGE_SECS` (300),
-//!   `ENGINE_HOP_LISTEN` (`127.0.0.1:19180`), `ENGINE_HOP_HEALTH_LISTEN` (`127.0.0.1:19181`);
+//!   `ENGINE_HOP_LISTEN` (`127.0.0.1:19280`), `ENGINE_HOP_HEALTH_LISTEN` (`127.0.0.1:19281`);
 //!   loopback only. Off: transparent routes answer 503.
+//! - `ENGINE_TRUSTED_PROXIES`: comma-separated CIDRs of our own front proxy (Traefik) whose
+//!   `X-Forwarded-For` Caddy believes, so apps see the visitor and not the proxy. Header mode
+//!   only; default empty (never trust); refused together with `ENGINE_HOP`. Public, `/0` and
+//!   very wide ranges are refused unless `ENGINE_TRUSTED_PROXIES_ALLOW_WIDE=1` (`/0` never).
 //! - `ENGINE_SLEEP=true`: scale to zero (docs/scale-to-zero.md). Off by default; when off, no
 //!   listener is opened and nothing else changes. `ENGINE_WAKER_LISTEN`: where the waker listens
 //!   (default `127.0.0.1:9124`, loopback only).
@@ -70,6 +74,21 @@ async fn main() {
             std::process::exit(2);
         }
     };
+    // Header mode only: with the hop a trusted range would let the proxy choose the address the
+    // hop acts on (see `trusted.rs`), so the two are refused together.
+    let trusted_proxies = match edge::trusted::from_env() {
+        Ok(ranges) if ranges.is_empty() || hop.is_none() => ranges,
+        Ok(_) => {
+            eprintln!(
+                "ENGINE_TRUSTED_PROXIES must be empty while ENGINE_HOP is on (header mode only)"
+            );
+            std::process::exit(2);
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    };
     let config = Config {
         database_url,
         admin_url,
@@ -79,6 +98,7 @@ async fn main() {
             on_demand_ask: on_demand.then(|| format!("http://{ask_listen}/ask")),
             internal_ca: false,
             hop: None,
+            trusted_proxies,
         },
         hop,
         resync: Duration::from_secs(resync),

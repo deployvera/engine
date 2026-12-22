@@ -73,7 +73,10 @@ scp ~/engine-demo.yaml <the railpack binary from step 1> <server>:/root/engine-i
 
 ```sh
 df -h /var/lib/docker /; free -m; docker ps -q | wc -l
-ss -ltn | grep -E ':(8088|2019|5433|18080|8081) ' || echo "ports free"      # 8081 on 127.0.0.1 is taken: expected
+ss -ltn | grep -E ':(8088|2019|5433|18080|8081|19180|19181|19280|19281) ' || echo "ports free"
+# 8081 on 127.0.0.1 is taken: expected. 19180 (proxy, on the proxy network's gateway address) and
+# 19181 (health, 127.0.0.1) are taken when the platform's own web IP proxy runs here: expected, and
+# they must stay its own. 19280 and 19281 are the engine hop's (step 19) and must be free.
 GATEWAY=$(docker network inspect "$PROXY_NETWORK" --format '{{(index .IPAM.Config 0).Gateway}}'); echo "$GATEWAY"
 echo "$GATEWAY" | grep -Eq '^[0-9]+(\.[0-9]+){3}$' || echo "NOT AN IPV4 ADDRESS: stop"
 TAILNET_IP=$(tailscale ip -4 | head -n 1); echo "$TAILNET_IP"
@@ -277,6 +280,21 @@ file at once**. Before it, validate once more on the server: `ruby -ryaml -e 'YA
 place-route /root/engine-install/engine-demo.yaml "$HELLO_HOST" $CUSTOMERS
 ```
 
+*The visitor's address behind the proxy.* Traefik forwards to Caddy over the private edge address,
+so Caddy sees Traefik as the peer, drops the `X-Forwarded-For` Traefik sent and the app would see
+Traefik's address. If an app must see the visitor (header mode), add to `/etc/engine/engine.env`
+`ENGINE_TRUSTED_PROXIES=<range>`, the private range Traefik reaches the edge from (placeholder:
+`10.0.0.0/8` style; take the real, narrowest range from the proxy network read in step 4, never a
+public one), and restart `engine-edge`. Caddy then believes `X-Forwarded-For` only from that range
+and gives the app exactly `X-Forwarded-For: <visitor>` and `X-Real-IP: <visitor>`; from any other
+peer both are the peer's own address. Default (unset): nobody is trusted, the app sees the peer,
+that is Traefik. Rules: header mode only, **leave it empty when `ENGINE_HOP` is on** (the edge
+refuses both together; the hop acts on the address Caddy reports); `0.0.0.0/0` and `::/0` are always
+refused; wider than `/8` (IPv4) or `/32` (IPv6), and any range that is not private, loopback or
+CGNAT, need `ENGINE_TRUSTED_PROXIES_ALLOW_WIDE=1` (do not set it: the trusted proxy is our own).
+Check with `curl -H 'X-Forwarded-For: 6.6.6.6' https://<demo host>/` on an app that echoes its
+request headers: it must show your address, not `6.6.6.6` and not Traefik's.
+
 Then the second demo host by hand, same eyes: `curl -sS -o /dev/null -w '%{http_code}\n' https://$MCP_HOST/`
 and the three customer hosts once more. To remove it at any time: `rm "$PROXY_DIR/engine-demo.yaml"`.
 
@@ -331,26 +349,61 @@ have not been read, so how the copy should join them (and with which encryption)
 that after reading them. Until then the only copies are on this machine. The restore drill of
 [prod-demo.md](prod-demo.md) section 6 follows.
 
-**19. Transparent client IP (optional, per workload).** Gives a workload with
-`spec.client_ip_mode = "transparent"` the visitor's address as the peer address of its connections
-(per-IP rate limits that read `getpeername`). Skip it and nothing changes: the mode is then refused
-at the edge (those hosts answer 503), the default `header` mode does not need it.
+**19. Transparent client IP (optional, per workload).**
+
+> **Do not run this step while the platform's Traefik is the first hop on ports 80/443 (today).**
+> The hop gives a workload the real visitor address only when **Caddy is the first hop** on 80/443,
+> that is, after the cutover to Caddy-first. With Traefik in front, Caddy sees Traefik as the
+> visitor, so the container would see the host's address, not the visitor's. Until the cutover, leave
+> step 19 out (no `ENGINE_HOP`, no hop units) and run the first pilot workload with
+> `client_ip_mode = "header"`.
+>
+> **Never put `:19180` (the platform's web IP proxy port) into an engine label, a workload's
+> environment or a spec.** The platform's label guard would then disable *its own* transparent apps
+> for everyone. The engine's hop uses `127.0.0.1:19280` (proxy) and `127.0.0.1:19281` (health).
+
+Gives a workload with `spec.client_ip_mode = "transparent"` the visitor's address as the peer
+address of its connections (per-IP rate limits that read `getpeername`). Skip it and nothing
+changes: the mode is then refused at the edge (those hosts answer 503), the default `header` mode
+does not need it.
 
 *Topology.* The hop trusts the address Caddy sees as the visitor, which is right only while Caddy
-is the first hop, that is, when it listens on 80/443 itself (after cutover). Behind another proxy
-(the demo's Traefik in front of the edge) Caddy sees that proxy and the container would not see
-the visitor; do not enable the mode there, or first decide which proxy ranges Caddy may trust
-(`trusted_proxies`, not part of this change; a test asserts it is not set).
+is the first hop (see the box above). Behind another proxy (the demo's Traefik in front of the
+edge) do not enable the mode: `ENGINE_TRUSTED_PROXIES` (step 16) is for header mode only, and the
+edge refuses to start with both set.
+
+*Preflight (read only, before anything is installed).* Write down what each prints:
+
+```sh
+sysctl net.ipv4.conf.all.rp_filter net.ipv4.conf.all.src_valid_mark
+lsmod | grep xt_socket || echo "xt_socket not loaded"
+docker network inspect "$PROXY_NETWORK" engine --format '{{.Name}} {{(index .IPAM.Config 0).Subnet}}'
+```
+
+- `src_valid_mark` is `1` when Tailscale runs on the host (it sets it), otherwise `0`. The
+  rehearsal (`tests/e2e.sh`) ran with `1` and the default `rp_filter`; any other combination is
+  **untested here**. If a transparent site hangs while the hop answers, `rp_filter` is the first
+  suspect (not confirmed). `apply.sh` changes neither value.
+- `lsmod` must print an `xt_socket` line. If not, `modprobe xt_socket` and check again; if it does
+  not load, stop: the mangle rule cannot be installed and the hop stays off (503), never header mode.
+- The two subnets must not overlap each other, and the `engine` network's subnet must not overlap
+  any other Docker network on the host (`docker network ls -q | xargs docker network inspect
+  --format '{{.Name}} {{range .IPAM.Config}}{{.Subnet}} {{end}}'`). The proxy's own bridge here is the
+  coolify one; an overlap sends the container's answers to the wrong bridge.
 
 *What it changes on the host* (all of it removed by `apply.sh remove` and `systemctl disable`):
 policy routing (`ip rule pref 5110 fwmark 0x10000000/0x10000000 lookup 1530`, table 1530 holds
 `local 0.0.0.0/0 dev lo` and the engine subnet), one mangle chain `ENGINE_HOP_DIVERT` with one jump
 at position 1 of `mangle/PREROUTING`, one HAProxy container `engine-hop` in the host network (listens
-on `127.0.0.1:19180` and `:19181` only), three small files under `/var/lib/engine/hop`, `/run/engine-hop/ready`.
+on `127.0.0.1:19280` and `:19281` only), three small files under `/var/lib/engine/hop`, `/run/engine-hop/ready`.
 Check first that the mark, the table and the preference are free: `ip rule; ip route show table all;
 iptables -t mangle -S`. If the platform's own transparent web IP runs on this host, its mark
-(`0x20000000`), table (1520) and preference (5100) differ; keep them different. IPv4 only: `apply.sh`
-refuses an `engine` network with IPv6.
+(`0x20000000`), table (1520), preference (5100) and ports (19180, 19181) differ; keep them
+different. The hop's HAProxy runs with `noreuseport` (HAProxy's default would let two instances
+share one port silently), and `engine-hop.service` runs `engine-hop-apply check-ports` before it
+starts: if any port of `haproxy.cfg` is already bound, the unit fails with a clear message instead of
+starting. Even then the edge would not use a wrong answerer (it needs the hop's own generation
+string). IPv4 only: `apply.sh` refuses an `engine` network with IPv6.
 
 ```sh
 cd /root/engine-install/transparent-ip      # ops/transparent-ip/ of the release
@@ -384,9 +437,12 @@ sync (at most `ENGINE_EDGE_RESYNC_SECS`, 60 s) and the host answers `503`, with 
 client IP is off` in the edge's journal; back to normal after `systemctl start engine-hop-apply`.
 Back to header mode: PATCH the spec back, or `ENGINE_HOP=` off and restart the edge.
 
-Rehearsal without the server: `ops/transparent-ip/tests/e2e.sh` runs the real configuration, rules
-and a container-like namespace in a privileged throw-away container (needs a kernel with
-`xt_socket`; not part of the gate). The unit files and the reload path are **not** exercised by it.
+Undo: the step 19 row of the Undo table below. Rehearsal without the server:
+`ops/transparent-ip/tests/e2e.sh` runs the real configuration, rules and a container-like namespace
+in a privileged throw-away container (needs a kernel with `xt_socket`; not part of the gate).
+`ops/transparent-ip/tests/apply-scope.sh` (in the gate) checks with stub commands that `apply.sh
+remove` deletes only its own rule and that `check-ports` refuses a busy port. The unit files, the
+timer and the reload path are **not** exercised by either: they have never run on a server.
 
 **20. Moving one project (traffic step; optional, per project, one at a time).** Moves ONE stateless
 project from the old runtime (Coolify) to the engine without stopping the old copy, and moves it back
@@ -465,12 +521,12 @@ is set, so stopping the engine never leaves a host pointing at a stopped edge.
 | Kind | What |
 |---|---|
 | Users, files | user `engine`; `/opt/engine/<version>/` and `current`; `/etc/engine/{engine.env,postgres.env}` (0600); `/var/lib/engine/{work,.docker}`; `/var/backups/engine` (empty until step 18, then the dumps); `/usr/local/bin/railpack`; `/usr/local/sbin/{engine-stop,engine-remove,place-route,engine-edge-firewall,engine-backup-run}`; `/usr/local/libexec/engine/{backup.sh,restore-rehearsal.sh}`; optionally `/etc/engine/backup.env`; `/etc/engine/edge-firewall.env`; `/root/engine-install` (delete after) |
-| systemd | `engine.slice`, `engine.target` (enabled), `engine-{controller,api,edge}.service` with drop-ins, `engine-edge-firewall.{service,timer}`, `engine-backup.{service,timer}` (step 18; the timer enabled); nothing of the platform's units is edited |
-| Docker | containers `engine-postgres`, `engine-caddy`, `buildx_buildkit_engine-build0`, and one per running demo; a short-lived `engine-backup-run` container each night (removed by `--rm`); volumes `engine-pgdata` and the builder's state volume; images `postgres:18-trixie`, `caddy:2`, the BuildKit image, `busybox:musl`, the demos' images (`engine/*` tags and `traefik/whoami`); the builder `engine-build` (**the platform's own builder untouched**) |
-| Listening | `127.0.0.1:5433` (Postgres), `127.0.0.1:2019` (Caddy admin), `127.0.0.1:18080` (API), `<tailnet>:8081` (admin UI), `<proxy gateway>:8088` (edge), one `127.0.0.1:<ephemeral>` per running demo container. Nothing on a public address, nothing on 80/443, nothing on `127.0.0.1:8081` |
+| systemd | `engine.slice`, `engine.target` (enabled), `engine-{controller,api,edge}.service` with drop-ins, `engine-edge-firewall.{service,timer}`, `engine-backup.{service,timer}` (step 18; the timer enabled); step 19 only: `engine-hop-apply.{service,timer}`, `engine-hop.service`, `engine-hop-reload.{path,service}` (timer and path enabled into `engine.target`), and a networkd drop-in; nothing of the platform's units is edited |
+| Docker | containers `engine-postgres`, `engine-caddy`, `buildx_buildkit_engine-build0`, and one per running demo (step 19 only: `engine-hop`, HAProxy in the host network with `NET_ADMIN` and `DAC_READ_SEARCH`); a short-lived `engine-backup-run` container each night (removed by `--rm`); volumes `engine-pgdata` and the builder's state volume; images `postgres:18-trixie`, `caddy:2`, (step 19 only: `haproxy:3.2-alpine`), the BuildKit image, `busybox:musl`, the demos' images (`engine/*` tags and `traefik/whoami`); the builder `engine-build` (**the platform's own builder untouched**) |
+| Listening | `127.0.0.1:5433` (Postgres), `127.0.0.1:2019` (Caddy admin), `127.0.0.1:18080` (API), `<tailnet>:8081` (admin UI), `<proxy gateway>:8088` (edge), one `127.0.0.1:<ephemeral>` per running demo container; step 19 only: `127.0.0.1:19280` (hop) and `127.0.0.1:19281` (hop health). Nothing on a public address, nothing on 80/443, nothing on `127.0.0.1:8081`, nothing on 19180/19181 (the platform's) |
 | Reverse proxy | one file, `engine-demo.yaml`, in the proxy's dynamic directory; two per-host certificates through the existing resolver (two ACME orders) |
-| Firewall | chain `DV_ENGINE_EDGE_IN` and one jump to it at position 1 of INPUT (iptables); nothing else in the firewall changes |
-| Transparent client IP (step 19, optional) | `/usr/local/sbin/engine-hop-apply`, `engine-hop-apply.{service,timer}`, `engine-hop.service`, `engine-hop-reload.{path,service}`, `/etc/engine/hop.env`, `/etc/systemd/networkd.conf.d/90-engine-foreign.conf`, `/var/lib/engine/hop/`, `/run/engine-hop/ready`; two lines in `engine.env`; container `engine-hop` (HAProxy, host network, loopback ports 19180/19181); ip rule 5110, table 1530, mangle chain `ENGINE_HOP_DIVERT` |
+| Firewall and routing | chain `DV_ENGINE_EDGE_IN` and one jump to it at position 1 of INPUT (iptables); step 19 only: chain `ENGINE_HOP_DIVERT` with one jump at position 1 of `mangle/PREROUTING`, `ip rule` preference 5110 (fwmark `0x10000000`) and routing table 1530; nothing else in the firewall changes, no sysctl is written |
+| Transparent client IP (step 19, optional) | `/usr/local/sbin/engine-hop-apply`, `engine-hop-apply.{service,timer}`, `engine-hop.service`, `engine-hop-reload.{path,service}`, `/etc/engine/hop.env`, `/etc/systemd/networkd.conf.d/90-engine-foreign.conf`, `/var/lib/engine/hop/`, `/run/engine-hop/ready`; two lines in `engine.env`; container `engine-hop` (HAProxy, host network, loopback ports 19280/19281); ip rule 5110, table 1530, mangle chain `ENGINE_HOP_DIVERT` |
 | Moving one project (step 20, optional) | `/usr/local/sbin/engine-cutover`, `/etc/engine/cutover.env` (0600), `/var/lib/engine-cutover/<workload>.json` (0600); while a project is moved: one file `engine-cutover-<workload>.yaml` in the proxy's dynamic directory, and on the engine workload `hosts` and `replicas` set. Nothing of the old copy changes |
 | Not changed | the platform's database, Coolify, Traefik's own configuration, the rest of the firewall, sysctl, cron, other timers, the proxy's networks |
 
@@ -504,6 +560,7 @@ might prune what the engine needs (step 4 asks).
 | anything after step 12 | `engine-stop` (daemons, workload containers, Caddy, Postgres, builder stopped; data kept; the firewall chain, its jump, its timer and units removed, so a later start repeats step 14); `engine-stop --remove-route` also removes the route file |
 | steps 5 to 12 | `engine-remove` (everything above; the data volume and dumps stay), then `engine-remove --delete-data` only if the data is not wanted. Both touch only names of this document |
 | step 18 | `systemctl disable --now engine-backup.timer`, then `rm /etc/systemd/system/engine-backup.{service,timer} /usr/local/sbin/engine-backup-run`, `rm -r /usr/local/libexec/engine`, `systemctl daemon-reload` (`engine-remove` does all of this); the dumps in `/var/backups/engine` stay unless `engine-remove --delete-data` |
+| step 19 | In this order, engine names only: `systemctl disable --now engine-hop-apply.timer engine-hop-reload.path engine-hop.service`; then `engine-hop-apply remove` (after the timer is gone, so nothing re-adds the rules; it deletes only the rule with the engine's mark and table, the chain `ENGINE_HOP_DIVERT` and its jump, table 1530, the state file); then `docker rm -f engine-hop`; then `rm /etc/systemd/system/engine-hop-apply.{service,timer} /etc/systemd/system/engine-hop.service /etc/systemd/system/engine-hop-reload.{path,service} /usr/local/sbin/engine-hop-apply /etc/systemd/networkd.conf.d/90-engine-foreign.conf`, delete the two `ENGINE_HOP` lines (`ENGINE_HOP`, `ENGINE_HOP_KEY`) from `/etc/engine/engine.env`; then `systemctl daemon-reload` (and restart `engine-edge` if it stays up). `engine-remove` does all of it; `engine-stop` deliberately leaves the host rules in place (they only touch packets with the engine's mark; the hop's units stop with `engine.target`). The pinned `haproxy` image and `/etc/engine/hop.env` (removed with `/etc/engine`) stay until you remove them; without the networkd file networkd's default applies again (it may delete rules it does not manage at its next restart) |
 | step 20, a moved project | `engine-cutover back <workload-id>` (removes the route file, resets the workload, checks the old copy answers); or `rm "$PROXY_DIR/engine-cutover-<id>.yaml"` and PATCH `{"hosts":[],"replicas":0}` |
 | a bad Postgres minor | `engine-backup-run backup` first (it dumps with the running container's own image), then recreate `engine-postgres` from the previous digest on the same volume |
 
@@ -533,6 +590,13 @@ three daemons were not part of this list.
   `PROXY_DIR` (values read in R5, kept out of this repository). Whether the container has a
   health check was not read: the guard accepts `healthy`, or `running` when there is none.
 - The platform's guard timers (step 4) and its backup units are unread: they may interfere.
+- Step 19: the units (`engine-hop.service` with its `check-ports` pre-check, the apply timer, the
+  reload path unit) and the path-triggered reload were **never run on the server**. Only
+  `apply.sh`, the HAProxy configuration and the rules were rehearsed in a throw-away container
+  (`tests/e2e.sh`), and `noreuseport` was checked on a laptop with HAProxy 3.2 (a second HAProxy
+  with default settings fails to bind the same port; a reload with `noreuseport` dropped no request in
+  a 150-request poll). Whether the hop gives the real visitor address in production is untested: it needs
+  Caddy as the first hop.
 - The demo repository URLs and ports, and that both build within the builder's 2 GiB.
 - The disk numbers above are estimates.
 - Step 20: `deploy/prod-demo/tests/cutover.sh` rehearses `engine-cutover` on a laptop against a real Traefik v3.6 and a real

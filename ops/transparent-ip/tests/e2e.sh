@@ -73,9 +73,9 @@ t "[ \"\$(iptables -t mangle -S ENGINE_HOP_DIVERT | grep -c -- -A)\" = 2 ]" "thr
 haproxy -f /usr/local/etc/engine-hop/haproxy.cfg -db >/tmp/haproxy.log 2>&1 &
 sleep 1
 gen=$(grep -o "Generation [0-9a-f]*" /usr/local/etc/engine-hop/haproxy.cfg | cut -d" " -f2)
-t "[ \"\$(curl -s http://127.0.0.1:19181/__engine_hop_health)\" = \"$gen\" ]" "health reports the configuration generation"
+t "[ \"\$(curl -s http://127.0.0.1:19281/__engine_hop_health)\" = \"$gen\" ]" "health reports the configuration generation"
 
-hop() { curl -s --max-time 6 -H "X-DV-Hop-Sig: $token" "$@" http://127.0.0.1:19180/; }
+hop() { curl -s --max-time 6 -H "X-DV-Hop-Sig: $token" "$@" http://127.0.0.1:19280/; }
 t "[ \"\$(hop -H \"X-Forwarded-For: 203.0.113.9\")\" = \"203.0.113.9|203.0.113.9\" ]" "the container sees the visitor as its peer address"
 t "[ \"\$(hop -H \"X-Forwarded-For: 6.6.6.6, 203.0.113.10\")\" = \"203.0.113.10|203.0.113.10\" ]" "only the last X-Forwarded-For value counts"
 t "[ \"\$(hop -H \"X-Forwarded-For: 10.1.2.3\")\" = \"172.30.0.1|10.1.2.3\" ]" "a private visitor is served through the host address"
@@ -83,7 +83,7 @@ t "[ \"\$(hop -H \"X-Forwarded-For: 2001:db8::1\")\" = \"172.30.0.1|2001:db8::1\
 pids=""; for i in $(seq 1 24); do ( hop -H "X-Forwarded-For: 198.51.100.$i" > /tmp/p$i ) & pids="$pids $!"; done; wait $pids
 same=1; for i in $(seq 1 24); do [ "$(cat /tmp/p$i)" = "198.51.100.$i|198.51.100.$i" ] || same=0; done
 t "[ \"\$same\" = 1 ]" "24 parallel visitors each see their own address"
-code() { curl -s -o /dev/null -w "%{http_code}" --max-time 6 "$@" http://127.0.0.1:19180/; }
+code() { curl -s -o /dev/null -w "%{http_code}" --max-time 6 "$@" http://127.0.0.1:19280/; }
 t "[ \"\$(code -H \"X-Forwarded-For: 203.0.113.9\")\" = 403 ]" "no token: 403"
 t "[ \"\$(code -H \"X-DV-Hop-Sig: $(printf %064d 0)\" -H \"X-Forwarded-For: 203.0.113.9\")\" = 403 ]" "unknown token: 403"
 t "[ \"\$(code -H \"X-DV-Hop-Sig: $token\")\" = 400 ]" "no visitor address: 400"
