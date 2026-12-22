@@ -228,6 +228,30 @@ pub async fn snapshot_put(client: &Client, snapshot: &Snapshot) -> Result<(), Er
     Ok(())
 }
 
+/// The stored Coolify inventory and its age in seconds; `None` before the first successful fetch.
+pub async fn coolify_get(client: &Client) -> Result<Option<(serde_json::Value, f64)>, Error> {
+    let row = client
+        .query_opt(
+            "SELECT data, EXTRACT(EPOCH FROM now() - taken_at)::float8
+             FROM engine.coolify_inventory",
+            &[],
+        )
+        .await?;
+    Ok(row.map(|row| (row.get(0), row.get(1))))
+}
+
+/// `data` must already be allow-listed: it is stored as it is.
+pub async fn coolify_put(client: &Client, data: &serde_json::Value) -> Result<(), Error> {
+    client
+        .execute(
+            "INSERT INTO engine.coolify_inventory (data, taken_at) VALUES ($1, now())
+             ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, taken_at = EXCLUDED.taken_at",
+            &[data],
+        )
+        .await?;
+    Ok(())
+}
+
 /// An admin page says it is being looked at: the controller collects for the next minute. Writes
 /// at most every 30 seconds, and wakes the controller when it did.
 pub async fn want(client: &Client) -> Result<(), Error> {

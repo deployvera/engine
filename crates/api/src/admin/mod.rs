@@ -208,23 +208,32 @@ pub fn router(
     app: AppState,
     settings: &Settings,
 ) -> IntoMakeServiceWithConnectInfo<Router, SocketAddr> {
+    let coolify = Arc::new(
+        coolify::Coolify::new(settings.coolify.clone(), COOLIFY_TIMEOUT)
+            .with_store(app.pool.clone()),
+    );
     let admin = Admin {
         app,
         hosts: settings.hosts.clone().into(),
         sessions: Arc::new(Mutex::new(Sessions::default())),
         throttle: Arc::new(Mutex::new(Throttle::default())),
         owners: Arc::new(owners::Owners::new(settings.owners.clone(), OWNER_LOOKUP_TIMEOUT)),
-        coolify: Arc::new(coolify::Coolify::new(settings.coolify.clone(), COOLIFY_TIMEOUT)),
+        coolify,
         traffic: Arc::new(traffic::Traffic::new(
             settings.owners.as_ref().and_then(|config| config.sibling("traffic")),
         )),
         server_location: settings.server_location,
     };
-    // Warm the Coolify cache once, in the background, so the first click after a start is instant.
-    if tokio::runtime::Handle::try_current().is_ok() {
+    // Refresh now (the first click after a start is instant) and then every few minutes, so the
+    // stored copy stays recent.
+    if settings.coolify.is_some() && tokio::runtime::Handle::try_current().is_ok() {
         let coolify = admin.coolify.clone();
         tokio::spawn(async move {
-            coolify.get_now(false).await;
+            let mut every = tokio::time::interval(coolify::SYNC_EVERY);
+            loop {
+                every.tick().await;
+                coolify.get_now(false).await;
+            }
         });
     }
     let signed_in = Router::new()

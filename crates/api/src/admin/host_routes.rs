@@ -114,9 +114,14 @@ pub(super) fn coolify_notes(found: &super::coolify::Fetched) -> Vec<String> {
         Fetched::Disabled => {
             vec!["Coolify is not configured on this engine (set COOLIFY_API_URL and COOLIFY_READ_TOKEN).".to_owned()]
         }
-        Fetched::Failed(error, Some(_)) => vec![format!("{error}; showing an older answer.")],
+        Fetched::Failed(error, Some(data)) => {
+            vec![format!("{error}; showing an older answer{}.", data.age())]
+        }
         Fetched::Failed(error, None) => vec![format!("{error}.")],
-        Fetched::Refreshing(_) => vec!["Showing the last answer from Coolify; a fresh one is being fetched, reload in a few seconds.".to_owned()],
+        Fetched::Refreshing(data) => vec![format!(
+            "Showing the last answer from Coolify{}; a fresh one is being fetched, reload in a few seconds.",
+            data.age()
+        )],
         Fetched::Loading => vec![LOADING.to_owned()],
         Fetched::Ok(_) => Vec::new(),
     }

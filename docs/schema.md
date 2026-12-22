@@ -25,6 +25,7 @@ version are additive (new tables, new nullable or defaulted columns).
 | `engine.container_actions` | The operator's start/stop/restart requests: container, action, token name, `status` (`pending`, `running`, `done`, `failed`, `refused`), detail; never deleted (contract 9) | API (inserts), controller (executes) | API |
 | `engine.release_credentials` | A repository read token for one shadow release, clear text, at most an hour, deleted when the release ends (contract 11) | API | controller |
 | `engine.coolify_import` | Which Coolify resource the operator copied into which workload: `coolify_uuid`, `kind`, `workload_id` (deleted with the workload), `spec_hash` of the mapped fields, variable *names* only, `imported_at`, `imported_by` (contract 12) | API (admin UI import) | API |
+| `engine.coolify_inventory` | One row: the last successful Coolify answer, allow-listed fields only (jsonb), and `taken_at` (contract 15) | API | API |
 | `engine.compose_purge` | A request to delete the named volumes of a deleted Compose workload's project (`workload_id`, `requested_at`); without a row the volumes are kept (contract 13) | API | controller |
 | `engine.heartbeats` | One row per long-running component (`controller`, `edge`): when it last finished a pass and a few facts (contract 5) | controller, edge | API (`/v1/status`) |
 
@@ -83,6 +84,11 @@ first release) and `image_purged_at` (set when the image was removed from the no
 version 13 keep working against a version 14 database and ignore the columns. Migrate before
 starting the new controller and API. Rollback notes are in the header of
 `0014_nodes_and_release_ledger.sql`.
+
+Contract 15 (the engine's copy of the Coolify inventory, see [admin-ui.md](admin-ui.md)) adds the
+one-row table `engine.coolify_inventory` (`data`, `taken_at`). Binaries of version 14 keep working
+and ignore it. Migrate before starting the new API. Rollback notes are in the header of
+`0015_coolify_inventory.sql`.
 
 One writer per table keeps reasoning simple. `instances` has no foreign key to `nodes` on
 purpose: an agent may report before its node is registered.
