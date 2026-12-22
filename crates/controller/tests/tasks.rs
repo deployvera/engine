@@ -36,6 +36,7 @@ impl Runtime for Fake {
             running: true,
             host_port: None,
             address: None,
+            links: Vec::new(),
         }])
     }
     async fn is_running(&self, _id: &str) -> bool {
@@ -234,6 +235,10 @@ async fn a_real_container_runs_the_command_and_a_timeout_kills_its_processes() {
         read_only: false,
         user: None,
         volumes: vec![],
+        command: None,
+        shm_bytes: None,
+        publish: true,
+        networks: Vec::new(),
     };
     let container = runtime.start(&spec).await.unwrap().id;
     let limit = Duration::from_secs(20);

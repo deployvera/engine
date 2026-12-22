@@ -10,6 +10,7 @@ use contract::model::{EnvScope, EnvVar, Release, valid_build_key, valid_env_key}
 use contract::store;
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use tokio_postgres::Client;
 
 const DEFAULT_LIMIT: i64 = 20;
 const MAX_LIMIT: i64 = 100;
@@ -105,6 +106,15 @@ pub async fn env_keys(
     Ok(Json(serde_json::json!({ "keys": keys, "vars": vars })))
 }
 
+/// The workload, unless its variables are the engine's (a database). Every path that writes or
+/// removes a variable goes through here.
+pub(crate) async fn check_env_writable(client: &Client, id: &str) -> Result<(), ApiError> {
+    if load(client, id).await?.spec.database.is_some() {
+        return Err(ApiError::conflict("the engine manages a database's variables"));
+    }
+    Ok(())
+}
+
 fn checked_var(key: String, value: EnvValue) -> Result<EnvVar, ApiError> {
     if !valid_env_key(&key) {
         return Err(ApiError::bad_request(format!(
@@ -138,7 +148,7 @@ pub(crate) async fn env_set_one(
 ) -> Result<(), ApiError> {
     let var = checked_var(key, EnvValue::Scoped(ScopedValue { value, scope }))?;
     let client = app.pool.get().await?;
-    load(&client, id).await?;
+    check_env_writable(&client, id).await?;
     let entries = store::env_entries(&client, id).await?;
     if entries.len() >= MAX_ENV_VARS && !entries.iter().any(|(key, _)| *key == var.key) {
         return Err(ApiError::bad_request(format!("at most {MAX_ENV_VARS} variables")));
@@ -161,7 +171,7 @@ pub async fn env_replace(
         vars.push(checked_var(key, value)?);
     }
     let mut client = app.pool.get().await?;
-    load(&client, &id).await?;
+    check_env_writable(&client, &id).await?;
     store::replace_env(&mut client, &id, &vars).await?;
     let keys: Vec<&String> = vars.iter().map(|var| &var.key).collect();
     Ok(Json(serde_json::json!({

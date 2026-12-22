@@ -267,6 +267,7 @@ pub async fn edit(
         let update = workloads::update(
             State(admin.app.clone()),
             Extension(me.actor.clone()),
+            None,
             Path(id.clone()),
             body,
         );
@@ -341,6 +342,7 @@ pub async fn env_remove(
     }
     let outcome = async {
         let client = admin.app.pool.get().await?;
+        releases::check_env_writable(&client, &id).await?;
         if !store::remove_env_var(&client, &id, &key).await? {
             return Err(ApiError::not_found(format!("{id} uygulamasında {key:?} değişkeni yok")));
         }

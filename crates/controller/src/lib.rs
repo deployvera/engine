@@ -18,6 +18,7 @@ pub mod config;
 pub mod disk;
 pub mod facts;
 pub mod host;
+pub mod link;
 pub mod plan;
 pub mod runtime;
 pub mod sleep;
@@ -220,8 +221,23 @@ pub async fn run_with<R: Runtime>(
             &snapshot.routes,
             &skip,
         ));
+        if !skip.contains(link::JOB)
+            && link::out_of_sync(&snapshot.views, &snapshot.instances, &snapshot.link_networks)
+        {
+            actions.push(Action::SyncLinks);
+        }
         for action in actions {
             match action {
+                Action::SyncLinks => {
+                    busy.insert(link::JOB.to_owned());
+                    let ctx = &ctx;
+                    in_flight.push(Box::pin(async move {
+                        if let Err(error) = link::sync(ctx).await {
+                            eprintln!("bringing the database links in line failed: {error}");
+                        }
+                        (link::JOB.to_owned(), true)
+                    }));
+                }
                 Action::RemoveOrphan(id) if skip.contains(&id) => {} // being removed, or just failed
                 // Jobs, not awaited here: stopping containers takes long, and the loop would start
                 // nothing else meanwhile. `true`: a removal that failed is not retried at once.
