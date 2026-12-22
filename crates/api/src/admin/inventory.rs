@@ -11,7 +11,6 @@ use super::pages::{esc, source_line, state, state_look};
 use super::traffic::Report;
 use super::ui::{dot, empty};
 use super::verify::parse_utc;
-use contract::host::Snapshot;
 use contract::model::Workload;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
@@ -38,7 +37,6 @@ pub struct Row {
     pub domains: Vec<String>,
     pub source: String,
     pub deploy: Option<Deploy>,
-    pub container: Option<String>,
     pub requests: Option<u64>,
     pub s5xx: Option<u64>,
     pub href: String,
@@ -89,7 +87,6 @@ pub fn domains_of(item: &Item) -> Vec<String> {
 pub fn rows(
     workloads: &[Workload],
     data: Option<&Data>,
-    snapshot: &Snapshot,
     owners: &HashMap<String, Owner>,
     traffic: Option<&Report>,
 ) -> Vec<Row> {
@@ -118,7 +115,6 @@ pub fn rows(
                 commit: format!("#{n}"),
                 created_at: String::new(),
             }),
-            container: None,
             requests: None,
             s5xx: None,
             href: format!("/workloads/{}", w.id),
@@ -144,11 +140,6 @@ pub fn rows(
             let stat = traffic.and_then(|r| r.traffic.get(uuid));
             out.push(Row {
                 deploy: if kind == "app" { last_deploy(data, &name) } else { None },
-                container: snapshot
-                    .containers
-                    .iter()
-                    .find(|c| c.resource_uuid.as_deref() == Some(uuid.as_str()))
-                    .map(|c| c.id.clone()),
                 requests: traffic.filter(|_| kind != "db").map(|_| stat.map_or(0, |s| s.requests)),
                 s5xx: traffic.filter(|_| kind != "db").map(|_| stat.map_or(0, |s| s.s5xx)),
                 uuid: uuid.clone(),
@@ -306,7 +297,7 @@ pub fn workloads_page(
          <select name=\"kind\">{}{}{}{}{}</select><select name=\"status\">{}{}{}{}</select>\
          <input name=\"q\" value=\"{}\" maxlength=\"80\" placeholder=\"ad, alan adı, müşteri veya e-posta ara\">\
          <input type=\"hidden\" name=\"sort\" value=\"{}\"><input type=\"hidden\" name=\"dir\" value=\"{}\">\
-         <button>Süz</button> <a href=\"/access\">Erişim</a></form>",
+         <button>Süz</button> <a class=\"btn\" href=\"/access\">Erişim</a></form>",
         option("", "tüm türler", &filter.kind),
         option("engine", "motor", &filter.kind),
         option("app", "uygulama", &filter.kind),
@@ -326,7 +317,7 @@ pub fn workloads_page(
     }
     let _ = write!(
         out,
-        "<table><tr>{}{}{}{}<th>Alan adları</th><th>Kaynak</th>{}<th>Konteyner</th>{}<th></th></tr>",
+        "<table><tr>{}{}{}{}<th>Alan adları</th>{}{}</tr>",
         link("name", "Ad"),
         link("kind", "Tür"),
         link("owner", "Sahibi"),
@@ -339,12 +330,15 @@ pub fn workloads_page(
         },
     );
     for r in rows {
-        let domains = r.domains.iter().take(3).map(|d| esc(d)).collect::<Vec<_>>().join("<br>");
-        let more = r.domains.len().saturating_sub(3);
+        let domains = r
+            .domains
+            .iter()
+            .take(2)
+            .map(|d| esc(d.trim_start_matches("https://")))
+            .collect::<Vec<_>>()
+            .join("<br>");
+        let more = r.domains.len().saturating_sub(2);
         let domains = if more > 0 { format!("{domains}<br>+{more}") } else { domains };
-        let container = r.container.as_ref().map_or("-".to_owned(), |id| {
-            format!("<a class=\"mono\" href=\"/host/c/{0}\">{0}</a>", esc(id))
-        });
         let traffic = if traffic_on {
             let cell =
                 |v: Option<u64>| v.map_or("<td></td>".to_owned(), |n| format!("<td>{n}</td>"));
@@ -354,16 +348,14 @@ pub fn workloads_page(
         };
         let _ = write!(
             out,
-            "<tr><td><a class=\"mono\" href=\"{}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td class=\"mono\">{domains}</td>\
-             <td class=\"mono\">{}</td><td>{}</td><td>{container}</td>{traffic}<td><a href=\"{}\">Yönet</a></td></tr>",
+            "<tr><td><a class=\"mono nowrap\" href=\"{}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td class=\"mono\">{domains}</td>\
+             <td>{}</td>{traffic}</tr>",
             esc(&r.href),
             esc(&r.name),
             kind_label(r.kind),
             esc(&r.owner),
             r.status_html,
-            esc(&r.source),
             deploy_cell(r.deploy.as_ref(), now),
-            esc(&r.href),
         );
     }
     out.push_str("</table>");
@@ -480,8 +472,7 @@ pub(super) mod tests {
     }
 
     fn all() -> Vec<Row> {
-        let snap = Snapshot { containers: vec![container()], facts: None, detail_age_secs: None };
-        rows(&[], Some(&data()), &snap, &owners(), Some(&report()))
+        rows(&[], Some(&data()), &owners(), Some(&report()))
     }
 
     #[test]
@@ -495,10 +486,9 @@ pub(super) mod tests {
             "abcdef1",
             "newest deployment, short commit"
         );
-        assert_eq!(app.container.as_deref(), Some("0123456789ab"));
         assert_eq!((app.requests, app.s5xx), (Some(200), Some(2)));
         let db = rows.iter().find(|r| r.kind == "db").unwrap();
-        assert_eq!((db.requests, db.container.clone(), db.state), (None, None, "stopped"));
+        assert_eq!((db.requests, db.state), (None, "stopped"));
         assert!(!format!("{rows:?}").contains("pw@"), "no credentials in the repository url");
     }
 
@@ -548,7 +538,7 @@ pub(super) mod tests {
                 && html.contains("abcdef1")
                 && html.contains("href=\"/workloads/coolify/")
         );
-        assert!(html.contains("İstek (24 saat)") && html.contains(">Yönet</a>"));
+        assert!(html.contains("İstek (24 saat)"));
         assert!(html.contains("DV-&lt;1&gt;") && !html.contains("DV-<1>"), "the customer filter");
         let only = |customer: &str| {
             apply(all(), &Filter { customer: customer.into(), ..Filter::default() }).len()

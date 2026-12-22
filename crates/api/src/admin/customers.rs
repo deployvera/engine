@@ -469,7 +469,7 @@ mod tests {
         let (snap, owners, d) = (snapshot(), owners(), data());
         let apps = directory(Some(&d));
         let customers = collect(&snap, &owners);
-        let rows = inventory::rows(&[], Some(&d), &snap, &owners, None);
+        let rows = inventory::rows(&[], Some(&d), &owners, None);
         let idx = index_page(&customers, &rows, "shop.example", "", false);
         assert!(idx.contains("href=\"/customers/DV-1\"") && idx.contains("<td>1</td>"));
         assert!(index_page(&customers, &rows, "nobody", "", false).contains("Eşleşen müşteri yok"));

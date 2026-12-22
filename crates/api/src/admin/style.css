@@ -266,3 +266,4 @@ button,.btn{min-height:40px}
 .rows form.act{align-items:center}.rows form.act button{margin:0}
 /* Author display rules must never open a closed dialog. */
 .dialog:not(:popover-open){display:none}
+.nowrap{white-space:nowrap}
