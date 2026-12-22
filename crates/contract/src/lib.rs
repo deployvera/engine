@@ -5,9 +5,11 @@
 //! applies them (`migrate`) and lets components refuse to run against an older schema (`check`).
 
 pub mod bind;
+pub mod cron;
 pub mod host;
 pub mod model;
 pub mod store;
+pub mod tasks;
 mod tls;
 
 pub use tls::{TlsSettings, connect, connect_with, listen, tls_connector};
@@ -16,7 +18,7 @@ use tokio_postgres::{Client, Error};
 
 /// Schema version this build of the engine expects. Newer schemas are accepted: within one
 /// contract version changes are additive.
-pub const SCHEMA_VERSION: i32 = 17;
+pub const SCHEMA_VERSION: i32 = 18;
 
 /// Channel that fires on every change of `engine.routes`.
 pub const ROUTES_CHANNEL: &str = "engine_routes";
@@ -53,6 +55,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (15, include_str!("../schema/0015_coolify_inventory.sql")),
     (16, include_str!("../schema/0016_workload_uid.sql")),
     (17, include_str!("../schema/0017_routes_of_workload.sql")),
+    (18, include_str!("../schema/0018_scheduled_tasks.sql")),
 ];
 
 /// Arbitrary constant: serializes concurrent `migrate` calls.

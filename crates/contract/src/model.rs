@@ -334,6 +334,36 @@ fn validate_volumes(volumes: &[Volume]) -> Result<(), String> {
     Ok(())
 }
 
+/// Runs once in each new container after it is healthy and before traffic moves to it (database
+/// migrations). A non-zero exit or a timeout fails the release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostDeploy {
+    /// Given to the container's `/bin/sh -c` as one argument.
+    pub command: String,
+    #[serde(default = "default_command_timeout")]
+    pub timeout_seconds: u64,
+}
+
+pub const MAX_COMMAND_BYTES: usize = 2048;
+pub const MAX_COMMAND_TIMEOUT_SECS: u64 = 3600;
+
+pub fn default_command_timeout() -> u64 {
+    300
+}
+
+/// The rules a command of a post-deploy step and of a scheduled task share. The message never
+/// repeats the command: it may hold a secret.
+pub fn check_command(command: &str, timeout_seconds: u64) -> Result<(), String> {
+    if command.trim().is_empty() || command.len() > MAX_COMMAND_BYTES || command.contains('\0') {
+        return Err(format!("command must be 1 to {MAX_COMMAND_BYTES} bytes"));
+    }
+    if !(1..=MAX_COMMAND_TIMEOUT_SECS).contains(&timeout_seconds) {
+        return Err(format!("timeout_seconds must be between 1 and {MAX_COMMAND_TIMEOUT_SECS}"));
+    }
+    Ok(())
+}
+
 /// The `spec` column: everything about running a workload that is not a column of its own.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -366,6 +396,9 @@ pub struct Spec {
     /// volumes is deployed stop-then-start, never blue/green.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<Volume>,
+    /// Not with `compose`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_deploy: Option<PostDeploy>,
 }
 
 impl Default for Spec {
@@ -382,6 +415,7 @@ impl Default for Spec {
             compose: None,
             client_ip_mode: ClientIpMode::default(),
             volumes: Vec::new(),
+            post_deploy: None,
         }
     }
 }
@@ -463,6 +497,13 @@ impl Spec {
         }
         if self.compose.is_some() && !self.volumes.is_empty() {
             return Err("volumes cannot be combined with compose: declare them in the file".into());
+        }
+        if let Some(step) = &self.post_deploy {
+            if self.compose.is_some() {
+                return Err("post_deploy is not supported for Compose workloads".into());
+            }
+            check_command(&step.command, step.timeout_seconds)
+                .map_err(|error| format!("post_deploy.{error}"))?;
         }
         validate_volumes(&self.volumes)?;
         if self.user.as_deref().is_some_and(|user| !valid_user(user)) {
@@ -943,6 +984,25 @@ mod tests {
         assert_eq!(EnvScope::parse("both"), Some(EnvScope::Both));
         assert_eq!(EnvScope::parse("secret"), None);
         assert!(EnvScope::Build.at_build() && !EnvScope::Runtime.at_build());
+    }
+
+    #[test]
+    fn post_deploy_is_optional_bounded_and_not_for_compose() {
+        let spec: Spec =
+            serde_json::from_str(r#"{"post_deploy":{"command":"./migrate"}}"#).unwrap();
+        assert_eq!(spec.post_deploy.as_ref().unwrap().timeout_seconds, 300);
+        assert!(spec.validate().is_ok());
+        assert!(serde_json::to_value(Spec::default()).unwrap().get("post_deploy").is_none());
+        for bad in [
+            r#"{"post_deploy":{"command":"  "}}"#.to_owned(),
+            r#"{"post_deploy":{"command":"x","timeout_seconds":0}}"#.to_owned(),
+            r#"{"post_deploy":{"command":"x","timeout_seconds":3601}}"#.to_owned(),
+            format!(r#"{{"post_deploy":{{"command":"{}"}}}}"#, "x".repeat(2049)),
+            r#"{"strategy":"compose","compose":{},"post_deploy":{"command":"x"}}"#.to_owned(),
+        ] {
+            let spec: Spec = serde_json::from_str(&bad).unwrap();
+            assert!(spec.validate().is_err(), "{bad}");
+        }
     }
 
     #[test]

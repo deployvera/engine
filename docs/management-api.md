@@ -69,6 +69,8 @@ private network or behind the edge).
 | `GET .../releases`, `GET .../releases/{release}` | History; the detail carries the build and deploy log (the deploy part is written when the old container is retired, just after the release turns `live`). A release also shows, read-only and when known: `image_digest` (today the local Docker image id, `sha256:...`; later the registry digest), `image_bytes`, `built_node_id`, `attempts` (how often a build claimed it) and `image_purged_at` (the image was removed from the node). |
 | `GET/PUT .../env` | `GET` returns names and scopes (`{"keys": [...], "vars": [{"key", "scope"}]}`), never values. `PUT {"vars": {...}}` replaces all variables. A value is a string (a runtime variable) or `{"value": "...", "scope": "runtime" \| "build" \| "both"}`. Runtime variables reach the container at the next deploy or restart; **build variables** at the next build. Values are stored in clear text in Postgres (see [schema.md](schema.md)). |
 | Build variables | A `build` or `both` variable is given to the build as a BuildKit **secret**, never as a build argument or image environment, never on a command line, and masked as `***` in the build log (values shorter than four characters are not masked). Dockerfile builds read one with `RUN --mount=type=secret,id=NAME` (the value is at `/run/secrets/NAME`); Railpack builds see them as environment variables in every build step, and `RAILPACK_*` names configure Railpack itself. Names such as `PATH`, `HOME`, `DOCKER_*`, `BUILDKIT_*`, `BUILDX_*`, `ENGINE_*` and `GIT_*` are refused for build variables (they would change how the build tools run). A changed value busts the build cache of Railpack builds. Restart and rollback reuse an image and do not build. |
+| `GET .../tasks`, `PUT/DELETE .../tasks/{name}` | Scheduled tasks. Read scope to list, `write` to change. See [Scheduled tasks](#scheduled-tasks-and-the-post-deploy-command). |
+| `POST .../tasks/{name}/run`, `GET .../tasks/{name}/runs?limit=` | Run now (`deploy` scope, 202 with the queued run) and the run history, newest first (read). |
 | `GET .../logs?tail=&follow=` | Container output as text, or server-sent events with `follow=true`. 503 "not available" when the API process has no access to Docker (the demo install runs it without the docker group, which is root-equivalent; logs would then have to come through the controller, not built yet). |
 
 | `GET/POST /v1/tokens`, `DELETE /v1/tokens/{id}` | Admin. `POST {"name", "scopes"}` returns the token **once** (`enk_` plus 64 hex characters; only its SHA-256 is stored). `GET` lists names, scopes, creator, last use and revocation, never the token. `DELETE` revokes at once; the row stays so the audit log stays attributable. |
@@ -165,6 +167,40 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
   `/run`, `/var/run` or anything below them, and not equal to or nested in another volume's path.
   No host paths, drivers or options. Refused (400) together with `spec.compose`. See
   [Volumes](#volumes).
+
+### Scheduled tasks and the post-deploy command
+
+**Post-deploy.** `spec.post_deploy` is `{"command": "...", "timeout_seconds": 300}` (command 1 to
+2048 bytes, timeout 1 to 3600, default 300; refused with `spec.compose`). After a new container
+passes its health check and before it gets traffic, the engine runs the command once inside it
+with `/bin/sh -c`, as the container's user and within its limits. Its output goes into the release
+log. A non-zero exit, a timeout or a container that stops fails the release, and the old container
+keeps serving. It runs for every new release (deploy, restart, rollback), so it must be safe to
+run twice. A workload with volumes has no second container: the old one is stopped first, as at
+any deploy, and is started again when the command fails; what the command already changed in the
+data stays changed.
+
+**Tasks.** `PUT .../tasks/{name}` creates or replaces
+`{"cron": "0 3 * * *", "command": "...", "timeout_seconds": 300, "enabled": true}`. The name
+follows the rule of workload ids; at most 10 tasks per workload; not for Compose workloads. `cron`
+has five fields in UTC (minute, hour, day of month, month, day of week with 0 or 7 as Sunday),
+each `*`, a number, a range, a step (`*/15`, `10-40/10`) or a list; no names. When both day
+fields are restricted, either one matching is enough. The smallest interval is one minute.
+
+The controller runs the command with `docker exec` in the running container of the current
+release. A tick is claimed by one statement, so two controllers or a restart do not run it twice.
+Ticks missed while the controller was down are not replayed. A task has at most one queued or
+running run: a tick that falls in a running one is dropped, and "run now" answers 409. A stopped
+workload gets no runs (409 for "run now"), neither does a sleeping one on schedule; "run now" on a
+sleeping workload ends `failed` with `no running container`. A node runs 4 tasks at once, the rest
+wait as `queued`.
+
+A run has `id`, `task`, `trigger` (`schedule` or `manual`), `status` (`queued`, `running`,
+`succeeded`, `failed`), `requested_at`, `started_at`, `finished_at`, `exit_code`, `output` (the
+last 16 KiB of stdout and stderr) and `error`. The 20 newest runs of a task are kept. On a timeout
+the command's processes are killed. A deploy or stop during a run ends it with the container; a
+controller restart ends it `failed` and kills what was left of it. Output is stored as printed:
+a command that prints a secret shows it to every `read` token.
 
 ### Volumes
 

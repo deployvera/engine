@@ -240,6 +240,14 @@ pub fn workload(workload: &Workload, env: &[(String, EnvScope)], releases: &[Rel
         ("Read-only root", spec.read_only.to_string()),
         ("Client IP", format!("{:?}", spec.client_ip_mode).to_lowercase()),
         ("User", optional(spec.user.clone())),
+        (
+            "Post-deploy command",
+            optional(
+                spec.post_deploy
+                    .as_ref()
+                    .map(|step| format!("{} (up to {} s)", step.command, step.timeout_seconds)),
+            ),
+        ),
         ("Hosts", optional(Some(workload.hosts.join(", ")).filter(|hosts| !hosts.is_empty()))),
     ];
     let mut out = format!(

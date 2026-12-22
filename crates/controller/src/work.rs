@@ -254,7 +254,7 @@ async fn process<R: Runtime>(
 }
 
 /// The end of `text`, at most `limit` bytes, from the start of a line where there is one.
-fn log_tail(text: &str, limit: usize) -> &str {
+pub(crate) fn log_tail(text: &str, limit: usize) -> &str {
     if text.len() <= limit {
         return text;
     }
@@ -775,6 +775,7 @@ async fn deploy_phase<R: Runtime>(
         interval: Duration::from_millis(health.interval_ms),
         retries: health.retries,
         start_period: Duration::from_secs(health.start_period_secs),
+        post_deploy: workload.spec.post_deploy.clone(),
     };
     let drain = Duration::from_secs(workload.spec.drain_seconds);
 
