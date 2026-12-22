@@ -400,7 +400,7 @@ shown while a new one is fetched.
 
 **Canvas** (`/`) is read-only. The server sends nodes and links as JSON (embedded in a
 `<script type="application/json">` block with every `<` escaped, refreshed from `/canvas.json` every 30 s
-while the tab is visible and on focus); `/static/topology.js` lays them out and draws them, setting text only
+while the tab is visible and on focus); `/static/topology-layout.js` (pure layout) and `/static/topology.js` (cards, camera, input) lay them out and draw them, setting text only
 through `textContent`. Zones are customers (`unknown` for resources the owner lookup does not know); inside a
 zone, groups are Coolify project / environment. Cards show name, status, first domain, owner, requests 24 h
 and the containers of the resource. Links are derived, never edited: application to the databases of the same
@@ -413,7 +413,7 @@ sized by their content. Cards and whole zones (by the header) can be dragged (4 
 stays in its zone); positions live only in the browser (`localStorage` `engine-canvas-pos:<path>`, 300 ms
 debounce, at most 1000 entries) and `reset layout` clears them. Nothing is sent to the server or Coolify. Camera: one world element with `translate/scale`, left-drag on empty space and
 middle-drag pan (4 px threshold), the wheel pans, ctrl/cmd+wheel and pinch zoom around the cursor, 25-200 %,
-buttons and ctrl/cmd +/-/0 step 1.2, fit uses 48 px padding (at least 35 % on first load); the camera is kept
+buttons and ctrl/cmd +/-/0 step 1.2, fit uses 48 px padding (88 px at the bottom, for the toolbar); the camera is kept
 in `localStorage` `engine-canvas-view:<path>`. Clicking a card selects it and opens a side panel (details,
 domains as links, owner, traffic, links, Open); a quick double click opens the detail page; Esc closes. Filters
 `?customer=` and `?project=` and a highlight box (Enter fits the matches). Without script the same data is a
@@ -424,17 +424,39 @@ record (`links` on database entries of the owner lookup, `via` `managed` or `con
 environment naming the database's resource uuid (`via` `env`, found by the controller's slow pass; only the
 yes/no relation is stored, never an env name or value). The side panel lists the via; a database without
 evidence says `Connected apps: none recorded`. Two views, `Edge` (default) and `Customers` (`?view=`, kept in
-`localStorage`). `Edge` is a two-sided tree: the Edge in the middle, customers left and right in block columns
-(busiest nearest; the column count is the one that fits largest), every customer open by default as a block
-(customer node on top, resources in a roughly square grid beneath, busiest first; big blocks put evidenced
-databases in a fourth column), a chevron per customer and `collapse all` / `expand all`
-(`engine-canvas-collapsed`). Edge-to-customer wires run through the gutters: a thin shared bus, the last leg
-carrying the traffic width, the whole route only when lit. Our own processes are one always-open `Platform` lane
-above the Edge in the groups DeployVera (Coolify project `DeployVera` with no owner), Coolify (core
-containers), Engine (`engine*` containers and workloads) and Host helpers (tailscale, loopback), read from the
-host snapshot; the Host board's By-customer view lists the same lane first. `Customers` packs the zones in a 2D
-grid, cards and zones can be dragged (browser-only, `engine-canvas-pos`, `reset layout`), links are on by default
-(`links` button).
+`localStorage`). `Edge` is a hub with its clusters in rows on its left and right (the layout is pure and deterministic, in
+`/static/topology-layout.js`; fixed card sizes, nothing measured, no live number in the ordering). Platform
+lanes come first, then customers by height (`unknown` last); the number of clusters per row and side is the one
+that makes the whole board closest to 16:10. A cluster is the customer card on top of a frame; below it one
+labelled block per **service** (see below) and in it the projects in a column and the databases linked to them in
+a column beside it, so the project-to-database curves stay in the gap between the two. A block with many
+projects wraps into several columns and the frame is never taller than twice its width (the squarest wrapping
+wins). Nothing is drawn from the customer card to each of its projects: the frame and the blocks say who
+belongs where. Every row has a gap above it that carries the links of the clusters further out: the hub to a
+soft curve, a flat run along that gap, a soft curve into the customer card, always leaving and entering sideways,
+so no link crosses a card; each link has its own port on the hub, its own turn and its own lane, so no two links
+lie on top of each other (they may cross). The thickness and brightness of the hub-to-customer link follow the
+customer's traffic. Every customer is open by default, a chevron collapses it (`collapse all` / `expand all`,
+`engine-canvas-collapsed`). Our own processes are always-open lanes (groups DeployVera: Coolify project
+`DeployVera` with no owner; Coolify: core containers; Engine: `engine*` containers and workloads; Host
+helpers: tailscale, loopback), read from the host snapshot; the Host board's By-customer view lists the same
+lane first. The camera opens on everything when that is readable, otherwise at 55 % round the hub (`hub` brings
+that view back; `fit` shows everything, with 88 px kept free at the bottom for the toolbar); a double click on a
+customer card zooms to its cluster (on any other card it opens the detail page). `Customers` packs the zones in
+a 2D grid, cards and zones can be dragged (browser-only, `engine-canvas-pos`, `reset layout`), links are on by
+default (`links` button).
+
+**Services on the map.** A service (hizmet) is the customer's plan that owns projects and databases and shares
+one pool of cpu, memory and disk. The owner lookup already returns it per resource as `service_label` (the
+`label` of the DeployVera service the deployment or the database belongs to), and the Canvas JSON
+puts it on every node as `service`. When any card of a customer has one, the Edge view draws one block per
+service, labelled with it, and a block `No service` for the cards without one; a customer with none keeps the
+plain `Projects` / `Databases` blocks. Cards are grouped by the label only (`service_label` is a display
+label, not a key: two services of one customer with the same label would share a block). A node may also carry
+an optional `service_id`, which is then the grouping key and `service` only the label; the owner lookup does not
+send one yet, so adding `service_id` to the `/internal/engine/owners` answer (and passing it through `owners.rs`
+and `canvas.rs`) is all it takes to tell same-named services apart. A project-to-database link whose ends are in
+different blocks is still drawn, but may cross cards.
 
 **Customers** (`/customers`, `/customers/{code}`): one row per customer from the owner cache (containers,
 running, apps, dbs, domains, requests 24 h; search and sorting by query string). A customer page lists the

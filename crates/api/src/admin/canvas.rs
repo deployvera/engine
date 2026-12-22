@@ -2,9 +2,10 @@
 //! The Canvas page: the data of the system as a Coolify-style board, strictly read-only. The
 //! server builds the nodes and links (from the engine's workloads, the Coolify cache, the host
 //! snapshot, the owner cache and the traffic report) and sends them as JSON; `topology.js` lays
-//! them out and draws them. Zones are customers, groups inside a zone are Coolify
-//! project / environment. Links are derived: edge -> application with a domain. There is no application -> database
-//! wire without recorded evidence.
+//! them out and draws them (`topology-layout.js` is the pure layout, `topology.js` the drawing). Zones
+//! are customers, groups inside a zone are Coolify project / environment; a node may carry `service`,
+//! the DeployVera service label from the owner lookup, which the Edge view groups a customer's cards by. Links are derived: edge -> application with a
+//! domain. There is no application -> database wire without recorded evidence.
 //! Without the script the page shows the same data as a plain list. Every text is escaped when it
 //! is drawn (`textContent` in the script, `esc` in the list), and the JSON never contains an
 //! `<` (so it cannot close its own script element).
@@ -192,6 +193,7 @@ pub fn build(input: &Input, filter: &Filter) -> Value {
                     "id": uuid, "type": kind, "name": item.get("name").unwrap_or(uuid),
                     "status": item.get("status").cloned().unwrap_or_default(),
                     "zone": format!("c:{customer}"), "context": context, "project": project,
+                    "service": owner.and_then(|o| o.service_label.as_deref()),
                     "group": if customer == PLATFORM { "DeployVera" } else { "" },
                     "subtitle": subtitle, "urls": urls, "children": children,
                     "link": format!("/workloads/coolify/{uuid}"),
@@ -363,7 +365,8 @@ pub fn page(value: &Value, filter: &Filter) -> String {
          <div class=\"zoomctl cvctl\"><button type=\"button\" data-z=\"out\" aria-label=\"Zoom out\">\u{2212}</button>\
          <button type=\"button\" data-z=\"reset\" class=\"zv\" aria-label=\"Reset zoom to 100%\">100%</button>\
          <button type=\"button\" data-z=\"in\" aria-label=\"Zoom in\">+</button>\
-         <button type=\"button\" data-z=\"fit\" aria-label=\"Fit to screen\">fit</button>\
+         <button type=\"button\" data-z=\"fit\" aria-label=\"Fit everything on the screen\">fit</button>\
+         <button type=\"button\" data-z=\"home\" aria-label=\"Readable zoom on the Edge\">hub</button>\
          <button type=\"button\" data-z=\"v-edge\" class=\"on\">Edge</button>\
          <button type=\"button\" data-z=\"v-zones\">Customers</button>\
          <button type=\"button\" data-z=\"collapse-all\" aria-label=\"Collapse all customers\">collapse all</button>\
@@ -373,6 +376,7 @@ pub fn page(value: &Value, filter: &Filter) -> String {
          <button type=\"button\" data-z=\"refresh\" aria-label=\"Load the latest data\">\u{21bb}</button></div>\
          <aside class=\"cvpanel\" id=\"cvpanel\" hidden></aside></div></div>\
          {}<script type=\"application/json\" id=\"cv-data\">{}</script>\
+         <script src=\"/static/topology-layout.js\" defer></script>\
          <script src=\"/static/topology.js\" defer></script>",
         select("customer", "all customers", &value["customers"], &filter.customer),
         select("project", "all projects", &value["projects"], &filter.project),
@@ -464,7 +468,7 @@ mod tests {
                     kind: "app".into(),
                     customer: "DV-1".into(),
                     email: "a@example.com".into(),
-                    service_label: None,
+                    service_label: Some("Shop".into()),
                     plan: "pro".into(),
                     project: "p".into(),
                     links: Vec::new(),
@@ -521,6 +525,17 @@ mod tests {
     }
 
     #[test]
+    fn a_node_carries_the_service_the_owner_lookup_named() {
+        // the map groups a customer's cards by this label; a resource the platform names no service for has none
+        let v = run(&Filter::default());
+        let node =
+            |id: &str| v["nodes"].as_array().unwrap().iter().find(|n| n["id"] == id).cloned();
+        assert_eq!(node(A).unwrap()["service"], "Shop");
+        assert!(node(D).unwrap()["service"].is_null());
+        assert!(node("edge").unwrap().get("service").is_none());
+    }
+
+    #[test]
     fn filters_focus_a_customer_or_a_project() {
         let v = run(&Filter { customer: "DV-1".into(), project: String::new() });
         assert!(
@@ -545,6 +560,11 @@ mod tests {
                 && html.contains("href=\"/workloads/demo\"")
         );
         assert!(html.contains("src=\"/static/topology.js\"") && !html.contains("<script>"));
+        let (layout, draw) = (
+            html.find("src=\"/static/topology-layout.js\"").unwrap(),
+            html.find("src=\"/static/topology.js\"").unwrap(),
+        );
+        assert!(layout < draw, "the layout script is loaded (and runs, both deferred) first");
         assert!(
             !html.contains("<form method=\"post\""),
             "read-only: no forms that change anything"
@@ -554,11 +574,13 @@ mod tests {
     #[test]
     fn the_map_script_is_deterministic_and_never_animates() {
         // same data, same picture: nothing random, nothing driven by a frame loop
-        for banned in ["Math.random", "requestAnimationFrame"] {
-            assert!(
-                !super::super::TOPOLOGY_JS.contains(banned),
-                "topology.js must not use {banned}"
-            );
+        for (name, script) in [
+            ("topology.js", super::super::TOPOLOGY_JS),
+            ("topology-layout.js", super::super::TOPOLOGY_LAYOUT_JS),
+        ] {
+            for banned in ["Math.random", "requestAnimationFrame"] {
+                assert!(!script.contains(banned), "{name} must not use {banned}");
+            }
         }
     }
 
