@@ -26,6 +26,7 @@ version are additive (new tables, new nullable or defaulted columns).
 | `engine.release_credentials` | A repository read token for one shadow release, encrypted like `workload_env`, at most an hour, deleted when the release ends (contract 11) | API | controller |
 | `engine.coolify_import` | Which Coolify resource the operator copied into which workload: `coolify_uuid`, `kind`, `workload_id` (deleted with the workload), `spec_hash` of the mapped fields, variable *names* only, `imported_at`, `imported_by` (contract 12) | API (admin UI import) | API |
 | `engine.coolify_inventory` | One row: the last successful Coolify answer, allow-listed fields only (jsonb), and `taken_at` (contract 15) | API | API |
+| `engine.admin_copy` | The admin UI's copy of Coolify's resources, deployment history (with scrubbed build logs), backup runs, and the last traffic reports; allow-listed fields only, rows are never deleted (contract 20) | API | API |
 | `engine.compose_purge` | A request to delete the named volumes of a deleted Compose workload's project (`workload_id`, `requested_at`); without a row the volumes are kept (contract 13) | API | controller |
 | `engine.heartbeats` | One row per long-running component (`controller`, `edge`): when it last finished a pass and a few facts (contract 5) | controller, edge | API (`/v1/status`) |
 
@@ -107,6 +108,11 @@ partial unique index allows one queued or running run per task. Both are deleted
 workload. `spec.post_deploy` needs no column, but binaries before 18 cannot read a workload that
 has it (`spec` refuses unknown fields), so set it only after every component is updated. Rollback
 notes are in the header of `0018_scheduled_tasks.sql`.
+
+**Contract 20** (the admin UI's copy of Coolify, see [admin-ui.md](admin-ui.md)) is additive: the
+table `engine.admin_copy`. Older binaries ignore it. Migrate before starting the new API. Rollback
+notes are in the header of `0020_admin_copy.sql`. Version 19 belongs to another change and must be
+in the build that applies 20: migrations at or below the recorded version are skipped.
 
 One writer per table keeps reasoning simple. `instances` has no foreign key to `nodes` on
 purpose: an agent may report before its node is registered.

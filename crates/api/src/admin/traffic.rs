@@ -7,26 +7,35 @@
 //! "last_request_at","countries":[{"code","requests"}]}},"totals":{"requests","unique_ips",
 //! "countries":[...]}}`; a uuid without traffic is absent, and totals cover only the uuids sent.
 //!
-//! On demand only, in memory only: 5 minutes per `days`, one request set at a time, 5 s timeout
+//! The last report of each window is also kept in `engine.admin_copy` (counts and country codes, no
+//! owner and no client address), so a restart while the API is down still has it with its date.
+//!
+//! On demand only: 5 minutes in memory per `days`, one request set at a time, 5 s timeout
 //! (10 s for 30 days). Like the Coolify view a page never waits for it: a cold cache starts the
 //! fetch in the background and the page says it is loading; an old answer is served while a new
 //! one is fetched. Everything that comes back is capped, stripped of control characters and
 //! escaped when rendered.
 
+use super::coolify::db_message;
 use super::owners::{BATCH, Config};
-use serde::Deserialize;
+use contract::copy as db;
+use deadpool_postgres::Pool;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const FRESH: Duration = Duration::from_secs(300);
 const RETRY_AFTER: Duration = Duration::from_secs(30);
+/// A report older than this is drawn with its date.
+const OLD_SECS: i64 = 900;
+const DB_TIMEOUT: Duration = Duration::from_secs(2);
 /// Countries kept per resource and in the totals: every country there is, for the Erişim map.
 const MAX_COUNTRIES: usize = 250;
 const MAX_REPLY_BYTES: usize = 4 << 20;
 pub const RANGES: [u32; 3] = [1, 7, 30];
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Stat {
     pub requests: u64,
     pub s2xx: u64,
@@ -39,17 +48,31 @@ pub struct Stat {
     pub countries: Vec<(String, u64)>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Totals {
     pub requests: u64,
     pub unique_ips: u64,
     pub countries: Vec<(String, u64)>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Report {
     pub traffic: HashMap<String, Stat>,
     pub totals: Totals,
+    /// When the API said this, in seconds since the epoch.
+    pub taken: i64,
+}
+
+impl Report {
+    /// The note of a page that draws an old report.
+    pub fn note(&self, now: i64) -> Option<String> {
+        (now - self.taken > OLD_SECS).then(|| {
+            format!(
+                "İstek sayıları {} UTC tarihli son rapordan; yenisi henüz alınamadı.",
+                super::verify::utc_text(self.taken)
+            )
+        })
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -144,7 +167,8 @@ pub enum Fetched {
 
 #[derive(Default)]
 struct Cache {
-    data: HashMap<u32, (Instant, Arc<Report>)>,
+    /// The instant is `None` for the stored report: it is never fresh.
+    data: HashMap<u32, (Option<Instant>, Arc<Report>)>,
     failed: HashMap<u32, (Instant, String)>,
     running: HashSet<u32>,
 }
@@ -154,6 +178,7 @@ pub struct Traffic {
     http: reqwest::Client,
     cache: Mutex<Cache>,
     flight: tokio::sync::Mutex<()>,
+    store: Option<Pool>,
 }
 
 fn timeout_for(days: u32) -> Duration {
@@ -171,6 +196,52 @@ impl Traffic {
             http,
             cache: Mutex::new(Cache::default()),
             flight: tokio::sync::Mutex::new(()),
+            store: None,
+        }
+    }
+
+    /// Keeps the last report of each window in the engine database.
+    pub fn with_store(mut self, pool: Pool) -> Self {
+        self.store = Some(pool);
+        self
+    }
+
+    /// Fills a cold window from the database. A database failure is logged, nothing else.
+    async fn restore(&self, days: u32) {
+        let Some(pool) = &self.store else { return };
+        if self.cache().data.contains_key(&days) {
+            return;
+        }
+        let found = tokio::time::timeout(DB_TIMEOUT, async {
+            let client = pool.get().await.map_err(|error| error.to_string())?;
+            db::document(&client, "traffic", &days.to_string()).await.map_err(db_message)
+        })
+        .await
+        .unwrap_or_else(|_| Err("timed out".to_owned()));
+        match found {
+            Ok(Some((raw, _))) => {
+                if let Ok(report) = serde_json::from_value(raw) {
+                    self.cache().data.entry(days).or_insert((None, Arc::new(report)));
+                }
+            }
+            Ok(None) => {}
+            Err(error) => eprintln!("admin UI: reading the stored traffic report failed: {error}"),
+        }
+    }
+
+    async fn save(&self, days: u32, report: &Report) {
+        let Some(pool) = &self.store else { return };
+        let written = tokio::time::timeout(DB_TIMEOUT, async {
+            let value = serde_json::to_value(report).map_err(|error| error.to_string())?;
+            let client = pool.get().await.map_err(|error| error.to_string())?;
+            db::put_document(&client, "traffic", &days.to_string(), &value)
+                .await
+                .map_err(db_message)
+        })
+        .await
+        .unwrap_or_else(|_| Err("timed out".to_owned()));
+        if let Err(error) = written {
+            eprintln!("admin UI: storing the traffic report failed: {error}");
         }
     }
 
@@ -206,7 +277,7 @@ impl Traffic {
     /// over-counts an address seen in two batches: fine for a map, not for billing).
     async fn fetch(&self, config: &Config, uuids: &[String], days: u32) -> Result<Report, String> {
         let _turn = self.flight.lock().await;
-        let mut report = Report::default();
+        let mut report = Report { taken: super::inventory_routes::now(), ..Report::default() };
         for batch in uuids.chunks(BATCH) {
             let reply = self.ask(config, batch, days).await?;
             let asked: HashSet<&String> = batch.iter().collect();
@@ -224,17 +295,21 @@ impl Traffic {
 
     async fn load(self: &Arc<Self>, uuids: Vec<String>, days: u32) {
         let Some(config) = self.config.clone() else { return };
+        self.restore(days).await;
         let outcome = tokio::time::timeout(
             timeout_for(days) + Duration::from_secs(2),
             self.fetch(&config, &uuids, days),
         )
         .await;
+        if let Ok(Ok(report)) = &outcome {
+            self.save(days, report).await;
+        }
         let mut cache = self.cache();
         cache.running.remove(&days);
         match outcome {
             Ok(Ok(report)) => {
                 cache.failed.remove(&days);
-                cache.data.insert(days, (Instant::now(), Arc::new(report)));
+                cache.data.insert(days, (Some(Instant::now()), Arc::new(report)));
             }
             Ok(Err(error)) => {
                 eprintln!("admin UI: traffic fetch failed: {error}");
@@ -258,15 +333,20 @@ impl Traffic {
         }
         let days = if RANGES.contains(&days) { days } else { 1 };
         let mut cache = self.cache();
-        let known = cache.data.get(&days).map(|(at, data)| (at.elapsed() < FRESH, data.clone()));
+        let known = cache
+            .data
+            .get(&days)
+            .map(|(at, data)| (at.is_some_and(|at| at.elapsed() < FRESH), data.clone()));
         if let Some((true, data)) = known {
             return Fetched::Ok(data);
         }
         if let Some((at, error)) = cache.failed.get(&days)
             && at.elapsed() < RETRY_AFTER
-            && known.is_none()
         {
-            return Fetched::Failed(error.clone());
+            return match known {
+                Some((_, data)) => Fetched::Ok(data),
+                None => Fetched::Failed(error.clone()),
+            };
         }
         if cache.running.insert(days) {
             let (this, uuids) = (self.clone(), uuids.to_vec());

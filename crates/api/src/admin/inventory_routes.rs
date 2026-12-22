@@ -43,7 +43,7 @@ pub(super) fn resource_uuids(data: &super::coolify::Data) -> Vec<String> {
 }
 
 /// Apps and services answer HTTP; databases have no request traffic.
-fn web_uuids(data: &super::coolify::Data) -> Vec<String> {
+pub(super) fn web_uuids(data: &super::coolify::Data) -> Vec<String> {
     data.applications
         .iter()
         .chain(&data.services)
@@ -80,7 +80,10 @@ pub async fn workloads(
         Some(data) => {
             let resolved = admin.owners.resolve(&resource_uuids(data)).await;
             let report = match admin.traffic.get_now(&web_uuids(data), 1) {
-                Traffic::Ok(report) => Some(report),
+                Traffic::Ok(report) => {
+                    notes.extend(report.note(now()));
+                    Some(report)
+                }
                 Traffic::Loading => {
                     notes.push("Traffic numbers are loading.".to_owned());
                     None
@@ -146,7 +149,10 @@ pub async fn access(
         return Ok(page(&me, "access", "Erişim", &loading_body(&notes, loading)));
     };
     let report = match admin.traffic.get_now(&web_uuids(&data), days) {
-        Traffic::Ok(report) => report,
+        Traffic::Ok(report) => {
+            notes.extend(report.note(now()));
+            report
+        }
         Traffic::Loading => {
             notes.push("Coolify'dan ve istek sayaçlarından yükleniyor…".to_owned());
             return Ok(page(&me, "access", "Erişim", &loading_body(&notes, true)));
@@ -192,7 +198,10 @@ async fn join(admin: &Admin) -> Result<Joined, Response> {
         &data,
         admin.traffic.get_now(&data.as_deref().map(web_uuids).unwrap_or_default(), 1),
     ) {
-        (Some(_), Traffic::Ok(report)) => Some(report),
+        (Some(_), Traffic::Ok(report)) => {
+            notes.extend(report.note(now()));
+            Some(report)
+        }
         (Some(_), Traffic::Failed(error)) => {
             notes.push(format!("Traffic numbers unavailable: {error}."));
             None
@@ -328,6 +337,7 @@ pub async fn canvas_view(
         _ => None,
     };
     let (day, week) = (report(1), report(7));
+    notes.extend(day.as_ref().and_then(|report| report.note(now())));
     let filter = super::canvas::Filter {
         customer: capped(query.customer, 64),
         project: capped(query.project, 64),

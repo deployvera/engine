@@ -47,6 +47,21 @@ pub fn parse_utc(text: &str) -> Option<i64> {
     Some(days * 86_400 + hour * 3600 + minute * 60 + second)
 }
 
+/// The way back: seconds since the epoch as `YYYY-MM-DD HH:MM`, UTC.
+pub fn utc_text(secs: i64) -> String {
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (day, month) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let minutes = secs.div_euclid(60);
+    let (hour, minute) = (minutes.div_euclid(60).rem_euclid(24), minutes.rem_euclid(60));
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+}
+
 pub struct Inputs<'a> {
     pub data: &'a Data,
     pub snapshot: &'a Snapshot,
@@ -293,6 +308,14 @@ pub fn page(findings: &[Finding], notes: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utc_text_is_the_way_back_of_parse_utc() {
+        for text in ["1970-01-01 00:00", "2024-02-29 23:59", "2026-12-31 12:05", "2027-03-01 00:00"]
+        {
+            assert_eq!(utc_text(parse_utc(&format!("{text}:00")).unwrap()), text);
+        }
+    }
     use crate::admin::coolify::Backup;
 
     const NOW: &str = "2026-12-21 12:00:00";

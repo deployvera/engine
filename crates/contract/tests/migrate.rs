@@ -27,6 +27,7 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
     assert_eq!(
         names,
         [
+            "admin_copy",
             "api_tokens",
             "audit_log",
             "compose_purge",

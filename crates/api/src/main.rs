@@ -37,6 +37,8 @@
 //!   Unset: no such controls.
 //! - `COOLIFY_API_URL` (e.g. `http://10.0.1.1:8000/api/v1`), `COOLIFY_READ_TOKEN` (both or neither):
 //!   the read-only Coolify explorer of the admin UI. Use a token with the `read` permission only.
+//! - `COOLIFY_COPY_INTERVAL_MINUTES`: how often the admin UI's copy of Coolify is brought up to date on
+//!   its own (at least 15; unset or 0: only with the button on the Coolify page).
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
@@ -92,6 +94,10 @@ async fn serve() -> Result<(), String> {
             // Optional; a value that is not "lat,lon" stops the start, like the other settings.
             let settings = match std::env::var("ENGINE_SERVER_LOCATION") {
                 Ok(value) if !value.trim().is_empty() => settings.with_server_location(&value)?,
+                _ => settings,
+            };
+            let settings = match std::env::var("COOLIFY_COPY_INTERVAL_MINUTES") {
+                Ok(value) if !value.trim().is_empty() => settings.with_copy_interval(&value)?,
                 _ => settings,
             };
             let coolify = (std::env::var("COOLIFY_API_URL"), std::env::var("COOLIFY_READ_TOKEN"));

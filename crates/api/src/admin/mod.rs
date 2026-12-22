@@ -17,6 +17,7 @@ mod canvas;
 mod control;
 mod coolify;
 mod coolify_view;
+mod copy;
 mod customers;
 mod geomap;
 mod host;
@@ -32,6 +33,7 @@ mod owners;
 mod pages;
 mod projects;
 mod resource;
+mod scrub;
 mod server;
 mod session;
 mod tasks_view;
@@ -97,6 +99,7 @@ pub struct Settings {
     hosts: Vec<String>,
     owners: Option<owners::Config>,
     coolify: Option<coolify::Config>,
+    copy_every: Option<std::time::Duration>,
     server_location: Option<geomap::Location>,
     protected: Vec<String>,
     actions: Option<control::Config>,
@@ -110,6 +113,12 @@ impl Settings {
     /// Turns the read-only Coolify explorer on (`COOLIFY_API_URL`, `COOLIFY_READ_TOKEN`).
     pub fn with_coolify(mut self, url: &str, token: &str) -> Result<Self, String> {
         self.coolify = Some(coolify::Config::new(url, token)?);
+        Ok(self)
+    }
+
+    /// `COOLIFY_COPY_INTERVAL_MINUTES`: runs the copy (`copy.rs`) on its own, too.
+    pub fn with_copy_interval(mut self, minutes: &str) -> Result<Self, String> {
+        self.copy_every = copy::parse_interval(minutes)?;
         Ok(self)
     }
 
@@ -180,6 +189,7 @@ pub fn settings(listen: &str, allowed_hosts: Option<&str>) -> Result<Settings, S
         hosts,
         owners: None,
         coolify: None,
+        copy_every: None,
         server_location: None,
         protected: Vec::new(),
         actions: None,
@@ -197,6 +207,7 @@ struct Admin {
     owners: Arc<owners::Owners>,
     coolify: Arc<coolify::Coolify>,
     traffic: Arc<traffic::Traffic>,
+    copier: Arc<copy::Copier>,
     server_location: Option<geomap::Location>,
 }
 
@@ -247,6 +258,13 @@ pub fn router(
         coolify::Coolify::new(settings.coolify.clone(), COOLIFY_TIMEOUT)
             .with_store(app.pool.clone()),
     );
+    let traffic = Arc::new(
+        traffic::Traffic::new(
+            settings.owners.as_ref().and_then(|config| config.sibling("traffic")),
+        )
+        .with_store(app.pool.clone()),
+    );
+    let copier = Arc::new(copy::Copier::new(coolify.clone(), traffic.clone(), app.pool.clone()));
     let admin = Admin {
         app,
         hosts: settings.hosts.clone().into(),
@@ -256,9 +274,8 @@ pub fn router(
         throttle: Arc::new(Mutex::new(Throttle::default())),
         owners: Arc::new(owners::Owners::new(settings.owners.clone(), OWNER_LOOKUP_TIMEOUT)),
         coolify,
-        traffic: Arc::new(traffic::Traffic::new(
-            settings.owners.as_ref().and_then(|config| config.sibling("traffic")),
-        )),
+        traffic,
+        copier,
         server_location: settings.server_location,
     };
     // Refresh now (the first click after a start is instant) and then every few minutes, so the
@@ -272,6 +289,15 @@ pub fn router(
                 coolify.get_now(false).await;
             }
         });
+        if let Some(every) = settings.copy_every {
+            let copier = admin.copier.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(every).await;
+                    copier.start();
+                }
+            });
+        }
     }
     let signed_in = Router::new()
         .route("/", get(canvas_page))
@@ -281,6 +307,7 @@ pub fn router(
         .route("/static/topology-layout.js", get(topology_layout_js))
         .route("/canvas.json", get(canvas_json))
         .route("/coolify", get(host_routes::coolify_page))
+        .route("/coolify/copy", post(copy::start))
         .route("/verify", get(host_routes::verify_page))
         .route("/server", get(host_routes::server_page))
         .route("/host", get(host_routes::host_page))
@@ -292,6 +319,7 @@ pub fn router(
         .route("/projects/{uuid}", get(projects::project_page))
         .route("/workloads", get(inventory_routes::workloads))
         .route("/workloads/coolify/{uuid}", get(resource::coolify_detail))
+        .route("/workloads/coolify/{uuid}/deployments/{deployment}", get(copy::log_page))
         .route("/workloads/coolify/{uuid}/unlock", post(control::unlock))
         .route("/workloads/coolify/{uuid}/control", post(control::control))
         .route(

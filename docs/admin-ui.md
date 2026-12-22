@@ -269,7 +269,7 @@ outbound destination of `engine-api`, so if the unit restricts outbound traffic
 **Coolify** (`/coolify`) is a read-only view of Coolify's REST API v1, to check Coolify's own data
 from here. `COOLIFY_API_URL` (for example `http://10.0.1.1:8000/api/v1`; plain `http://` on a
 private address, the engine's HTTP client has no TLS) and `COOLIFY_READ_TOKEN` (create it in
-Coolify with the **`read`** permission only, never `read:sensitive`) are set together or not at
+Coolify with the **`read`** permission only; "The copy" below has the one exception, build logs) are set together or not at
 all; unset, the page and Doğrulama say Coolify is not configured. It is fetched when a page is
 opened (or `?refresh=1`, honoured at most every 5 s), and every 5 minutes by engine-api on its own
 (the first time at start), one fetch at a time, 20 s timeout (Coolify's `/databases` alone takes
@@ -281,7 +281,9 @@ Each successful answer is also stored in `engine.coolify_inventory` (contract 15
 allow-listed fields and nothing else. After a restart the pages show that copy with its age while
 Coolify is asked, and keep showing it if Coolify does not answer. A stored copy is never treated as
 current: Doğrulama does not compare it with the host and Import refuses to write from it. If the
-database read or write fails, it is logged and the pages work from memory. Endpoints (all `GET`):
+database read or write fails, it is logged and the pages work from memory. An answer with no
+project, application or database at all does not replace the copy, and with the two settings removed
+the pages keep showing it. Endpoints (all `GET`):
 `/servers`, `/projects`, `/projects/{uuid}`
 (environments), `/applications`, `/databases`, `/services`, `/databases/{uuid}/backups` (schedules
 with executions), `/deployments`. Their exact shapes were written from memory of Coolify's API and
@@ -347,6 +349,39 @@ scheduled: nothing happens unless the operator posts the form.
   verb in its source and the integration test records every request a mock Coolify receives.
   Endpoint shapes, `ports_exposes`, `base_directory`, `dockerfile_location` and `/applications/{uuid}/envs`
   included, are from memory of Coolify's API and **unverified against a live Coolify**.
+
+### The copy (contract 20)
+
+`engine.admin_copy` holds what the pages otherwise ask Coolify live, so they stay complete once
+Coolify is switched off: the fields above per resource, deployment history (deployment uuid, status,
+commit, message, what started it, times), backup runs, the auto-deploy setting, the names and flags
+of variables, and the last traffic report of each window. The resource page asks Coolify first and
+uses the copy, with a note and its age, when there is no answer. A resource, deployment or backup
+run that Coolify stops returning is marked (`gone_at`) and kept.
+
+A copy is started with **Şimdi kopyala** on the Coolify page (`write` scope, audited) or every
+`COOLIFY_COPY_INTERVAL_MINUTES` (at least 15; unset or 0 is off, and a bad value stops the start).
+The page shows progress, counts, failures and the last result. It sends one request at a time with
+500 ms between them. The first run costs about one request per project and database, two per
+application, and one per 10 deployments. Once everything is copied a run costs one request per
+application, plus the settings and variable names when they are over an hour old and the environments
+and backups when they are over ten minutes old. Rows are keyed by Coolify's own ids, so a run can be repeated or
+cut off anywhere. Five failures in a row end a run; the next one carries on.
+
+- **Build logs need another token.** Coolify leaves `logs` out of its answer unless the token has
+  `read:sensitive` (read in the source of v4.7.13). With a `read` token the history is copied
+  without logs. To get them, set a `read:sensitive` token, run the copy, then put the `read` token
+  back and delete the other one: the history already copied is walked again and its logs are added.
+  While it is set, Coolify also sends variable values and passwords to engine-api, over plain HTTP
+  on the private network; the allow-lists drop them.
+- A log is stored without the entries Coolify marks as hidden, capped at 2 MiB (its first part and
+  its last 256 KB), and scrubbed (`admin/scrub.rs`): private keys, passwords in URLs, the values of
+  `UPPER_CASE=` assignments and of the application's own variables by name, `Bearer` values, known
+  token prefixes and long random words become `***`. It **cannot** recognise a short password
+  printed on its own, a lower-case hexadecimal key, or the later words of an unquoted value with
+  spaces. The log page (`/workloads/coolify/{uuid}/deployments/{deployment}`) therefore needs the
+  `admin` scope.
+- History is read up to 10,000 deployments per application. Owner names and e-mails are not copied.
 
 **Doğrulama** (`/verify`) compares Coolify with the host, on demand, and only reports (no fixing).
 Rules, each with a severity, the resource, a link and one line: Coolify says running but no
@@ -435,7 +470,8 @@ busiest-resources list to the resources with requests from it, counting only tho
 the report keeps countries per resource, so this needs no new data. It carries no client address
 and no city (the traffic endpoint has none). The engine keeps up to 250 countries per resource and in the totals; the
 engine used to keep ten, and the map shows only the countries the API sends. Fetched on
-demand, cached in memory for 5 minutes per range, 5 s timeout (10 s for 30 days), one request set
+demand, the last report of each range kept in `engine.admin_copy` and shown with its date when no
+newer one can be fetched, cached in memory for 5 minutes per range, 5 s timeout (10 s for 30 days), one request set
 at a time. None of these pages ever waits for Coolify or the traffic endpoint: a cold cache shows
 a loading note with a 3 s reload while the fetch runs in the background, and an old answer is
 shown while a new one is fetched.

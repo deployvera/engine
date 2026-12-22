@@ -2,7 +2,8 @@
 //! What an application's resource page asks Coolify on demand (read-only `GET`s through the one
 //! client, nothing cached): deployment history, the auto-deploy setting and the environment
 //! variable **names** with their flags. Only allow-listed fields are copied: a deployment's `logs`
-//! and a variable's `value` are never picked, so they cannot be drawn or logged.
+//! and a variable's `value` are never picked, so they cannot be drawn or logged. When Coolify does
+//! not answer, the resource page takes the same three from the copy (`copy.rs`).
 
 use super::coolify::{self, Coolify, Item, pick};
 use super::inventory::age;
@@ -25,7 +26,7 @@ pub struct History {
     pub deployments: Vec<Item>,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Variable {
     pub build: bool,
     pub runtime: bool,
@@ -44,7 +45,7 @@ pub async fn history(client: &Coolify, uuid: &str, skip: u64) -> Result<History,
     })
 }
 
-fn deployment(raw: &Value) -> Item {
+pub(super) fn deployment(raw: &Value) -> Item {
     let mut item = pick(raw, coolify::HISTORY);
     // Only the first line: picked apart, because `pick` drops the newlines that end it.
     if let Some(line) = raw["commit_message"].as_str().and_then(|m| m.lines().next()) {
@@ -168,10 +169,15 @@ pub fn deployments_tab(found: &Result<History, String>, skip: u64, now: i64) -> 
     for d in &history.deployments {
         let message: String = field(d, "message").chars().take(MESSAGE_CHARS).collect();
         let (class, word) = status_of(d);
+        // Both are set from the copy only (`copy.rs`).
+        let gone = if d.contains_key("gone") { " \u{b7} Coolify'dan silinmiş" } else { "" };
+        let log = d.get("log").map_or(String::new(), |href| {
+            format!(" \u{b7} <a href=\"{}\">Derleme kaydı</a>", esc(href))
+        });
         let _ = write!(
             out,
             "<li class=\"{class}\"><div>{}<span class=\"grow\">{}</span>{}</div>\
-             <small title=\"{} UTC\">{} önce \u{b7} {} \u{b7} {}</small></li>",
+             <small title=\"{} UTC\">{} önce \u{b7} {} \u{b7} {}{gone}{log}</small></li>",
             dot(class, &word),
             esc(&message),
             commit_of(d),

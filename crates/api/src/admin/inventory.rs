@@ -208,7 +208,11 @@ pub fn apply(mut rows: Vec<Row>, filter: &Filter) -> Vec<Row> {
 
 pub fn age(created_at: &str, now: i64) -> String {
     let Some(then) = parse_utc(created_at) else { return "-".to_owned() };
-    let secs = (now - then).max(0);
+    span((now - then).max(0))
+}
+
+/// A number of seconds in its largest sensible unit.
+pub fn span(secs: i64) -> String {
     match secs {
         0..=119 => format!("{secs} sn"),
         120..=7199 => format!("{} dk", secs / 60),

@@ -148,6 +148,9 @@ pub async fn coolify_page(
     let found = admin.coolify.get_now(query.refresh.as_deref() == Some("1")).await;
     let (snapshot, _) = current(&admin).await?;
     let text: String = query.q.unwrap_or_default().chars().take(80).collect();
+    let csrf = me.actor.allows(Scope::Write).then_some(me.csrf.as_str());
+    let csrf = csrf.filter(|_| admin.coolify.enabled());
+    let panel = admin.copier.panel(csrf).await;
     let body = match coolify_data(&found) {
         Some(data) => super::coolify_view::page(&data, &snapshot, &text, &coolify_notes(&found)),
         None => {
@@ -161,7 +164,7 @@ pub async fn coolify_page(
             html
         }
     };
-    Ok(page(&me, "coolify", "Coolify", &body))
+    Ok(page(&me, "coolify", "Coolify", &format!("{panel}{body}")))
 }
 
 /// Coolify against the host: what does not match, computed now.

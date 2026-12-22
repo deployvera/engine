@@ -10,7 +10,7 @@ use super::coolify::{Data, Item};
 use super::host::{action_form, age_line, megabytes, protected, state_look, usage};
 use super::host_routes::{RELOAD_WHILE_LOADING, coolify_data, coolify_notes, current};
 use super::inventory::domains_of;
-use super::inventory_routes::now;
+use super::inventory_routes::{now, resource_uuids};
 use super::owners::Owner;
 use super::pages::esc;
 use super::traffic::{self, Fetched as Traffic, Report, Stat};
@@ -22,6 +22,7 @@ use axum::response::Response;
 use contract::host::{Container, Snapshot, is_resource_uuid};
 use serde::Deserialize;
 use std::fmt::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 #[derive(Deserialize)]
@@ -42,12 +43,23 @@ pub async fn coolify_detail(
     let found = admin.coolify.get_now(false).await;
     let mut body: String =
         coolify_notes(&found).iter().map(|n| format!("<p class=\"note\">{}</p>", esc(n))).collect();
-    let Some(data) = coolify_data(&found) else {
+    let Some(mut data) = coolify_data(&found) else {
         if matches!(found, super::coolify::Fetched::Loading) {
             body.push_str(RELOAD_WHILE_LOADING);
         }
         return Ok(page(&me, "workloads", "Kaynak", &body));
     };
+    let copier = &admin.copier;
+    // Coolify did not answer (since the start): the copy first, instead of waiting for it again.
+    let mut down = data.restored || matches!(found, super::coolify::Fetched::Failed(..));
+    if !resource_uuids(&data).contains(&uuid)
+        && let Some(more) = copier.with_gone(&data, &uuid).await
+    {
+        body.push_str(
+            "<p class=\"note\">Bu kaynak Coolify'da artık yok; motordaki kopyası gösteriliyor.</p>",
+        );
+        (data, down) = (std::sync::Arc::new(more), true);
+    }
     let (snapshot, snapshot_age) = current(&admin).await?;
     let resolved = admin.owners.resolve(std::slice::from_ref(&uuid)).await;
     let web: Vec<String> = data
@@ -69,22 +81,62 @@ pub async fn coolify_detail(
     let skip = query.skip.and_then(|s| s.parse().ok()).unwrap_or(0).min(appinfo::MAX_SKIP);
     // Only what the open tab shows is asked for, and only for an application.
     let client = &admin.coolify;
-    let asked = if !data.applications.iter().any(|a| a.get("uuid") == Some(&uuid)) {
+    let copied = AtomicBool::new(false);
+    let mut asked = if !data.applications.iter().any(|a| a.get("uuid") == Some(&uuid)) {
         Asked::Nothing
     } else {
         match tab {
             Tab::General | Tab::Git => {
                 let (auto, history) = tokio::join!(
-                    appinfo::auto_deploy(client, &uuid),
-                    appinfo::history(client, &uuid, 0)
+                    or_copy(
+                        down,
+                        &copied,
+                        || appinfo::auto_deploy(client, &uuid),
+                        || copier.stored_auto_deploy(&uuid)
+                    ),
+                    or_copy(
+                        down,
+                        &copied,
+                        || appinfo::history(client, &uuid, 0),
+                        || copier.stored_history(&uuid, 0)
+                    )
                 );
                 Asked::Git(auto, history)
             }
-            Tab::Deployments => Asked::History(appinfo::history(client, &uuid, skip).await, skip),
-            Tab::Environment => Asked::Variables(appinfo::variables(client, &uuid).await),
+            Tab::Deployments => {
+                let live = || appinfo::history(client, &uuid, skip);
+                let stored = || copier.stored_history(&uuid, skip);
+                Asked::History(or_copy(down, &copied, live, stored).await, skip)
+            }
+            Tab::Environment => Asked::Variables(
+                or_copy(
+                    down,
+                    &copied,
+                    || appinfo::variables(client, &uuid),
+                    || copier.stored_variables(&uuid),
+                )
+                .await,
+            ),
             Tab::Containers | Tab::Backups | Tab::Traffic => Asked::Nothing,
         }
     };
+    if copied.load(Ordering::Relaxed) {
+        let _ = write!(
+            body,
+            "<p class=\"note\">Coolify yanıt vermiyor; motordaki kopya gösteriliyor{}.</p>",
+            copier.age().await
+        );
+    }
+    if let (true, Asked::History(Ok(history), _)) = (me.actor.allows(Scope::Admin), &mut asked) {
+        copier.link_logs(&uuid, history).await;
+    }
+    if tab == Tab::Traffic {
+        // The oldest of the windows: one note, not three.
+        let oldest = reports.iter().filter_map(|(_, r)| r.as_ref()).min_by_key(|r| r.taken);
+        if let Some(note) = oldest.and_then(|report| report.note(now())) {
+            let _ = write!(body, "<p class=\"note\">{}</p>", esc(&note));
+        }
+    }
     let writer = me.actor.allows(Scope::Admin)
         && !admin.protected.contains(&uuid)
         && data.applications.iter().any(|a| a.get("uuid") == Some(&uuid));
@@ -134,6 +186,27 @@ pub async fn coolify_detail(
         body.push_str(RELOAD_WHILE_LOADING);
     }
     Ok(page(&me, "projects", &name, &body))
+}
+
+/// Coolify's answer, or the copy when there is none; the copy first when Coolify is known to be
+/// `down`. `copied` says that the copy was used.
+async fn or_copy<T, L, S>(
+    down: bool,
+    copied: &AtomicBool,
+    live: impl Fn() -> L,
+    stored: impl Fn() -> S,
+) -> Result<T, String>
+where
+    L: Future<Output = Result<T, String>>,
+    S: Future<Output = Option<T>>,
+{
+    let answer = if down { Err(String::new()) } else { live().await };
+    let Err(why) = answer else { return answer };
+    if let Some(found) = stored().await {
+        copied.store(true, Ordering::Relaxed);
+        return Ok(found);
+    }
+    if down { live().await } else { Err(why) }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
