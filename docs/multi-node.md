@@ -6,7 +6,7 @@ server later, keep the 200 GB disk, a second identical server is likely). **This
 no running system.** Section 9 lists what is built now; everything else is a decision to keep
 the data model and the trust boundaries right, not code.
 
-How this was checked: a read-only audit of the code at main `6bd1c79` (every "today" cell below
+How this was checked: a read-only audit of the code at main `6bd1c79` (before Compose and the transparent client IP merged) (every "today" cell below
 carries a file reference), the platform repo's `docs/ops/MULTI_SERVER.md` (Coolify era, 2026-12-16),
 and the Google Drive and rclone documentation pages named in section 8. Disk figures are the
 operator's measurement of 2026-12-22; "after" figures do not exist yet (section 7).
@@ -194,7 +194,7 @@ archive format (separate work in the platform repo).
 
 ## 9. Built now, as separate pull requests
 
-1. **Schema `0013` and recording** (additive): `nodes` roles, capacity and `last_seen_at` plus a
+1. **Schema `0014` and recording** (`0013` went to Compose) (additive): `nodes` roles, capacity and `last_seen_at` plus a
    `local` row; `releases` `image_digest`, `image_bytes`, `built_node_id`, `claimed_by`,
    `claimed_at`, `lease_expires_at`, `attempts`, `client_request_id`, `image_purged_at`. The
    controller fills digest, size and claim fields; nothing else changes behaviour.
