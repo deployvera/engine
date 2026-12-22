@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 //! A read-only view of Coolify's REST API v1, fetched on demand for the "Coolify" and "Doğrulama"
-//! pages. Nothing is stored in the engine database; the answer lives in memory for 30 seconds.
+//! pages. The answer lives in memory and is fresh for 60 seconds; the last successful one is also
+//! stored in the engine database (`engine.coolify_inventory`), so a restart while Coolify is slow
+//! or down still has it. A stored copy is never fresh and is marked `Data::restored`.
 //!
 //! **Secrets never get in.** Every Coolify object goes through an allow-list of fields per resource
 //! type (`pick`); a field that is not listed is never copied, so a secret that Coolify one day adds
@@ -12,11 +14,18 @@
 //! Endpoints used (all `GET`, Bearer token): `/servers`, `/projects`, `/projects/{uuid}`,
 //! `/applications`, `/databases`, `/services`, `/databases/{uuid}/backups`, `/deployments`.
 
+use contract::host as db;
+use deadpool_postgres::Pool;
 use futures_util::StreamExt;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+/// How often the daemon refreshes on its own, so the stored copy stays recent without visitors.
+pub const SYNC_EVERY: Duration = Duration::from_secs(300);
+/// A page never waits longer than this for the stored copy to be read or written.
+const DB_TIMEOUT: Duration = Duration::from_secs(2);
 
 const FRESH: Duration = Duration::from_secs(60);
 /// A forced refresh is served from the cache when the cache is this young.
@@ -165,20 +174,20 @@ fn list(raw: &Value, allowed: &Allowed) -> Vec<Item> {
         .unwrap_or_default()
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Project {
     pub item: Item,
     pub environments: Vec<Item>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Backup {
     pub database: String,
     pub item: Item,
     pub executions: Vec<Item>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Data {
     pub servers: Vec<Item>,
     pub projects: Vec<Project>,
@@ -187,6 +196,69 @@ pub struct Data {
     pub services: Vec<Item>,
     pub backups: Vec<Backup>,
     pub deployments: Vec<Item>,
+    /// When Coolify said this.
+    #[serde(skip)]
+    pub taken: Option<SystemTime>,
+    /// Read back from the database: good to show, never to decide anything with.
+    #[serde(skip)]
+    pub restored: bool,
+}
+
+impl Data {
+    /// " (5 min old)" for the page notes.
+    pub fn age(&self) -> String {
+        let Some(secs) = self.taken.and_then(|at| at.elapsed().ok()).map(|age| age.as_secs())
+        else {
+            return String::new();
+        };
+        match secs {
+            0..120 => format!(" ({secs} s old)"),
+            120..7200 => format!(" ({} min old)", secs / 60),
+            _ => format!(" ({} h old)", secs / 3600),
+        }
+    }
+
+    /// The stored copy, through the same allow-list as a live answer.
+    fn from_stored(raw: &Value) -> Self {
+        let rows = |raw: &Value, key: &str, allowed: &Allowed| -> Vec<Item> {
+            raw[key].as_array().into_iter().flatten().map(|one| kept(one, allowed)).collect()
+        };
+        let all = |key: &str| raw[key].as_array().into_iter().flatten();
+        Self {
+            servers: rows(raw, "servers", SERVER),
+            projects: all("projects")
+                .map(|p| Project {
+                    item: kept(&p["item"], PROJECT),
+                    environments: rows(p, "environments", ENVIRONMENT),
+                })
+                .collect(),
+            applications: rows(raw, "applications", APPLICATION),
+            databases: rows(raw, "databases", DATABASE),
+            services: rows(raw, "services", SERVICE),
+            backups: all("backups")
+                .map(|b| Backup {
+                    database: scalar(&b["database"]).unwrap_or_default(),
+                    item: kept(&b["item"], BACKUP),
+                    executions: rows(b, "executions", EXECUTION),
+                })
+                .collect(),
+            deployments: rows(raw, "deployments", DEPLOYMENT),
+            taken: None,
+            restored: true,
+        }
+    }
+}
+
+/// Like `pick`, for an object already stored under the output names.
+fn kept(raw: &Value, allowed: &Allowed) -> Item {
+    allowed
+        .iter()
+        .filter_map(|(out, _)| raw.get(out).and_then(scalar).map(|text| (*out, text)))
+        .collect()
+}
+
+fn db_message(error: tokio_postgres::Error) -> String {
+    error.as_db_error().map_or_else(|| error.to_string(), |db| db.message().to_owned())
 }
 
 #[derive(Clone)]
@@ -238,7 +310,8 @@ struct Details {
 
 #[derive(Default)]
 struct Cache {
-    data: Option<(Instant, Arc<Data>)>,
+    /// The instant is `None` for the stored copy: it is never fresh.
+    data: Option<(Option<Instant>, Arc<Data>)>,
     failed: Option<(Instant, String)>,
 }
 
@@ -250,6 +323,9 @@ pub struct Coolify {
     details: Mutex<Details>,
     flight: tokio::sync::Mutex<()>,
     refreshing: std::sync::atomic::AtomicBool,
+    store: Option<Pool>,
+    /// Set once the stored copy was read (also when there was none); a failed read is retried.
+    restored: tokio::sync::OnceCell<()>,
 }
 
 impl Coolify {
@@ -267,6 +343,58 @@ impl Coolify {
             details: Mutex::new(Details::default()),
             flight: tokio::sync::Mutex::new(()),
             refreshing: std::sync::atomic::AtomicBool::new(false),
+            store: None,
+            restored: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    /// Keeps the last successful answer in the engine database.
+    pub fn with_store(mut self, pool: Pool) -> Self {
+        self.store = Some(pool);
+        self
+    }
+
+    /// Fills a cold cache from the database. A database failure is logged, nothing else.
+    async fn restore(&self) {
+        let Some(pool) = &self.store else { return };
+        if self.cache().data.is_some() {
+            return;
+        }
+        let read = || async {
+            let found = tokio::time::timeout(DB_TIMEOUT, async {
+                let client = pool.get().await.map_err(|error| error.to_string())?;
+                db::coolify_get(&client).await.map_err(db_message)
+            })
+            .await
+            .unwrap_or_else(|_| Err("timed out".to_owned()))?;
+            if let Some((raw, age)) = found {
+                let mut data = Data::from_stored(&raw);
+                data.taken = Duration::try_from_secs_f64(age.max(0.0))
+                    .ok()
+                    .and_then(|age| SystemTime::now().checked_sub(age));
+                let mut cache = self.cache();
+                if cache.data.is_none() {
+                    cache.data = Some((None, Arc::new(data)));
+                }
+            }
+            Ok::<(), String>(())
+        };
+        if let Err(error) = self.restored.get_or_try_init(read).await {
+            eprintln!("admin UI: reading the stored Coolify copy failed: {error}");
+        }
+    }
+
+    async fn save(&self, data: &Data) {
+        let Some(pool) = &self.store else { return };
+        let written = tokio::time::timeout(DB_TIMEOUT, async {
+            let value = serde_json::to_value(data).map_err(|error| error.to_string())?;
+            let client = pool.get().await.map_err(|error| error.to_string())?;
+            db::coolify_put(&client, &value).await.map_err(db_message)
+        })
+        .await
+        .unwrap_or_else(|_| Err("timed out".to_owned()));
+        if let Err(error) = written {
+            eprintln!("admin UI: storing the Coolify copy failed: {error}");
         }
     }
 
@@ -441,6 +569,7 @@ impl Coolify {
     async fn get_with(self: &Arc<Self>, force: bool, wait: bool) -> Fetched {
         let Some(config) = &self.config else { return Fetched::Disabled };
         let min_age = if force { MIN_REFRESH } else { FRESH };
+        self.restore().await;
         let known = {
             let cache = self.cache();
             if let Some(data) = fresh(&cache, min_age) {
@@ -470,32 +599,37 @@ impl Coolify {
         }
     }
 
-    /// One fetch, single flight, within the timeout; fills the cache or the failure memory.
+    /// One fetch, single flight, within the timeout; fills the cache or the failure memory, and
+    /// stores what was fetched.
     async fn load(&self, config: &Config, min_age: Duration) -> Fetched {
         let outcome = tokio::time::timeout(self.timeout, async {
             let _turn = self.flight.lock().await;
             // The request ahead of us may have filled the cache already.
             if let Some(data) = fresh(&self.cache(), min_age) {
-                return Ok(data);
+                return Ok((data, false));
             }
-            self.fetch_all(config).await.map(Arc::new)
+            let data = self.fetch_all(config).await?;
+            Ok((Arc::new(Data { taken: Some(SystemTime::now()), ..data }), true))
         })
-        .await;
-        let mut cache = self.cache();
+        .await
+        .unwrap_or_else(|_| Err("Coolify did not answer in time".to_owned()));
         match outcome {
-            Ok(Ok(data)) => {
-                cache.data = Some((Instant::now(), data.clone()));
-                cache.failed = None;
+            Ok((data, fetched)) => {
+                {
+                    let mut cache = self.cache();
+                    if fetched {
+                        cache.data = Some((Some(Instant::now()), data.clone()));
+                    }
+                    cache.failed = None;
+                }
+                if fetched {
+                    self.save(&data).await;
+                }
                 Fetched::Ok(data)
             }
-            Ok(Err(error)) => {
+            Err(error) => {
                 eprintln!("admin UI: Coolify fetch failed: {error}");
-                cache.failed = Some((Instant::now(), error.clone()));
-                Fetched::Failed(error, stale(&cache))
-            }
-            Err(_) => {
-                eprintln!("admin UI: Coolify fetch timed out");
-                let error = "Coolify did not answer in time".to_owned();
+                let mut cache = self.cache();
                 cache.failed = Some((Instant::now(), error.clone()));
                 Fetched::Failed(error, stale(&cache))
             }
@@ -504,7 +638,11 @@ impl Coolify {
 }
 
 fn fresh(cache: &Cache, min_age: Duration) -> Option<Arc<Data>> {
-    cache.data.as_ref().filter(|(at, _)| at.elapsed() < min_age).map(|(_, data)| data.clone())
+    cache
+        .data
+        .as_ref()
+        .filter(|(at, _)| at.is_some_and(|at| at.elapsed() < min_age))
+        .map(|(_, data)| data.clone())
 }
 
 fn stale(cache: &Cache) -> Option<Arc<Data>> {
@@ -695,7 +833,7 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 8);
         // Age the cache past the 60 s limit.
         let old = Instant::now() - FRESH - Duration::from_secs(1);
-        coolify.cache().data.as_mut().unwrap().0 = old;
+        coolify.cache().data.as_mut().unwrap().0 = Some(old);
         let before = std::time::Instant::now();
         let (a, b) = tokio::join!(coolify.get(false), coolify.get(false));
         assert!(before.elapsed() < Duration::from_millis(80), "no waiting on Coolify");
@@ -790,5 +928,78 @@ mod tests {
         tokio::time::sleep(MIN_REFRESH + Duration::from_millis(50)).await;
         coolify.get(true).await;
         assert_eq!(detail_hits.load(Ordering::SeqCst), 42);
+    }
+
+    fn pool(url: &str) -> Pool {
+        let mut config = deadpool_postgres::Config::new();
+        config.url = Some(url.to_owned());
+        config.create_pool(Some(deadpool_postgres::Runtime::Tokio1), tokio_postgres::NoTls).unwrap()
+    }
+
+    fn stored_client(url: &str, pool: Pool) -> Arc<Coolify> {
+        let config = Some(Config::new(url, TOKEN).unwrap());
+        Arc::new(Coolify::new(config, Duration::from_secs(3)).with_store(pool))
+    }
+
+    /// Nothing listens here: Coolify (or Postgres) is down.
+    const DOWN: &str = "http://127.0.0.1:1/api/v1";
+
+    #[tokio::test]
+    async fn a_restart_with_coolify_down_shows_the_stored_copy_and_its_age() {
+        let Ok(url) = std::env::var("ENGINE_TEST_DATABASE_URL") else {
+            eprintln!("ENGINE_TEST_DATABASE_URL not set, skipped");
+            return;
+        };
+        let mut db_client = contract::connect(&url).await.unwrap();
+        contract::migrate(&mut db_client).await.unwrap();
+        let clear = "DELETE FROM engine.coolify_inventory";
+        db_client.execute(clear, &[]).await.unwrap();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let before = stored_client(&server(hits, Duration::ZERO).await, pool(&url));
+        assert!(matches!(before.get(false).await, Fetched::Ok(_)));
+        let row: String = db_client
+            .query_one("SELECT data::text FROM engine.coolify_inventory", &[])
+            .await
+            .unwrap()
+            .get(0);
+        for secret in SECRETS {
+            assert!(!row.contains(secret), "{secret} was stored");
+        }
+        db_client
+            .execute(
+                "UPDATE engine.coolify_inventory SET taken_at = now() - interval '3 hours'",
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let after = stored_client(DOWN, pool(&url));
+        let Fetched::Refreshing(data) = after.get_now(false).await else {
+            panic!("the stored copy is served at once, and never as fresh")
+        };
+        assert!(data.restored);
+        assert_eq!(data.age(), " (3 h old)");
+        assert_eq!(data.applications[0]["fqdn"], "https://shop.example.com");
+        assert_eq!(data.projects[0].environments[0]["name"], "production");
+        assert_eq!(data.backups[0].executions[0]["size"], "1234");
+        let Fetched::Failed(_, Some(data)) =
+            after.load(after.config.as_ref().unwrap(), FRESH).await
+        else {
+            panic!("a failed fetch keeps the stored copy")
+        };
+        assert!(data.restored);
+        db_client.execute(clear, &[]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dead_database_never_costs_the_answer() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let coolify = stored_client(
+            &server(hits, Duration::ZERO).await,
+            pool("postgres://nobody@127.0.0.1:1/none"),
+        );
+        let Fetched::Ok(data) = coolify.get(false).await else { panic!("expected data") };
+        assert_eq!(data.applications.len(), 1);
     }
 }

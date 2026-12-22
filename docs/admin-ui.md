@@ -261,13 +261,19 @@ outbound destination of `engine-api`, so if the unit restricts outbound traffic
 from here. `COOLIFY_API_URL` (for example `http://10.0.1.1:8000/api/v1`; plain `http://` on a
 private address, the engine's HTTP client has no TLS) and `COOLIFY_READ_TOKEN` (create it in
 Coolify with the **`read`** permission only, never `read:sensitive`) are set together or not at
-all; unset, the page and Doğrulama say Coolify is not configured. It is fetched only when a page is
-opened (or `?refresh=1`, honoured at most every 5 s), one fetch at a time, 20 s timeout (Coolify's
-`/databases` alone takes ~5 s), cached in memory for 60 s, never stored. An answer older than 60 s
-is shown at once with a "refreshing" note while one background task fetches the new one (a cold
-cache never makes a page wait either: it shows "Coolify'dan yükleniyor…" with a 3 s reload while one
-background fetch runs; the cache is also warmed once at engine-api start); after a failure nothing is retried for 10 s and an older answer is
-shown with a note. Endpoints (all `GET`): `/servers`, `/projects`, `/projects/{uuid}`
+all; unset, the page and Doğrulama say Coolify is not configured. It is fetched when a page is
+opened (or `?refresh=1`, honoured at most every 5 s), and every 5 minutes by engine-api on its own
+(the first time at start), one fetch at a time, 20 s timeout (Coolify's `/databases` alone takes
+~5 s), fresh in memory for 60 s. An older answer is shown at once with a "refreshing" note and its
+age while one background task fetches the new one (a cold cache never makes a page wait either);
+after a failure nothing is retried for 10 s and an older answer is shown with a note.
+
+Each successful answer is also stored in `engine.coolify_inventory` (contract 15), with the same
+allow-listed fields and nothing else. After a restart the pages show that copy with its age while
+Coolify is asked, and keep showing it if Coolify does not answer. A stored copy is never treated as
+current: Doğrulama does not compare it with the host and Import refuses to write from it. If the
+database read or write fails, it is logged and the pages work from memory. Endpoints (all `GET`):
+`/servers`, `/projects`, `/projects/{uuid}`
 (environments), `/applications`, `/databases`, `/services`, `/databases/{uuid}/backups` (schedules
 with executions), `/deployments`. Their exact shapes were written from memory of Coolify's API and
 are **unverified against a live Coolify**: every field is optional, and a missing one just shows `-`.

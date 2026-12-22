@@ -151,6 +151,8 @@ async fn the_import_is_a_dry_run_until_a_write_token_types_the_words_and_never_w
     };
     let mut db = contract::connect(&url).await.unwrap();
     contract::migrate(&mut db).await.unwrap();
+    // A copy an earlier run stored would be drawn before the mock answers.
+    db.execute("DELETE FROM engine.coolify_inventory", &[]).await.unwrap();
     let nonce =
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let uuid = |tag: char| format!("{}{nonce:x}", tag.to_string().repeat(6));
