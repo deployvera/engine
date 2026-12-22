@@ -41,8 +41,9 @@ pub const NETWORK: &str = "engine";
 const KEPT_CAPABILITIES: [&str; 7] =
     ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID", "KILL", "NET_BIND_SERVICE"];
 
-/// Container logs live on the host's disk: three files of 10 MB at most per container, compressed.
-const LOG_DRIVER: &str = "local";
+/// Container logs live on the host's disk: three files of 10 MB at most per container.
+/// `json-file`, not `local`: the platform's permanent log collector reads the json files.
+const LOG_DRIVER: &str = "json-file";
 const LOG_MAX_SIZE: &str = "10m";
 const LOG_MAX_FILES: &str = "3";
 
