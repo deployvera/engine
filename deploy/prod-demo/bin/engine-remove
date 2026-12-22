@@ -10,10 +10,13 @@ set -eu
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
 "$(dirname "$0")/engine-stop" --remove-route   # also removes the edge firewall chain, jump and units
 systemctl disable engine.target 2>/dev/null || true
+systemctl disable --now engine-backup.timer 2>/dev/null || true   # step 18; the dumps stay
 rm -rf /etc/systemd/system/engine.slice /etc/systemd/system/engine.target \
   /etc/systemd/system/engine-controller.service.d /etc/systemd/system/engine-api.service.d \
   /etc/systemd/system/engine-edge.service.d /etc/systemd/system/engine-controller.service \
-  /etc/systemd/system/engine-api.service /etc/systemd/system/engine-edge.service
+  /etc/systemd/system/engine-api.service /etc/systemd/system/engine-edge.service \
+  /etc/systemd/system/engine-backup.service /etc/systemd/system/engine-backup.timer \
+  /usr/local/sbin/engine-backup-run /usr/local/libexec/engine
 systemctl daemon-reload
 docker rm -f engine-caddy engine-postgres 2>/dev/null || true
 sudo -u engine -g docker -H docker buildx rm engine-build 2>/dev/null || true
