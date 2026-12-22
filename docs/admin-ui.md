@@ -97,6 +97,8 @@ without a session is still redirected to the sign-in page.
   piece of text that did not come from a literal goes through one escape function. Nothing
   resident beyond the listener. Its memory is measured against [bench.md](bench.md) in the change
   that adds it.
+- `/favicon.svg` is the DeployVera mark (copied from the panel), the one thing served without a
+  session besides `/login`; the CSP allows `img-src 'self'` for it.
 - Look: one dark theme in `admin/style.css` (system font stack, local monospace stack, no external
   fonts or CDNs; DeployVera lime `#C6F35C` only for the logo mark, the active sidebar entry, hover
   borders and the sign-in button). Signed-in pages have a left sidebar (Status, Canvas, Workloads)
@@ -259,13 +261,19 @@ outbound destination of `engine-api`, so if the unit restricts outbound traffic
 from here. `COOLIFY_API_URL` (for example `http://10.0.1.1:8000/api/v1`; plain `http://` on a
 private address, the engine's HTTP client has no TLS) and `COOLIFY_READ_TOKEN` (create it in
 Coolify with the **`read`** permission only, never `read:sensitive`) are set together or not at
-all; unset, the page and Doğrulama say Coolify is not configured. It is fetched only when a page is
-opened (or `?refresh=1`, honoured at most every 5 s), one fetch at a time, 20 s timeout (Coolify's
-`/databases` alone takes ~5 s), cached in memory for 60 s, never stored. An answer older than 60 s
-is shown at once with a "refreshing" note while one background task fetches the new one (a cold
-cache never makes a page wait either: it shows "Coolify'dan yükleniyor…" with a 3 s reload while one
-background fetch runs; the cache is also warmed once at engine-api start); after a failure nothing is retried for 10 s and an older answer is
-shown with a note. Endpoints (all `GET`): `/servers`, `/projects`, `/projects/{uuid}`
+all; unset, the page and Doğrulama say Coolify is not configured. It is fetched when a page is
+opened (or `?refresh=1`, honoured at most every 5 s), and every 5 minutes by engine-api on its own
+(the first time at start), one fetch at a time, 20 s timeout (Coolify's `/databases` alone takes
+~5 s), fresh in memory for 60 s. An older answer is shown at once with a "refreshing" note and its
+age while one background task fetches the new one (a cold cache never makes a page wait either);
+after a failure nothing is retried for 10 s and an older answer is shown with a note.
+
+Each successful answer is also stored in `engine.coolify_inventory` (contract 15), with the same
+allow-listed fields and nothing else. After a restart the pages show that copy with its age while
+Coolify is asked, and keep showing it if Coolify does not answer. A stored copy is never treated as
+current: Doğrulama does not compare it with the host and Import refuses to write from it. If the
+database read or write fails, it is logged and the pages work from memory. Endpoints (all `GET`):
+`/servers`, `/projects`, `/projects/{uuid}`
 (environments), `/applications`, `/databases`, `/services`, `/databases/{uuid}/backups` (schedules
 with executions), `/deployments`. Their exact shapes were written from memory of Coolify's API and
 are **unverified against a live Coolify**: every field is optional, and a missing one just shows `-`.
@@ -358,11 +366,32 @@ domains from `fqdn` split on commas, `repo @ branch` or image, the newest deploy
 commit and age, a link to the container's Host card, and, when traffic is available, requests and
 5xx in the last 24 h). Filters (`kind`, `status` = running/stopped/other, `q` over name, domain,
 customer, email, source) and sorting (`sort` = name/kind/owner/status/deploy/requests/errors,
-`dir` = asc/desc) are query parameters handled on the server, so it all works without JS. A row
-opens `/workloads/coolify/{uuid}` for a Coolify resource (all allow-listed fields, project and
-environment, containers, backup schedules with executions for a database, up to 20 deployments of
-that application, owner, traffic over 1, 7 and 30 days) or the existing workload page for an
-engine one. Deployments come from Coolify's `/deployments` list, which only holds recent ones, and
+`dir` = asc/desc) are query parameters handled on the server, so it all works without JS. `customer` (exact code) is a filter too. A row's name and its `Manage`
+link open `/workloads/coolify/{uuid}` for a Coolify resource or the existing workload page for an
+engine one.
+
+**Resource page** (`admin/resource.rs`): breadcrumb customer / project / resource, status, domains
+as links, the action bar top right, and plain-link tabs (`?tab=`): General (owner, allow-listed
+fields, backup schedules with executions for a database, traffic over 1, 7 and 30 days), Containers,
+and for an application Deployments and Environment (below). The bar is the Host page's own forms posting to
+`/host/actions`, so every rule of [Host](#host-live-topology-and-container-actions-contract-9)
+applies unchanged; Stop and Restart open a field for the typed container name (`<details>`, no
+script). It is drawn for an `admin` session only, protected containers get disabled buttons, and a
+resource with several containers has one bar per container on the Containers tab. There is no Logs
+tab: the engine's log path finds containers by its own labels, and the API has no other.
+
+**Asked on demand** (`admin/appinfo.rs`, applications only, read token, nothing cached; a failure is
+a short note in the tab). Checked against Coolify's v4.7.13 source, not against a live server:
+
+- Deployments: `GET /deployments/applications/{uuid}?skip=&take=20` returns `{count, deployments}`,
+  newest first (`?tab=deployments&skip=20` pages). `logs` is never picked. (`GET /deployments`, which
+  the table's "Last deployment" and Doğrulama still use, lists running deployments only.)
+- Git section on General: repository, branch, base directory and build pack from the cached list,
+  auto-deploy from `settings.is_auto_deploy_enabled` of `GET /applications/{uuid}`, and the commit of
+  the last finished deployment (and of the last attempt when that differs; previews excluded) among
+  the newest 20. The Git host is never asked, so nothing says whether the branch has moved on.
+- Environment: names from `GET /applications/{uuid}/envs` with the build, runtime and preview flags.
+  `value` and `real_value` are never picked. Deployments come from Coolify's `/deployments` list, which only holds recent ones, and
 are matched to an application by its name. Secrets cannot appear: the same allow-list as the
 Coolify page applies.
 

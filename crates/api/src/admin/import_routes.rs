@@ -293,7 +293,7 @@ pub async fn import_post(
             .await;
     }
     let found = admin.coolify.get_now(true).await;
-    let Some(data) = coolify_data(&found) else {
+    let Some(data) = coolify_data(&found).filter(|data| !data.restored) else {
         let why = if matches!(found, Fetched::Loading) {
             LOADING.to_owned()
         } else {

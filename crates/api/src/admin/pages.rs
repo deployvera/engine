@@ -63,7 +63,7 @@ pub fn layout(title: &str, viewer: Option<Viewer>, body: &str) -> String {
     let head = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <title>{title} - engine</title><style>{STYLE}</style></head>"
+         <title>{title} - engine</title><link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\"><style>{STYLE}</style></head>"
     );
     let Some(viewer) = viewer else {
         return format!(
@@ -266,17 +266,22 @@ pub fn workload(workload: &Workload, env: &[(String, EnvScope)], releases: &[Rel
     } else {
         out.push_str(
             "<table><tr><th>Release</th><th>Status</th><th>Source</th><th>Image</th>\
-             <th>Created</th><th>Finished</th><th>Error</th></tr>",
+             <th>Created</th><th>Finished</th><th>Duration</th><th>Error</th></tr>",
         );
         for release in releases {
             out.push_str(&format!(
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
                 release_link(&workload.id, release.id),
                 release_pill(&release.status),
                 esc(release.source_ref.as_deref().unwrap_or("-")),
                 esc(release.image.as_deref().unwrap_or("-")),
                 esc(&release.created_at),
                 esc(release.finished_at.as_deref().unwrap_or("-")),
+                esc(&release
+                    .finished_at
+                    .as_deref()
+                    .and_then(super::verify::parse_utc)
+                    .map_or_else(|| "-".to_owned(), |end| super::inventory::age(&release.created_at, end))),
                 esc(release.error.as_deref().unwrap_or("")),
             ));
         }

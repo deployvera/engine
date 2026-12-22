@@ -462,29 +462,35 @@ pub fn container_page(
         );
         return out;
     }
-    let form = |action: &str, confirm: bool| {
-        let field = if confirm {
-            format!(
-                "<input name=\"confirm\" autocomplete=\"off\" required placeholder=\"type {} to confirm\">",
-                esc(&container.name)
-            )
-        } else {
-            String::new()
-        };
+    for action in host::ACTIONS {
+        out.push_str(&action_form(container, action, csrf));
+    }
+    out
+}
+
+/// The form that queues `action` through `/host/actions`; stop and restart ask for the typed name.
+pub fn action_form(container: &Container, action: &str, csrf: &str) -> String {
+    let field = if action == "start" {
+        String::new()
+    } else {
         format!(
-            "<form class=\"act\" method=\"post\" action=\"/host/actions\">{}\
-             <input type=\"hidden\" name=\"container\" value=\"{}\">\
-             <input type=\"hidden\" name=\"action\" value=\"{action}\">{field}\
-             <button>{}</button></form>",
-            super::pages::csrf_field(csrf),
-            esc(&container.id),
-            action[..1].to_uppercase() + &action[1..],
+            "<input name=\"confirm\" autocomplete=\"off\" required placeholder=\"type {} to confirm\">",
+            esc(&container.name)
         )
     };
-    out.push_str(&form("start", false));
-    out.push_str(&form("stop", true));
-    out.push_str(&form("restart", true));
-    out
+    format!(
+        "<form class=\"act\" method=\"post\" action=\"/host/actions\">{}\
+         <input type=\"hidden\" name=\"container\" value=\"{}\">\
+         <input type=\"hidden\" name=\"action\" value=\"{action}\">{field}\
+         <button>{}</button></form>",
+        super::pages::csrf_field(csrf),
+        esc(&container.id),
+        action_label(action),
+    )
+}
+
+pub fn action_label(action: &str) -> String {
+    action[..1].to_uppercase() + &action[1..]
 }
 
 fn action_pill(status: &str) -> String {
