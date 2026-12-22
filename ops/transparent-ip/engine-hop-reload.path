@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: FSL-1.1-ALv2
 # Reload the hop when engine-edge writes a new configuration. reload.trigger is rewritten by the
 # edge when the hop did not pick the last change up, so a missed event heals within a minute.
 [Unit]

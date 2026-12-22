@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Failed-login tarpit and audit aggregation for the admin UI, per source address.
 //!
 //! Everything here is a pure state machine with the clock as a parameter; the handler only sleeps

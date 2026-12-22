@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Controller: makes the node match the desired state in Postgres.
 //!
 //! It reads the desired tables and the containers once, then acts when Postgres says

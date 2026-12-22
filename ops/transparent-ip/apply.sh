@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: FSL-1.1-ALv2
 # Host side of the transparent client IP (spec.client_ip_mode = "transparent"). Run as root; it is
 # idempotent and safe to run any number of times (a timer does, every minute).
 #

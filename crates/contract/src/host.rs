@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The host's containers as the operator sees them, and the operator's requests to start, stop or
 //! restart one (contract 9). The controller (which has Docker) writes the snapshot and executes the
 //! requests; the API (which has no Docker) reads the snapshot and queues the requests. The

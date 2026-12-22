@@ -7,7 +7,7 @@ third-party code that actually lands in the repository.
 
 ## Licence rules
 
-- The engine is AGPL-3.0-only. Code under **MIT, Apache-2.0, BSD and ISC** may be copied or
+- The engine is FSL-1.1-ALv2. Code under **MIT, Apache-2.0, BSD and ISC** may be copied or
   adapted if the notice is kept. **MPL-2.0** code is used as an unmodified dependency, not copied
   into our files (its file-level copyleft would follow the copied file).
 - **BSL, SSPL, source-available and proprietary licences: nothing is taken**, not even snippets

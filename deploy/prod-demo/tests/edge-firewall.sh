@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: FSL-1.1-ALv2
 # Runs bin/engine-edge-firewall in a throw-away container (its own network namespace, so the
 # host's firewall is untouched) against a stub `docker`. Needs docker and network for apt. Not part
 # of the gate. Container name: gate-firewall-test.

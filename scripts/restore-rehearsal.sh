@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: FSL-1.1-ALv2
 # Proves a backup can be restored: loads a dump into a throw-away database, checks that the engine
 # schema came back, compares it with the live one and drops the database again. Nothing in the
 # live database is touched. Run it after every backup (or at least weekly): a backup nobody has

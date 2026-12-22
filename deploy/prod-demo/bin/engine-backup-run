@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: FSL-1.1-ALv2
 # Runs scripts/backup.sh and scripts/restore-rehearsal.sh inside a throw-away container of the SAME
 # image as the engine's Postgres container, so the host needs no pg_dump and the client version
 # equals the server's.

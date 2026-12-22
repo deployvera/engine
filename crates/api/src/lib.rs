@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Management API: a thin HTTP layer over the engine's Postgres schema.
 //!
 //! It holds no state of its own. Reading shows the desired and the observed state side by side

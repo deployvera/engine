@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: AGPL-3.0-only
+-- SPDX-License-Identifier: FSL-1.1-ALv2
 -- Engine schema contract, version 12: the mapping written by the admin UI's manual "Import from
 -- Coolify" page (docs/migration.md, docs/admin-ui.md). Additive: one new table, nothing existing
 -- is touched, so binaries of version 11 keep working and ignore it. Migrate before starting the

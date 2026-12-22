@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Typed views of the desired tables and of the JSON documents stored in them.
 
 use serde::{Deserialize, Serialize};

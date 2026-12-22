@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Two guarantees of shadow builds against a real Postgres (`ENGINE_TEST_DATABASE_URL`; CI sets
 //! it): the queue cap holds under concurrent callers on separate connections, and shadow releases
 //! never show in the totals of `/v1/status`.

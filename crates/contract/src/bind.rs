@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Where an engine service may listen. Containers reach the host through the Docker bridge
 //! gateway, so a service bound to `0.0.0.0` (or `::`) is reachable from every customer container
 //! and from the internet. Admin and API listeners must name one loopback or private address; the

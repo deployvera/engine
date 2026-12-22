@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! "Doğrulama": what Coolify says, set against what the host really runs. Computed on demand from
 //! the Coolify data, the latest container snapshot and (when it is configured and answered) the
 //! owner lookup. It only reports; nothing is fixed automatically.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The rules of the operator console's buttons, with no I/O: which scope an action needs, which
 //! ones ask for the workload id to be typed, and the single place that decides a refusal. The
 //! handlers (`ops_routes.rs`) call [`check`] before anything else, so a page that showed a button

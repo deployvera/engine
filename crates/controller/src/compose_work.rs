@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The jobs of Compose workloads: build (clone, resolve, validate, build, pin), deploy (`up` in
 //! place, then routes), converge (stop, start, routes) and removal. The pure parts are in
 //! [`crate::compose`] and [`crate::compose_policy`]; the engine runs only the file it wrote.

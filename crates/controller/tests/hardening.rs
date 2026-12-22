@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! What a managed container is allowed to do (`DOCKER_TESTS` set; CI sets it): dropped
 //! capabilities, no new privileges, the default seccomp filter, memory and process limits, bounded
 //! logs, no traffic between containers, a read-only root, and image cleanup.

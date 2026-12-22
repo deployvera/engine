@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Needs `git`; the image builds need Docker (`DOCKER_TESTS=1`) and, for Railpack, the
 //! `railpack` binary (`RAILPACK_TESTS=1`). CI sets all of them.
 

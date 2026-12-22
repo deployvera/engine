@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The validator works on the model as Compose resolves it, so every case here is written in that
 //! shape (long-form mounts and ports, absolute paths under the sandbox's `/p`).
 

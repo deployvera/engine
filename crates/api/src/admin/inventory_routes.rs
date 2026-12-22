@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Handlers of the Workloads table, the Coolify resource detail page and the Erişim page. None of
 //! them waits for Coolify or the traffic endpoint: a cold cache shows a loading note with a 3 s
 //! reload while the fetch runs in the background (see `coolify::get_now`, `traffic::get_now`).

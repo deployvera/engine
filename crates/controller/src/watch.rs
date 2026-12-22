@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! A stall must not be silent. The controller runs on one thread, so one call that never returns
 //! (a Docker request, a database read) freezes every job without an error. [`watched`] wraps such
 //! a call: when it runs longer than a limit, one line says what is waiting and for how long, and

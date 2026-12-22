@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The edge options of a workload (`spec.edge`) reach exactly the routes of that workload, from the
 //! database to the Caddy document (`ENGINE_TEST_DATABASE_URL`; CI sets it).
 

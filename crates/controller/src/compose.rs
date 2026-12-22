@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Planning for Compose workloads, as pure functions: the project name, the subnet of a project's
 //! network, which containers answer for which route, and what has to be done to converge. The jobs
 //! that act on it are in [`crate::compose_work`].

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! A running shadow build gives way to a customer build (real Postgres and Docker:
 //! `ENGINE_TEST_DATABASE_URL` and `DOCKER_TESTS` set; CI sets both): the shadow build is stopped
 //! and queued again, the customer build starts within seconds and goes live, and the shadow build

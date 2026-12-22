@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! On-demand TLS end to end: a real Caddy asks the permission endpoint before it signs a
 //! certificate. A registered name gets one at the first handshake (from Caddy's own local CA, so
 //! no ACME server is needed); a name nobody registered gets none. Needs the same environment as

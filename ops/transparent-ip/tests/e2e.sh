@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: FSL-1.1-ALv2
 # End-to-end test of the transparent hop and its host rules, in one throw-away privileged container
 # (its own network namespaces: the host's firewall and routes are untouched). Needs docker, network
 # (apt, the rust image) and a kernel with xt_socket (Docker Desktop's VM may lack it: then the run

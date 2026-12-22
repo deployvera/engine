@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Shadow builds through HTTP against a real Postgres (`ENGINE_TEST_DATABASE_URL`; CI sets it). No
 //! controller runs, so releases stay queued: this checks what the API accepts, refuses, limits,
 //! records, and what the report computes from seeded rows.

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: FSL-1.1-ALv2
 # The engine's daemons share this slice. On a host with other workloads the engine gives way first.
 # The containers (Postgres, Caddy, the builder, the demo workloads) are Docker's and carry their own limits.
 [Unit]

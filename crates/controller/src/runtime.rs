@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! What the controller needs from a container runtime, and the Docker implementation.
 //!
 //! The trait exists so the swap logic can be tested without Docker and so a remote node (an agent

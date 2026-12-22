@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: FSL-1.1-ALv2
 # Example unit; not tested in CI (no systemd there). Daily backup of the engine schema followed by
 # a restore rehearsal; the timer next to it starts it. Check the paths on your host.
 [Unit]

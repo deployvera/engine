@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: AGPL-3.0-only
+-- SPDX-License-Identifier: FSL-1.1-ALv2
 -- Engine schema contract, version 4: where an environment variable applies.
 -- Additive only: existing rows keep their meaning (runtime).
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! A `read`/`deploy`/`write` token on the private listener (`ENGINE_TEST_DATABASE_URL`; CI sets
 //! it): it works on `dv-*` workloads only, while the loopback listener behaves as always.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The "Coolify" page: servers, projects with their environments, applications, databases,
 //! services, scheduled backups and the deployment queue, as tables. Only what `coolify::pick` kept
 //! is ever drawn; every cell is escaped. Each resource links to its Host card(s) by uuid, and the

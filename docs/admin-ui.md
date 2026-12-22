@@ -447,7 +447,7 @@ a reload does not repeat it.
 ## Licence note
 
 Coolify is Apache-2.0 (checked against its `LICENSE` file on 2026-12-20; it has no `NOTICE` file). Apache-2.0
-may be combined into this AGPL-3.0 project. The views are **reimplemented** from how Coolify's
+may be combined into this FSL-1.1-ALv2 project. The views are **reimplemented** from how Coolify's
 screens are organised and what an operator needs from them; its Blade and Livewire files are of a
 different stack and are not copied. Should any file or text be adapted, it carries the header
 comment and gets a `NOTICE` entry in the form [CONTRIBUTING](../CONTRIBUTING.md) describes.

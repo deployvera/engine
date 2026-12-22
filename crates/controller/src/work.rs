@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The jobs the planner asks for: building and deploying a release, and converging a workload's
 //! containers and routes. Everything a job decides is recorded in `engine.releases`, so a client
 //! (and the operator) can see why a deploy failed.

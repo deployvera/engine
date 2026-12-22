@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: FSL-1.1-ALv2
 # Sourced by scripts/idle-memory.sh and bench/run.sh: migrates the database in ENGINE_DATABASE_URL,
 # starts engine-controller, engine-api and engine-edge from ENGINE_BIN_DIR (target/release) and
 # defines `call` (authenticated curl against the API). Everything started here is stopped on exit,

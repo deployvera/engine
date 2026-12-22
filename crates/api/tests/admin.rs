@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The admin UI against a real Postgres (`ENGINE_TEST_DATABASE_URL`; CI sets it): sign-in,
 //! `Host`/`Origin` checks, escaping, that no environment value ever reaches a page, the failed-login
 //! tarpit and its aggregated audit rows, and CSRF tokens.

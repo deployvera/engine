@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: FSL-1.1-ALv2
 # Backs up the engine schema (desired state, releases, tokens, audit log, environment variables)
 # with pg_dump, keeps the newest ENGINE_BACKUP_KEEP dumps and prints the path of the new one.
 #
