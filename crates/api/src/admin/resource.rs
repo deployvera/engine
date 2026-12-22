@@ -359,7 +359,6 @@ fn render(view: &View) -> Option<(String, String)> {
         (Tab::Backups, _) => backups(&mut out, view),
         (Tab::Traffic, _) => visits(&mut out, view),
         (Tab::Deployments, Asked::History(found, skip)) => {
-            out.push_str(&appinfo::deployments_tab(found, *skip, now()));
             match (platform, view.rollback) {
                 (Some(csrf), Some(found)) => {
                     out.push_str(&control::rollback_section(uuid, csrf, found));
@@ -367,6 +366,7 @@ fn render(view: &View) -> Option<(String, String)> {
                 (Some(_), None) => out.push_str(&control::locked_note("Eski sürüme dönmek")),
                 _ => {}
             }
+            out.push_str(&appinfo::deployments_tab(found, *skip, now()));
         }
         (Tab::Containers, _) => container_list(&mut out, view, &containers),
         _ => {}

@@ -249,7 +249,9 @@ async fn a_real_container_runs_the_command_and_a_timeout_kills_its_processes() {
     let done = runtime.exec(&container, slow, "slow", Duration::from_secs(2)).await.unwrap();
     assert_eq!(done.exit_code, None);
     assert!(done.output.contains("started"));
-    let left = runtime.exec(&container, "pgrep -f 'sleep 300' | wc -l", "t", limit).await.unwrap();
+    // The brackets keep the pattern from matching the shell that runs this very command.
+    let left =
+        runtime.exec(&container, "pgrep -f '[s]leep 300' | wc -l", "t", limit).await.unwrap();
     assert_eq!(left.output.trim(), "0", "the whole tree is gone");
     runtime.stop(&container, Duration::ZERO).await.unwrap();
 }

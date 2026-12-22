@@ -219,7 +219,7 @@ button.locked{color:var(--mute);border-style:dashed}
 .facts div:first-child{border-top:0;padding-top:0}.facts div:last-child{padding-bottom:0}
 .facts dt{color:var(--mute)}.facts dd{margin:0;overflow-wrap:anywhere}
 .rows{list-style:none;margin:0;padding:0}.rows li{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;padding:8px 0;border-top:1px solid var(--line);min-height:46px}
-.rows li:first-child{border-top:0}.grow{flex:1 1 200px;min-width:0;overflow-wrap:anywhere}small{color:var(--mute);font-size:13px}
+.rows li:first-child{border-top:0}.grow{flex:1 1 130px;min-width:0;overflow-wrap:anywhere}small{color:var(--mute);font-size:13px}
 .tag{font-size:12px;color:var(--mute);border:1px solid var(--line2);border-radius:6px;padding:0 7px}
 .tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:12px;margin-bottom:28px}
 .tile{display:flex;flex-direction:column;gap:3px;min-width:0;padding:16px;background:var(--panel);border:1px solid var(--line);border-radius:12px}
@@ -262,3 +262,5 @@ label b{color:var(--text)}label.tick{display:flex;align-items:center;gap:8px;col
 .facts div{grid-template-columns:minmax(0,1fr);gap:2px}
 button,.btn{min-height:40px}
 }
+.tabbar,.sidemenu,.side nav{scrollbar-width:none}.tabbar{overflow-y:hidden}
+.rows form.act{align-items:center}.rows form.act button{margin:0}

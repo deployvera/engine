@@ -519,7 +519,10 @@ pub fn rollback_section(uuid: &str, csrf: &str, found: &Result<Value, String>) -
         );
     }
     out.push_str("</ul>");
-    card("Eski sürüme dön", "", &out)
+    format!(
+        "<details class=\"more\"><summary>Eski sürüme dön</summary>{}</details>",
+        card("Dönülebilecek sürümler", "", &out)
+    )
 }
 
 /// Back to the tab the form was on; anything else is the first one.
