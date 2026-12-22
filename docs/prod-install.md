@@ -388,6 +388,78 @@ Rehearsal without the server: `ops/transparent-ip/tests/e2e.sh` runs the real co
 and a container-like namespace in a privileged throw-away container (needs a kernel with
 `xt_socket`; not part of the gate). The unit files and the reload path are **not** exercised by it.
 
+**20. Moving one project (traffic step; optional, per project, one at a time).** Moves ONE stateless
+project from the old runtime (Coolify) to the engine without stopping the old copy, and moves it back
+in one command. Script: `deploy/prod-demo/bin/engine-cutover` (POSIX sh; needs `curl`, `docker`,
+`ruby`, root). It never starts, stops or edits the old copy and never touches Coolify.
+
+*How.* The engine workload is a **draft**: a live release, no hosts, `replicas` 0. `switch` gives it
+the host and one replica, waits until the engine edge answers for that host (asked from inside the
+proxy container, because the firewall of step 14 lets only the proxy in), then writes **one** file,
+`$PROXY_DIR/engine-cutover-<workload>.yaml`: a Traefik router for that host with `priority: 100000`
+(Traefik's automatic priority is the length of the rule, a few dozen) and the same certificate
+resolver as `engine-demo.yaml`, pointing at the edge. The highest priority wins, so that file alone moves
+the host to the engine, and deleting it alone moves it back; the old copy keeps running the whole time. The proxy reloads
+the directory by itself, no restart. The script then asks `https://<host>/` through the proxy on this
+host (`curl --resolve`, certificate not checked: a local check) and requires the **`Via: ... Caddy`
+header** that Caddy's reverse proxy adds to every response and neither Traefik nor the old copy sends
+(seen with `caddy:2` 2.11.9 in `tests/cutover.sh`; the engine's edge uses the plain `reverse_proxy`
+handler). Without it the switch undoes itself.
+
+*Settings.* Environment variables, or `KEY=value` lines in `/etc/engine/cutover.env` (mode 0600; read
+like `/etc/engine/edge-firewall.env`, which already has `PROXY_CONTAINER`). `PROXY_DIR` is **new in a file**:
+add it (`printf 'PROXY_DIR=%s\n' "$PROXY_DIR" >> /etc/engine/cutover.env`). The token, the API address, the edge address and the disk floor are read
+from `/etc/engine/engine.env` (`ENGINE_API_TOKEN`, `ENGINE_API_LISTEN`, `ENGINE_EDGE_LISTEN`, `ENGINE_MIN_FREE_GB`; the token is never printed
+and only travels through a pipe to `curl`).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PROXY_DIR`, `PROXY_CONTAINER` | none, required | the proxy's file-provider directory and container (as for `place-route`) |
+| `ENGINE_ENV` | `/etc/engine/engine.env` | where the three engine values are read |
+| `CUTOVER_CERT_RESOLVER` | read from `$PROXY_DIR/engine-demo.yaml` | certificate resolver name for the new router; none found = refuses |
+| `CUTOVER_HTTPS_PORT` | `443` | the proxy's https port on this host (the check connects to 127.0.0.1) |
+| `CUTOVER_PRIORITY` | `100000` | router priority; must beat the old router's automatic one (check its labels for an explicit `priority`) |
+| `CUTOVER_STATE_DIR` | `/var/lib/engine-cutover` | state files `<workload>.json` (0600): previous hosts and replicas, route file path, times; no secrets |
+| `CUTOVER_MIN_FREE_GB` | `ENGINE_MIN_FREE_GB` of `engine.env`, else `15` | refuse when the Docker root has less free disk |
+| `CUTOVER_DOCKER_ROOT` | `docker info` root dir | the path measured |
+| `CUTOVER_WAIT_SECS` | `120` | bound of every wait |
+
+```sh
+install -m 0755 /root/engine-install/prod-demo/bin/engine-cutover /usr/local/sbin/
+printf 'PROXY_DIR=%s\n' "$PROXY_DIR" > /etc/engine/cutover.env; chmod 0600 /etc/engine/cutover.env
+engine-cutover plan   <workload-id> <host>     # read only: every check, and what switch would do
+engine-cutover switch <workload-id> <host>
+engine-cutover status <workload-id>
+engine-cutover back   <workload-id>            # the way back, one step
+```
+
+*Pre-flight list (the operator, before `switch`; `plan` checks the ones marked *).*
+1. The project is **stateless**: no volume, no database inside it; its data lives elsewhere and
+   stays where it is. Its environment variables are set on the engine workload (`PUT .../env`; the API never
+   returns them), and the engine copy has been run once through the edge (step 15 style) and looked at.
+2. Draft workload: a live release (an image), a port, **no hosts**, replicas 0 (after its first deploy,
+   `POST .../stop`)*. Not Compose*, not `client_ip_mode: transparent`* (refused: the hop sees the visitor only when Caddy is
+   the first hop, step 19 Topology; here the proxy is in front). The check path is `spec.health.path`, else `/`.
+3. `GET /v1/status` healthy*; the host is **not** held by another engine workload or another engine route file*; the proxy container
+   runs and reaches the edge (step 14 done)*; at least `ENGINE_MIN_FREE_GB` (15) free on the Docker root*.
+4. The host answers **2xx, 3xx, 401 or 403** through the proxy now, from the old copy, **without** a `Via ... Caddy` header*. Otherwise the
+   way back could not be confirmed, or the two copies could not be told apart.
+5. The old copy has no explicit router `priority` of 100000 or more (`docker inspect` its labels). DNS and the certificate stay as
+   they are: the host already has a certificate from the same resolver, which the new router reuses.
+6. Do it in a quiet hour, one project, with the operator watching `engine-cutover status` and the site.
+
+*Exit codes.* 0 done; 1 a check failed and **nothing was changed**; 2 usage; 3 something failed after the
+first change (a failing `switch` has already undone itself: it prints `rolling back`) or `back` could not confirm that the old copy answers.
+
+*Undo.* `engine-cutover back <workload-id>`: first empties the route file (a write reaches the proxy's directory watcher more reliably than a delete, which a rehearsal on a laptop bind mount sometimes missed; traffic is back on the old copy within the
+proxy's reload), then asks the host again until it answers **without** the Via header, of the same class (2xx/3xx count as one)
+and, if the old copy sent a body, with a body (an engine edge without a route also answers 200, empty, without the header), and only then sets the workload back to what the state file says
+(a draft: no hosts, replicas 0), so no visitor ever meets an engine without a route, and last deletes the file. It is idempotent and works after a `switch`
+that was killed at any point (the state file is written before the first change). **If the old copy does not answer, it says so loudly and exits
+3; it does not start the old copy**: start it in the platform. Without the script: `rm "$PROXY_DIR/engine-cutover-<id>.yaml"`, then
+`PATCH /v1/workloads/<id>` with `{"hosts":[],"replicas":0}`. `engine-stop` removes every `engine-cutover-*.yaml` first when `PROXY_DIR`
+is set, so stopping the engine never leaves a host pointing at a stopped edge.
+
 ## Expected changes on the server
 
 | Kind | What |
@@ -399,6 +471,7 @@ and a container-like namespace in a privileged throw-away container (needs a ker
 | Reverse proxy | one file, `engine-demo.yaml`, in the proxy's dynamic directory; two per-host certificates through the existing resolver (two ACME orders) |
 | Firewall | chain `DV_ENGINE_EDGE_IN` and one jump to it at position 1 of INPUT (iptables); nothing else in the firewall changes |
 | Transparent client IP (step 19, optional) | `/usr/local/sbin/engine-hop-apply`, `engine-hop-apply.{service,timer}`, `engine-hop.service`, `engine-hop-reload.{path,service}`, `/etc/engine/hop.env`, `/etc/systemd/networkd.conf.d/90-engine-foreign.conf`, `/var/lib/engine/hop/`, `/run/engine-hop/ready`; two lines in `engine.env`; container `engine-hop` (HAProxy, host network, loopback ports 19180/19181); ip rule 5110, table 1530, mangle chain `ENGINE_HOP_DIVERT` |
+| Moving one project (step 20, optional) | `/usr/local/sbin/engine-cutover`, `/etc/engine/cutover.env` (0600), `/var/lib/engine-cutover/<workload>.json` (0600); while a project is moved: one file `engine-cutover-<workload>.yaml` in the proxy's dynamic directory, and on the engine workload `hosts` and `replicas` set. Nothing of the old copy changes |
 | Not changed | the platform's database, Coolify, Traefik's own configuration, the rest of the firewall, sysctl, cron, other timers, the proxy's networks |
 
 ## Disk
@@ -431,6 +504,7 @@ might prune what the engine needs (step 4 asks).
 | anything after step 12 | `engine-stop` (daemons, workload containers, Caddy, Postgres, builder stopped; data kept; the firewall chain, its jump, its timer and units removed, so a later start repeats step 14); `engine-stop --remove-route` also removes the route file |
 | steps 5 to 12 | `engine-remove` (everything above; the data volume and dumps stay), then `engine-remove --delete-data` only if the data is not wanted. Both touch only names of this document |
 | step 18 | `systemctl disable --now engine-backup.timer`, then `rm /etc/systemd/system/engine-backup.{service,timer} /usr/local/sbin/engine-backup-run`, `rm -r /usr/local/libexec/engine`, `systemctl daemon-reload` (`engine-remove` does all of this); the dumps in `/var/backups/engine` stay unless `engine-remove --delete-data` |
+| step 20, a moved project | `engine-cutover back <workload-id>` (removes the route file, resets the workload, checks the old copy answers); or `rm "$PROXY_DIR/engine-cutover-<id>.yaml"` and PATCH `{"hosts":[],"replicas":0}` |
 | a bad Postgres minor | `engine-backup-run backup` first (it dumps with the running container's own image), then recreate `engine-postgres` from the previous digest on the same volume |
 
 ## Measured on the server (first run, 2026-12-21; reported by the operator, not re-measured here)
@@ -461,6 +535,12 @@ three daemons were not part of this list.
 - The platform's guard timers (step 4) and its backup units are unread: they may interfere.
 - The demo repository URLs and ports, and that both build within the builder's 2 GiB.
 - The disk numbers above are estimates.
+- Step 20: `deploy/prod-demo/tests/cutover.sh` rehearses `engine-cutover` on a laptop against a real Traefik v3.6 and a real
+  Caddy 2, with a stand-in for the old copy and a **stand-in for the engine API** (no engine binary, no Postgres, no
+  firewall, no certificate authority). Not seen on the server: Coolify's real labels and priority, the real edge's `Via` header
+  (assumed from Caddy's default; if it is missing, `switch` undoes itself at its last step and nothing stays changed),
+  `wget` inside the real proxy container, the real controller starting the container on `replicas=1`, and that a draft
+  workload is created with `replicas` 0 and no hosts by the steps of step 15 plus `POST .../stop`.
 - Binaries built by the gate under emulation have not run on the server's architecture; step 12 is
   the first run. The `Slice=` memory ceiling (768 MiB for the three daemons) is a guess from idle
   measurements (about 11 MB controller); the builds' memory is the builder's, not the slice's.
