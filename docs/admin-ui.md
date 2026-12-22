@@ -374,8 +374,23 @@ bearer token, no new setting; any other URL shape turns the feature off) with
 "last_request_at","countries":[{"code","requests"}]}},"totals":{"requests","unique_ips","countries"}}`
 (a uuid without traffic is absent; totals cover only the uuids sent, so all application and
 service uuids go in one call, in batches of 500 beyond that and their totals are added). It shows
-totals, countries as bars with flag emoji (`??` is a globe), the 20 busiest resources with owner,
-4xx/5xx rate and average time, and a per-customer roll-up, as plain HTML/CSS bars. Fetched on
+totals, a world map, the countries as a table underneath (flag emoji, `??` is a globe), the 20
+busiest resources with owner, 4xx/5xx rate and average time, and a per-customer roll-up, as plain
+HTML/CSS bars.
+
+The map is inline SVG written on the server (no script, no image, no external request; a country's
+`<title>` gives its name, request count and share). Countries are shaded in five steps on a
+logarithmic scale of their requests. The shapes are `crates/api/src/admin/world-map.txt`, Natural
+Earth (public domain, see `NOTICE`), rebuilt with `scripts/build-world-map.py`. Requests with an
+unknown country (`??`) and codes that have no shape are counted beside the map, not dropped.
+`ENGINE_SERVER_LOCATION=lat,lon` (decimal degrees, for example `52.5,13.4`; optional, an invalid
+value stops the start) adds a curved line from each country's centre to the server, thicker for
+more requests; unset, no lines are drawn and the page says so. The location is never guessed. A
+country on the map or in the table is a link (`/access?days=N&country=XX`) that narrows the
+busiest-resources list to the resources with requests from it, counting only those requests;
+the report keeps countries per resource, so this needs no new data. It carries no client address
+and no city (the traffic endpoint has none). The engine keeps up to 250 countries per resource and in the totals; the
+engine used to keep ten, and the map shows only the countries the API sends. Fetched on
 demand, cached in memory for 5 minutes per range, 5 s timeout (10 s for 30 days), one request set
 at a time. None of these pages ever waits for Coolify or the traffic endpoint: a cold cache shows
 a loading note with a 3 s reload while the fetch runs in the background, and an old answer is
