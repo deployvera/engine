@@ -20,6 +20,10 @@ pub struct WorkloadForm {
     pub image: String,
     /// `dockerfile`, `railpack` or empty (detect).
     pub strategy: String,
+    /// Static site: the directory to serve; empty means an ordinary app.
+    pub publish_directory: String,
+    /// `on` or empty.
+    pub spa: String,
     pub port: String,
     /// Space, comma or line separated.
     pub hosts: String,
@@ -63,6 +67,12 @@ fn strategy_of(form: &WorkloadForm) -> Result<Option<&str>, String> {
     }
 }
 
+/// The static site fields as `spec` has them: the directory, and whether it is an SPA.
+fn site_of(form: &WorkloadForm) -> (Option<&str>, bool) {
+    let publish = form.publish_directory.trim();
+    ((!publish.is_empty()).then_some(publish), form.spa == "on")
+}
+
 /// The `POST /v1/workloads` body. Replicas default to 1 as in the API; the id is passed through
 /// untouched for the API to check.
 pub fn create_body(form: &WorkloadForm) -> Result<Value, String> {
@@ -75,8 +85,19 @@ pub fn create_body(form: &WorkloadForm) -> Result<Value, String> {
         body.insert("port".into(), json!(port));
     }
     body.insert("hosts".into(), json!(hosts_of(&form.hosts)));
+    let mut spec = Map::new();
     if let Some(strategy) = strategy_of(form)? {
-        body.insert("spec".into(), json!({"strategy": strategy}));
+        spec.insert("strategy".into(), json!(strategy));
+    }
+    let (publish, spa) = site_of(form);
+    if let Some(publish) = publish {
+        spec.insert("publish_directory".into(), json!(publish));
+    }
+    if spa {
+        spec.insert("spa".into(), json!(true));
+    }
+    if !spec.is_empty() {
+        body.insert("spec".into(), Value::Object(spec));
     }
     if let Some(replicas) = number("replicas", &form.replicas)? {
         body.insert("replicas".into(), json!(replicas));
@@ -114,10 +135,14 @@ pub fn edit_body(form: &WorkloadForm, current: &Workload) -> Result<Edit, String
             patch.insert("source".into(), keep_build_paths(source, current.source.as_ref()));
         }
     }
-    if strategy_of(form)? != current.spec.strategy.as_deref() {
+    let site = (current.spec.publish_directory.as_deref(), current.spec.spa);
+    if strategy_of(form)? != current.spec.strategy.as_deref() || site_of(form) != site {
         // PATCH replaces the whole spec, so start from the current one.
         let mut spec = serde_json::to_value(&current.spec).map_err(|error| error.to_string())?;
         spec["strategy"] = strategy_of(form)?.map_or(Value::Null, |s| json!(s));
+        let (publish, spa) = site_of(form);
+        spec["publish_directory"] = publish.map_or(Value::Null, |p| json!(p));
+        spec["spa"] = json!(spa);
         patch.insert("spec".into(), spec);
     }
     Ok(Edit { patch: Value::Object(patch), changes_hosts })
@@ -179,6 +204,22 @@ const STRATEGIES: [(&str, &str); 3] = [
     ("railpack", "railpack"),
 ];
 
+fn site_fields(publish: &str, spa: bool) -> String {
+    let mut out = field(
+        "Static site: publish directory (empty for an app, / for the whole repository)",
+        "publish_directory",
+        publish,
+        "dist",
+    );
+    out.push_str(&choice(
+        "spa",
+        "Unknown paths of a static site",
+        if spa { "on" } else { "" },
+        &[("", "answer 404"), ("on", "answer index.html (single page app)")],
+    ));
+    out
+}
+
 fn source_fields(kind: &str, url: &str, git_ref: &str, image: &str) -> String {
     let kinds = [("", "none yet"), ("git", "git repository"), ("image", "ready-made image")];
     let mut out = choice("kind", "Source", kind, &kinds);
@@ -196,6 +237,7 @@ pub fn create_form(csrf: &str) -> String {
     out.push_str(&field("Id (lowercase letters, digits, hyphens)", "id", "", "my-app"));
     out.push_str(&source_fields("git", "", "", ""));
     out.push_str(&choice("strategy", "Build strategy", "", &STRATEGIES));
+    out.push_str(&site_fields("", false));
     out.push_str(&field("Port the app listens on", "port", "", "3000"));
     out.push_str(&field("Hosts (space or comma separated)", "hosts", "", "app.example.com"));
     out.push_str(&choice(
@@ -231,6 +273,8 @@ pub fn edit_form(csrf: &str, workload: &Workload) -> String {
         workload.spec.strategy.as_deref().unwrap_or(""),
         &STRATEGIES,
     ));
+    let publish = workload.spec.publish_directory.as_deref().unwrap_or("");
+    out.push_str(&site_fields(publish, workload.spec.spa));
     out.push_str(&field(
         "Port",
         "port",
@@ -356,6 +400,30 @@ mod tests {
         assert_eq!(edit.patch["source"]["base_directory"], json!("apps/web"), "build paths kept");
         assert_eq!(edit.patch["spec"]["strategy"], json!("dockerfile"));
         assert_eq!(edit.patch["spec"]["drain_seconds"], json!(5), "the rest of the spec is kept");
+    }
+
+    #[test]
+    fn static_site_fields_are_sent_kept_and_cleared() {
+        let form = WorkloadForm {
+            id: "x".into(),
+            publish_directory: " dist ".into(),
+            spa: "on".into(),
+            ..WorkloadForm::default()
+        };
+        assert_eq!(
+            create_body(&form).unwrap()["spec"],
+            json!({"publish_directory": "dist", "spa": true})
+        );
+        let mut current = workload();
+        current.spec.publish_directory = Some("dist".into());
+        current.spec.spa = true;
+        let mut same = same_as_current();
+        same.publish_directory = "dist".into();
+        same.spa = "on".into();
+        assert_eq!(edit_body(&same, &current).unwrap().patch, json!({}));
+        let cleared = edit_body(&same_as_current(), &current).unwrap().patch;
+        assert_eq!(cleared["spec"]["publish_directory"], Value::Null);
+        assert_eq!(cleared["spec"]["spa"], json!(false));
     }
 
     #[test]

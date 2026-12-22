@@ -228,6 +228,14 @@ pub fn workload(workload: &Workload, env: &[(String, EnvScope)], releases: &[Rel
         ),
         ("Strategy", optional(spec.strategy.clone())),
         (
+            "Static site",
+            optional(
+                spec.publish_directory
+                    .as_ref()
+                    .map(|dir| if spec.spa { format!("{dir} (SPA)") } else { dir.clone() }),
+            ),
+        ),
+        (
             "Health check",
             format!(
                 "{} (up to {} s, every {} ms)",

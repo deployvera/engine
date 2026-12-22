@@ -131,8 +131,8 @@ the JSON those functions take and refuse what is not even a number.
 
 | Where | What it does | Scope |
 |---|---|---|
-| `/workloads/new` | Create form: id, git URL + branch/tag/commit or image, build strategy, port, hosts, replicas (0 or 1). `POST /v1/workloads`. | `write` |
-| `/workloads/{id}/edit` | Edit form, prefilled: source, strategy, port, hosts. Sends only the fields that differ (`PATCH`); the rest of the spec is kept. Replicas are the start/stop buttons. A source URL shown without credentials is not re-sent unless changed. | `write` |
+| `/workloads/new` | Create form: id, git URL + branch/tag/commit or image, build strategy, static site (publish directory, SPA), port, hosts, replicas (0 or 1). `POST /v1/workloads`. | `write` |
+| `/workloads/{id}/edit` | Edit form, prefilled: source, strategy, static site, port, hosts. Sends only the fields that differ (`PATCH`); the rest of the spec is kept. Replicas are the start/stop buttons. A source URL shown without credentials is not re-sent unless changed. | `write` |
 | Deploy (optional ref) / Restart / Start | `lifecycle::deploy`, `restart`, `start`. | `deploy` |
 | Stop / Roll back (pick a release) | `lifecycle::stop`, `rollback`; **type the workload id**. | `deploy` |
 | Delete | `workloads::remove`; **type the workload id**. | `write` |
@@ -316,7 +316,13 @@ scheduled: nothing happens unless the operator posts the form.
   with the reason; the Coolify project `DeployVera` (the platform itself) is listed apart and never
   ticked by default.
 - **Mapping.** `dockerfile` becomes strategy `dockerfile`; `nixpacks` and `railpack` become
-  `railpack`. Unsupported, with a code and a reason on the page: `static`, `dockercompose`,
+  `railpack`. A static site (build pack `static`, or `nixpacks`/`railpack` with `is_static`) becomes
+  `railpack` with `spec.publish_directory` (Coolify's publish directory, `/` when empty),
+  `spec.spa` (`is_spa`) and port 80; Coolify's custom nginx configuration and build commands are not
+  copied. The two switches are only on `GET /applications/{uuid}`, so the dry run reads one per
+  application; a row whose switches cannot be read is unsupported (`settings`). A `static` app with a
+  `package.json` is built by the engine, where Coolify serves it unbuilt.
+  Unsupported, with a code and a reason on the page: `dockercompose`,
   `dockerimage` (an image workload would need registry credentials), an unknown build pack,
   `unsupported_path` (a base directory or Dockerfile location that `builder::clean_relative_path`
   refuses; its message is shown), `git_url` (not an `https://` URL;

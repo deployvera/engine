@@ -35,7 +35,7 @@ const RETRY_AFTER: Duration = Duration::from_secs(10);
 const MAX_ITEMS: usize = 500;
 /// Project environments and backup executions change slowly and cost one request each.
 const DETAIL_FRESH: Duration = Duration::from_secs(600);
-const DETAIL_CONCURRENCY: usize = 4;
+pub(super) const DETAIL_CONCURRENCY: usize = 4;
 
 pub type Item = BTreeMap<&'static str, String>;
 
@@ -67,6 +67,7 @@ pub const APPLICATION: &Allowed = &[
     ("ports_exposes", &["ports_exposes"]),
     ("base_directory", &["base_directory"]),
     ("dockerfile_location", &["dockerfile_location"]),
+    ("publish_directory", &["publish_directory"]),
 ];
 /// The one field the import reads of an environment variable: its name, never its value.
 pub const ENV_NAME: &Allowed = &[("key", &["key"])];

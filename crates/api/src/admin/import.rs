@@ -40,6 +40,11 @@ pub struct Proposal {
     pub base_directory: Option<String>,
     /// `Source::Git.dockerfile`: unset is `Dockerfile` at the base directory.
     pub dockerfile: Option<String>,
+    /// `spec.publish_directory`: set for a static site (Coolify's static build pack or its "is
+    /// static" switch).
+    pub publish_directory: Option<String>,
+    /// `spec.spa`.
+    pub spa: bool,
     /// SHA-256 of the mapped fields; a different one later means Coolify changed.
     pub hash: String,
     pub notes: Vec<String>,
@@ -63,14 +68,19 @@ fn hash_of(
     port: Option<i32>,
     base: Option<&str>,
     dockerfile: Option<&str>,
+    site: Option<(&str, bool)>,
 ) -> String {
-    let text = format!(
+    let mut text = format!(
         "{url}\n{}\n{strategy}\n{}\n{}\n{}",
         git_ref.unwrap_or(""),
         port.map_or(0, i32::from),
         base.unwrap_or(""),
         dockerfile.unwrap_or("")
     );
+    // Only for static sites: the hashes of rows imported before them stay as they are.
+    if let Some((publish, spa)) = site {
+        let _ = write!(text, "\n{publish}\n{spa}");
+    }
     Sha256::digest(text.as_bytes()).iter().fold(String::with_capacity(64), |mut out, byte| {
         let _ = write!(out, "{byte:02x}");
         out
@@ -111,6 +121,24 @@ fn layout(item: &Item, strategy: &str) -> Result<(Option<String>, Option<String>
     Ok((base, dockerfile))
 }
 
+/// The publish directory and SPA switch of a static site, `(None, false)` for anything else. The
+/// switches (`is_static`, `is_spa`) come from the application's own page; see `import_routes`.
+fn static_of(item: &Item, pack: &str) -> Result<(Option<String>, bool), Unsupported> {
+    let flag = |key: &str| item.get(key).is_some_and(|v| v == "true");
+    if item.contains_key("settings_unknown") {
+        return Err(no("settings", "Coolify did not say whether this is a static site"));
+    }
+    if pack != "static" && (pack == "dockerfile" || !flag("is_static")) {
+        return Ok((None, false));
+    }
+    let publish = item.get("publish_directory").map_or("", |v| v.trim());
+    let publish = if publish.is_empty() { "/" } else { publish };
+    builder::clean_relative_path(publish).map_err(|error| {
+        no("unsupported_path", format!("publish_directory {publish:?}: {error}"))
+    })?;
+    Ok((Some(publish.to_owned()), flag("is_spa")))
+}
+
 /// The first of `ports_exposes` (`3000` or `3000,8080`) and a note when there was more or none.
 fn port_of(item: &Item, notes: &mut Vec<String>) -> Option<i32> {
     let list = item.get("ports_exposes").map_or("", |v| v.trim());
@@ -135,10 +163,7 @@ pub fn propose(item: &Item, allow_local: bool) -> Result<Proposal, Unsupported> 
     let pack = item.get("build_pack").map_or("", |v| v.trim()).to_ascii_lowercase();
     let strategy = match pack.as_str() {
         "dockerfile" => "dockerfile",
-        "nixpacks" | "railpack" => "railpack",
-        "static" => {
-            return Err(no("static", "static sites: the engine has no static strategy yet"));
-        }
+        "nixpacks" | "railpack" | "static" => "railpack",
         "dockercompose" => {
             return Err(no("compose", "Docker Compose applications are not supported yet"));
         }
@@ -157,7 +182,11 @@ pub fn propose(item: &Item, allow_local: bool) -> Result<Proposal, Unsupported> 
         other => return Err(no("build_pack", format!("unknown build pack {other:?}"))),
     };
     let (base_directory, dockerfile) = layout(item, strategy)?;
+    let (publish_directory, spa) = static_of(item, &pack)?;
     let mut notes = Vec::new();
+    if publish_directory.is_some() {
+        notes.push("static site; custom nginx configuration and commands are not copied".into());
+    }
     let repo = item.get("git_repository").map_or("", |v| v.trim());
     let url = if is_short_repo(repo) {
         notes.push("repository is given as owner/repo; github.com is assumed".to_owned());
@@ -174,7 +203,8 @@ pub fn propose(item: &Item, allow_local: bool) -> Result<Proposal, Unsupported> 
         builder::validate_ref(git_ref)
             .map_err(|_| no("git_ref", "the branch name is not accepted"))?;
     }
-    let port = port_of(item, &mut notes);
+    // Coolify serves a static site on port 80 whatever `ports_exposes` says.
+    let port = if publish_directory.is_some() { Some(80) } else { port_of(item, &mut notes) };
     let hash = hash_of(
         &url,
         git_ref.as_deref(),
@@ -182,6 +212,7 @@ pub fn propose(item: &Item, allow_local: bool) -> Result<Proposal, Unsupported> 
         port,
         base_directory.as_deref(),
         dockerfile.as_deref(),
+        publish_directory.as_deref().map(|publish| (publish, spa)),
     );
     Ok(Proposal {
         workload_id: id,
@@ -191,6 +222,8 @@ pub fn propose(item: &Item, allow_local: bool) -> Result<Proposal, Unsupported> 
         port,
         base_directory,
         dockerfile,
+        publish_directory,
+        spa,
         hash,
         notes,
     })
@@ -352,10 +385,12 @@ fn source_cell(proposal: &Proposal) -> String {
         value.as_ref().map_or(String::new(), |v| format!("<br>{label} {}", esc(v)))
     };
     format!(
-        "<span class=\"mono\">{}</span>{at}{}{}",
+        "<span class=\"mono\">{}</span>{at}{}{}{}{}",
         esc(&proposal.url),
         part("dir", &proposal.base_directory),
-        part("Dockerfile", &proposal.dockerfile)
+        part("Dockerfile", &proposal.dockerfile),
+        part("publish", &proposal.publish_directory),
+        if proposal.spa { " (SPA)" } else { "" }
     )
 }
 
@@ -655,9 +690,29 @@ mod tests {
     }
 
     #[test]
-    fn static_compose_image_and_unknown_packs_are_unsupported_with_a_reason() {
+    fn static_sites_map_to_a_publish_directory() {
+        let plain = propose(&app(&[("build_pack", "static")]), false).unwrap();
+        assert_eq!((plain.publish_directory.as_deref(), plain.spa), (Some("/"), false));
+        assert_eq!((plain.strategy, plain.port), ("railpack", Some(80)));
+        let built =
+            app(&[("is_static", "true"), ("is_spa", "true"), ("publish_directory", "/dist")]);
+        let built = propose(&built, false).unwrap();
+        assert_eq!((built.publish_directory.as_deref(), built.spa), (Some("/dist"), true));
+        // A publish directory left over on an app that is not static says nothing.
+        let server = propose(&app(&[("publish_directory", "/dist")]), false).unwrap();
+        assert_eq!(server.publish_directory, None);
+        assert_eq!(server.hash, propose(&app(&[]), false).unwrap().hash);
+        assert_ne!(built.hash, server.hash);
+        assert_eq!(
+            code(&[("is_static", "true"), ("publish_directory", "/../x")]),
+            "unsupported_path"
+        );
+        assert_eq!(code(&[("settings_unknown", "true")]), "settings");
+    }
+
+    #[test]
+    fn compose_image_and_unknown_packs_are_unsupported_with_a_reason() {
         for (pack, expected) in [
-            ("static", "static"),
             ("dockercompose", "compose"),
             ("dockerimage", "image"),
             ("", "build_pack"),
@@ -830,7 +885,7 @@ mod tests {
         assert!(page_has_tick(&p), "a changed row can be ticked, but is not by default");
         assert!(!page(&p, "c", true, &[]).contains("checked"));
 
-        let unsupported = app(&[("build_pack", "static")]);
+        let unsupported = app(&[("build_pack", "dockercompose")]);
         let d = data(vec![unsupported], "Shop");
         let p = plan(&d, &owners, &mappings, false);
         assert_eq!(p.apps[0].state(), State::Unmappable);

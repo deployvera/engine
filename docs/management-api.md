@@ -87,6 +87,19 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
   checkout every symbolic link must stay in the tree and the real (canonical) path of the base
   directory and of the Dockerfile must stay under the repository, else the build fails before
   Docker runs.
+- `spec.publish_directory`, `spec.spa` (**static sites**, Coolify's static build pack and "is static"
+  switch): the directory, relative to the base directory (`/` is all of it), that a web server
+  (Caddy) in the container serves. The path follows the `base_directory` rules; `strategy` must be
+  `railpack` or unset (a Dockerfile in the repository is then ignored) and `source.dockerfile` is
+  refused. With a `package.json` Railpack installs, runs the `build` script and keeps only that
+  directory; without one the directory is served as committed and the build fails if it is missing.
+  `spa: true` answers unknown paths with `index.html`; otherwise they answer 404, with `404.html` if
+  the site has one. Paths with a segment that starts with a dot (`.git`, `.env`) answer 404, except
+  `/.well-known/`. `/a` also serves `a.html`, and a directory
+  redirects to its trailing slash and serves its `index.html`. The engine overwrites
+  `Caddyfile.template` in the build copy and sets `provider` in `railpack.json`, so a repository's
+  own `Caddyfile` is not used. A generator that needs no `package.json` (Hugo, MkDocs) is not built
+  this way: use a Dockerfile, or an npm package that ships the generator.
 - `spec.strategy`: `nixpacks` is accepted on input and **stored and shown as `railpack`** (Nixpacks
   apps are built with Railpack).
 - `spec.strategy: "compose"` with `spec.compose` (**Docker Compose apps**, contract 13):
