@@ -27,6 +27,9 @@ pub struct DeployBody {
     /// `engine.release_credentials` until the clone is done, never on the release, never
     /// returned or logged.
     git_token: Option<Token>,
+    /// The caller's idempotency key: a repeated deploy with the same key returns the release the
+    /// first one created instead of queueing another.
+    client_request_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -43,6 +46,37 @@ async fn set_replicas(client: &Client, id: &str, replicas: i32) -> Result<Worklo
         .ok_or_else(|| ApiError::not_found(format!("no workload {id:?}")))
 }
 
+const MAX_REQUEST_ID: usize = 128;
+
+/// The key the caller sent, if any; it is kept as sent, so it must be short and printable.
+fn request_key(body: &DeployBody) -> Result<Option<&str>, ApiError> {
+    let Some(key) = body.client_request_id.as_deref() else { return Ok(None) };
+    if key.is_empty() || key.len() > MAX_REQUEST_ID || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(ApiError::bad_request(format!(
+            "client_request_id must be 1 to {MAX_REQUEST_ID} printable ASCII characters"
+        )));
+    }
+    Ok(Some(key))
+}
+
+/// A new release, or the one the same key created before (two requests that raced past the first
+/// lookup meet at the unique index).
+async fn or_existing(
+    client: &Client,
+    id: &str,
+    key: Option<&str>,
+    queued: Result<Release, store::Error>,
+) -> Result<Release, ApiError> {
+    match (queued, key) {
+        (Err(error), Some(key)) if error.is_unique_violation() => {
+            store::release_by_request_id(client, id, key)
+                .await?
+                .ok_or_else(|| ApiError::from(error))
+        }
+        (queued, _) => Ok(queued?),
+    }
+}
+
 pub async fn deploy(
     State(app): State<AppState>,
     Extension(actor): Extension<Actor>,
@@ -52,6 +86,13 @@ pub async fn deploy(
     let body = body.map(|Json(body)| body).unwrap_or_default();
     let client = app.pool.get().await?;
     let workload = load(&client, &id).await?;
+    let key = request_key(&body)?;
+    if let Some(key) = key {
+        // A repeated request: answer with the first one's release, queue and admit nothing.
+        if let Some(existing) = store::release_by_request_id(&client, &id, key).await? {
+            return Ok((StatusCode::ACCEPTED, Json(existing)));
+        }
+    }
     let _room = app.admission_lock.lock().await;
     admit_start(&app, &client, &workload).await?;
     let release = match &workload.source {
@@ -70,7 +111,10 @@ pub async fn deploy(
                 }
             }
             let token = body.git_token.as_ref().map(Token::as_str);
-            store::enqueue_build_with_token(&client, &id, body.git_ref.as_deref(), token).await?
+            let queued =
+                store::enqueue_build_with_token(&client, &id, body.git_ref.as_deref(), token, key)
+                    .await;
+            or_existing(&client, &id, key, queued).await?
         }
         Some(Source::Image { image }) => {
             if body.git_ref.is_some() || body.git_token.is_some() {
@@ -84,7 +128,8 @@ pub async fn deploy(
             }
             let image = body.image.as_deref().unwrap_or(image);
             check_image(image)?;
-            store::enqueue_image(&client, &id, image, "image").await?
+            let queued = store::enqueue_image_keyed(&client, &id, image, "image", key).await;
+            or_existing(&client, &id, key, queued).await?
         }
     };
     if workload.replicas == 0 {
@@ -142,6 +187,28 @@ pub async fn start(
     Ok(Json(set_replicas(&client, &id, 1).await?))
 }
 
+/// Why a rollback has no target. A release whose image was removed from the node to free disk
+/// space is named as such, so the owner knows to deploy that commit again instead of retrying.
+async fn no_rollback_target(
+    client: &Client,
+    id: &str,
+    requested: Option<i64>,
+) -> Result<ApiError, ApiError> {
+    if let Some(release) = requested {
+        let found = store::get_release(client, id, release).await?;
+        if found.is_some_and(|found| found.image_purged_at.is_some()) {
+            return Ok(ApiError::conflict(format!(
+                "the image of release {release} was removed from this node to free disk space; \
+                 deploy that commit again"
+            )));
+        }
+    }
+    Ok(ApiError::conflict(
+        "there is no earlier release to roll back to (an older release whose image was removed \
+         from the node to free disk space cannot be rolled back to; deploy it again)",
+    ))
+}
+
 /// Deploys the image of an earlier release again.
 pub async fn rollback(
     State(app): State<AppState>,
@@ -151,9 +218,9 @@ pub async fn rollback(
     let body = body.map(|Json(body)| body).unwrap_or_default();
     let client = app.pool.get().await?;
     let workload = load(&client, &id).await?;
-    let target = store::rollback_target(&client, &id, body.release)
-        .await?
-        .ok_or_else(|| ApiError::conflict("there is no earlier release to roll back to"))?;
+    let Some(target) = store::rollback_target(&client, &id, body.release).await? else {
+        return Err(no_rollback_target(&client, &id, body.release).await?);
+    };
     let image = target.image.ok_or_else(|| ApiError::conflict("that release has no image"))?;
     let _room = app.admission_lock.lock().await;
     admit_start(&app, &client, &workload).await?;

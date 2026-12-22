@@ -221,3 +221,149 @@ async fn open_releases_are_read_through_their_own_index() {
     }
     assert!(store::delete_workload(&client, &id).await.unwrap());
 }
+
+/// Contract 14: the node record, the release ledger and the idempotency index (docs/schema.md).
+#[tokio::test]
+async fn the_node_record_and_release_ledger_exist_and_round_trip() {
+    let Ok(url) = std::env::var("ENGINE_TEST_DATABASE_URL") else {
+        eprintln!("ENGINE_TEST_DATABASE_URL not set, skipped");
+        return;
+    };
+    let mut client = contract::connect(&url).await.unwrap();
+    contract::migrate(&mut client).await.unwrap();
+
+    // The controller and the disk guard refresh capacity and `last_seen_at` of this row, so only
+    // what nothing writes is asserted here.
+    let local = client
+        .query_one(
+            "SELECT address, draining, roles, memory_mb FROM engine.nodes WHERE id = 'local'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(local.get::<_, String>(0), "127.0.0.1");
+    assert!(!local.get::<_, bool>(1));
+    assert_eq!(local.get::<_, Vec<String>>(2), ["control", "run", "build", "edge"]);
+    assert_eq!(local.get::<_, Option<i32>>(3), None);
+
+    let nonce =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let id = format!("l{nonce:x}");
+    let new = NewWorkload {
+        id: id.clone(),
+        source: None,
+        port: None,
+        hosts: vec![],
+        spec: Spec::default(),
+        replicas: 0,
+        node_id: None,
+    };
+    store::create_workload(&client, &new).await.unwrap();
+    let first =
+        store::enqueue_build_with_token(&client, &id, None, None, Some("req-1")).await.unwrap();
+    assert_eq!((first.attempts, first.image_digest.as_deref()), (0, None));
+    client
+        .execute(
+            "UPDATE engine.releases SET image_digest = 'sha256:abc', image_bytes = 42,
+                 built_node_id = 'local', image_purged_at = now() WHERE id = $1",
+            &[&first.id],
+        )
+        .await
+        .unwrap();
+    let read = store::get_release(&client, &id, first.id).await.unwrap().unwrap();
+    assert_eq!(read.image_digest.as_deref(), Some("sha256:abc"));
+    assert_eq!((read.image_bytes, read.built_node_id.as_deref()), (Some(42), Some("local")));
+    assert!(read.image_purged_at.is_some());
+
+    // The key is unique per workload; releases without one are not limited.
+    let again = store::enqueue_build_with_token(&client, &id, None, None, Some("req-1")).await;
+    assert!(again.unwrap_err().is_unique_violation());
+    let found = store::release_by_request_id(&client, &id, "req-1").await.unwrap();
+    assert_eq!(found.map(|release| release.id), Some(first.id));
+    assert!(store::release_by_request_id(&client, &id, "req-2").await.unwrap().is_none());
+    store::enqueue_build(&client, &id, None).await.unwrap();
+    store::enqueue_build(&client, &id, None).await.unwrap();
+    assert!(store::delete_workload(&client, &id).await.unwrap());
+}
+
+/// Disk guard (docs/multi-node.md, section 7): a pruned image is marked on every release that
+/// points at it, and a rollback is never offered such a release.
+#[tokio::test]
+async fn pruned_images_are_marked_and_a_rollback_skips_them() {
+    let Ok(url) = std::env::var("ENGINE_TEST_DATABASE_URL") else {
+        eprintln!("ENGINE_TEST_DATABASE_URL not set, skipped");
+        return;
+    };
+    let mut client = contract::connect(&url).await.unwrap();
+    contract::migrate(&mut client).await.unwrap();
+    let nonce =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let id = format!("p{nonce:x}");
+    let new = NewWorkload {
+        id: id.clone(),
+        source: None,
+        port: None,
+        hosts: vec![],
+        spec: Spec::default(),
+        replicas: 0,
+        node_id: None,
+    };
+    store::create_workload(&client, &new).await.unwrap();
+    let tag = |n: u32| format!("engine/{id}:{n}");
+    let mut ids = Vec::new();
+    for (n, status) in [(1, "superseded"), (2, "superseded"), (3, "live")] {
+        let row = client
+            .query_one(
+                "INSERT INTO engine.releases (workload_id, status, image) VALUES ($1, $2, $3)
+                 RETURNING id",
+                &[&id, &status, &tag(n)],
+            )
+            .await
+            .unwrap();
+        ids.push(row.get::<_, i64>(0));
+    }
+    // A rollback release re-uses the tag of the release it copied.
+    let copy = store::enqueue_image(&client, &id, &tag(1), "rollback of 1").await.unwrap();
+    let target = |requested| store::rollback_target(&client, &id, requested);
+    assert_eq!(target(None).await.unwrap().map(|r| r.id), Some(ids[1]));
+
+    // The pruner removed image 2: the default target moves on to the next one.
+    assert_eq!(store::mark_images_purged(&client, &[tag(2)]).await.unwrap(), 1);
+    assert_eq!(target(None).await.unwrap().map(|r| r.id), Some(ids[0]));
+    assert!(target(Some(ids[1])).await.unwrap().is_none(), "asking for it by number fails too");
+    let marked = store::get_release(&client, &id, ids[1]).await.unwrap().unwrap();
+    assert!(marked.image_purged_at.is_some());
+    // Marking again, and marking an unknown tag, changes nothing.
+    assert_eq!(
+        store::mark_images_purged(&client, &[tag(2), "engine/none:1".into()]).await.unwrap(),
+        0
+    );
+
+    // Image 1 goes too, and so does the rollback release that shares its tag: nothing is left.
+    assert_eq!(store::mark_images_purged(&client, &[tag(1)]).await.unwrap(), 2);
+    assert!(
+        store::get_release(&client, &id, copy.id).await.unwrap().unwrap().image_purged_at.is_some()
+    );
+    assert!(target(None).await.unwrap().is_none());
+    // The live release is still a valid explicit target (its image is never pruned).
+    assert_eq!(target(Some(ids[2])).await.unwrap().map(|r| r.id), Some(ids[2]));
+
+    // The node row takes a disk reading, and unknown (None) when it could not be measured.
+    assert!(store::touch_node(&client, "local", Some(200), Some(50)).await.unwrap());
+    let node = client
+        .query_one(
+            "SELECT disk_total_bytes, disk_free_bytes, last_seen_at IS NOT NULL
+             FROM engine.nodes WHERE id = 'local'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (node.get::<_, Option<i64>>(0), node.get::<_, Option<i64>>(1)),
+        (Some(200), Some(50))
+    );
+    assert!(node.get::<_, bool>(2));
+    assert!(store::touch_node(&client, "local", None, None).await.unwrap());
+    assert!(!store::touch_node(&client, "no-such-node", None, None).await.unwrap());
+    assert!(store::delete_workload(&client, &id).await.unwrap());
+}

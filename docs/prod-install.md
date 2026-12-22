@@ -467,6 +467,11 @@ database and logs under 0.2: **about 5 GB at the ceiling, about 3 GB typical**. 
 warning is two points away; whether 5 GB crosses it depends on the volume size, which the operator
 reads in step 4 **before step 8**. If it would, lower the cache cap to 1024 or free space first.
 
+Guard: the controller refuses a new build while the Docker root has less than `ENGINE_MIN_FREE_GB`
+(default 15) free and warns in the release log below `ENGINE_WARN_FREE_GB` (default 25); neither is
+set in the environment file above, the defaults apply (see [operations.md](operations.md) section 2).
+`ENGINE_BUILD_CACHE_MB` is one cap over every engine builder, not per builder.
+
 Pruning: the controller keeps the last `ENGINE_KEEP_IMAGES` releases' images per workload and
 removes the other `engine/*` tags; the layers go with their last tag. Docker's global
 `image prune` is **no longer called** (it removed every dangling image of the host, the platform's

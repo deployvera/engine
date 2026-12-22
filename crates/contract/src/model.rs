@@ -409,7 +409,7 @@ pub struct Workload {
     pub current_release: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Release {
     pub id: i64,
     pub workload_id: String,
@@ -427,6 +427,20 @@ pub struct Release {
     /// Shadow releases: what the engine measured (seconds, image bytes, strategy).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build_stats: Option<serde_json::Value>,
+    /// What the build produced (contract 13). Today `image_digest` is the local image id; once
+    /// images go to a registry it is the manifest digest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_bytes: Option<i64>,
+    /// The node that built the image.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub built_node_id: Option<String>,
+    /// Build claims so far (a build that was claimed and then interrupted counts again).
+    pub attempts: i32,
+    /// Set when the pruner removed the image: a rollback to this release is not possible.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_purged_at: Option<String>,
     /// Only filled when a single release is read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log: Option<String>,

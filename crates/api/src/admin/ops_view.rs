@@ -29,13 +29,14 @@ fn form(csrf: &str, action: &str, inner: &str) -> String {
     )
 }
 
-/// The releases a rollback may pick: ones that ran before and still have an image.
+/// The releases a rollback may pick: ones that ran before and still have an image on the node.
 fn rollback_options(releases: &[Release], current: Option<i64>) -> String {
     let mut out = "<option value=\"\">most recent superseded</option>".to_owned();
     for release in releases {
         let usable = release.kind == "normal"
             && matches!(release.status.as_str(), "live" | "superseded")
-            && release.image.as_deref().is_some_and(|image| !image.is_empty());
+            && release.image.as_deref().is_some_and(|image| !image.is_empty())
+            && release.image_purged_at.is_none();
         if usable && Some(release.id) != current {
             out.push_str(&format!(
                 "<option value=\"{0}\">#{0} {1} {2}</option>",
@@ -217,15 +218,21 @@ mod tests {
             external: None,
             build_stats: None,
             log: None,
+            ..Release::default()
         };
         let list = [
             release(3, "live", "normal", "engine/x:3"),
             release(2, "superseded", "normal", "engine/x:2"),
             release(1, "failed", "normal", "engine/x:1"),
             release(4, "superseded", "shadow", "engine/x:4"),
+            Release {
+                image_purged_at: Some("2026-12-22T10:00:00Z".into()),
+                ..release(5, "superseded", "normal", "engine/x:5")
+            },
         ];
         let options = rollback_options(&list, Some(3));
         assert!(options.contains("value=\"2\"") && !options.contains("value=\"3\""));
         assert!(!options.contains("value=\"1\"") && !options.contains("value=\"4\""));
+        assert!(!options.contains("value=\"5\""), "an image the pruner removed is not offered");
     }
 }

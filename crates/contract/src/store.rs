@@ -50,9 +50,10 @@ const WORKLOAD_COLUMNS: &str = "id, image, replicas, node_id, port, hosts, spec,
                                 generation, observed_generation, current_release";
 
 const RELEASE_COLUMNS: &str = "id, workload_id, status, source_ref, image, error, kind, \
-    external, build_stats, \
+    external, build_stats, image_digest, image_bytes, built_node_id, attempts, \
     to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at, \
-    to_char(finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS finished_at";
+    to_char(finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS finished_at, \
+    to_char(image_purged_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS image_purged_at";
 
 fn to_workload(row: &Row) -> Result<Workload, Error> {
     let spec: serde_json::Value = row.get("spec");
@@ -89,6 +90,11 @@ fn to_release(row: &Row, log: Option<String>) -> Release {
         kind: row.get("kind"),
         external: row.get("external"),
         build_stats: row.get("build_stats"),
+        image_digest: row.get("image_digest"),
+        image_bytes: row.get("image_bytes"),
+        built_node_id: row.get("built_node_id"),
+        attempts: row.get("attempts"),
+        image_purged_at: row.get("image_purged_at"),
         log,
     }
 }
@@ -179,28 +185,33 @@ pub async fn enqueue_build(
     workload_id: &str,
     git_ref: Option<&str>,
 ) -> Result<Release, Error> {
-    enqueue_build_with_token(client, workload_id, git_ref, None).await
+    enqueue_build_with_token(client, workload_id, git_ref, None, None).await
 }
 
 /// [`enqueue_build`] for a private repository: `git_token` is kept for an hour in
 /// `engine.release_credentials` (not on the release), read for the clone and deleted right after
-/// it, or when the release ends or is cancelled.
+/// it, or when the release ends or is cancelled. `client_request_id` is the caller's idempotency
+/// key: a second insert with the same key for the workload fails with a unique violation (the
+/// caller looks the first release up with [`release_by_request_id`]).
 pub async fn enqueue_build_with_token(
     client: &Client,
     workload_id: &str,
     git_ref: Option<&str>,
     git_token: Option<&str>,
+    client_request_id: Option<&str>,
 ) -> Result<Release, Error> {
     let sql = format!(
-        "INSERT INTO engine.releases (workload_id, status, source_ref)
-         VALUES ($1, 'queued', $2) RETURNING {RELEASE_COLUMNS}"
+        "INSERT INTO engine.releases (workload_id, status, source_ref, client_request_id)
+         VALUES ($1, 'queued', $2, $3) RETURNING {RELEASE_COLUMNS}"
     );
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 3] =
+        [&workload_id, &git_ref, &client_request_id];
     let Some(token) = git_token else {
-        return Ok(to_release(&client.query_one(&sql, &[&workload_id, &git_ref]).await?, None));
+        return Ok(to_release(&client.query_one(&sql, &params).await?, None));
     };
     client.batch_execute("BEGIN").await?;
     let result = async {
-        let row = client.query_one(&sql, &[&workload_id, &git_ref]).await?;
+        let row = client.query_one(&sql, &params).await?;
         store_git_token(client, row.get("id"), token).await?;
         Ok::<_, tokio_postgres::Error>(row)
     }
@@ -369,11 +380,37 @@ pub async fn enqueue_image(
     image: &str,
     origin: &str,
 ) -> Result<Release, Error> {
+    enqueue_image_keyed(client, workload_id, image, origin, None).await
+}
+
+/// [`enqueue_image`] with the caller's idempotency key (see [`enqueue_build_with_token`]).
+pub async fn enqueue_image_keyed(
+    client: &Client,
+    workload_id: &str,
+    image: &str,
+    origin: &str,
+    client_request_id: Option<&str>,
+) -> Result<Release, Error> {
     let sql = format!(
-        "INSERT INTO engine.releases (workload_id, status, source_ref, image)
-         VALUES ($1, 'built', $2, $3) RETURNING {RELEASE_COLUMNS}"
+        "INSERT INTO engine.releases (workload_id, status, source_ref, image, client_request_id)
+         VALUES ($1, 'built', $2, $3, $4) RETURNING {RELEASE_COLUMNS}"
     );
-    Ok(to_release(&client.query_one(&sql, &[&workload_id, &origin, &image]).await?, None))
+    let row = client.query_one(&sql, &[&workload_id, &origin, &image, &client_request_id]).await?;
+    Ok(to_release(&row, None))
+}
+
+/// The release a deploy request with this key already created, if any.
+pub async fn release_by_request_id(
+    client: &Client,
+    workload_id: &str,
+    client_request_id: &str,
+) -> Result<Option<Release>, Error> {
+    let sql = format!(
+        "SELECT {RELEASE_COLUMNS} FROM engine.releases
+         WHERE workload_id = $1 AND client_request_id = $2"
+    );
+    let row = client.query_opt(&sql, &[&workload_id, &client_request_id]).await?;
+    Ok(row.map(|row| to_release(&row, None)))
 }
 
 pub async fn list_releases(
@@ -406,7 +443,9 @@ pub async fn get_release(
 }
 
 /// The release a rollback would redeploy: `requested` when given (it must have run before),
-/// otherwise the most recent superseded one.
+/// otherwise the most recent superseded one. A release whose image the pruner removed
+/// (`image_purged_at`) is never offered: asking for it, or having only such releases, gives `None`
+/// here instead of a failed deploy later.
 pub async fn rollback_target(
     client: &Client,
     workload_id: &str,
@@ -415,6 +454,7 @@ pub async fn rollback_target(
     let sql = format!(
         "SELECT {RELEASE_COLUMNS} FROM engine.releases
          WHERE workload_id = $1 AND kind = 'normal' AND COALESCE(image, '') <> ''
+           AND image_purged_at IS NULL
            AND (($2::bigint IS NULL AND status = 'superseded')
              OR ($2::bigint IS NOT NULL AND id = $2 AND status IN ('live', 'superseded')))
          ORDER BY id DESC LIMIT 1"
@@ -612,6 +652,38 @@ pub async fn take_compose_purge(client: &Client, workload_id: &str) -> Result<bo
         .execute("DELETE FROM engine.compose_purge WHERE workload_id = $1", &[&workload_id])
         .await?
         > 0)
+}
+
+/// Stamps a node as seen now and records its disk (`None`: not measurable, stored as unknown).
+/// `false` when there is no such node row.
+pub async fn touch_node(
+    client: &Client,
+    id: &str,
+    disk_total_bytes: Option<i64>,
+    disk_free_bytes: Option<i64>,
+) -> Result<bool, Error> {
+    Ok(client
+        .execute(
+            "UPDATE engine.nodes SET disk_total_bytes = $2, disk_free_bytes = $3, last_seen_at = now()
+             WHERE id = $1",
+            &[&id, &disk_total_bytes, &disk_free_bytes],
+        )
+        .await?
+        > 0)
+}
+
+/// Records that the image tags in `images` were removed from the node: every release that points
+/// at one of them (a restart or rollback release shares its tag with the release it copied) gets
+/// `image_purged_at`, so a rollback is not offered a release that cannot start. Returns the number
+/// of releases marked.
+pub async fn mark_images_purged(client: &Client, images: &[String]) -> Result<u64, Error> {
+    Ok(client
+        .execute(
+            "UPDATE engine.releases SET image_purged_at = now()
+             WHERE image = ANY($1) AND image_purged_at IS NULL",
+            &[&images],
+        )
+        .await?)
 }
 
 /// Releases being built right now. An image that was just built may not be recorded yet, so image
