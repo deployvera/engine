@@ -348,7 +348,7 @@ async fn the_copy_resumes_repeats_cheaply_keeps_no_secret_and_draws_the_pages_al
         assert!(!read.get(&log).await.contains("building 5"));
         assert!(!read.get(&path("deployments")).await.contains("Derleme kaydı"));
 
-        let access = ui.until("/access?days=7", "321 requests").await;
+        let access = ui.until("/access?days=7", "321 istek").await;
         assert!(access.contains("2026-12-01 12:00 UTC tarihli son rapordan"), "{access}");
         assert!(ui.until(&path("traffic"), "321").await.contains("son rapordan"));
         let panel = ui.get("/coolify").await;

@@ -317,17 +317,17 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
     else {
         unreachable!()
     };
-    assert!(status_page.contains("controller") && status_page.contains("Summary"));
+    assert!(status_page.contains("Denetleyici") && status_page.contains("Özet"));
     assert!(list_page.contains(&format!("href=\"/workloads/{id}\"")));
     assert!(
-        list_page.contains("<option value=\"engine\">engine</option>"),
+        list_page.contains("<option value=\"engine\">motor</option>"),
         "the one table with filters"
     );
     assert!(!list_page.contains("loading"), "no Coolify configured: nothing to wait for");
     // The access map and the Coolify detail need their upstreams; without them they say so, or 404.
     let access = ui.get("/access", Some(&cookie)).await;
     assert_eq!(access.status(), StatusCode::OK);
-    assert!(access.text().await.unwrap().contains("not configured"));
+    assert!(access.text().await.unwrap().contains("tanımlı değil"));
     assert_eq!(
         ui.get("/workloads/coolify/not-a-uuid", Some(&cookie)).await.status(),
         StatusCode::NOT_FOUND
@@ -697,7 +697,7 @@ async fn host_pages_show_the_snapshot_and_actions_are_checked_queued_and_audited
     let free = ui.get(&format!("/host/c/{web}"), Some(&cookie)).await.text().await.unwrap();
     assert!(free.contains("value=\"restart\"") && !free.contains(XSS));
     let locked = ui.get(&format!("/host/c/{proxy}"), Some(&cookie)).await.text().await.unwrap();
-    assert!(locked.contains("protected") && !locked.contains("value=\"restart\""));
+    assert!(locked.contains("korumalı") && !locked.contains("value=\"restart\""));
     assert_eq!(ui.get("/host/c/not-an-id", Some(&cookie)).await.status(), StatusCode::NOT_FOUND);
 
     // CSRF is required; a wrong typed name, a protected name and a read-only token are refused.
@@ -727,16 +727,19 @@ async fn host_pages_show_the_snapshot_and_actions_are_checked_queued_and_audited
     assert_eq!((mine.action.as_str(), mine.container_id.as_str()), ("restart", web));
     contract::host::finish_action(&db, mine.id, "done", Some("restarted")).await.unwrap();
     let history = ui.get("/host/actions", Some(&cookie)).await.text().await.unwrap();
-    assert!(history.contains("restarted") && history.contains("refused"));
+    assert!(history.contains("restarted") && history.contains("Reddedildi"));
     assert!(rows_at(&db, "/host/actions").await > 0, "audited in the usual log");
 
     // Coolify and the owner lookup are not configured here: the pages say so instead of failing.
     for path in ["/coolify", "/verify"] {
         let body = ui.get(path, Some(&cookie)).await.text().await.unwrap();
-        assert!(body.contains("not configured"), "{path}");
+        assert!(body.contains("tanımlı değil"), "{path}");
     }
     let server_page = ui.get("/server", Some(&cookie)).await.text().await.unwrap();
-    assert!(server_page.contains("collected") && !server_page.contains("stale"), "{server_page}");
+    assert!(
+        server_page.contains("sn önce toplandı") && !server_page.contains("eski veri"),
+        "{server_page}"
+    );
     assert!(server_page.contains("&lt;b&gt;box&lt;/b&gt;") && !server_page.contains("<b>box"));
     assert!(
         server_page.contains("value=\"prune-builder\"")
@@ -805,7 +808,7 @@ async fn host_pages_show_the_snapshot_and_actions_are_checked_queued_and_audited
     let cookie = guarded.session(token["token"].as_str().unwrap()).await;
     let csrf = csrf_of(&guarded.get("/host/actions", Some(&cookie)).await.text().await.unwrap());
     let page = guarded.get(&format!("/host/c/{web}"), Some(&cookie)).await.text().await.unwrap();
-    assert!(page.contains("part of the platform itself") && !page.contains("value=\"restart\""));
+    assert!(page.contains("platformun kendi parçası") && !page.contains("value=\"restart\""));
     let refused = act(&guarded, &cookie, Some(&csrf), web, "restart", "web-app").await;
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     let accepted = act(&guarded, &cookie, Some(&csrf), other, "restart", "other-app").await;

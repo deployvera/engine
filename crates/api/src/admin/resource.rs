@@ -23,7 +23,6 @@ use contract::host::{Container, Snapshot, is_resource_uuid};
 use serde::Deserialize;
 use std::fmt::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
 
 #[derive(Deserialize)]
 pub struct DetailQuery {
@@ -140,7 +139,7 @@ pub async fn coolify_detail(
     let writer = me.actor.allows(Scope::Admin)
         && !admin.protected.contains(&uuid)
         && data.applications.iter().any(|a| a.get("uuid") == Some(&uuid));
-    let grant = admin.sessions().grant(&me.id, Instant::now());
+    let grant = admin.control.grant(&admin, &me);
     let mut access = match (admin.control.enabled(), &grant) {
         (false, _) => Access::Off,
         (true, None) => Access::Locked,

@@ -8,7 +8,7 @@
 
 use crate::runtime::{Instance, Runtime};
 use crate::sleep::start_and_check;
-use crate::swap::{Plan, STOP_GRACE, start_and_wait};
+use crate::swap::{Plan, Probe, STOP_GRACE, start_and_wait};
 use crate::work::{Ctx, go_live, sync_routes, text};
 use builder::Log;
 use contract::model::{Spec, Workload};
@@ -106,9 +106,12 @@ async fn replace<R: Runtime>(
     }
     // `start` refuses while any container that is not stopped mounts one of the volumes.
     let started = start_and_wait(ctx.runtime, plan, log).await?;
-    let upstream = started
-        .route_upstream(workload.spec.client_ip_mode)
-        .ok_or("the container has no published port")?;
+    let upstream = match started.route_upstream(workload.spec.client_ip_mode) {
+        Some(upstream) => upstream,
+        // A database publishes no port; it has no hosts, so no route is written.
+        None if workload.spec.database.is_some() => String::new(),
+        None => return Err("the container has no published port".into()),
+    };
     go_live(ctx.client, &workload.id, release, image, &upstream).await?;
     let _ = log.send("traffic moved to the new container".to_owned());
     Ok(())
@@ -123,7 +126,8 @@ async fn go_back<R: Runtime>(ctx: &Ctx<'_, R>, id: &str, log: &Log) -> Result<()
     let Some(kept) = restore(ctx, &workload).await? else { return Ok(()) };
     let health = &workload.spec.health;
     let timeout = Duration::from_secs(health.timeout_seconds);
-    let healthy = start_and_check(ctx.runtime, &kept, &health.path, timeout).await;
+    let probe = Probe::of(&workload.spec);
+    let healthy = start_and_check(ctx.runtime, &kept, &probe, timeout).await;
     // Routed either way: it is the live release, and the only one there is.
     if let Some(upstream) = kept.route_upstream(workload.spec.client_ip_mode) {
         sync_routes(ctx.client, id, &workload.hosts, &[upstream]).await?;

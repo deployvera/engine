@@ -139,16 +139,44 @@ pub async fn get_workload(client: &Client, id: &str) -> Result<Option<Workload>,
 }
 
 pub async fn create_workload(client: &Client, new: &NewWorkload) -> Result<Workload, Error> {
+    create_workload_with_env(client, new, &[]).await
+}
+
+/// [`create_workload`] with runtime variables, in one statement: a database never exists without
+/// its password.
+pub async fn create_workload_with_env(
+    client: &Client,
+    new: &NewWorkload,
+    env: &[(String, String)],
+) -> Result<Workload, Error> {
+    let (keys, values): (Vec<&str>, Vec<&str>) =
+        env.iter().map(|(key, value)| (key.as_str(), value.as_str())).unzip();
     let spec = to_json(&new.spec)?;
     let source = new.source.as_ref().map(to_json).transpose()?;
     let sql = format!(
-        "INSERT INTO engine.workloads (id, image, replicas, node_id, port, hosts, spec, source)
-         VALUES ($1, '', $2, $3, $4, $5, $6, $7) RETURNING {WORKLOAD_COLUMNS}"
+        "WITH created AS (
+             INSERT INTO engine.workloads (id, image, replicas, node_id, port, hosts, spec, source)
+             VALUES ($1, '', $2, $3, $4, $5, $6, $7) RETURNING *),
+         variables AS (
+             INSERT INTO engine.workload_env (workload_id, key, value, scope)
+             SELECT created.id, v.key, v.value, 'runtime'
+             FROM created, unnest($8::text[], $9::text[]) AS v(key, value))
+         SELECT {WORKLOAD_COLUMNS} FROM created"
     );
     let row = client
         .query_one(
             &sql,
-            &[&new.id, &new.replicas, &new.node_id, &new.port, &new.hosts, &spec, &source],
+            &[
+                &new.id,
+                &new.replicas,
+                &new.node_id,
+                &new.port,
+                &new.hosts,
+                &spec,
+                &source,
+                &keys,
+                &values,
+            ],
         )
         .await?;
     to_workload(&row)
@@ -179,6 +207,19 @@ pub async fn update_workload(
 /// controller removes its containers afterwards. Returns whether it existed.
 pub async fn delete_workload(client: &Client, id: &str) -> Result<bool, Error> {
     Ok(client.execute("DELETE FROM engine.workloads WHERE id = $1", &[&id]).await? > 0)
+}
+
+/// The workloads that link to the database `id`.
+pub async fn linked_by(client: &Client, id: &str) -> Result<Vec<String>, Error> {
+    let rows = client
+        .query(
+            "SELECT id FROM engine.workloads
+             WHERE spec->'databases' @> jsonb_build_array(jsonb_build_object('id', $1::text))
+             ORDER BY id",
+            &[&id],
+        )
+        .await?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
 }
 
 /// Queues a build from the workload's source. `git_ref` overrides the configured ref.
@@ -833,8 +874,9 @@ pub struct SleepState {
     pub wildcard: bool,
 }
 
-/// Sets (or, with `None`, removes) the sleep policy. Starts the idle clock; does not touch
-/// `generation`, so nothing is redeployed. `false` when the workload does not exist.
+/// Sets (or, with `None`, removes) the sleep policy. A database never sleeps: nothing would wake it. Starts the idle clock; does not touch
+/// `generation`, so nothing is redeployed. `false` when the workload does not exist or is a
+/// database.
 pub async fn set_sleep_policy(
     client: &Client,
     id: &str,
@@ -843,7 +885,7 @@ pub async fn set_sleep_policy(
     Ok(client
         .execute(
             "UPDATE engine.workloads SET sleep_after_secs = $2, last_active_at = now()
-             WHERE id = $1",
+             WHERE id = $1 AND ($2::integer IS NULL OR spec->'database' IS NULL)",
             &[&id, &sleep_after_secs],
         )
         .await?

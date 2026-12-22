@@ -8,11 +8,12 @@ use super::inventory::{bar, flag};
 use super::owners::Owner;
 use super::pages::esc;
 use super::traffic::{Report, Stat};
+use super::ui::card;
 use std::collections::HashMap;
 use std::fmt::Write;
 
 fn rate(part: u64, whole: u64) -> String {
-    if whole == 0 { "-".to_owned() } else { format!("{:.1}%", part as f64 * 100.0 / whole as f64) }
+    if whole == 0 { "-".to_owned() } else { format!("%{:.1}", part as f64 * 100.0 / whole as f64) }
 }
 
 /// The access map: totals, the world map and countries, the busiest resources (of one country when
@@ -27,24 +28,24 @@ pub fn access_page(
 ) -> String {
     let mut out = String::from("<div class=\"tabs\">");
     for d in super::traffic::RANGES {
-        let label = if d == 1 { "24 h".to_owned() } else { format!("{d} d") };
+        let label = if d == 1 { "24 saat".to_owned() } else { format!("{d} gün") };
         let on = if d == days { " class=\"on\"" } else { "" };
         let _ = write!(out, "<a{on} href=\"/access?days={d}\">{label}</a>");
     }
     out.push_str("</div>");
     let _ = write!(
         out,
-        "<p>{} requests \u{b7} {} unique IPs</p>",
+        "<p>{} istek \u{b7} {} tekil IP</p>",
         report.totals.requests, report.totals.unique_ips
     );
-    out.push_str("<h2>Countries</h2>");
-    out.push_str(&super::geomap::countries_section(
+    let map = super::geomap::countries_section(
         days,
         &report.totals.countries,
         report.totals.requests,
         server,
         country,
-    ));
+    );
+    out.push_str(&card("Ülkeler", "", &map));
     let names: HashMap<&str, (&str, &str)> = data
         .applications
         .iter()
@@ -66,27 +67,23 @@ pub fn access_page(
         .collect();
     ranked.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(b.0)));
     let top = ranked.first().map_or(0, |r| r.2);
-    match country {
-        Some(c) => {
-            let _ = write!(
-                out,
-                "<h2>Busiest resources from {} {}</h2><p><a href=\"/access?days={days}\">All countries</a></p>",
-                flag(c),
-                esc(c)
-            );
-        }
-        None => out.push_str("<h2>Busiest resources</h2>"),
-    }
-    out.push_str("<table><tr><th>Resource</th><th>Owner</th><th>Requests</th><th></th><th>4xx</th><th>5xx</th><th>Avg</th><th>Last request</th></tr>");
+    let (title, mut busiest) = match country {
+        Some(c) => (
+            format!("En yoğun kaynaklar: {} {}", flag(c), esc(c)),
+            format!("<p><a href=\"/access?days={days}\">Tüm ülkeler</a></p>"),
+        ),
+        None => ("En yoğun kaynaklar".to_owned(), String::new()),
+    };
+    busiest.push_str("<table><tr><th>Kaynak</th><th>Sahibi</th><th>İstek</th><th></th><th>4xx</th><th>5xx</th><th>Ortalama</th><th>Son istek</th></tr>");
     for (uuid, s, n) in ranked.iter().take(20) {
         let (name, kind) = names.get(uuid.as_str()).copied().unwrap_or((uuid.as_str(), "?"));
         let owner = owners.get(*uuid).map_or("-".to_owned(), |o| o.customer.clone());
         let _ = write!(
-            out,
+            busiest,
             "<tr><td><a class=\"mono\" href=\"/workloads/coolify/{}\">{}</a> <span class=\"meta\">{}</span></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.0} ms</td><td class=\"meta\">{}</td></tr>",
             esc(uuid),
             esc(name),
-            kind,
+            super::inventory::kind_label(kind),
             esc(&owner),
             n,
             bar(*n, top),
@@ -96,7 +93,8 @@ pub fn access_page(
             esc(s.last_request_at.as_deref().unwrap_or("-"))
         );
     }
-    out.push_str("</table>");
+    busiest.push_str("</table>");
+    out.push_str(&card(&title, "", &busiest));
     let mut by_customer: HashMap<String, (u64, u64, u64)> = HashMap::new();
     for (uuid, s) in &report.traffic {
         let customer =
@@ -109,10 +107,12 @@ pub fn access_page(
     let mut customers: Vec<_> = by_customer.into_iter().collect();
     customers.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
     let cmax = customers.first().map_or(0, |c| c.1.0);
-    out.push_str("<h2>By customer</h2><table><tr><th>Customer</th><th>Requests</th><th></th><th>4xx</th><th>5xx</th></tr>");
+    let mut rollup = String::from(
+        "<table><tr><th>Müşteri</th><th>İstek</th><th></th><th>4xx</th><th>5xx</th></tr>",
+    );
     for (customer, (requests, s4, s5)) in customers.iter().take(50) {
         let _ = write!(
-            out,
+            rollup,
             "<tr><td>{}</td><td>{requests}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             esc(customer),
             bar(*requests, cmax),
@@ -120,7 +120,8 @@ pub fn access_page(
             rate(*s5, *requests)
         );
     }
-    out.push_str("</table>");
+    rollup.push_str("</table>");
+    out.push_str(&card("Müşteriye göre", "", &rollup));
     out
 }
 
@@ -140,9 +141,12 @@ mod tests {
             html.contains("class=\"on\" href=\"/access?days=7\"")
                 && html.contains("shop &lt;b&gt;")
         );
-        assert!(html.contains("<svg") && html.contains("unknown country"), "the map and its notes");
-        assert!(html.contains("5.0%") && html.contains("1.0%"), "4xx and 5xx rates");
-        assert!(html.contains("By customer") && html.contains("DV-1"));
+        assert!(
+            html.contains("<svg") && html.contains("ülkesi bilinmeyen"),
+            "the map and its notes"
+        );
+        assert!(html.contains("%5.0") && html.contains("%1.0"), "4xx and 5xx rates");
+        assert!(html.contains("Müşteriye göre") && html.contains("DV-1"));
         assert_eq!(flag("TR"), "\u{1f1f9}\u{1f1f7}");
         assert_eq!(flag("<b>"), "\u{1f310}");
     }
@@ -150,12 +154,12 @@ mod tests {
     #[test]
     fn a_picked_country_lists_the_resources_that_saw_requests_from_it() {
         let html = access_page(7, &report(), &data(), &owners(), None, Some("TR"));
-        assert!(html.contains("Busiest resources from \u{1f1f9}\u{1f1f7} TR"));
+        assert!(html.contains("En yoğun kaynaklar: \u{1f1f9}\u{1f1f7} TR"));
         assert!(html.contains("<td>150</td>"), "its requests from there, not all 200");
-        assert!(html.contains("5.0%"), "rates stay those of all the resource's requests");
+        assert!(html.contains("%5.0"), "rates stay those of all the resource's requests");
         assert!(html.contains("class=\"c l5 sel\"") || html.contains("class=\"c l4 sel\""));
         let none = access_page(7, &report(), &data(), &owners(), None, Some("FR"));
         assert!(!none.contains("shop &lt;b&gt;"), "nothing came from there");
-        assert!(none.contains("All countries"));
+        assert!(none.contains("Tüm ülkeler"));
     }
 }

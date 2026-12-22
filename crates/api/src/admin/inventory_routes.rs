@@ -75,7 +75,6 @@ pub async fn workloads(
     let found = admin.coolify.get_now(false).await;
     let data = coolify_data(&found);
     let mut notes = coolify_notes(&found);
-    let (snapshot, _) = current(&admin).await?;
     let (owners, traffic) = match &data {
         Some(data) => {
             let resolved = admin.owners.resolve(&resource_uuids(data)).await;
@@ -85,11 +84,11 @@ pub async fn workloads(
                     Some(report)
                 }
                 Traffic::Loading => {
-                    notes.push("Traffic numbers are loading.".to_owned());
+                    notes.push("Trafik sayıları yükleniyor.".to_owned());
                     None
                 }
                 Traffic::Failed(error) => {
-                    notes.push(format!("Traffic numbers unavailable: {error}."));
+                    notes.push(format!("Trafik sayıları alınamadı: {error}."));
                     None
                 }
                 Traffic::Disabled => None,
@@ -98,7 +97,7 @@ pub async fn workloads(
         }
         None => (HashMap::new(), None),
     };
-    let rows = inventory::rows(&list, data.as_deref(), &snapshot, &owners, traffic.as_deref());
+    let rows = inventory::rows(&list, data.as_deref(), &owners, traffic.as_deref());
     let customers = rows.iter().map(|r| r.customer.clone()).filter(|c| !c.is_empty()).collect();
     let filter = inventory::Filter {
         customer: capped(query.customer, 40),
@@ -111,7 +110,7 @@ pub async fn workloads(
     let shown = inventory::apply(rows, &filter);
     let mut body = loading_body(&notes, matches!(found, super::coolify::Fetched::Loading));
     if me.actor.allows(crate::access::Scope::Write) {
-        body.push_str("<p><a href=\"/workloads/new\">New workload</a></p>");
+        body.push_str("<p><a class=\"btn primary\" href=\"/workloads/new\">Yeni uygulama</a></p>");
     }
     body.push_str(&inventory::workloads_page(
         &shown,
@@ -121,7 +120,7 @@ pub async fn workloads(
         traffic.is_some(),
     ));
     body.push_str(&pages::shadow_section(&shadow));
-    Ok(page(&me, "workloads", "Workloads", &body))
+    Ok(page(&me, "workloads", "Tüm kaynaklar", &body))
 }
 
 #[derive(Deserialize)]
@@ -139,7 +138,10 @@ pub async fn access(
 ) -> Result<Response, Response> {
     let days = query.days.filter(|d| traffic::RANGES.contains(d)).unwrap_or(1);
     if !admin.traffic.enabled() {
-        let note = vec!["The traffic endpoint is not configured (it is derived from DEPLOYVERA_OWNER_LOOKUP_URL).".to_owned()];
+        let note = vec![
+            "Trafik servisi tanımlı değil (adresi DEPLOYVERA_OWNER_LOOKUP_URL'den gelir)."
+                .to_owned(),
+        ];
         return Ok(page(&me, "access", "Erişim", &loading_body(&note, false)));
     }
     let found = admin.coolify.get_now(false).await;
@@ -203,7 +205,7 @@ async fn join(admin: &Admin) -> Result<Joined, Response> {
             Some(report)
         }
         (Some(_), Traffic::Failed(error)) => {
-            notes.push(format!("Traffic numbers unavailable: {error}."));
+            notes.push(format!("Trafik sayıları alınamadı: {error}."));
             None
         }
         _ => None,
@@ -228,7 +230,7 @@ pub async fn customers(
     Query(query): Query<CustomersQuery>,
 ) -> Result<Response, Response> {
     let j = join(&admin).await?;
-    let rows = inventory::rows(&[], j.data.as_deref(), &j.snapshot, &j.owners, j.day.as_deref());
+    let rows = inventory::rows(&[], j.data.as_deref(), &j.owners, j.day.as_deref());
     let all = super::customers::collect(&j.snapshot, &j.owners);
     let mut body = loading_body(&j.notes, j.loading);
     body.push_str(&super::customers::index_page(
@@ -238,7 +240,7 @@ pub async fn customers(
         &capped(query.sort, 12),
         query.dir.as_deref() == Some("desc"),
     ));
-    Ok(page(&me, "customers", "Customers", &body))
+    Ok(page(&me, "customers", "Müşteriler", &body))
 }
 
 pub async fn customer(
@@ -254,7 +256,7 @@ pub async fn customer(
     let Some(c) = all.get(&code) else {
         return Err(not_found(&me));
     };
-    let rows = inventory::rows(&[], j.data.as_deref(), &j.snapshot, &j.owners, j.day.as_deref());
+    let rows = inventory::rows(&[], j.data.as_deref(), &j.owners, j.day.as_deref());
     let web = j.data.as_deref().map(web_uuids).unwrap_or_default();
     let week = match admin.traffic.get_now(&web, 7) {
         Traffic::Ok(report) => Some(report),
@@ -285,12 +287,12 @@ pub async fn search(
 ) -> Result<Response, Response> {
     let j = join(&admin).await?;
     let q = bare(query.q);
-    let rows = inventory::rows(&[], j.data.as_deref(), &j.snapshot, &j.owners, None);
+    let rows = inventory::rows(&[], j.data.as_deref(), &j.owners, None);
     let all = super::customers::collect(&j.snapshot, &j.owners);
     let apps = super::customers::directory(j.data.as_deref());
     let mut body = loading_body(&j.notes, j.loading);
     body.push_str(&super::customers::search_page(&q, &all, &rows, &j.snapshot, &j.owners, &apps));
-    Ok(page(&me, "customers", "Search", &body))
+    Ok(page(&me, "customers", "Ara", &body))
 }
 
 #[derive(Deserialize)]
@@ -324,7 +326,7 @@ pub async fn canvas_view(
     let snapshot = match current(admin).await {
         Ok((snapshot, _)) => snapshot,
         Err(_) => {
-            notes.push("The host snapshot is not available: containers are left out.".to_owned());
+            notes.push("Sunucu anlık görüntüsü yok: konteynerler gösterilmiyor.".to_owned());
             contract::host::Snapshot { containers: Vec::new(), facts: None, detail_age_secs: None }
         }
     };

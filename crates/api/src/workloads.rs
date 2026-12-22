@@ -8,7 +8,9 @@ use crate::error::ApiError;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
-use contract::model::{Source, Spec, Workload, is_engine_image, valid_host, valid_workload_id};
+use contract::model::{
+    DatabaseEngine, Source, Spec, Workload, is_engine_image, valid_host, valid_workload_id,
+};
 use contract::store::{self, NewWorkload, WorkloadPatch};
 use serde::Deserialize;
 use tokio_postgres::Client;
@@ -19,7 +21,8 @@ fn one() -> i32 {
     1
 }
 
-#[derive(Debug, Deserialize)]
+// No `Debug`: the body can hold a database password.
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateBody {
     id: String,
@@ -32,6 +35,8 @@ pub struct CreateBody {
     spec: Spec,
     #[serde(default = "one")]
     replicas: i32,
+    /// Databases only, write-only; generated when left out.
+    password: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -61,6 +66,86 @@ fn check_replicas(replicas: Option<i32>) -> Result<(), ApiError> {
         }
         _ => Ok(()),
     }
+}
+
+/// A database runs the engine's own image on its own port and has no hosts. Fills in the port and
+/// the source; refuses anything that says otherwise.
+fn check_database(
+    spec: &Spec,
+    source: &mut Option<Source>,
+    hosts: &[String],
+    port: &mut Option<i32>,
+) -> Result<(), ApiError> {
+    let Some(database) = &spec.database else { return Ok(()) };
+    let image = Source::Image { image: database.image() };
+    let engine_port = i32::from(database.port());
+    if !hosts.is_empty() {
+        return Err(ApiError::bad_request("a database has no hosts"));
+    }
+    if source.as_ref().is_some_and(|given| *given != image) {
+        return Err(ApiError::bad_request("the engine sets a database's source: leave it out"));
+    }
+    if port.is_some_and(|given| given != engine_port) {
+        return Err(ApiError::bad_request("the engine sets a database's port: leave it out"));
+    }
+    *source = Some(image);
+    *port = Some(engine_port);
+    Ok(())
+}
+
+/// Every linked id must be a managed database. Whether app and database belong to the same owner
+/// is the platform's to check; a runtime token at least stays within `dv-*`.
+async fn check_links(client: &Client, spec: &Spec, runtime_only: bool) -> Result<(), ApiError> {
+    for link in &spec.databases {
+        if runtime_only && !link.id.starts_with(RUNTIME_PREFIX) {
+            return Err(ApiError::forbidden_because(
+                "this token may only link databases named dv-*".to_owned(),
+            ));
+        }
+        let found = store::get_workload(client, &link.id).await?;
+        if !found.is_some_and(|workload| workload.spec.database.is_some()) {
+            return Err(ApiError::bad_request(format!(
+                "spec.databases: {:?} is not a managed database",
+                link.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The variables a new database starts with. The password is never echoed, also not in an error.
+fn database_env(spec: &Spec, password: Option<String>) -> Result<Vec<(String, String)>, ApiError> {
+    let Some(database) = &spec.database else {
+        return match password {
+            Some(_) => Err(ApiError::bad_request("password is only for databases")),
+            None => Ok(Vec::new()),
+        };
+    };
+    let password = match password {
+        // Characters that need no quoting in a Redis configuration or a connection URL.
+        Some(given)
+            if (16..=128).contains(&given.len())
+                && given.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b)) =>
+        {
+            given
+        }
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "password must be 16 to 128 letters, digits, '-', '_', '.' or '~'",
+            ));
+        }
+        None => {
+            let mut bytes = [0u8; 24];
+            getrandom::fill(&mut bytes).map_err(ApiError::internal)?;
+            bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+        }
+    };
+    let mut env = vec![(database.password_key().to_owned(), password)];
+    if database.engine == DatabaseEngine::Postgres {
+        env.push(("POSTGRES_DB".into(), "postgres".into()));
+        env.push(("POSTGRES_USER".into(), "postgres".into()));
+    }
+    Ok(env)
 }
 
 /// Lowercases, drops one trailing dot (`example.com.` is stored as `example.com`) and validates
@@ -282,6 +367,9 @@ fn check_shadow_create(body: &CreateBody) -> Result<(), ApiError> {
     if !body.hosts.is_empty() {
         return refuse("a shadow workload cannot have hosts");
     }
+    if !body.spec.databases.is_empty() {
+        return refuse("a shadow workload cannot link databases");
+    }
     check_shadow_source(body.source.as_ref())
 }
 
@@ -315,12 +403,15 @@ pub async fn create(
     }
     check_port(body.port)?;
     check_replicas(Some(body.replicas))?;
+    body.spec.apply_database();
     body.spec.validate().map_err(ApiError::bad_request)?;
     if let Some(source) = &body.source {
         check_source(source, app.allow_local_sources)?;
     }
     check_static(&body.spec, body.source.as_ref())?;
     let hosts = check_hosts(body.hosts)?;
+    check_database(&body.spec, &mut body.source, &hosts, &mut body.port)?;
+    let env = database_env(&body.spec, body.password)?;
     check_compose(&mut body.spec, body.source.as_ref(), &hosts, body.port)?;
     check_noindex_hosts(&body.spec, &hosts)?;
 
@@ -328,6 +419,7 @@ pub async fn create(
     let _room = app.admission_lock.lock().await;
     ensure_hosts_free(&client, &body.id, &hosts).await?;
     ensure_hosts_free(&client, &body.id, &compose_hosts(&body.spec)).await?;
+    check_links(&client, &body.spec, runtime.is_some()).await?;
     if body.replicas > 0 {
         let after = app.node.footprint(&body.spec);
         app.node.admit(&client, &body.id, None, Footprint::default(), after).await?;
@@ -341,7 +433,7 @@ pub async fn create(
         replicas: body.replicas,
         node_id: None,
     };
-    let workload = store::create_workload(&client, &new).await.map_err(|error| {
+    let workload = store::create_workload_with_env(&client, &new, &env).await.map_err(|error| {
         if error.is_unique_violation() {
             ApiError::conflict("a workload with this id already exists")
         } else {
@@ -354,6 +446,7 @@ pub async fn create(
 pub async fn update(
     State(app): State<AppState>,
     Extension(actor): Extension<Actor>,
+    runtime: Option<Extension<RuntimeOnly>>,
     Path(id): Path<String>,
     Json(mut body): Json<PatchBody>,
 ) -> Result<Json<Workload>, ApiError> {
@@ -366,6 +459,11 @@ pub async fn update(
         if body.source.is_some() {
             check_shadow_source(body.source.as_ref())?;
         }
+        if body.spec.as_ref().is_some_and(|spec| !spec.databases.is_empty()) {
+            return Err(ApiError::forbidden_because(
+                "a shadow workload cannot link databases".to_owned(),
+            ));
+        }
         if body.spec.as_ref().is_some_and(|spec| spec.compose.is_some()) {
             return Err(ApiError::forbidden_because(
                 "a shadow workload cannot use Compose".to_owned(),
@@ -374,7 +472,8 @@ pub async fn update(
     }
     check_port(body.port)?;
     check_replicas(body.replicas)?;
-    if let Some(spec) = &body.spec {
+    if let Some(spec) = &mut body.spec {
+        spec.apply_database();
         spec.validate().map_err(ApiError::bad_request)?;
     }
     if let Some(source) = &body.source {
@@ -391,12 +490,24 @@ pub async fn update(
         // A change to one of these must leave the whole workload consistent.
         let current = load(&client, &id).await?;
         let mut spec = body.spec.clone().unwrap_or_else(|| current.spec.clone());
+        if spec.database != current.spec.database {
+            return Err(ApiError::conflict(
+                "database cannot be added, removed or changed: create a new database and restore",
+            ));
+        }
+        check_database(
+            &spec,
+            &mut body.source.clone(),
+            hosts.as_ref().unwrap_or(&current.hosts),
+            &mut body.port.clone(),
+        )?;
         let source = body.source.as_ref().or(current.source.as_ref());
         let hosts_now = hosts.as_ref().unwrap_or(&current.hosts);
         let port = body.port.or(current.port);
         check_static(&spec, source)?;
         check_compose(&mut spec, source, hosts_now, port)?;
         check_noindex_hosts(&spec, hosts_now)?;
+        check_links(&client, &spec, runtime.is_some()).await?;
         ensure_hosts_free(&client, &id, &compose_hosts(&spec)).await?;
         if body.spec.is_some() {
             body.spec = Some(spec);
@@ -441,6 +552,14 @@ pub async fn remove(
     axum::extract::Query(query): axum::extract::Query<RemoveQuery>,
 ) -> Result<StatusCode, ApiError> {
     let client = app.pool.get().await?;
+    let _room = app.admission_lock.lock().await; // no link can be added while we look
+    let linked = store::linked_by(&client, &id).await?;
+    if !linked.is_empty() {
+        return Err(ApiError::conflict(format!(
+            "this database is linked from {}: remove it from their spec.databases first",
+            linked.join(", ")
+        )));
+    }
     if query.purge {
         load(&client, &id).await?;
         store::request_compose_purge(&client, &id).await?;

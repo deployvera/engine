@@ -42,6 +42,10 @@ fn spec(name: &str, read_only: bool, user: Option<&str>) -> ContainerSpec {
         read_only,
         user: user.map(str::to_owned),
         volumes: vec![],
+        command: None,
+        shm_bytes: None,
+        publish: true,
+        networks: Vec::new(),
     }
 }
 

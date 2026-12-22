@@ -264,13 +264,13 @@ impl Traffic {
             .await
             .map_err(|error| error.without_url().to_string())?;
         if !response.status().is_success() {
-            return Err(format!("the traffic endpoint answered {}", response.status()));
+            return Err(format!("trafik servisi {} yanıtı verdi", response.status()));
         }
         let bytes = response.bytes().await.map_err(|error| error.without_url().to_string())?;
         if bytes.len() > MAX_REPLY_BYTES {
-            return Err("the traffic answer is too large".to_owned());
+            return Err("trafik yanıtı çok büyük".to_owned());
         }
-        serde_json::from_slice(&bytes).map_err(|_| "the traffic answer is not valid".to_owned())
+        serde_json::from_slice(&bytes).map_err(|_| "trafik yanıtı geçersiz".to_owned())
     }
 
     /// All uuids, in batches of 500; the batches' totals are added (unique ips are summed, which
@@ -319,7 +319,7 @@ impl Traffic {
                 eprintln!("admin UI: traffic fetch timed out");
                 cache.failed.insert(
                     days,
-                    (Instant::now(), "the traffic endpoint did not answer in time".to_owned()),
+                    (Instant::now(), "trafik servisi zamanında yanıt vermedi".to_owned()),
                 );
             }
         }

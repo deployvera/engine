@@ -90,7 +90,7 @@ fn percent(requests: u64, whole: u64) -> String {
     if whole == 0 {
         "-".to_owned()
     } else {
-        format!("{:.1}%", requests as f64 * 100.0 / whole as f64)
+        format!("%{:.1}", requests as f64 * 100.0 / whole as f64)
     }
 }
 
@@ -135,7 +135,7 @@ pub fn countries_section(
     let max = counts.values().copied().max().unwrap_or(0);
     let whole = if total_requests > 0 { total_requests } else { counts.values().sum() };
     let mut svg = String::from(
-        "<svg viewBox=\"0 0 1000 500\" role=\"group\" aria-label=\"World map: requests by country. The table below has the exact numbers.\">",
+        "<svg viewBox=\"0 0 1000 500\" role=\"group\" aria-label=\"Dünya haritası: ülkelere göre istek. Kesin sayılar alttaki tabloda.\">",
     );
     let mut drawn = Vec::new();
     let mut known = std::collections::HashSet::new();
@@ -148,7 +148,7 @@ pub fn countries_section(
             class.push_str(" sel");
         }
         let title = if requests > 0 {
-            format!("{}: {requests} requests ({})", esc(shape.name), percent(requests, whole))
+            format!("{}: {requests} istek ({})", esc(shape.name), percent(requests, whole))
         } else {
             esc(shape.name)
         };
@@ -172,7 +172,7 @@ pub fn countries_section(
         svg.push_str(&lines(server, &drawn, max));
         let _ = write!(
             svg,
-            "<g class=\"gserver\"><circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"6\"/><circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"2.5\"/><title>This server</title></g>",
+            "<g class=\"gserver\"><circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"6\"/><circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"2.5\"/><title>Bu sunucu</title></g>",
             server.0, server.1, server.0, server.1
         );
     }
@@ -183,7 +183,7 @@ pub fn countries_section(
         countries.iter().filter(|(c, _)| c != "??" && !known.contains(c.as_str())).collect();
     let mut side = String::from("<div class=\"gmside\">");
     if max > 0 {
-        side.push_str("<p class=\"meta\">Requests</p><div class=\"gmkey\"><span>1</span>");
+        side.push_str("<p class=\"meta\">İstek</p><div class=\"gmkey\"><span>1</span>");
         for l in 1..=LEVELS {
             let _ = write!(side, "<i class=\"c l{l}\"></i>");
         }
@@ -191,17 +191,17 @@ pub fn countries_section(
     }
     let _ = write!(
         side,
-        "<p><b>{unknown}</b> <span class=\"meta\">requests from an unknown country ({})</span></p>",
+        "<p><b class=\"mono\">{unknown}</b> <span class=\"meta\">istek ülkesi bilinmeyen yerden ({})</span></p>",
         percent(unknown, whole)
     );
     if !off_map.is_empty() {
-        side.push_str("<p class=\"meta\">Not on the map: ");
+        side.push_str("<p class=\"meta\">Haritada olmayan: ");
         let parts: Vec<String> = off_map.iter().map(|(c, n)| format!("{} {n}", esc(c))).collect();
         side.push_str(&parts.join(", "));
         side.push_str("</p>");
     }
     if server.is_none() {
-        side.push_str("<p class=\"meta\">Set ENGINE_SERVER_LOCATION=lat,lon to draw lines to this server.</p>");
+        side.push_str("<p class=\"meta\">Bu sunucuya çizgi çekmek için ENGINE_SERVER_LOCATION=lat,lon ayarla.</p>");
     }
     side.push_str("</div>");
 
@@ -264,10 +264,10 @@ mod tests {
             let start = html[..at].rfind("class=\"").unwrap() + 7;
             html[start..start + html[start..].find('"').unwrap()].to_owned()
         };
-        assert_eq!(class_of("Turkey: 900 requests (86.4%)"), "c l5");
-        assert!(class_of("Germany: 90 requests").starts_with("c l"));
-        assert_ne!(class_of("Germany: 90 requests"), "c l5");
-        assert_eq!(class_of("Maldives: 9 requests"), "c l2", "a dot for a small state");
+        assert_eq!(class_of("Turkey: 900 istek (%86.4)"), "c l5");
+        assert!(class_of("Germany: 90 istek").starts_with("c l"));
+        assert_ne!(class_of("Germany: 90 istek"), "c l5");
+        assert_eq!(class_of("Maldives: 9 istek"), "c l2", "a dot for a small state");
         assert!(html.contains("<circle class=\"c l2\""));
         assert!(html.contains("href=\"/access?days=7&amp;country=TR\""));
         assert!(html.contains("France</title>") && !html.contains("France: "), "no data, no count");
@@ -276,11 +276,13 @@ mod tests {
     #[test]
     fn unknown_and_unmapped_countries_are_counted_beside_the_map() {
         let html = countries_section(1, &sample(), 1042, None, None);
-        assert!(html.contains("<b>40</b>") && html.contains("unknown country (3.8%)"));
-        assert!(html.contains("Not on the map: AQ 3"));
+        assert!(
+            html.contains("<b class=\"mono\">40</b>") && html.contains("bilinmeyen yerden (%3.8)")
+        );
+        assert!(html.contains("Haritada olmayan: AQ 3"));
         assert!(html.contains("\u{1f1f9}\u{1f1f7}") && html.contains("Turkey"), "table rows");
         let none = countries_section(1, &[], 0, None, None);
-        assert!(none.contains("<b>0</b>") && !none.contains("gmkey"));
+        assert!(none.contains("<b class=\"mono\">0</b>") && !none.contains("gmkey"));
     }
 
     #[test]

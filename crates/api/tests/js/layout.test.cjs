@@ -15,7 +15,7 @@ function board(withServices, customers = 70) {
   const SERVICES = ['Storefront', 'Blog', 'Internal API', 'Staging', 'Docs', 'Portal'];
   const sizes = [1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 5, 5, 6, 8];
   const mk = (id, name, lane, items) => ({ id, name, lane, unk: false, items });
-  ['DeployVera', 'Coolify', 'Host helpers'].forEach((g) => {
+  ['DeployVera', 'Coolify', 'Sunucu yardımcıları'].forEach((g) => {
     const items = [];
     for (let j = 0; j < 6; j++) items.push({ id: g + j, type: j < 5 ? 'container' : 'database', name: g + '-' + j });
     clusters.push(mk('plat:' + g, g, true, items));
@@ -185,7 +185,7 @@ test('services: one labelled block per service holding its projects and database
 
 test('without any service field nothing is grouped and the labels are the plain ones', () => {
   assert.equal(resPlain.boxes.filter((b) => b.cls === 'cvsvc').length, 0);
-  assert.ok(resPlain.boxes.some((b) => b.label === 'Projects') && resPlain.boxes.some((b) => b.label === 'Databases'));
+  assert.ok(resPlain.boxes.some((b) => b.label === 'Projeler') && resPlain.boxes.some((b) => b.label === 'Veritabanları'));
 });
 
 test('the board comes out wide rather than a tall strip', () => {

@@ -17,7 +17,7 @@
   var MW = 196, MH = 44, CW = 206, CH = 50, EW = 180, EH = 44, TGAP = 5, PITCH = MH + TGAP;
   var FPAD = 10, NGAP = 14, BLH = 22, BPAD = 8, BGAP = 12, GUT2 = 44, TILE_GAP = 28, SPAD = 10, SLH = 26;
   var G0 = 340, TURN_W = 100, TURN_STEP = 22, SEPX = 96, LANE = 8, PORT = 7, PADL = 20, ASPECT = 1.6, MAX_K = 8, CHAN_MIN = 56, SHELF_W = 3200, MAX_RATIO = 2;
-  var NO_SERVICE = 'No service';
+  var NO_SERVICE = 'Servissiz';
   var ROWS_TRY = [999, 24, 16, 12, 9, 6, 4], COLS_TRY = [1, 2, 3];
 
   function isDb(n) { return n.type === 'database'; }
@@ -52,7 +52,7 @@
       if (appAt[l.source] !== undefined && isDbId[l.target]) first[l.target] = Math.min(first[l.target] === undefined ? 1e9 : first[l.target], appAt[l.source]);
     });
     var orphans = dbs.filter(function (d) { return first[d.id] === undefined; });
-    var label = lane ? 'Services' : 'Projects', tiles = Math.max(1, Math.ceil(apps.length / cap));
+    var label = lane ? 'Servisler' : 'Projeler', tiles = Math.max(1, Math.ceil(apps.length / cap));
     function box(text, bx, by, rows) { var bh = BLH + rows * PITCH - TGAP + BPAD; boxes.push({ cls: 'cvblk', label: text, x: bx, y: by, w: bw, h: bh }); return bh; }
     function dbColumn(list, cx, cy, text, cols) {
       // `cols` columns of at most `cap` rows
@@ -78,18 +78,18 @@
           used[r] = true; minRow = Math.min(minRow, r); maxRow = Math.max(maxRow, r);
           cards[d.id] = { x: x2 + BPAD, y: BLH + r * PITCH };
         });
-        bottom = Math.max(bottom, minRow * PITCH + box('Databases', x2, minRow * PITCH, maxRow - minRow + 1));
+        bottom = Math.max(bottom, minRow * PITCH + box('Veritabanları', x2, minRow * PITCH, maxRow - minRow + 1));
         w = bw + GUT2 + bw;
       }
       if (t === tiles - 1 && orphans.length && part.length + orphans.length <= cap) {
         // under the last tile's projects, same column
-        var o = dbColumn(orphans, x, bottom + BGAP, mine.length ? 'Other databases' : 'Databases', 1);
+        var o = dbColumn(orphans, x, bottom + BGAP, mine.length ? 'Diğer veritabanları' : 'Veritabanları', 1);
         bottom = o.bottom; stacked = true;
       }
       h = Math.max(h, bottom); x += w + TILE_GAP;
     }
     if (orphans.length && !stacked) {
-      var rest = dbColumn(orphans, x, 0, apps.length ? 'Other databases' : 'Databases', Math.max(1, Math.ceil(orphans.length / cap)));
+      var rest = dbColumn(orphans, x, 0, apps.length ? 'Diğer veritabanları' : 'Veritabanları', Math.max(1, Math.ceil(orphans.length / cap)));
       h = Math.max(h, rest.bottom); x += rest.w + TILE_GAP;
     }
     return { w: Math.max(0, x - TILE_GAP), h: h, cards: cards, boxes: boxes };

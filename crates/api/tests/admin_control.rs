@@ -25,6 +25,8 @@ struct Platform {
     seen: Vec<(String, String, String, Value)>,
     expired: bool,
     locked: bool,
+    /// Requests without a grant are taken (`ENGINE_ADMIN_NO_UNLOCK_USER_ID` on the platform).
+    open: bool,
 }
 
 type Shared = Arc<Mutex<Platform>>;
@@ -37,12 +39,12 @@ async fn platform(
 ) -> Reply {
     let header =
         |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
-    let (expired, locked) = {
+    let (expired, locked, open) = {
         let mut state = state.lock().unwrap();
         let entry =
             (uri.path().to_owned(), header("x-admin-grant"), header("authorization"), body.clone());
         state.seen.push(entry);
-        (state.expired, state.locked)
+        (state.expired, state.locked, state.open)
     };
     // The owner and traffic lookups share the address; they know nothing here.
     if !uri.path().contains("/admin/") {
@@ -55,7 +57,8 @@ async fn platform(
         let until = if expired { "2020-01-01T00:00:00Z" } else { "2099-01-01T00:00:00Z" };
         return Json(json!({"grant": GRANT, "expiresAt": until})).into_response();
     }
-    if locked || header("x-admin-grant") != GRANT {
+    let grant = header("x-admin-grant");
+    if locked || !(grant == GRANT || open && grant.is_empty()) {
         return (Code::UNAUTHORIZED, Json(json!({"error": "LOCKED"}))).into_response();
     }
     match body["action"].as_str().unwrap_or_default() {
@@ -116,6 +119,16 @@ struct Ui {
 
 impl Ui {
     async fn start(url: &str, token: &str, platform: Option<&str>, coolify: &str) -> Ui {
+        Self::start_with(url, token, platform, coolify, false).await
+    }
+
+    async fn start_with(
+        url: &str,
+        token: &str,
+        platform: Option<&str>,
+        coolify: &str,
+        no_unlock: bool,
+    ) -> Ui {
         let state = api::AppState::new(url, TOKEN, true).unwrap().with_node_capacity(None, None);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let authority = listener.local_addr().unwrap().to_string();
@@ -128,7 +141,7 @@ impl Ui {
             settings = settings
                 .with_owner_lookup(&format!("{platform}/internal/engine/owners"), LOOKUP)
                 .unwrap()
-                .with_admin_actions(SECRET)
+                .with_admin_actions(SECRET, no_unlock)
                 .unwrap();
         }
         let router = api::admin::router(state, &settings);
@@ -355,6 +368,28 @@ async fn changes_go_to_the_platform_only_when_unlocked_allowed_and_confirmed() {
     state.lock().unwrap().expired = true;
     assert!(other.unlock().await.contains("Değişiklik kilidini aç"));
     state.lock().unwrap().expired = false;
+
+    // Without the 2FA step: controls at once, no grant sent, everything else still checked.
+    let free = Ui::start_with(&url, &admin, Some(&stub), &inventory, true).await;
+    let page = free.page("general").await;
+    assert!(page.contains("value=\"deploy\"") && !page.contains("/unlock"), "{page}");
+    assert!(
+        free.send("control", "action=deploy").await.contains("kilidi kapalı"),
+        "not allowed there"
+    );
+    state.lock().unwrap().open = true;
+    assert!(free.send("control", "action=deploy").await.contains("did deploy"));
+    assert_eq!(last().unwrap().1, "");
+    let before = requests();
+    let answer = free.post(APP, "control", "action=deploy").await;
+    assert_eq!(answer.status(), StatusCode::FORBIDDEN, "CSRF still counts");
+    let answer = free.post(GUARDED, "control", &format!("csrf={}&action=deploy", free.csrf)).await;
+    assert_eq!(answer.status(), StatusCode::FORBIDDEN, "so does protection");
+    let read = Ui::start_with(&url, &reader, Some(&stub), &inventory, true).await;
+    let answer = read.post(APP, "control", &format!("csrf={}&action=deploy", read.csrf)).await;
+    assert_eq!(answer.status(), StatusCode::FORBIDDEN, "and the scope");
+    assert_eq!(requests(), before);
+    state.lock().unwrap().open = false;
 
     // No platform configured: one line says why; a platform that is down breaks nothing.
     let off = Ui::start(&url, &admin, None, &inventory).await;

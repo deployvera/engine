@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 //! Changes to a Coolify application from its resource page. The engine writes nothing to Coolify
 //! or to the platform database: every change is a request to the DeployVera API, which needs the
-//! engine's own secret and a short grant that a platform admin opens with their 2FA code. The
+//! engine's own secret and a short grant that a platform admin opens with their 2FA code (or, with
+//! `DEPLOYVERA_ADMIN_NO_UNLOCK`, no grant: the platform then acts as one configured admin). The
 //! grant lives only in the operator's in-memory session; the code, the email and variable values
 //! are passed on and never stored, logged, audited or drawn again.
 
@@ -47,11 +48,18 @@ pub struct Config {
     unlock: String,
     actions: String,
     token: String,
+    /// No 2FA step: the platform acts as the admin it was configured with. Only for a page that
+    /// nobody outside the VPN can reach.
+    no_unlock: bool,
 }
 
 impl Config {
     /// The two routes sit next to the owner lookup's `/owners`; the secret is its own.
-    pub fn new(owners: Option<&owners::Config>, token: &str) -> Result<Self, String> {
+    pub fn new(
+        owners: Option<&owners::Config>,
+        token: &str,
+        no_unlock: bool,
+    ) -> Result<Self, String> {
         let token = token.trim();
         if token.len() < 32 || !token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("DEPLOYVERA_ADMIN_ACTION_TOKEN must be at least 32 characters".to_owned());
@@ -70,7 +78,7 @@ impl Config {
                 "DEPLOYVERA_ADMIN_ACTION_TOKEN must differ from the lookup token".to_owned()
             );
         }
-        Ok(Self { unlock, actions, token: token.to_owned() })
+        Ok(Self { unlock, actions, token: token.to_owned(), no_unlock })
     }
 }
 
@@ -121,6 +129,12 @@ impl Control {
         self.config.is_some()
     }
 
+    /// What to send as this session's grant: its own, or an empty one when none is needed.
+    pub fn grant(&self, admin: &Admin, me: &Signed) -> Option<String> {
+        let free = self.config.as_ref().is_some_and(|c| c.no_unlock);
+        admin.sessions().grant(&me.id, Instant::now()).or(free.then(String::new))
+    }
+
     fn claim(&self, uuid: &str) -> Option<Busy<'_>> {
         lock(&self.busy).insert(uuid.to_owned()).then(|| Busy(self, uuid.to_owned()))
     }
@@ -156,7 +170,7 @@ impl Control {
             .bearer_auth(&config.token)
             .header("Content-Type", "application/json")
             .body(body);
-        if let Some(grant) = grant {
+        if let Some(grant) = grant.filter(|g| !g.is_empty()) {
             request = request.header("X-Admin-Grant", grant);
         }
         let mut response = request.send().await.map_err(|error| {
@@ -739,8 +753,9 @@ async fn perform(
         Ok(params) => params,
         Err(why) => return (400, false, why.to_owned()),
     };
-    let grant = admin.sessions().grant(&me.id, Instant::now());
-    let Some(grant) = grant else { return (401, false, LOCKED.to_owned()) };
+    let Some(grant) = admin.control.grant(admin, me) else {
+        return (401, false, LOCKED.to_owned());
+    };
     let Some(_busy) = admin.control.claim(uuid) else {
         return (409, false, "Bu uygulamada başka bir değişiklik hâlâ sürüyor.".to_owned());
     };

@@ -158,6 +158,11 @@ value as its `ENGINE_ADMIN_ACTION_TOKEN`. It must differ from the owner lookup t
 `DEPLOYVERA_OWNER_LOOKUP_URL` ending in `/owners`. Unset: no such controls
 ([admin-ui.md](admin-ui.md)).
 
+While the admin UI is reachable over the VPN alone, the 2FA step can be left out:
+`DEPLOYVERA_ADMIN_NO_UNLOCK=true` here and `ENGINE_ADMIN_NO_UNLOCK_USER_ID=<admin user id>` at the API.
+Anyone with an admin token of the engine can then change customer applications; the API still
+records every change under that admin. Unset both before the page becomes reachable otherwise.
+
 This file sets no `ENGINE_SECRET_KEY_FILE`, so environment values are stored in clear text until
 step 21. That is enough for the demos, not for a customer.
 

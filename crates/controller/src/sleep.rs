@@ -14,6 +14,7 @@
 
 use crate::plan::WorkloadView;
 use crate::runtime::{Instance, Runtime};
+use crate::swap::Probe;
 use crate::work::{Ctx, Snapshot};
 use contract::store::{self, SleepState};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -285,7 +286,8 @@ async fn wake<R: Runtime>(ctx: &Ctx<'_, R>, id: &str, start: bool) -> Result<(),
         if let Some(kept) = kept {
             let health = &workload.spec.health;
             let timeout = Duration::from_secs(health.timeout_seconds);
-            match start_and_check(ctx.runtime, &kept, &health.path, timeout).await {
+            let probe = Probe::of(&workload.spec);
+            match start_and_check(ctx.runtime, &kept, &probe, timeout).await {
                 Ok(instance) => upstream = instance.route_upstream(workload.spec.client_ip_mode),
                 Err(error) => {
                     // The normal planner finds no running container and redeploys the live image.
@@ -303,17 +305,17 @@ async fn wake<R: Runtime>(ctx: &Ctx<'_, R>, id: &str, start: bool) -> Result<(),
 pub(crate) async fn start_and_check<R: Runtime>(
     runtime: &R,
     kept: &Instance,
-    path: &str,
+    probe: &Probe,
     timeout: Duration,
 ) -> Result<Instance, String> {
     let instance = if kept.running { kept.clone() } else { runtime.resume(kept).await? };
-    let port = instance.host_port.ok_or("the container publishes no port")?;
+    let port = probe.port(&instance).ok_or("the container publishes no port")?;
     let deadline = Instant::now() + timeout;
     loop {
         if !runtime.is_running(&instance.id).await {
             return Err("the container exited".into());
         }
-        if runtime.probe(port, path).await {
+        if probe.passes(runtime, &instance.id, port).await {
             return Ok(instance);
         }
         if Instant::now() >= deadline {
@@ -354,6 +356,8 @@ mod tests {
             compose: None,
             client_ip_mode: Default::default(),
             stateful: false,
+            database: false,
+            links: Vec::new(),
         }
     }
 
@@ -435,6 +439,7 @@ mod tests {
     fn snapshot(running: bool) -> Snapshot {
         Snapshot {
             containers: vec![],
+            link_networks: Vec::new(),
             views: vec![view()],
             pending: HashSet::new(),
             instances: vec![Instance {
@@ -444,6 +449,7 @@ mod tests {
                 running,
                 host_port: Some(40_000),
                 address: None,
+                links: Vec::new(),
             }],
             routes: vec![],
         }
@@ -470,6 +476,7 @@ mod tests {
                 running: true,
                 host_port: Some(40_000 + n),
                 address: None,
+                links: Vec::new(),
             })
             .collect();
         let crowd = Snapshot {
@@ -478,6 +485,7 @@ mod tests {
             instances,
             routes: vec![],
             containers: vec![],
+            link_networks: Vec::new(),
         };
         let pass = choose(&settings(), &many, &crowd, &HashSet::new());
         assert_eq!(pass.steps.len(), MAX_CONCURRENT);
