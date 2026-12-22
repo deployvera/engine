@@ -524,3 +524,29 @@ may be combined into this FSL-1.1-ALv2 project. The views are **reimplemented** 
 screens are organised and what an operator needs from them; its Blade and Livewire files are of a
 different stack and are not copied. Should any file or text be adapted, it carries the header
 comment and gets a `NOTICE` entry in the form [CONTRIBUTING](../CONTRIBUTING.md) describes.
+
+## Changing an application (through the DeployVera API)
+
+The engine still writes nothing to Coolify or to the platform database. With
+`DEPLOYVERA_ADMIN_ACTION_TOKEN` set (and the owner lookup configured), the resource page of an
+application (`/workloads/coolify/{uuid}`) asks the DeployVera API to make the change:
+
+- **Unlock first.** Enter a platform admin's email and current 2FA code. The API answers with a
+  grant that lasts 10 minutes. It is kept only in your session in the engine's memory: not in a
+  cookie, the page, the database or a log. Logout, expiry or a `LOCKED` answer drops it. The email
+  and code are passed on and not kept.
+- **Controls** (admin scope only): Deploy, Restart, Stop (type the application's name), Start in the
+  top bar; branch and auto-deploy under General; add, replace or remove a variable under
+  Environment; Roll back under Deployments. Databases and services keep the container switches,
+  and so does the Host page of a single container.
+- **Variable values are write only**: never shown again, logged or put in the audit log, which
+  names the variable only. The platform's answer says whether it restarts the application or a new
+  deployment is needed.
+- **Answers.** Each change is one request; while one runs, another for the same application is
+  refused. If no answer arrives in 20 seconds the page says the result is unknown: check
+  Deployments before trying again. Nothing is retried by itself.
+- Every attempt is a row of the audit log (`/coolify/<uuid>/<action>` and the outcome). Ten a
+  minute per token, unlock tries included. Resources in `ENGINE_PROTECTED_RESOURCES` take none.
+
+The API side: `POST .../admin/unlock` and `.../admin/actions` next to the lookup's `/owners` URL,
+on the same internal address, with the engine's own secret as bearer token.

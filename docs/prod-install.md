@@ -152,6 +152,12 @@ If the platform's own website or API run as Coolify resources, add
 stop or restart them ([admin-ui.md](admin-ui.md)). `engine-api` and `engine-controller` both read
 this file, so one line covers both; with separate environment files, set it in both.
 
+To let an admin change applications from the admin UI, add
+`DEPLOYVERA_ADMIN_ACTION_TOKEN=<openssl rand -hex 32>` here and give the DeployVera API the same
+value as its `ENGINE_ADMIN_ACTION_TOKEN`. It must differ from the owner lookup token and needs
+`DEPLOYVERA_OWNER_LOOKUP_URL` ending in `/owners`. Unset: no such controls
+([admin-ui.md](admin-ui.md)).
+
 `ENGINE_SLEEP` is **not** set; `ENGINE_ALLOW_LOCAL_SOURCES` is not set. Plain-text Postgres is
 allowed only because the address is the loopback.
 

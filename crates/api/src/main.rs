@@ -28,6 +28,10 @@
 //! - `DEPLOYVERA_OWNER_LOOKUP_URL`, `DEPLOYVERA_OWNER_LOOKUP_TOKEN` (both or neither): where the
 //!   admin Host pages ask which DeployVera customer owns a Coolify resource (`http://` internal
 //!   address). Unset: the lookup is off.
+//! - `DEPLOYVERA_ADMIN_ACTION_TOKEN` (32+ characters, not the lookup token; needs the lookup):
+//!   lets an admin who unlocks with their platform 2FA code change applications through the
+//!   DeployVera API (`.../admin/unlock` and `.../admin/actions` next to the lookup's `/owners`).
+//!   Unset: no such controls.
 //! - `COOLIFY_API_URL` (e.g. `http://10.0.1.1:8000/api/v1`), `COOLIFY_READ_TOKEN` (both or neither):
 //!   the read-only Coolify explorer of the admin UI. Use a token with the `read` permission only.
 
@@ -75,6 +79,11 @@ async fn serve() -> Result<(), String> {
                 _ => {
                     return Err("set DEPLOYVERA_OWNER_LOOKUP_URL and DEPLOYVERA_OWNER_LOOKUP_TOKEN together or not at all".into());
                 }
+            };
+            // Changes through the platform: its own secret, next to the lookup address.
+            let settings = match std::env::var("DEPLOYVERA_ADMIN_ACTION_TOKEN") {
+                Ok(token) if !token.trim().is_empty() => settings.with_admin_actions(&token)?,
+                _ => settings,
             };
             // Optional; a value that is not "lat,lon" stops the start, like the other settings.
             let settings = match std::env::var("ENGINE_SERVER_LOCATION") {
