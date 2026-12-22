@@ -106,6 +106,28 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
   `Caddyfile.template` in the build copy and sets `provider` in `railpack.json`, so a repository's
   own `Caddyfile` is not used. A generator that needs no `package.json` (Hugo, MkDocs) is not built
   this way: use a Dockerfile, or an npm package that ships the generator.
+- `spec.install_command`, `spec.build_command`, `spec.start_command` (**custom commands**, as on
+  Coolify): each is one line of 1 to 2048 bytes without leading or trailing spaces, NUL or newline.
+  In the admin UI they are the three command fields of the settings form.
+  - *Install and build* are for Railpack builds. They reach Railpack 0.46.1 as
+    `RAILPACK_INSTALL_CMD` and `RAILPACK_BUILD_CMD`: each **replaces** that step's own commands
+    (all files are copied in first) and runs with `sh -c` inside the build container; build
+    variables are in its environment. Refused (400) for an image source, a database, Compose,
+    `strategy: dockerfile` and a `source.dockerfile` without `strategy: railpack`. A Dockerfile
+    that is only found in the repository, and a static site without `package.json`, fail the
+    build with the reason. PHP: Railpack 0.46.1 names its step `install:composer`, so
+    `install_command` does **not** replace `composer install`; it runs as an extra step on an
+    image without PHP. A `railpack.json` in the repository wins over all three.
+  - *Start* is for Railpack, Dockerfile and image workloads (not databases, Compose or static
+    sites). The container is started as `/bin/sh -c "<command>"` **instead of the image's
+    `ENTRYPOINT` and `CMD`**, so an entrypoint script of the image does not run. Put `exec` before
+    the last program of a compound command so that it receives the stop signal. An image without
+    `/bin/sh` cannot start: the release fails with Docker's error and the previous one keeps
+    serving (with volumes, it is started again). It takes effect at the next deploy or restart.
+    Like every spec field, the **current** value applies to a rollback too, not the value the old
+    release ran with. Railpack also gets it at build time (`RAILPACK_START_CMD`), so after
+    removing it a Railpack workload keeps running that command until its next deploy (a restart
+    or rollback reuses an image).
 - `spec.strategy`: `nixpacks` is accepted on input and **stored and shown as `railpack`** (Nixpacks
   apps are built with Railpack).
 - `spec.strategy: "compose"` with `spec.compose` (**Docker Compose apps**, contract 13):

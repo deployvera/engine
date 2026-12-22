@@ -43,6 +43,7 @@ fn spec(name: &str, read_only: bool, user: Option<&str>) -> ContainerSpec {
         user: user.map(str::to_owned),
         volumes: vec![],
         command: None,
+        entrypoint: None,
         shm_bytes: None,
         publish: true,
         networks: Vec::new(),
@@ -51,6 +52,27 @@ fn spec(name: &str, read_only: bool, user: Option<&str>) -> ContainerSpec {
 
 fn inspect(id: &str, template: &str) -> String {
     docker(&["inspect", "-f", template, id]).1
+}
+
+/// `spec.start_command`: the image's entrypoint and command are both replaced.
+#[tokio::test]
+async fn an_entrypoint_replaces_the_images_command() {
+    if std::env::var("DOCKER_TESTS").is_err() {
+        eprintln!("DOCKER_TESTS not set, skipped");
+        return;
+    }
+    build_image();
+    let runtime = DockerRuntime::connect().unwrap();
+    let mut wanted = spec("harden-start", false, None);
+    let command = "echo 'a  b' \"$(echo c)\"; exec sleep 60";
+    wanted.entrypoint = Some(vec!["/bin/sh".into(), "-c".into(), command.into()]);
+    let instance = runtime.start(&wanted).await.unwrap();
+    let cmd = inspect(&instance.id, "{{len .Config.Cmd}}");
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let (_, logs) = docker(&["logs", &instance.id]);
+    runtime.stop(&instance.id, std::time::Duration::ZERO).await.unwrap();
+    assert_eq!(cmd, "0");
+    assert!(logs.contains("a  b c"), "{logs}");
 }
 
 #[tokio::test]

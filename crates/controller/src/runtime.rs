@@ -100,6 +100,8 @@ pub struct ContainerSpec {
     pub volumes: Vec<(String, String)>,
     /// Replaces the image's command.
     pub command: Option<Vec<String>>,
+    /// Replaces the image's entrypoint; the image's command is then not used.
+    pub entrypoint: Option<Vec<String>>,
     /// Size of `/dev/shm`; `None` keeps Docker's 64 MB.
     pub shm_bytes: Option<i64>,
     /// Publish `container_port` on the host's loopback address (not databases).
@@ -692,6 +694,7 @@ impl Runtime for DockerRuntime {
             labels: Some(labels),
             user: spec.user.clone(),
             cmd: spec.command.clone(),
+            entrypoint: spec.entrypoint.clone(),
             exposed_ports: Some(vec![key.clone()]),
             host_config: Some(HostConfig {
                 port_bindings: publish,
