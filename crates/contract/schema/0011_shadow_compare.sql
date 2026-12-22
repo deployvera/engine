@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: AGPL-3.0-only
+-- SPDX-License-Identifier: FSL-1.1-ALv2
 -- Engine schema contract, version 11: shadow builds on a private repository, skipped builds.
 -- Additive: one new table and one new status value for shadow releases; binaries of version 10
 -- never write either and read the status as plain text.

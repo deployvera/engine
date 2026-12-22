@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Per-node admission through HTTP against a real Postgres (`ENGINE_TEST_DATABASE_URL`; CI sets
 //! it): a change that would push the memory or CPU limits of a node's running workloads past the
 //! node's capacity answers 409, shrinking never does, and a stopped workload counts nothing.

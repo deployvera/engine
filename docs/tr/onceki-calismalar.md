@@ -5,7 +5,7 @@ Yönetim API'si ve konsol tasarımı: [../management-api.md](../management-api.m
 
 ## Lisans kuralı
 
-- AGPL-3.0-only projeye MIT, Apache-2.0, BSD ve ISC kodu alınabilir; her parça için dosya başında
+- FSL-1.1-ALv2 lisanslı projeye MIT, Apache-2.0, BSD ve ISC kodu alınabilir; her parça için dosya başında
   `// Adapted from <proje> <yol> (<lisans>)` yorumu ve `NOTICE` kaydı gerekir. MPL-2.0 yalnız değiştirilmemiş bağımlılık olarak.
 - BSL, SSPL, kaynak-erişilebilir ve ticari kodundan hiçbir şey alınmaz: Nomad (BSL-1.1) ve Dokploy'un
   `proprietary` dizinleri (41 yol: SSO, SCIM, denetim günlüğü, özel roller, whitelabel, lisans anahtarı).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The buttons of a workload page and the log page. Only what the session may do is drawn (the
 //! server checks again in `ops::check`, so a hand-made POST gets the same 403), and an
 //! environment value is never an input of anything here: the forms only ever send values out.

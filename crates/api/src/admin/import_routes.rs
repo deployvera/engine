@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Handlers of the manual "Import from Coolify" page. `GET /import` is a dry run (nothing is
 //! written anywhere). `POST /import` is on the signed-in router, so the session and the CSRF
 //! layer cover it; on top of that it needs the `write` scope and the typed words `import N`.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The product loop through HTTP only: create a workload, deploy from git, ship a second version,
 //! roll back, read logs, stop, delete. Needs Postgres and Docker (`ENGINE_TEST_DATABASE_URL`,
 //! `DOCKER_TESTS`; CI sets both) and runs the real controller next to the API.

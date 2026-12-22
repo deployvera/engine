@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: AGPL-3.0-only
+-- SPDX-License-Identifier: FSL-1.1-ALv2
 -- Engine schema contract, version 10: host maintenance actions (docs/admin-ui.md).
 -- Loosens two CHECK constraints of engine.container_actions (version 9) so that a row can name the
 -- host itself (container_id 'host') and the two maintenance actions. Nothing is removed; binaries of

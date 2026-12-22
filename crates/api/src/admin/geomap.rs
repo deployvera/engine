@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The countries part of the Erişim page: a world map drawn as inline SVG on the server (no script,
 //! no external request, no image), countries shaded by request count, curved lines to the server's
 //! place when `ENGINE_SERVER_LOCATION` is set, and the exact numbers as a table underneath.

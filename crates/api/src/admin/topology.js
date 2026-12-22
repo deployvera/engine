@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 // The Canvas: zones (customers) holding groups (project / environment) of cards, joined by curves.
 // Read-only: it draws what the server sent (JSON in #cv-data, refreshed from /canvas.json) and
 // never sends anything. Text is always set with textContent, never innerHTML.

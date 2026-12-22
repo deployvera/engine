@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Login sessions of the admin UI: in memory only, a handful at a time, lost on restart.
 //!
 //! The clock is a parameter so expiry can be tested without waiting.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! A repository token sent with a shadow build (`ENGINE_TEST_DATABASE_URL`; CI sets it): checked,
 //! kept only in `engine.release_credentials`, and in no response, release, workload or audit row.
 

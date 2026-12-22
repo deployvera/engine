@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! `engine-controller`: builds, deploys and keeps running the workloads of the engine schema on
 //! this machine's Docker.
 //!

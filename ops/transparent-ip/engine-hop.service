@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: FSL-1.1-ALv2
 # The transparent hop: HAProxy in the host network, listening on loopback only. engine-edge writes
 # its configuration (haproxy.cfg and targets.map in /var/lib/engine/hop) and this unit reloads on
 # every change (engine-hop-reload.path). The image is pinned by digest in /etc/engine/hop.env

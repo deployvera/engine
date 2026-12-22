@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: AGPL-3.0-only
+-- SPDX-License-Identifier: FSL-1.1-ALv2
 -- Engine schema contract, version 8: an index for the queue.
 -- Additive only: an index, no column or constraint changes.
 

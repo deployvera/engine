@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The Canvas page: the data of the system as a Coolify-style board, strictly read-only. The
 //! server builds the nodes and links (from the engine's workloads, the Coolify cache, the host
 //! snapshot, the owner cache and the traffic report) and sends them as JSON; `topology.js` lays

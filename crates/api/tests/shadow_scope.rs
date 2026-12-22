@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The `shadow` token scope (`ENGINE_TEST_DATABASE_URL`; CI sets it): what the platform's token may
 //! do, what it may not, and the private listener that accepts nothing else.
 

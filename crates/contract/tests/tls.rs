@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! TLS against a Postgres started with `ssl=on` and a test CA (CI does that on port 5433):
 //! `ENGINE_TEST_TLS_DATABASE_URL` (with `sslmode=require`), `ENGINE_TEST_TLS_CA_FILE`, optionally
 //! `ENGINE_TEST_OTHER_CA_FILE` (an unrelated CA), and `ENGINE_DATABASE_CA_FILE` for `listen`.

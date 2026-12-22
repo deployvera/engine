@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The health-gated swap: start the new container next to the live one, move traffic only once
 //! it answers, then retire the old one. If the new one never becomes healthy it is removed and
 //! the old one is untouched.

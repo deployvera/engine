@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The HTML of the admin UI, built with `format!`. Every piece of text that did not come from a
 //! literal in this file goes through [`esc`] on its way into the page; there is no other way text
 //! gets in. Environment values are never passed to this module at all (only names and scopes).

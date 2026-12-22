@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: FSL-1.1-ALv2
 # Checks code() of bin/place-route against a stub curl: one value in every case. Needs no network.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)

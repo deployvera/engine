@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The create and edit forms: what the operator types becomes the JSON body the `/v1` handlers
 //! take (`workloads::create`, `workloads::update`), which stay the only place that validates it.
 //! This module only turns text fields into that JSON (and refuses what is not even a number), and

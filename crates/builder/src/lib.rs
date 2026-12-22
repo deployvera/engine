@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Builder: fetches a workload's source and turns it into an image on the local Docker.
 //!
 //! Two strategies: a Dockerfile in the repository is built with `docker build`; without one,

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: FSL-1.1-ALv2
 # The rules vanish with a ufw reload, a Docker restart (the bridge may be recreated) and a reboot:
 # run apply.sh 20 s after boot and every minute after that. The edge treats a state file older than
 # five minutes as "rules missing".

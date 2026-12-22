@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: FSL-1.1-ALv2
 # Idle memory and CPU of the three engine daemons with N idle workloads (docs/bench.md).
 #
 # Starts engine-controller, engine-api and engine-edge from release builds against a throwaway

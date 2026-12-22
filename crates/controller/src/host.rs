@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The host's containers for the admin UI, and the operator's start/stop/restart requests.
 //!
 //! The API has no Docker access on purpose, so this is where Docker is read and obeyed. While an

@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: AGPL-3.0-only
+-- SPDX-License-Identifier: FSL-1.1-ALv2
 -- Engine schema contract, version 2: building and running applications on a node.
 -- Additive only: new columns are nullable or defaulted, existing columns keep their meaning.
 

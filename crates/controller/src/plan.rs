@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Level-triggered planning: compares what is wanted with what exists and lists the work to do.
 //! Pure functions over snapshots, so every rule is unit-tested without Postgres or Docker.
 

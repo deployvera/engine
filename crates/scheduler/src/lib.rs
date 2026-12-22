@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Placement and scheduling. For now only the placement rule: most free RAM, fewest apps on a
 //! tie, first in list order on a full tie; draining nodes never receive new workloads.
 //! Details: `docs/tr/mimari.md` section 3.5.

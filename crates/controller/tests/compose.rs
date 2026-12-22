@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! A Compose workload against real Postgres and Docker (`ENGINE_TEST_DATABASE_URL` and
 //! `DOCKER_TESTS` set; CI sets both): a two-service stack (web + redis) where only web is routed,
 //! redis never joins the edge network, a file asking for `privileged` is refused while the old

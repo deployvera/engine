@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The "Sunucu" page: the host's own facts (from the controller's snapshot, refreshed about once a
 //! minute) and the two maintenance actions the admin may queue.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! End to end: Postgres routes -> engine-edge sync -> a real Caddy -> a fake upstream.
 //! Runs only when `ENGINE_TEST_DATABASE_URL` and `ENGINE_TEST_CADDY_ADMIN_URL` are set (CI does).
 //! Caddy must run on the host network so it can reach 127.0.0.1 upstreams and bind port 8080.

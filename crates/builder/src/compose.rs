@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Docker Compose, driven as a process.
 //!
 //! A repository's Compose file is never run as it is. [`resolve`] has Compose read it **inside a

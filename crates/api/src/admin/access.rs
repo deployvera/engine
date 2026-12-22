@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The Erişim (access map) page: totals, the world map with its country table (`geomap.rs`), the
 //! busiest resources (of one country when one is picked) and a per-customer roll-up. A pure
 //! function over data the handler already fetched; every text goes through `esc`.

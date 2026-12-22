@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Who may call what: bearer tokens with scopes, and the audit trail of what they did.
 //!
 //! The token named in `ENGINE_API_TOKEN` is the bootstrap administrator (it exists so the first

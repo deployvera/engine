@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The whole deploy cycle against real Postgres and Docker (`ENGINE_TEST_DATABASE_URL` and
 //! `DOCKER_TESTS` set; CI sets both): build from git, health-gated swap, a failing release that
 //! leaves the old one serving, restart, stop.

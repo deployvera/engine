@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The operator's admin UI: read-only HTML pages on a second listener of this daemon, meant for
 //! the VPN address only (`ENGINE_ADMIN_LISTEN`; unset means no listener and no cost).
 //!

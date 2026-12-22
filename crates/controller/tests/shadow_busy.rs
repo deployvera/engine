@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Shadow builds stay out of the way and keep a repository token to themselves (real Postgres and
 //! Docker: `ENGINE_TEST_DATABASE_URL` and `DOCKER_TESTS` set; CI sets both).
 //!

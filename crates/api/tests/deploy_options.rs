@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! What the API accepts for stateless git apps: base directory and Dockerfile, `nixpacks`, health
 //! and build limits, edge options, a repository token on a deploy, and cancelling a release
 //! (`ENGINE_TEST_DATABASE_URL`; CI sets it).

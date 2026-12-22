@@ -4,10 +4,11 @@
 
 A small platform engine for running customer apps on a handful of servers: a per-node agent,
 an edge router, a builder and a scheduler, glued together by a documented Postgres schema.
-It is being built to replace Coolify at DeployVera, and is written so it can be open-sourced.
+It is being built to replace Coolify at DeployVera, and is written so its source can be published.
 
-- **License:** [AGPL-3.0-only](LICENSE). Anyone who runs a modified engine as a network service must offer
-  their users the source of those modifications.
+- **License:** [FSL-1.1-ALv2](LICENSE), source-available. You may read, run and change it, but not offer it to
+  others as a commercial product or service that competes with it. Each version becomes Apache-2.0 two years
+  after it is published.
 - **Status:** early. Nothing here is deployed to production.
 - **Docs:** [schema contract](docs/schema.md) · [provider plugins](docs/providers.md) ·
   [prior art](docs/prior-art.md) · [management API design](docs/management-api.md) · [roadmap](docs/roadmap.md) ·

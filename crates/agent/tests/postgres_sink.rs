@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Runs against a real Postgres when `ENGINE_TEST_DATABASE_URL` is set (CI sets it).
 
 use agent::sink::{self, Message};

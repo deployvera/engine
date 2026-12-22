@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Shadow builds: the platform asks the engine to build the commit another builder is building,
 //! and later compares the two. A shadow release is built and measured by the controller, its
 //! image removed, and it is never started (`docs/migration.md`, section 4).

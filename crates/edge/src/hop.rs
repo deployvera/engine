@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The transparent hop: for a workload with `spec.client_ip_mode = "transparent"` Caddy does not
 //! dial the container but a local HAProxy (host network, `IP_TRANSPARENT`) that connects to the
 //! container *from the visitor's address*, so `getpeername` in the container shows the visitor.

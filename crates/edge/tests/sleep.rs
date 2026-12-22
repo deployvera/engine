@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Scale to zero end to end, against real Postgres, Docker and Caddy (`ENGINE_TEST_DATABASE_URL`,
 //! `ENGINE_TEST_CADDY_ADMIN_URL` and `DOCKER_TESTS` set; CI sets all three, Caddy on the host
 //! network): an app with `sleep_after_secs = 3` goes to sleep when idle (its container is kept,

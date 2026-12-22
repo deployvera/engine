@@ -1,6 +1,6 @@
-# cargo-deny policy. The engine is AGPL-3.0-only, so dependencies may only use licenses that
+# cargo-deny policy. The engine is FSL-1.1-ALv2, so dependencies may only use licenses that
 # can be combined with it: permissive ones and MPL-2.0. Anything not listed is rejected, which
-# keeps AGPL-incompatible licenses (OpenSSL, SSPL, 4-clause BSD, GPL-2.0-only, ...) out.
+# keeps strong copyleft and other unsuitable licenses (AGPL, GPL, SSPL, 4-clause BSD, OpenSSL, ...) out.
 
 [licenses]
 allow = [
@@ -17,7 +17,7 @@ allow = [
 ]
 
 [licenses.private]
-ignore = true  # the workspace's own crates (publish = false) are AGPL-3.0-only
+ignore = true  # the workspace's own crates (publish = false) are FSL-1.1-ALv2
 
 [advisories]
 ignore = []

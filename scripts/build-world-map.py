@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Builds crates/api/src/admin/world-map.txt, the country shapes of the Erişim map.
 
     python3 scripts/build-world-map.py <world-map.json> > crates/api/src/admin/world-map.txt

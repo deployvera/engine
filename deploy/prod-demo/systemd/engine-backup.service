@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: FSL-1.1-ALv2
 # Daily backup of the engine schema, then a restore rehearsal of the dump just written (bin/engine-backup-run
 # runs both in a throw-away container of the Postgres image). Started by engine-backup.timer; also runnable
 # by hand: `systemctl start engine-backup.service`. Deliberately not PartOf engine.target: it must outlive

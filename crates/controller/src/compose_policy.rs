@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The allowlist for Docker Compose files, and the engine-owned file that comes out of it.
 //!
 //! The input is the file **after** Compose resolved it (`docker compose config --format json`:
