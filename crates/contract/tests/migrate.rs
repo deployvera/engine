@@ -40,7 +40,9 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
             "release_credentials",
             "releases",
             "routes",
+            "scheduled_tasks",
             "schema_version",
+            "task_runs",
             "workload_env",
             "workloads"
         ]

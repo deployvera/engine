@@ -14,7 +14,7 @@ pub struct Can {
     pub write: bool,
 }
 
-fn confirm_input(id: &str) -> String {
+pub(super) fn confirm_input(id: &str) -> String {
     let id = esc(id);
     format!(
         "<input name=\"confirm\" placeholder=\"type {id} to confirm\" autocomplete=\"off\" \
@@ -22,7 +22,7 @@ fn confirm_input(id: &str) -> String {
     )
 }
 
-fn form(csrf: &str, action: &str, inner: &str) -> String {
+pub(super) fn form(csrf: &str, action: &str, inner: &str) -> String {
     format!(
         "<form method=\"post\" action=\"{action}\" class=\"ops-row\">{}{inner}</form>",
         csrf_field(csrf)

@@ -119,6 +119,11 @@ pub fn notice(code: &str) -> Option<&'static str> {
         "rollback" => "Rollback queued.",
         "env_set" => "Variable saved. Runtime variables apply at the next deploy or restart.",
         "env_removed" => "Variable removed. The change applies at the next deploy or restart.",
+        "task_saved" => "Task saved.",
+        "task_enabled" => "Task enabled.",
+        "task_disabled" => "Task disabled.",
+        "task_removed" => "Task removed. A run in progress is not stopped.",
+        "task_run" => "Run queued. Reload to see its result.",
         _ => return None,
     })
 }

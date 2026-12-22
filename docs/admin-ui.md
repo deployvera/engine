@@ -137,6 +137,8 @@ the JSON those functions take and refuse what is not even a number.
 | Stop / Roll back (pick a release) | `lifecycle::stop`, `rollback`; **type the workload id**. | `deploy` |
 | Delete | `workloads::remove`; **type the workload id**. | `write` |
 | Environment | Names and scopes are listed, **values are never rendered**. "Save variable" adds or replaces one (write-only password input), "Remove variable" drops one (**type the id**). Both read the stored variables inside the handler, change one, and call `env_replace`, so the others are kept; values live only in that request's memory. | `write` |
+| Scheduled tasks (workload page) | List with cron, command, timeout and state; a form that creates or replaces a task by name (a replaced one stays enabled or disabled); enable, disable, remove (**type the workload id**); the last 10 runs with exit code and output. Not shown for Compose workloads. The post-deploy command is shown with the workload's details and set through the API. | `write` |
+| Run now | Queues one run of a task. | `deploy` |
 | `/workloads/{id}/logs` | The last 200 lines as text; `/static/logs.js` replaces them with the server-sent event stream `/workloads/{id}/logs/stream` (the `/v1` follow path, same origin). Without a script the page still shows the tail. | `read` |
 
 **Rules, enforced by the server (`admin/ops.rs::check`), not by what a page shows:**
@@ -156,12 +158,12 @@ the JSON those functions take and refuse what is not even a number.
    delete 200), the API's refusals (400, 404, 409, ...) and the console's own (403 scope or
    shadow, 400 missing confirmation). Paths are `/workloads/{id}/actions/{action}`,
    `/workloads/{id}/edit`, `/workloads/{id}/create`, `/workloads/{id}/env/set/{NAME}` and
-   `/workloads/{id}/env/remove/{NAME}`; the `workload_id` column is filled from them. A variable's
+   `/workloads/{id}/env/remove/{NAME}`, `/workloads/{id}/tasks/{name}/{verb}`; the `workload_id` column is filled from them. A variable's
    name is audited, its value never is, and a response or error never echoes one.
 6. After a success the browser is redirected to the workload page with `?done=<code>`; only a fixed
    list of codes has text, anything else shows nothing.
 
-Limits: forms are capped at 4096 bytes by the listener, so a variable value is at most about
+Limits: forms are capped at 4096 bytes by the listener (the task form at 8 KiB), so a variable value is at most about
 3.5 KB here (the API takes 16 KiB). Setting or removing a variable is read-modify-write, not atomic;
 with one operator that is fine. The log stream is checked at connect time only: it does not end
 when the session expires, only when the browser closes it or the slow-client cut-off of the `/v1`

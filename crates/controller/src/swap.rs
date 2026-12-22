@@ -8,6 +8,7 @@
 
 use crate::runtime::{ContainerSpec, Instance, Runtime};
 use builder::Log;
+use contract::model::PostDeploy;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
@@ -25,6 +26,8 @@ pub struct Plan {
     pub retries: u32,
     /// Added to `timeout`; probes that fail during it are not counted.
     pub start_period: Duration,
+    /// Runs in the new container once it is healthy, before it may get traffic.
+    pub post_deploy: Option<PostDeploy>,
 }
 
 /// Starts the new container and waits until it is healthy. On failure the container is removed
@@ -66,6 +69,12 @@ pub async fn start_and_wait<R: Runtime>(
         }
         if runtime.probe(port, &plan.health_path).await {
             let _ = log.send("healthy".to_owned());
+            if let Some(step) = &plan.post_deploy
+                && let Err(reason) = post_deploy(runtime, &instance, step, log).await
+            {
+                discard(runtime, &instance, grace, log).await;
+                return Err(reason);
+            }
             return Ok(instance);
         }
         if Instant::now() >= grace_ends {
@@ -87,6 +96,35 @@ pub async fn start_and_wait<R: Runtime>(
             ));
         }
         sleep(plan.interval).await;
+    }
+}
+
+/// The command is not logged (it may hold a secret); what it prints is.
+async fn post_deploy<R: Runtime>(
+    runtime: &R,
+    instance: &Instance,
+    step: &PostDeploy,
+    log: &Log,
+) -> Result<(), String> {
+    let _ = log.send("running the post-deploy command".to_owned());
+    let timeout = Duration::from_secs(step.timeout_seconds);
+    let done = runtime
+        .exec(&instance.id, &step.command, "post-deploy", timeout)
+        .await
+        .map_err(|error| format!("the post-deploy command could not be run: {error}"))?;
+    for line in done.output.lines() {
+        let _ = log.send(line.to_owned());
+    }
+    match done.exit_code {
+        Some(0) if runtime.is_running(&instance.id).await => {
+            let _ = log.send("the post-deploy command succeeded".to_owned());
+            Ok(())
+        }
+        Some(0) => Err("the container stopped during the post-deploy command".into()),
+        Some(code) => Err(format!("the post-deploy command exited with code {code}")),
+        None => {
+            Err(format!("the post-deploy command did not finish within {} s", step.timeout_seconds))
+        }
     }
 }
 
@@ -126,6 +164,7 @@ pub async fn retire<R: Runtime>(runtime: &R, old: &[Instance], drain: Duration, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::Exec;
     use std::sync::Mutex;
     use tokio::sync::mpsc::unbounded_channel;
 
@@ -172,6 +211,16 @@ mod tests {
         async fn log_tail(&self, _id: &str, _lines: usize) -> String {
             "boom\n".into()
         }
+        async fn exec(
+            &self,
+            _id: &str,
+            command: &str,
+            _tag: &str,
+            _timeout: Duration,
+        ) -> Result<Exec, String> {
+            // The command is the exit code; "hang" never finishes.
+            Ok(Exec { exit_code: command.parse().ok(), output: "migrating\n".into() })
+        }
     }
 
     fn plan(timeout_ms: u64) -> Plan {
@@ -195,6 +244,7 @@ mod tests {
             interval: Duration::from_millis(5),
             retries: 0,
             start_period: Duration::ZERO,
+            post_deploy: None,
         }
     }
 
@@ -221,6 +271,38 @@ mod tests {
             text.push_str(&line);
         }
         assert!(text.contains("boom"));
+    }
+
+    #[tokio::test]
+    async fn the_post_deploy_command_gates_the_release() {
+        for (command, wanted) in [
+            ("0", None),
+            ("3", Some("exited with code 3")),
+            ("hang", Some("did not finish within 7 s")),
+        ] {
+            let runtime = Fake::new(Some(0), false);
+            let (log, mut lines) = unbounded_channel();
+            let step = PostDeploy { command: command.into(), timeout_seconds: 7 };
+            let plan = Plan { post_deploy: Some(step), ..plan(2_000) };
+            let result = start_and_wait(&runtime, &plan, &log).await;
+            drop(log);
+            let mut text = String::new();
+            while let Some(line) = lines.recv().await {
+                text.push_str(&line);
+            }
+            assert!(text.contains("migrating"), "{text}");
+            match wanted {
+                None => {
+                    assert!(result.is_ok());
+                    assert!(runtime.stopped.lock().unwrap().is_empty());
+                }
+                Some(wanted) => {
+                    let error = result.unwrap_err();
+                    assert!(error.contains(wanted), "{error}");
+                    assert_eq!(*runtime.stopped.lock().unwrap(), ["c-2"]);
+                }
+            }
+        }
     }
 
     #[tokio::test]

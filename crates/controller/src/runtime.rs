@@ -4,11 +4,13 @@
 //! The trait exists so the swap logic can be tested without Docker and so a remote node (an agent
 //! command instead of a local socket) can implement it later.
 
+use crate::work::log_tail;
 use bollard::Docker;
 use bollard::errors::Error as DockerError;
+use bollard::exec::{StartExecOptions, StartExecResults};
 use bollard::models::{
     ContainerCreateBody, ContainerInspectResponse, ContainerSummaryNetworkSettings,
-    ContainerSummaryStateEnum, HostConfig, HostConfigLogConfig, Mount, MountType,
+    ContainerSummaryStateEnum, ExecConfig, HostConfig, HostConfigLogConfig, Mount, MountType,
     NetworkCreateRequest, PortBinding, RestartPolicy, RestartPolicyNameEnum, VolumeCreateRequest,
 };
 use bollard::query_parameters::{
@@ -96,6 +98,23 @@ pub struct ComposeContainer {
     pub edge_ip: Option<String>,
 }
 
+/// How a command run inside a container ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Exec {
+    /// `None`: it did not finish in time.
+    pub exit_code: Option<i64>,
+    /// The end of what it printed (stdout and stderr), at most [`EXEC_OUTPUT_BYTES`].
+    pub output: String,
+}
+
+pub const EXEC_OUTPUT_BYTES: usize = 16 * 1024;
+/// Set on every process of an exec'd command (children inherit it), so they can be found again.
+const EXEC_TAG: &str = "ENGINE_EXEC";
+/// Kills every process carrying the tag given as `$0`. Twice, for what forked meanwhile.
+const KILL_TAGGED: &str = "for pass in 1 2; do for d in /proc/[0-9]*; do \
+    tr '\\0' '\\n' 2>/dev/null < $d/environ | grep -qxF \"ENGINE_EXEC=$0\" \
+    && kill -9 ${d#/proc/} 2>/dev/null; done; done; true";
+
 /// An image the engine will run: a reference that cannot move, and the local image id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinnedImage {
@@ -178,6 +197,20 @@ pub trait Runtime {
     async fn is_running(&self, id: &str) -> bool;
     /// One HTTP GET against the container's published port; healthy means an answer below 500.
     async fn probe(&self, port: u16, path: &str) -> bool;
+    /// Runs `command` with the container's `/bin/sh -c`, as the container's user and within its
+    /// limits. The command is one argument, never part of a host command line. On a timeout its
+    /// processes (found by `tag`) are killed.
+    async fn exec(
+        &self,
+        _id: &str,
+        _command: &str,
+        _tag: &str,
+        _timeout: Duration,
+    ) -> Result<Exec, String> {
+        Err("this runtime cannot run commands".into())
+    }
+    /// Kills what an earlier [`Runtime::exec`] with this tag left running.
+    async fn kill_tagged(&self, _id: &str, _tag: &str) {}
     /// The last lines a container wrote, for failure reports.
     async fn log_tail(&self, id: &str, lines: usize) -> String;
     /// Removes every engine-built image tag (`engine/...`) that is not in `keep`, and the layers
@@ -404,6 +437,45 @@ impl DockerRuntime {
                 holder.id.unwrap_or_default()
             )),
             None => Ok(()),
+        }
+    }
+
+    /// One exec, read to its end: the exit code, and the end of the output in `output` (also
+    /// what arrived before the caller gave up).
+    async fn attached<const N: usize>(
+        &self,
+        id: &str,
+        cmd: [&str; N],
+        env: Vec<String>,
+        output: &mut String,
+    ) -> Result<i64, String> {
+        let config = ExecConfig {
+            attach_stdout: Some(true),
+            attach_stderr: Some(true),
+            cmd: Some(cmd.iter().map(|part| (*part).to_owned()).collect()),
+            env: Some(env),
+            ..Default::default()
+        };
+        let exec = self.docker.create_exec(id, config).await.map_err(describe)?;
+        let started =
+            self.docker.start_exec(&exec.id, None::<StartExecOptions>).await.map_err(describe)?;
+        // The write half is held: dropping it would close the connection's other direction.
+        if let StartExecResults::Attached { output: mut chunks, input: _input } = started {
+            while let Some(chunk) = chunks.next().await {
+                // Postgres text holds no NUL.
+                output.push_str(&chunk.map_err(describe)?.to_string().replace('\0', ""));
+                if output.len() > EXEC_OUTPUT_BYTES {
+                    *output = log_tail(output, EXEC_OUTPUT_BYTES).to_owned();
+                }
+            }
+        }
+        // The stream can end before the daemon has recorded the exit.
+        loop {
+            let state = self.docker.inspect_exec(&exec.id).await.map_err(describe)?;
+            if state.running != Some(true) {
+                return state.exit_code.ok_or_else(|| "Docker reported no exit code".to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 
@@ -671,6 +743,33 @@ impl Runtime for DockerRuntime {
         match self.http.get(url).timeout(PROBE_TIMEOUT).send().await {
             Ok(response) => response.status().as_u16() < 500,
             Err(_) => false,
+        }
+    }
+
+    async fn exec(
+        &self,
+        id: &str,
+        command: &str,
+        tag: &str,
+        timeout: Duration,
+    ) -> Result<Exec, String> {
+        let env = vec![format!("{EXEC_TAG}={tag}")];
+        let mut output = String::new();
+        let ran = self.attached(id, ["/bin/sh", "-c", command], env, &mut output);
+        match tokio::time::timeout(timeout, ran).await {
+            Ok(code) => Ok(Exec { exit_code: Some(code?), output }),
+            Err(_) => {
+                self.kill_tagged(id, tag).await;
+                Ok(Exec { exit_code: None, output })
+            }
+        }
+    }
+
+    async fn kill_tagged(&self, id: &str, tag: &str) {
+        let mut output = String::new();
+        let kill = self.attached(id, ["/bin/sh", "-c", KILL_TAGGED, tag], Vec::new(), &mut output);
+        if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(10), kill).await {
+            eprintln!("cannot stop a command in container {id}: {error}");
         }
     }
 

@@ -15,11 +15,12 @@ mod logs;
 mod releases;
 mod shadow;
 mod status;
+mod tasks;
 mod tokens;
 mod workloads;
 
 use axum::middleware;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use deadpool_postgres::{Config as PoolConfig, Pool, Runtime};
 use std::sync::Arc;
@@ -119,6 +120,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/workloads/{id}/releases/{release}/cancel", post(releases::cancel))
         .route("/v1/workloads/{id}/env", get(releases::env_keys).put(releases::env_replace))
         .route("/v1/workloads/{id}/logs", get(logs::container_logs))
+        .route("/v1/workloads/{id}/tasks", get(tasks::list))
+        .route("/v1/workloads/{id}/tasks/{name}", put(tasks::put).delete(tasks::remove))
+        .route("/v1/workloads/{id}/tasks/{name}/run", post(tasks::run))
+        .route("/v1/workloads/{id}/tasks/{name}/runs", get(tasks::runs))
         .route("/v1/tokens", get(tokens::list).post(tokens::create))
         .route("/v1/tokens/{id}", delete(tokens::revoke))
         .route("/v1/audit", get(tokens::audit))

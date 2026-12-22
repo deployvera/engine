@@ -11,7 +11,7 @@ use super::workload_form::{self, WorkloadForm};
 use super::{Admin, Signed, failed, not_found, page, pages};
 use crate::access::{Scope, record};
 use crate::error::ApiError;
-use crate::{lifecycle, logs, releases, workloads};
+use crate::{lifecycle, logs, releases, tasks, workloads};
 use axum::Json;
 use axum::extract::{Extension, Form, Path, Query, State};
 use axum::http::{Method, StatusCode};
@@ -345,6 +345,98 @@ pub async fn env_remove(
             return Err(ApiError::not_found(format!("{id} has no variable {key:?}")));
         }
         Ok::<_, ApiError>("env_removed")
+    }
+    .await;
+    finish(&admin, &me, &id, &path, outcome).await
+}
+
+/// No `Debug`: a command may hold a secret.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct TaskForm {
+    name: String,
+    cron: String,
+    command: String,
+    timeout: String,
+    confirm: String,
+}
+
+/// `POST /workloads/{id}/tasks`: creates a task, or replaces the one with that name (which stays
+/// enabled or disabled as it was).
+pub async fn task_save(
+    State(admin): State<Admin>,
+    Extension(me): Extension<Signed>,
+    Path(id): Path<String>,
+    Form(form): Form<TaskForm>,
+) -> Response {
+    if !valid_workload_id(&id) {
+        return not_found(&me);
+    }
+    let name = form.name.trim().to_owned();
+    let path = if valid_workload_id(&name) {
+        format!("/workloads/{id}/tasks/{name}/save")
+    } else {
+        format!("/workloads/{id}/tasks/save")
+    };
+    if let Err(response) = gate(&admin, &me, &id, Scope::Write, Confirm::NotNeeded, &path).await {
+        return response;
+    }
+    let outcome = async {
+        let client = admin.app.pool.get().await?;
+        let existing = contract::tasks::list(&client, &id).await?;
+        drop(client);
+        let enabled = existing.iter().find(|t| t.name == name).is_none_or(|t| t.input.enabled);
+        let mut body = json!({
+            "cron": form.cron.trim(), "command": form.command.trim(), "enabled": enabled,
+        });
+        match form.timeout.trim() {
+            "" => {}
+            text => {
+                body["timeout_seconds"] = json!(text.parse::<u64>().map_err(|_| {
+                    ApiError::bad_request("timeout must be a whole number of seconds")
+                })?);
+            }
+        }
+        let body = Json(typed(body)?);
+        let _ = tasks::put(State(admin.app.clone()), Path((id.clone(), name)), body).await?;
+        Ok::<_, ApiError>("task_saved")
+    }
+    .await;
+    finish(&admin, &me, &id, &path, outcome).await
+}
+
+/// `POST /workloads/{id}/tasks/{name}/{run|enable|disable|remove}`.
+pub async fn task_verb(
+    State(admin): State<Admin>,
+    Extension(me): Extension<Signed>,
+    Path((id, name, verb)): Path<(String, String, String)>,
+    Form(form): Form<TaskForm>,
+) -> Response {
+    let known = ["run", "enable", "disable", "remove"].contains(&verb.as_str());
+    if !known || !valid_workload_id(&id) || !valid_workload_id(&name) {
+        return not_found(&me);
+    }
+    let path = format!("/workloads/{id}/tasks/{name}/{verb}");
+    let scope = if verb == "run" { Scope::Deploy } else { Scope::Write };
+    let confirm = if verb == "remove" { Confirm::Typed(&form.confirm) } else { Confirm::NotNeeded };
+    if let Err(response) = gate(&admin, &me, &id, scope, confirm, &path).await {
+        return response;
+    }
+    let target = Path((id.clone(), name.clone()));
+    let app = State(admin.app.clone());
+    let outcome = async {
+        Ok::<_, ApiError>(match verb.as_str() {
+            "run" => tasks::run(app, target).await.map(|_| "task_run")?,
+            "remove" => tasks::remove(app, target).await.map(|_| "task_removed")?,
+            _ => {
+                let client = admin.app.pool.get().await?;
+                let enable = verb == "enable";
+                if !contract::tasks::set_enabled(&client, &id, &name, enable).await? {
+                    return Err(ApiError::not_found(format!("{id} has no task {name:?}")));
+                }
+                if enable { "task_enabled" } else { "task_disabled" }
+            }
+        })
     }
     .await;
     finish(&admin, &me, &id, &path, outcome).await

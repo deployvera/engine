@@ -33,6 +33,7 @@ mod pages;
 mod resource;
 mod server;
 mod session;
+mod tasks_view;
 mod throttle;
 mod traffic;
 mod verify;
@@ -67,6 +68,8 @@ const COOKIE_NAME: &str = "engine_admin";
 const CLEAR_COOKIE: &str = "engine_admin=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0";
 /// Forms are tiny; the CSRF layer reads at most this much of a body.
 const FORM_LIMIT: usize = 4096;
+/// A task's command (up to 2048 bytes) grows when it is urlencoded.
+const TASK_FORM_LIMIT: usize = 8 * 1024;
 
 const CONTENT_SECURITY: &str = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; \
      form-action 'self'; frame-ancestors 'none'; connect-src 'self'; img-src 'self'";
@@ -299,6 +302,11 @@ pub fn router(
         .route("/workloads/{id}", get(workload))
         .route("/workloads/{id}/edit", get(ops_routes::edit_page).post(ops_routes::edit))
         .route("/workloads/{id}/actions/{action}", post(ops_routes::action))
+        .route(
+            "/workloads/{id}/tasks",
+            post(ops_routes::task_save).layer(DefaultBodyLimit::max(TASK_FORM_LIMIT)),
+        )
+        .route("/workloads/{id}/tasks/{name}/{verb}", post(ops_routes::task_verb))
         .route("/workloads/{id}/env/set", post(ops_routes::env_set))
         .route("/workloads/{id}/env/remove", post(ops_routes::env_remove))
         .route("/workloads/{id}/logs", get(ops_routes::logs_page))
@@ -415,6 +423,8 @@ async fn require_csrf(request: Request, next: Next) -> Response {
     let path = parts.uri.path();
     let limit = if path.starts_with("/workloads/coolify/") && path.ends_with("/env") {
         control::ENV_FORM_LIMIT
+    } else if path.starts_with("/workloads/") && path.ends_with("/tasks") {
+        TASK_FORM_LIMIT
     } else {
         FORM_LIMIT
     };
@@ -616,6 +626,9 @@ struct Done {
     done: Option<String>,
 }
 
+/// Runs of all of a workload's tasks shown on its page.
+const TASK_RUN_ROWS: i64 = 10;
+
 async fn workload(
     State(admin): State<Admin>,
     Extension(me): Extension<Signed>,
@@ -633,6 +646,13 @@ async fn workload(
     let mut body = notice.map(|text| format!("<p class=\"ok\">{text}</p>")).unwrap_or_default();
     body.push_str(&pages::workload(&found, &env, &releases));
     body.push_str(&ops_view::panel(&me.csrf, ops_routes::can(&me), &found, &env, &releases));
+    if found.spec.compose.is_none() {
+        let tasks = contract::tasks::list(&client, &id).await.map_err(failed)?;
+        let runs =
+            contract::tasks::runs(&client, &id, None, TASK_RUN_ROWS).await.map_err(failed)?;
+        let can = ops_routes::can(&me);
+        body.push_str(&tasks_view::section(&me.csrf, can, &id, &tasks, &runs));
+    }
     Ok(page(&me, "workloads", &found.id, &body))
 }
 

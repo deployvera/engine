@@ -99,6 +99,15 @@ Contract 17 makes `engine.routes.workload_id` a foreign key (`ON DELETE CASCADE`
 outlive its workload; hand-written routes keep `NULL`. Binaries of version 16 keep working. Rollback
 notes are in the header of `0017_routes_of_workload.sql`.
 
+**Contract 18** (scheduled tasks) is additive: `engine.scheduled_tasks` (name, cron expression in
+UTC, command, timeout, enabled, `last_tick` = the last minute claimed; written by the API, and
+`last_tick` by the controller) and `engine.task_runs` (one row per run with status, exit code and
+the end of the output; inserted by the controller for ticks and by the API for "run now"). A
+partial unique index allows one queued or running run per task. Both are deleted with their
+workload. `spec.post_deploy` needs no column, but binaries before 18 cannot read a workload that
+has it (`spec` refuses unknown fields), so set it only after every component is updated. Rollback
+notes are in the header of `0018_scheduled_tasks.sql`.
+
 One writer per table keeps reasoning simple. `instances` has no foreign key to `nodes` on
 purpose: an agent may report before its node is registered.
 
@@ -108,8 +117,8 @@ Every change of `engine.routes` runs `NOTIFY engine_routes` (statement-level tri
 `LISTEN`s, then reads the table, so a change can never fall between the two. Consumers coalesce
 bursts into one reload.
 
-`engine_work` wakes the controller: any change of `engine.workloads` and every new
-`engine.releases` row. Releases do not fire on update, so the controller's own progress
+`engine_work` wakes the controller: any change of `engine.workloads`, every new
+`engine.releases` row, a saved or enabled task and every "run now". Releases do not fire on update, so the controller's own progress
 bookkeeping never wakes it. `NOTIFY` is lossy by nature, so the controller also resyncs on a timer.
 
 ## Deploying (contract 2)
