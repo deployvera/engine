@@ -174,6 +174,11 @@ pub trait Runtime {
     async fn image_size(&self, _image: &str) -> Result<u64, String> {
         Err("this runtime has no images".into())
     }
+    /// The local image id (`sha256:...`, what `docker image inspect --format '{{.Id}}'` prints) of
+    /// an image tag. Not a registry digest: once images are pushed, the release records that.
+    async fn image_id(&self, _image: &str) -> Result<String, String> {
+        Err("this runtime has no images".into())
+    }
     /// Removes one image tag (and the layers only it used); succeeds when it is already gone.
     async fn remove_image(&self, _image: &str) -> Result<(), String> {
         Ok(())
@@ -622,6 +627,15 @@ impl Runtime for DockerRuntime {
             .await
             .map_err(describe)?;
         Ok(info.size.and_then(|size| u64::try_from(size).ok()).unwrap_or(0))
+    }
+
+    async fn image_id(&self, image: &str) -> Result<String, String> {
+        let info = self
+            .docker
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await
+            .map_err(describe)?;
+        info.id.ok_or_else(|| format!("Docker reported no id for image {image}"))
     }
 
     async fn remove_image(&self, image: &str) -> Result<(), String> {
