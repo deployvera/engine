@@ -28,9 +28,11 @@ budget_total=30720
 
 . "$(dirname "$0")/engine-up.sh"
 
+# A small memory limit each: without one every workload counts as ENGINE_DEFAULT_MEMORY_MB (512) and the
+# API's admission check (409) refuses the thirteenth on a small host. whoami uses about 2 MB.
 i=1
 while [ "$i" -le "$count" ]; do
-  call -X POST "$api/v1/workloads" -d "{\"id\":\"idle-$i\",\"port\":80,\"hosts\":[\"idle-$i.example.test\"],\"source\":{\"kind\":\"image\",\"image\":\"traefik/whoami:v1.10\"}}" >/dev/null
+  call -X POST "$api/v1/workloads" -d "{\"id\":\"idle-$i\",\"port\":80,\"hosts\":[\"idle-$i.example.test\"],\"source\":{\"kind\":\"image\",\"image\":\"traefik/whoami:v1.10\"},\"spec\":{\"limits\":{\"memory_mb\":16}}}" >/dev/null
   call -X POST "$api/v1/workloads/idle-$i/deploy" -d "{}" >/dev/null
   i=$((i + 1))
 done
