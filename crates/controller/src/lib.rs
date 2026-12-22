@@ -11,6 +11,9 @@
 //! One controller runs per database (a session advisory lock enforces it). It runs on one thread:
 //! jobs are futures polled together, not threads.
 
+pub mod compose;
+pub mod compose_policy;
+pub mod compose_work;
 pub mod config;
 pub mod facts;
 pub mod host;
@@ -158,16 +161,26 @@ pub async fn run_with<R: Runtime>(
                 Err(error) => eprintln!("sleep pass failed: {error}"),
             }
         }
-        let actions = plan::plan(
+        let mut actions = plan::plan(
             &snapshot.views,
             &snapshot.pending,
             &snapshot.instances,
             &snapshot.routes,
             &skip,
         );
+        actions.extend(compose::plan(
+            &snapshot.views,
+            &snapshot.pending,
+            &snapshot.containers,
+            &snapshot.routes,
+            &skip,
+        ));
         for action in actions {
             match action {
                 Action::RemoveOrphan(container) => work::remove_orphan(runtime, &container).await,
+                Action::RemoveComposeProject(id) => {
+                    work::remove_compose_project(&ctx, &id).await;
+                }
                 Action::Release(id) => {
                     busy.insert(id.clone());
                     let ctx = &ctx;

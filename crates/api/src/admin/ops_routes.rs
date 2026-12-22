@@ -125,7 +125,13 @@ async fn run(
             };
             lifecycle::rollback(State(app), id, Some(Json(typed(release)?))).await.map(|_| ())
         }
-        Action::Delete => workloads::remove(State(app), id).await.map(|_| ()),
+        Action::Delete => workloads::remove(
+            State(app),
+            id,
+            axum::extract::Query(workloads::RemoveQuery::default()),
+        )
+        .await
+        .map(|_| ()),
     }
 }
 

@@ -89,6 +89,32 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
   Docker runs.
 - `spec.strategy`: `nixpacks` is accepted on input and **stored and shown as `railpack`** (Nixpacks
   apps are built with Railpack).
+- `spec.strategy: "compose"` with `spec.compose` (**Docker Compose apps**, contract 13):
+  `{"file": "docker-compose.yml", "routes": [{"service": "web", "port": 3000, "hosts": ["app.example.com"]}]}`.
+  `file` follows the `source.git.dockerfile` path rules, from the repository root. The workload needs a
+  git source, and its own `hosts` and `port` must stay empty (400): a Compose workload is routed only
+  through `spec.compose.routes` (at most 20 routes and 20 hosts, one host per owner like any other;
+  a service may have several hosts). Not available to the shadow token. Runtime variables of the
+  workload are what `${NAME}` in the file reads (the repository's `.env` is not read); they reach a
+  container only through the file's own `environment`. The pipeline is described in
+  [security-review.md](security-review.md#compose-workloads): the file is resolved by Compose in a
+  throwaway sandbox container, validated against an allowlist (anything unknown or dangerous
+  fails the release with a message naming the service and the key), turned into an engine-owned
+  `engine.compose.json` and only that is run as project `dv-<workload id>`. The engine builds
+  `build:` services itself with the Dockerfile strategy (so `--build` is never run by Compose),
+  pulls the other images and pins them to their digest; the pinned file, its hash and the image
+  references are stored on the release (`releases.compose`). `deploy`, `restart` and `rollback` work
+  as for other workloads (restart and rollback run the stored file again, nothing is built; a
+  rollback needs the old checkout, which is kept for the newest `ENGINE_KEEP_IMAGES` releases and
+  the live one). `stop` is `compose stop`, `start` is `compose start`. **Not blue/green:** a deploy
+  runs `up -d --wait --remove-orphans` in place and moves the routes only after it succeeds; a
+  failed `up` can leave a partly updated stack, and the remedy is a rollback. Services share one
+  engine-owned bridge network per project (a /27 from `ENGINE_COMPOSE_POOL`, default
+  `10.250.0.0/16`); only routed services also join the `engine` edge network. Volumes are named
+  and prefixed by the project; bind mounts are allowed only inside the checkout. `DELETE
+  /v1/workloads/{id}` takes the project down and **keeps its volumes**; `?purge=true` removes them
+  too. `GET .../logs?service=<name>` reads one service (required for Compose workloads). `spec.client_ip_mode: "transparent"` is refused for Compose
+  workloads (400) for now; `header` applies. `spec.edge.noindex_hosts` may name route hosts.
 - `spec.health.retries` (0 to 100, default 0 = only the timeout ends the wait) and
   `spec.health.start_period_secs` (0 to 600, default 0). The start period is added to
   `timeout_seconds`; probes that fail during it are not counted; a probe that succeeds in it makes

@@ -58,8 +58,8 @@ fn source_of(form: &WorkloadForm) -> Result<Option<Value>, String> {
 fn strategy_of(form: &WorkloadForm) -> Result<Option<&str>, String> {
     match form.strategy.trim() {
         "" => Ok(None),
-        s @ ("dockerfile" | "railpack") => Ok(Some(s)),
-        _ => Err("strategy must be dockerfile, railpack or empty".to_owned()),
+        s @ ("dockerfile" | "railpack" | "compose") => Ok(Some(s)),
+        _ => Err("strategy must be dockerfile, railpack, compose or empty".to_owned()),
     }
 }
 

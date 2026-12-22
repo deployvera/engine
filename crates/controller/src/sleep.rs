@@ -124,7 +124,8 @@ pub fn choose(
             pass.skip.insert(state.id.clone());
         }
         let Some(view) = views.get(state.id.as_str()) else { continue };
-        if busy.contains(&state.id) || room == 0 {
+        // A Compose stack is not one container that can be stopped and woken by a request.
+        if view.compose.is_some() || busy.contains(&state.id) || room == 0 {
             continue;
         }
         let running = snapshot
@@ -350,6 +351,7 @@ mod tests {
             observed_generation: 2,
             current_release: Some(1),
             latest_release: Some("live".into()),
+            compose: None,
             client_ip_mode: Default::default(),
         }
     }
@@ -431,6 +433,7 @@ mod tests {
 
     fn snapshot(running: bool) -> Snapshot {
         Snapshot {
+            containers: vec![],
             views: vec![view()],
             pending: HashSet::new(),
             instances: vec![Instance {
@@ -468,7 +471,13 @@ mod tests {
                 address: None,
             })
             .collect();
-        let crowd = Snapshot { views, pending: HashSet::new(), instances, routes: vec![] };
+        let crowd = Snapshot {
+            views,
+            pending: HashSet::new(),
+            instances,
+            routes: vec![],
+            containers: vec![],
+        };
         let pass = choose(&settings(), &many, &crowd, &HashSet::new());
         assert_eq!(pass.steps.len(), MAX_CONCURRENT);
         let busy = HashSet::from(["a0".to_owned()]);

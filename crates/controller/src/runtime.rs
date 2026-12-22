@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 // Marks containers the engine created; everything else on the host is left alone.
-pub use contract::{LABEL_MANAGED, LABEL_RELEASE, LABEL_WORKLOAD};
+pub use contract::{LABEL_COMPOSE, LABEL_MANAGED, LABEL_RELEASE, LABEL_WORKLOAD};
 
 /// Containers publish their port on the loopback address only; the edge runs on the same host.
 const HOST_ADDRESS: &str = "127.0.0.1";
@@ -75,6 +75,28 @@ pub struct ContainerSpec {
     pub nano_cpus: Option<i64>,
     pub read_only: bool,
     pub user: Option<String>,
+}
+
+/// A container of a Compose workload's project. These are not [`Instance`]s: they carry no
+/// `engine.managed` label, so the single-container logic (swap, leftovers, orphans) never sees them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposeContainer {
+    pub id: String,
+    pub workload: String,
+    pub release: i64,
+    /// The Compose service (`com.docker.compose.service`).
+    pub service: String,
+    pub running: bool,
+    /// Address on the edge network; only routed services have one.
+    pub edge_ip: Option<String>,
+}
+
+/// An image the engine will run: a reference that cannot move, and the local image id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedImage {
+    /// `repository@sha256:...` for a registry image, the tag itself for an image built here.
+    pub reference: String,
+    pub id: String,
 }
 
 /// A container the engine manages.
@@ -155,6 +177,22 @@ pub trait Runtime {
     /// Removes one image tag (and the layers only it used); succeeds when it is already gone.
     async fn remove_image(&self, _image: &str) -> Result<(), String> {
         Ok(())
+    }
+    /// Makes sure the shared edge network exists (Compose declares it as external).
+    async fn ensure_edge_network(&self) -> Result<(), String> {
+        Ok(())
+    }
+    /// Every container of a Compose workload, running or not.
+    async fn compose_containers(&self) -> Result<Vec<ComposeContainer>, String> {
+        Ok(Vec::new())
+    }
+    /// Pulls the image when it is not here and returns what it resolved to.
+    async fn pin_image(&self, _image: &str) -> Result<PinnedImage, String> {
+        Err("this runtime has no images".into())
+    }
+    /// `(network name, subnet)` of every Docker network, to cut a free subnet for a new project.
+    async fn network_subnets(&self) -> Result<Vec<(String, String)>, String> {
+        Ok(Vec::new())
     }
 }
 
@@ -512,6 +550,69 @@ impl Runtime for DockerRuntime {
             text.push_str(&output.to_string());
         }
         text
+    }
+
+    async fn ensure_edge_network(&self) -> Result<(), String> {
+        self.ensure_network().await
+    }
+
+    async fn compose_containers(&self) -> Result<Vec<ComposeContainer>, String> {
+        let filters = HashMap::from([("label", vec![format!("{LABEL_COMPOSE}=true")])]);
+        let options = ListContainersOptionsBuilder::default().all(true).filters(&filters).build();
+        let containers = self.docker.list_containers(Some(options)).await.map_err(describe)?;
+        Ok(containers
+            .into_iter()
+            .filter_map(|container| {
+                let labels = container.labels?;
+                let edge_ip = container
+                    .network_settings
+                    .and_then(|settings| settings.networks)
+                    .and_then(|networks| networks.get(NETWORK).cloned())
+                    .and_then(|endpoint| endpoint.ip_address)
+                    .filter(|ip| !ip.is_empty());
+                Some(ComposeContainer {
+                    id: container.id?,
+                    workload: labels.get(LABEL_WORKLOAD)?.clone(),
+                    release: labels.get(LABEL_RELEASE)?.parse().ok()?,
+                    service: labels.get("com.docker.compose.service")?.clone(),
+                    running: matches!(container.state, Some(ContainerSummaryStateEnum::RUNNING)),
+                    edge_ip,
+                })
+            })
+            .collect())
+    }
+
+    async fn pin_image(&self, image: &str) -> Result<PinnedImage, String> {
+        self.ensure_image(image).await?;
+        let info = self
+            .docker
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await
+            .map_err(describe)?;
+        let id = info.id.ok_or("the image has no id")?;
+        let reference = if image.contains('@') || is_engine_image(image) {
+            image.to_owned()
+        } else {
+            let repository = image.rsplit_once(':').filter(|(_, tag)| !tag.contains('/'));
+            let repository = repository.map_or(image, |(name, _)| name);
+            let digests = info.repo_digests.unwrap_or_default();
+            let pinned =
+                digests.iter().find(|digest| digest.starts_with(&format!("{repository}@")));
+            pinned.or(digests.first()).cloned().unwrap_or_else(|| image.to_owned())
+        };
+        Ok(PinnedImage { reference, id })
+    }
+
+    async fn network_subnets(&self) -> Result<Vec<(String, String)>, String> {
+        let networks = self.docker.list_networks(None).await.map_err(describe)?;
+        Ok(networks
+            .into_iter()
+            .flat_map(|network| {
+                let name = network.name.unwrap_or_default();
+                let configs = network.ipam.and_then(|ipam| ipam.config).unwrap_or_default();
+                configs.into_iter().filter_map(move |config| Some((name.clone(), config.subnet?)))
+            })
+            .collect())
     }
 
     async fn image_size(&self, image: &str) -> Result<u64, String> {

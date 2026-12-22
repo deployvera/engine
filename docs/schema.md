@@ -25,6 +25,7 @@ version are additive (new tables, new nullable or defaulted columns).
 | `engine.container_actions` | The operator's start/stop/restart requests: container, action, token name, `status` (`pending`, `running`, `done`, `failed`, `refused`), detail; never deleted (contract 9) | API (inserts), controller (executes) | API |
 | `engine.release_credentials` | A repository read token for one shadow release, clear text, at most an hour, deleted when the release ends (contract 11) | API | controller |
 | `engine.coolify_import` | Which Coolify resource the operator copied into which workload: `coolify_uuid`, `kind`, `workload_id` (deleted with the workload), `spec_hash` of the mapped fields, variable *names* only, `imported_at`, `imported_by` (contract 12) | API (admin UI import) | API |
+| `engine.compose_purge` | A request to delete the named volumes of a deleted Compose workload's project (`workload_id`, `requested_at`); without a row the volumes are kept (contract 13) | API | controller |
 | `engine.heartbeats` | One row per long-running component (`controller`, `edge`): when it last finished a pass and a few facts (contract 5) | controller, edge | API (`/v1/status`) |
 
 Contract 7 (scale to zero, off unless the components run with `ENGINE_SLEEP=true`, see
@@ -59,6 +60,14 @@ strategy and port; a different hash later means Coolify changed), `env_names` (v
 values), `imported_at`, `imported_by`. Purely additive: binaries of version 11 keep working against
 a version 12 database and ignore it. Migrate before starting the new API. Rollback notes are in the
 header of `0012_coolify_import.sql`.
+
+Contract 13 (Docker Compose workloads, see [management-api.md](management-api.md)) adds the column
+`engine.releases.compose` (jsonb, nullable: the sanitized Compose file the controller runs with its
+images pinned, its hash, and the checkout its bind mounts point into; it holds the values of the
+workload's variables at build time, so it is as sensitive as `workload_env` and the API never returns
+it) and the table `engine.compose_purge`. Purely additive: binaries of version 12 keep working
+against a version 13 database and ignore both. Migrate before starting the new controller and API.
+Rollback notes are in the header of `0013_compose.sql`.
 
 One writer per table keeps reasoning simple. `instances` has no foreign key to `nodes` on
 purpose: an agent may report before its node is registered.

@@ -11,6 +11,8 @@
 
 mod guard;
 
+pub mod compose;
+
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +26,9 @@ pub type Log = UnboundedSender<String>;
 
 /// Railpack's BuildKit frontend. Pin it to the version of the `railpack` binary.
 pub const DEFAULT_RAILPACK_FRONTEND: &str = "ghcr.io/railwayapp/railpack-frontend:v0.46.1";
+
+/// The Docker CLI image with the Compose plugin, used only to read Compose files.
+pub const DEFAULT_COMPOSE_IMAGE: &str = "docker:29-cli";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Strategy {
@@ -69,6 +74,9 @@ pub struct Tools {
     /// `ENGINE_BUILD_CPUS`). Both unset: builds run on `builder` as it is.
     pub default_memory_mb: Option<u64>,
     pub default_cpus: Option<f64>,
+    /// Image whose `docker compose` reads a repository's Compose file in a sandbox (needs no
+    /// network after it is pulled). Pin it by digest in production.
+    pub compose_image: String,
     /// Accept `file://` repositories; for tests and local trials only.
     pub allow_local_sources: bool,
     /// Key of the HMAC that turns the build secrets into the `secrets-hash` build argument. The
@@ -87,6 +95,7 @@ impl Default for Tools {
             builder: None,
             default_memory_mb: None,
             default_cpus: None,
+            compose_image: DEFAULT_COMPOSE_IMAGE.into(),
             allow_local_sources: false,
             secrets_key: Vec::new(),
         }
@@ -321,17 +330,31 @@ fn scrub_env(command: &mut Command) {
 
 /// Like [`run`], with secret values replaced by `***` in the output.
 async fn run_masked(
-    mut command: Command,
+    command: Command,
     program: &str,
     log: &Log,
     tools: &Tools,
     masks: &[String],
 ) -> Result<(), String> {
+    run_io(command, program, log, tools, masks, Stdio::null(), None).await
+}
+
+/// [`run_masked`] with a given standard input and, optionally, a separate channel for standard
+/// output (the Compose model arrives there, while errors still go to `log`).
+async fn run_io(
+    mut command: Command,
+    program: &str,
+    log: &Log,
+    tools: &Tools,
+    masks: &[String],
+    stdin: Stdio,
+    stdout_to: Option<&Log>,
+) -> Result<(), String> {
     let (timeout, output_limit) = (tools.timeout, tools.output_limit);
     scrub_env(&mut command);
     // Own process group, so that a stopped build takes what the program started with it.
     command
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -346,7 +369,13 @@ async fn run_masked(
         // limit: then the program is killed instead of waited for.
         let reading = async {
             let (out, err) = tokio::join!(
-                pump(stdout, log.clone(), masks.to_vec(), &printed, output_limit),
+                pump(
+                    stdout,
+                    stdout_to.unwrap_or(log).clone(),
+                    masks.to_vec(),
+                    &printed,
+                    output_limit,
+                ),
                 pump(stderr, log.clone(), masks.to_vec(), &printed, output_limit)
             );
             out || err
@@ -571,6 +600,10 @@ pub struct BuildOptions<'a> {
     pub dockerfile: Option<&'a str>,
     pub memory_mb: Option<u64>,
     pub cpus: Option<f64>,
+    /// `--build-arg`s of the Dockerfile strategy (a Compose service's `build.args`).
+    pub args: &'a [(String, String)],
+    /// `--target` stage of the Dockerfile strategy.
+    pub target: Option<&'a str>,
 }
 
 /// Builds the image and returns the strategy that was used.
@@ -623,6 +656,12 @@ async fn build_inner(request: &Build<'_>, tools: &Tools, log: &Log) -> Result<St
             }
             if let Some(file) = &dockerfile {
                 docker.arg("-f").arg(file);
+            }
+            if let Some(target) = options.target {
+                docker.arg("--target").arg(target);
+            }
+            for (name, value) in options.args {
+                docker.arg("--build-arg").arg(format!("{name}={value}"));
             }
             for (key, value) in request.secrets {
                 let carrier = secret_env_name(key);

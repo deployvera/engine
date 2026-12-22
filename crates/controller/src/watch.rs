@@ -4,7 +4,7 @@
 //! a call: when it runs longer than a limit, one line says what is waiting and for how long, and
 //! another says when it ended. Nothing is cancelled or retried; this only makes the wait visible.
 
-use crate::runtime::{ContainerSpec, Instance, Runtime};
+use crate::runtime::{ComposeContainer, ContainerSpec, Instance, PinnedImage, Runtime};
 use std::collections::HashSet;
 use std::fmt::Display;
 use std::future::Future;
@@ -85,6 +85,19 @@ impl<R: Runtime> Runtime for Watched<R> {
     async fn remove_image(&self, image: &str) -> Result<(), String> {
         watched(format!("docker removal of image {image}"), SLOW_CALL, self.0.remove_image(image))
             .await
+    }
+    async fn ensure_edge_network(&self) -> Result<(), String> {
+        watched("docker network check", SLOW_CALL, self.0.ensure_edge_network()).await
+    }
+    async fn compose_containers(&self) -> Result<Vec<ComposeContainer>, String> {
+        watched("docker list of the Compose containers", SLOW_CALL, self.0.compose_containers())
+            .await
+    }
+    async fn pin_image(&self, image: &str) -> Result<PinnedImage, String> {
+        watched(format!("docker pull of {image}"), SLOW_CALL, self.0.pin_image(image)).await
+    }
+    async fn network_subnets(&self) -> Result<Vec<(String, String)>, String> {
+        watched("docker list of networks", SLOW_CALL, self.0.network_subnets()).await
     }
 }
 
