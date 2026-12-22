@@ -3,6 +3,8 @@
 //! `DOCKER_TESTS` set; CI sets both): build from git, health-gated swap, a failing release that
 //! leaves the old one serving, restart, stop.
 
+mod common;
+
 use builder::Tools;
 use contract::model::{Health, Source, Spec};
 use contract::store::{self, NewWorkload, WorkloadPatch};
@@ -160,6 +162,7 @@ async fn builds_swaps_survives_a_bad_release_restarts_and_stops() {
                 eprintln!("the controller stopped: {result:?}");
             });
 
+            let events = common::Watch::start(&id);
             // First release: built from git, goes live, traffic reaches it.
             let first = store::enqueue_build(&client, &id, None).await.unwrap();
             wait_for_status(&client, &id, first.id, "live").await;
@@ -193,6 +196,8 @@ async fn builds_swaps_survives_a_bad_release_restarts_and_stops() {
                 (running.len() == 1 && running[0].release == second.id).then_some(())
             })
             .await;
+            // Without volumes the swap stays blue/green: the new one started while the old ran.
+            assert_eq!(events.most_at_once(), (2, 2), "old and new ran side by side");
 
             // A release whose container crashes fails; the previous one keeps serving.
             commit(repo.path(), BROKEN);

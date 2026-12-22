@@ -16,7 +16,7 @@ use tokio_postgres::{Client, Error};
 
 /// Schema version this build of the engine expects. Newer schemas are accepted: within one
 /// contract version changes are additive.
-pub const SCHEMA_VERSION: i32 = 15;
+pub const SCHEMA_VERSION: i32 = 16;
 
 /// Channel that fires on every change of `engine.routes`.
 pub const ROUTES_CHANNEL: &str = "engine_routes";
@@ -26,6 +26,9 @@ pub const ROUTES_CHANNEL: &str = "engine_routes";
 pub const LABEL_MANAGED: &str = "engine.managed";
 pub const LABEL_WORKLOAD: &str = "engine.workload";
 pub const LABEL_RELEASE: &str = "engine.release";
+/// On every volume, next to [`LABEL_WORKLOAD`]: `engine.workloads.uid`, which a later workload
+/// with the same id does not share.
+pub const LABEL_UID: &str = "engine.uid";
 /// On every container of a Compose workload (which has no `engine.managed` label).
 pub const LABEL_COMPOSE: &str = "engine.compose";
 
@@ -48,6 +51,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (13, include_str!("../schema/0013_compose.sql")),
     (14, include_str!("../schema/0014_nodes_and_release_ledger.sql")),
     (15, include_str!("../schema/0015_coolify_inventory.sql")),
+    (16, include_str!("../schema/0016_workload_uid.sql")),
 ];
 
 /// Arbitrary constant: serializes concurrent `migrate` calls.

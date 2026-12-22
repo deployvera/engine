@@ -269,6 +269,7 @@ mod tests {
             latest_release: Some("live".into()),
             compose: Some(routes()),
             client_ip_mode: Default::default(),
+            stateful: false,
         }
     }
 

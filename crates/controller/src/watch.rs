@@ -42,6 +42,13 @@ pub async fn watched_with<T>(
 pub struct Watched<R>(pub R);
 
 impl<R: Runtime> Runtime for Watched<R> {
+    async fn prepare(&self, spec: &ContainerSpec) -> Result<Vec<String>, String> {
+        let what = format!("docker preparation of {}", spec.name);
+        watched(what, SLOW_CALL, self.0.prepare(spec)).await
+    }
+    async fn volumes_of(&self, workload: &str) -> Result<Vec<String>, String> {
+        watched("docker list of volumes", SLOW_CALL, self.0.volumes_of(workload)).await
+    }
     async fn start(&self, spec: &ContainerSpec) -> Result<Instance, String> {
         let what = format!("docker start of {} (release {})", spec.name, spec.release);
         watched(what, SLOW_CALL, self.0.start(spec)).await
