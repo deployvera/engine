@@ -502,7 +502,10 @@ engine-cutover back   <workload-id>            # the way back, one step
    way back could not be confirmed, or the two copies could not be told apart.
 5. The old copy has no explicit router `priority` of 100000 or more (`docker inspect` its labels). DNS and the certificate stay as
    they are: the host already has a certificate from the same resolver, which the new router reuses.
-6. Do it in a quiet hour, one project, with the operator watching `engine-cutover status` and the site.
+6. The visitor's address: set `ENGINE_TRUSTED_PROXIES` in `engine.env` to the proxy's source range (a `10.0.0.0/8`-style range; see step 16)
+   and restart the edge, otherwise the app sees the proxy's address in `X-Forwarded-For`, not the visitor's. Check once with a request from outside
+   against a test app that echoes the header. Leave it empty if the hop (step 19) is ever used.
+7. Do it in a quiet hour, one project, with the operator watching `engine-cutover status` and the site.
 
 *Exit codes.* 0 done; 1 a check failed and **nothing was changed**; 2 usage; 3 something failed after the
 first change (a failing `switch` has already undone itself: it prints `rolling back`) or `back` could not confirm that the old copy answers.
