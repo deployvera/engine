@@ -223,6 +223,31 @@ async fn validates_input_queues_releases_and_never_returns_secrets() {
         api.call("PUT", &path, Some(json!({"vars": {"API_KEY": "s3cr3t-value"}}))).await;
     assert_eq!(status, StatusCode::OK);
 
+    // PATCH changes the named variables only, all or nothing.
+    let change = json!({"set": {"NEW": {"value": "n", "scope": "both"}}, "unset": ["NOT_THERE"]});
+    let (status, answer) = api.call("PATCH", &path, Some(change)).await;
+    assert_eq!((status, &answer["keys"]), (StatusCode::OK, &json!(["API_KEY", "NEW"])));
+    let change = json!({"set": {"NEW": "changed"}, "unset": ["API_KEY"]});
+    let (status, answer) = api.call("PATCH", &path, Some(change)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer["vars"], json!([{"key": "NEW", "scope": "runtime"}]));
+    let full: serde_json::Map<String, Value> =
+        (0..256).map(|n| (format!("V{n}"), json!("v"))).collect();
+    for bad in [
+        json!({"set": {"PORT": "1"}, "unset": ["NEW"]}),
+        json!({"set": {"NEW": "x"}, "unset": ["NEW"]}),
+        json!({"set": full}),
+        json!({"vars": {"NEW": "x"}}),
+    ] {
+        let (status, _) = api.call("PATCH", &path, Some(bad)).await;
+        assert!(status.is_client_error());
+    }
+    let (_, keys) = api.call("GET", &path, None).await;
+    assert_eq!(keys["keys"], json!(["NEW"]));
+    let missing = format!("/v1/workloads/{id}-none/env");
+    let (status, _) = api.call("PATCH", &missing, Some(json!({"set": {"A": "1"}}))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
     // Releases: nothing to restart or roll back yet; a deploy queues an image release.
     let (status, _) = api.call("POST", &format!("/v1/workloads/{id}/restart"), None).await;
     assert_eq!(status, StatusCode::CONFLICT);

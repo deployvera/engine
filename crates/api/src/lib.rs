@@ -118,7 +118,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/workloads/{id}/releases", get(releases::list))
         .route("/v1/workloads/{id}/releases/{release}", get(releases::show))
         .route("/v1/workloads/{id}/releases/{release}/cancel", post(releases::cancel))
-        .route("/v1/workloads/{id}/env", get(releases::env_keys).put(releases::env_replace))
+        .route(
+            "/v1/workloads/{id}/env",
+            get(releases::env_keys).put(releases::env_replace).patch(releases::env_change),
+        )
         .route("/v1/workloads/{id}/logs", get(logs::container_logs))
         .route("/v1/workloads/{id}/tasks", get(tasks::list))
         .route("/v1/workloads/{id}/tasks/{name}", put(tasks::put).delete(tasks::remove))

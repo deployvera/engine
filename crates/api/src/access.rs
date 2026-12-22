@@ -308,6 +308,7 @@ mod tests {
         assert_eq!(required_scope(&post, "/v1/workloads/a/shadow-builds/1"), Scope::Write);
         assert_eq!(required_scope(&post, "/v1/workloads"), Scope::Write);
         assert_eq!(required_scope(&Method::PUT, "/v1/workloads/a/env"), Scope::Write);
+        assert_eq!(required_scope(&Method::PATCH, "/v1/workloads/a/env"), Scope::Write);
         assert_eq!(required_scope(&Method::DELETE, "/v1/workloads/a"), Scope::Write);
         assert_eq!(required_scope(&Method::PATCH, "/v1/workloads/a"), Scope::Write);
         assert_eq!(required_scope(&get, "/v1/tokens"), Scope::Admin);

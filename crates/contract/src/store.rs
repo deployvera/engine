@@ -572,9 +572,43 @@ pub async fn replace_env(
     workload_id: &str,
     vars: &[EnvVar],
 ) -> Result<(), Error> {
+    write_env(client, workload_id, None, vars).await
+}
+
+/// Writes `set`, removes `unset` and leaves every other variable alone, all or nothing.
+pub async fn change_env(
+    client: &mut Client,
+    workload_id: &str,
+    set: &[EnvVar],
+    unset: &[String],
+) -> Result<(), Error> {
+    let gone: Vec<&str> =
+        set.iter().map(|var| var.key.as_str()).chain(unset.iter().map(String::as_str)).collect();
+    write_env(client, workload_id, Some(gone), set).await
+}
+
+/// Removes the variables named in `gone` (`None`: all of them), then writes `vars`.
+async fn write_env(
+    client: &mut Client,
+    workload_id: &str,
+    gone: Option<Vec<&str>>,
+    vars: &[EnvVar],
+) -> Result<(), Error> {
     let transaction = client.transaction().await?;
+    // First, so that it locks the workload: two changes at the same moment run one after the other.
     transaction
-        .execute("DELETE FROM engine.workload_env WHERE workload_id = $1", &[&workload_id])
+        .execute(
+            "UPDATE engine.workloads SET generation = generation + 1, updated_at = now()
+             WHERE id = $1",
+            &[&workload_id],
+        )
+        .await?;
+    transaction
+        .execute(
+            "DELETE FROM engine.workload_env
+             WHERE workload_id = $1 AND ($2::text[] IS NULL OR key = ANY($2))",
+            &[&workload_id, &gone],
+        )
         .await?;
     for var in vars {
         let value = secret::seal(workload_id, &var.key, &var.value).map_err(Error::Data)?;
@@ -586,13 +620,6 @@ pub async fn replace_env(
             )
             .await?;
     }
-    transaction
-        .execute(
-            "UPDATE engine.workloads SET generation = generation + 1, updated_at = now()
-             WHERE id = $1",
-            &[&workload_id],
-        )
-        .await?;
     transaction.commit().await?;
     Ok(())
 }
