@@ -3,7 +3,8 @@
 //! literal in this file goes through [`esc`] on its way into the page; there is no other way text
 //! gets in. Environment values are never passed to this module at all (only names and scopes).
 
-use super::ui;
+use super::ops_view::release_look;
+use super::ui::{self, card, crumbs, dot, empty, facts};
 use contract::model::{Release, Source, Workload};
 use serde_json::Value;
 
@@ -20,10 +21,10 @@ const STYLE: &str = include_str!("style.css");
 pub fn zoomable(board: &str) -> String {
     format!(
         "<div class=\"zoomwrap\"><div class=\"zoomctl\" hidden>\
-         <button type=\"button\" data-z=\"out\" aria-label=\"Zoom out\">\u{2212}</button>\
-         <button type=\"button\" data-z=\"reset\" class=\"zv\" aria-label=\"Reset zoom to 100%\">100%</button>\
-         <button type=\"button\" data-z=\"in\" aria-label=\"Zoom in\">+</button>\
-         <button type=\"button\" data-z=\"fit\" aria-label=\"Fit the whole board\">fit</button></div>{board}</div>"
+         <button type=\"button\" data-z=\"out\" aria-label=\"Uzaklaştır\">\u{2212}</button>\
+         <button type=\"button\" data-z=\"reset\" class=\"zv\" aria-label=\"Yakınlaştırmayı %100 yap\">100%</button>\
+         <button type=\"button\" data-z=\"in\" aria-label=\"Yakınlaştır\">+</button>\
+         <button type=\"button\" data-z=\"fit\" aria-label=\"Panonun tamamını sığdır\">sığdır</button></div>{board}</div>"
     )
 }
 
@@ -91,24 +92,13 @@ pub fn pill(class: &str, label: &str) -> String {
     format!("<span class=\"pill {class}\">{}</span>", esc(label))
 }
 
-/// Pill colour of a workload's derived [`state`].
-pub fn state_pill(workload: &Workload) -> &'static str {
-    match state(workload).as_str() {
-        "live" => "ok",
-        "stopped" => "mute",
-        _ => "warn",
-    }
-}
-
-/// A release status as a pill: live is green, failures red, superseded grey, anything in flight amber.
-pub fn release_pill(status: &str) -> String {
-    let class = match status {
-        "live" | "succeeded" | "ready" => "ok",
-        "superseded" | "cancelled" => "mute",
-        s if s.contains("fail") || s.contains("error") => "bad",
-        _ => "warn",
+/// A release status as a dot and a Turkish word.
+fn release_state(status: &str) -> String {
+    let (class, word) = match status {
+        "skipped_busy" => ("warn", "Atlandı".to_owned()),
+        other => release_look(other),
     };
-    pill(class, status)
+    dot(class, &word)
 }
 
 pub fn login_form(refused: bool) -> String {
@@ -120,49 +110,56 @@ pub fn login_form(refused: bool) -> String {
     )
 }
 
-/// What `/v1/status` says, as a table.
+/// What `/v1/status` says.
 pub fn status(report: &Value) -> String {
     let number = |value: &Value| match value {
         Value::Number(n) => n.to_string(),
         _ => "?".to_owned(),
     };
-    let healthy = report["healthy"] == Value::Bool(true);
-    let mut out = if healthy {
-        "<p><span class=\"pill ok\">Healthy</span></p>".to_owned()
+    let mut out = if report["healthy"] == Value::Bool(true) {
+        dot("ok", "Sağlıklı")
     } else {
-        "<p><span class=\"pill bad\">Not healthy</span></p>".to_owned()
+        dot("bad", "Sorun var")
     };
-    out.push_str("<table><tr><th>Component</th><th>State</th><th>Detail</th></tr>");
-    for name in ["database", "schema", "docker", "controller", "edge"] {
-        let check = &report["checks"][name];
+    let mut table = String::from("<table><tr><th>Bileşen</th><th>Durum</th><th>Ayrıntı</th></tr>");
+    for (key, name) in [
+        ("database", "Veritabanı"),
+        ("schema", "Şema"),
+        ("docker", "Docker"),
+        ("controller", "Denetleyici"),
+        ("edge", "Edge"),
+    ] {
+        let check = &report["checks"][key];
         let state = if check["ok"] == Value::Bool(true) {
-            "<span class=\"pill ok\">ok</span>"
+            dot("ok", "Çalışıyor")
         } else {
-            "<span class=\"pill bad\">DOWN</span>"
+            dot("bad", "Çalışmıyor")
         };
         let detail = match (check["error"].as_str(), check["age_seconds"].as_f64()) {
             (Some(error), _) => error.to_owned(),
-            (None, Some(age)) => format!("last report {age:.0} s ago"),
+            (None, Some(age)) => format!("son rapor {age:.0} sn önce"),
             _ => String::new(),
         };
-        out.push_str(&format!("<tr><td>{name}</td><td>{state}</td><td>{}</td></tr>", esc(&detail)));
+        table.push_str(&format!(
+            "<tr><td>{name}</td><td>{state}</td><td>{}</td></tr>",
+            esc(&detail)
+        ));
     }
-    out.push_str("</table>");
+    table.push_str("</table>");
+    out = card("Bileşenler", "", &format!("<p>{out}</p>{table}"));
     let summary = &report["summary"];
     if !summary.is_null() {
         let releases = &summary["releases"];
-        out.push_str(&format!(
-            "<h2>Summary</h2><table>\
-             <tr><td>Workloads</td><td>{}</td></tr>\
-             <tr><td>Releases queued</td><td>{}</td></tr>\
-             <tr><td>Releases building or deploying</td><td>{}</td></tr>\
-             <tr><td>Oldest queued (seconds)</td><td>{}</td></tr>\
-             <tr><td>Failed in the last day</td><td>{}</td></tr></table>",
-            number(&summary["workloads"]),
-            number(&releases["queued"]),
-            number(&releases["running"]),
-            number(&releases["oldest_queued_seconds"]),
-            number(&releases["failed_last_day"]),
+        out.push_str(&card(
+            "Özet",
+            "",
+            &facts(&[
+                ("Uygulama", number(&summary["workloads"])),
+                ("Sıradaki yayın", number(&releases["queued"])),
+                ("Derlenen veya yayınlanan", number(&releases["running"])),
+                ("En eski bekleme (sn)", number(&releases["oldest_queued_seconds"])),
+                ("Son 24 saatte başarısız", number(&releases["failed_last_day"])),
+            ]),
         ));
     }
     out
@@ -205,11 +202,12 @@ pub fn without_userinfo(url: &str) -> String {
 
 pub fn source_line(source: Option<&Source>) -> String {
     match source {
-        None => "none".to_owned(),
+        None => "yok".to_owned(),
         Some(Source::Git { url, git_ref, .. }) => {
-            format!("git {} at {}", without_userinfo(url), git_ref.as_deref().unwrap_or("default"))
+            let git_ref = git_ref.as_deref().unwrap_or("varsayılan dal");
+            format!("git {} ({git_ref})", without_userinfo(url))
         }
-        Some(Source::Image { image }) => format!("image {}", without_userinfo(image)),
+        Some(Source::Image { image }) => format!("imaj {}", without_userinfo(image)),
     }
 }
 
@@ -238,15 +236,14 @@ fn number_cell(value: Option<f64>, scale: f64, digits: usize) -> String {
 /// (`external`, sent by the platform). Read-only; a failed or skipped one carries its error class
 /// and the end of its log.
 pub fn shadow_section(rows: &[Release]) -> String {
-    let mut out = String::from("<h2>Shadow builds</h2>");
+    const TITLE: &str = "Deneme derlemeleri";
     if rows.is_empty() {
-        out.push_str("<p>None yet.</p>");
-        return out;
+        return card(TITLE, "", &empty("Henüz deneme derlemesi yok."));
     }
-    out.push_str(
-        "<table><tr><th>When</th><th>Workload</th><th>Engine</th><th>Seconds</th>\
-         <th>Image MB</th><th>Strategy</th><th>Class</th><th>Coolify</th><th>Coolify s</th>\
-         <th>Same</th></tr>",
+    let mut out = String::from(
+        "<table><tr><th>Zaman</th><th>Uygulama</th><th>Motor</th><th>Süre (sn)</th>\
+         <th>İmaj (MB)</th><th>Yöntem</th><th>Sınıf</th><th>Coolify</th><th>Coolify (sn)</th>\
+         <th>Aynı mı</th></tr>",
     );
     for row in rows {
         let stats = row.build_stats.as_ref();
@@ -263,7 +260,7 @@ pub fn shadow_section(rows: &[Release]) -> String {
         };
         let same = match (engine_ok, outside_status) {
             (Some(engine), Some(status @ ("finished" | "failed"))) => {
-                if engine == (status == "finished") { "yes" } else { "NO" }
+                if engine == (status == "finished") { "evet" } else { "HAYIR" }
             }
             _ => "-",
         };
@@ -275,7 +272,7 @@ pub fn shadow_section(rows: &[Release]) -> String {
             when = esc(&row.created_at),
             w = esc(&row.workload_id),
             id = row.id,
-            pill = release_pill(&row.status),
+            pill = release_state(&row.status),
             secs = number_cell(seconds, 1.0, 1),
             mb = number_cell(bytes, 1_048_576.0, 0),
             strategy = esc(text("strategy")),
@@ -287,36 +284,40 @@ pub fn shadow_section(rows: &[Release]) -> String {
             let tail = row.log.as_deref().unwrap_or("");
             out.push_str(&format!(
                 "<tr><td colspan=\"10\"><details><summary>{error}</summary><pre>{tail}</pre></details></td></tr>",
-                error = esc(row.error.as_deref().unwrap_or("failed")),
+                error = esc(row.error.as_deref().unwrap_or("başarısız")),
                 tail = esc(tail),
             ));
         }
     }
     out.push_str("</table>");
-    out
+    card(TITLE, "", &out)
 }
 
 pub fn release(release: &Release) -> String {
     let (log, cut) = log_tail(release.log.as_deref().unwrap_or(""));
-    let note = if cut { "<p>Only the last 200 KB of the log are shown.</p>" } else { "" };
-    let error = release.error.as_deref().map_or_else(String::new, |error| {
-        format!("<tr><th>Error</th><td>{}</td></tr>", esc(error))
-    });
+    let note = if cut { "Logun yalnız son 200 KB'ı gösteriliyor." } else { "" };
+    let id = &release.workload_id;
+    let title = format!("Sürüm {}", release.id);
+    let mut rows = vec![
+        ("Durum", release_state(&release.status)),
+        ("Kaynak", esc(release.source_ref.as_deref().unwrap_or("-"))),
+        ("İmaj", esc(release.image.as_deref().unwrap_or("-"))),
+        ("Oluşturulma", esc(&release.created_at)),
+        ("Bitiş", esc(release.finished_at.as_deref().unwrap_or("-"))),
+    ];
+    if let Some(error) = release.error.as_deref() {
+        rows.push(("Hata", esc(error)));
+    }
     format!(
-        "<p><a href=\"/workloads/{id}\">&larr; {id}</a></p><table>\
-         <tr><th>Status</th><td>{status}</td></tr>\
-         <tr><th>Source</th><td>{source}</td></tr>\
-         <tr><th>Image</th><td>{image}</td></tr>\
-         <tr><th>Created</th><td>{created}</td></tr>\
-         <tr><th>Finished</th><td>{finished}</td></tr>{error}</table>\
-         <h2>Log</h2>{note}<pre>{log}</pre>",
-        id = esc(&release.workload_id),
-        status = release_pill(&release.status),
-        source = esc(release.source_ref.as_deref().unwrap_or("-")),
-        image = esc(release.image.as_deref().unwrap_or("-")),
-        created = esc(&release.created_at),
-        finished = esc(release.finished_at.as_deref().unwrap_or("-")),
-        log = esc(log),
+        "{}<h1>{}</h1>{}{}",
+        crumbs(&[
+            (Some("/projects".to_owned()), "Projeler".to_owned()),
+            (Some(format!("/workloads/{id}?tab=deployments")), id.clone()),
+            (None, title.clone()),
+        ]),
+        esc(&title),
+        card("Bilgiler", "", &facts(&rows)),
+        card("Log", note, &format!("<pre>{}</pre>", esc(log))),
     )
 }
 
@@ -362,7 +363,7 @@ mod tests {
 
     #[test]
     fn the_shadow_section_compares_both_builders_and_escapes_everything() {
-        assert!(shadow_section(&[]).contains("None yet"));
+        assert!(shadow_section(&[]).contains("Henüz deneme derlemesi yok"));
         let rows = [
             shadow(
                 "shadowed",
@@ -380,7 +381,7 @@ mod tests {
         assert!(
             html.contains("61.2") && html.contains("<td>100</td>") && html.contains("railpack")
         );
-        assert!(html.contains("<td>yes</td>") && html.contains("<td>NO</td>"));
+        assert!(html.contains("<td>evet</td>") && html.contains("<td>HAYIR</td>"));
         assert!(html.contains("<td>clone</td>") && html.contains("<td>host_load</td>"));
         assert!(!html.contains("<b>x</b>") && !html.contains("<script>"));
         assert!(html.contains("&lt;script&gt;"));

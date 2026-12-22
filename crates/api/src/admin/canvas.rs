@@ -15,6 +15,7 @@ use super::customers::domain_link;
 use super::owners::Owner;
 use super::pages::{esc, state};
 use super::traffic::Report;
+use super::ui::status_look;
 use contract::host::{Kind, Snapshot};
 use contract::model::{Release, Workload};
 use serde_json::{Value, json};
@@ -186,7 +187,7 @@ pub fn build(input: &Input, filter: &Filter) -> Value {
                         .collect::<Vec<_>>()
                         .join(" \u{b7} "),
                     "database" => item.get("type").cloned().unwrap_or_default(),
-                    _ => item.get("description").cloned().unwrap_or_else(|| "Service".to_owned()),
+                    _ => item.get("description").cloned().unwrap_or_else(|| "Servis".to_owned()),
                 };
                 let web = kind != "database";
                 nodes.push(json!({
@@ -214,11 +215,11 @@ pub fn build(input: &Input, filter: &Filter) -> Value {
             let lower = c.name.to_ascii_lowercase();
             let group = match c.kind {
                 Kind::CoolifyCore => "Coolify",
-                Kind::Engine if lower == "engine" || lower.starts_with("engine-") => "Engine",
+                Kind::Engine if lower == "engine" || lower.starts_with("engine-") => "Motor",
                 Kind::System
                     if ["tailscale", "tailnet", "loopback"].iter().any(|k| lower.contains(k)) =>
                 {
-                    "Host helpers"
+                    "Sunucu yardımcıları"
                 }
                 _ => continue,
             };
@@ -265,7 +266,7 @@ pub fn build(input: &Input, filter: &Filter) -> Value {
     if filter.customer.is_empty() && filter.project.is_empty() {
         nodes.push(json!({
             "id": "edge", "type": "edge", "name": "Edge", "status": "running", "zone": "edge",
-            "subtitle": format!("{routes} routes \u{b7} coolify-proxy"), "urls": [], "children": [],
+            "subtitle": format!("{routes} rota \u{b7} coolify-proxy"), "urls": [], "children": [],
             "req": input.day.map(|r| r.totals.requests), "link": "/access",
         }));
         ordered_zones.push(json!({"id": "edge", "name": "Edge", "sub": "", "link": "/access"}));
@@ -276,26 +277,25 @@ pub fn build(input: &Input, filter: &Filter) -> Value {
         }
         for entry in input.entries {
             let w = &entry.workload;
-            let release = entry
-                .latest
-                .as_ref()
-                .map_or("no release".to_owned(), |r| format!("release #{} {}", r.id, r.status));
+            let release = entry.latest.as_ref().map_or("sürüm yok".to_owned(), |r| {
+                format!("sürüm #{} {}", r.id, super::ops_view::release_look(&r.status).1)
+            });
             nodes.push(json!({
                 "id": format!("engine:{}", w.id), "type": "engine", "name": w.id,
-                "status": engine_status(entry), "zone": "engine", "group": "Engine", "subtitle": release,
+                "status": engine_status(entry), "zone": "engine", "group": "Motor", "subtitle": release,
                 "urls": w.hosts.iter().map(|h| format!("https://{h}")).collect::<Vec<_>>(),
                 "children": [], "link": format!("/workloads/{}", w.id),
             }));
         }
         if !input.entries.is_empty() {
             ordered_zones
-                .push(json!({"id": "engine", "name": "Engine", "sub": "our own workloads"}));
+                .push(json!({"id": "engine", "name": "Motor", "sub": "kendi uygulamalarımız"}));
         }
     }
     let mut named: Vec<_> = zones.into_iter().collect();
     named.sort_by_key(|(id, (name, ..))| (name != PLATFORM, name == UNKNOWN, id.clone()));
     for (id, (name, sub, link)) in named {
-        ordered_zones.push(json!({"id": id, "name": name, "sub": sub, "link": link}));
+        ordered_zones.push(json!({"id": id, "name": zone_word(&name), "sub": sub, "link": link}));
     }
     json!({
         "zones": ordered_zones, "nodes": nodes, "links": links,
@@ -306,6 +306,15 @@ pub fn build(input: &Input, filter: &Filter) -> Value {
 /// The JSON as it goes into `<script type="application/json">`: no `<` survives.
 pub fn script_json(value: &Value) -> String {
     value.to_string().replace('<', "\\u003c")
+}
+
+/// The two made-up customer codes in words; a real code stays as it is.
+fn zone_word(code: &str) -> &str {
+    match code {
+        UNKNOWN => "Sahibi bilinmiyor",
+        PLATFORM => "Platform",
+        other => other,
+    }
 }
 
 fn option(value: &str, label: &str, current: &str) -> String {
@@ -320,10 +329,21 @@ fn option(value: &str, label: &str, current: &str) -> String {
 fn select(name: &str, all: &str, items: &Value, current: &str) -> String {
     let mut out = format!("<select name=\"{name}\">{}", option("", all, current));
     for item in items.as_array().into_iter().flatten().filter_map(Value::as_str) {
-        out.push_str(&option(item, item, current));
+        out.push_str(&option(item, zone_word(item), current));
     }
     out.push_str("</select>");
     out
+}
+
+fn type_word(kind: &str) -> &'static str {
+    match kind {
+        "application" => "uygulama",
+        "database" => "veritabanı",
+        "service" => "servis",
+        "engine" => "motor",
+        "container" => "konteyner",
+        _ => "edge",
+    }
 }
 
 /// A plain list of the same data, shown only when the script does not run.
@@ -344,8 +364,8 @@ fn fallback(value: &Value) -> String {
                 "<li><a href=\"{}\">{}</a> {} {} {}</li>",
                 esc(n["link"].as_str().unwrap_or("#")),
                 esc(n["name"].as_str().unwrap_or("")),
-                esc(n["type"].as_str().unwrap_or("")),
-                esc(n["status"].as_str().unwrap_or("")),
+                type_word(n["type"].as_str().unwrap_or("")),
+                esc(&status_look(n["status"].as_str().unwrap_or("")).1),
                 domain,
             );
         }
@@ -359,27 +379,27 @@ fn fallback(value: &Value) -> String {
 pub fn page(value: &Value, filter: &Filter) -> String {
     format!(
         "<div class=\"cv\" id=\"cv\"><form method=\"get\" action=\"/\" class=\"find cvbar\">{}{}\
-         <input id=\"cvq\" type=\"search\" maxlength=\"80\" placeholder=\"highlight domain, name, customer\" autocomplete=\"off\">\
-         <button>Filter</button></form>\
+         <input id=\"cvq\" type=\"search\" maxlength=\"80\" placeholder=\"alan adı, ad veya müşteri vurgula\" autocomplete=\"off\">\
+         <button>Süz</button></form>\
          <div class=\"cvview\" id=\"cvview\"><div class=\"cvworld\" id=\"cvworld\"></div>\
-         <div class=\"zoomctl cvctl\"><button type=\"button\" data-z=\"out\" aria-label=\"Zoom out\">\u{2212}</button>\
-         <button type=\"button\" data-z=\"reset\" class=\"zv\" aria-label=\"Reset zoom to 100%\">100%</button>\
-         <button type=\"button\" data-z=\"in\" aria-label=\"Zoom in\">+</button>\
-         <button type=\"button\" data-z=\"fit\" aria-label=\"Fit everything on the screen\">fit</button>\
-         <button type=\"button\" data-z=\"home\" aria-label=\"Readable zoom on the Edge\">hub</button>\
+         <div class=\"zoomctl cvctl\"><button type=\"button\" data-z=\"out\" aria-label=\"Uzaklaştır\">\u{2212}</button>\
+         <button type=\"button\" data-z=\"reset\" class=\"zv\" aria-label=\"Yakınlaştırmayı %100 yap\">100%</button>\
+         <button type=\"button\" data-z=\"in\" aria-label=\"Yakınlaştır\">+</button>\
+         <button type=\"button\" data-z=\"fit\" aria-label=\"Her şeyi ekrana sığdır\">sığdır</button>\
+         <button type=\"button\" data-z=\"home\" aria-label=\"Edge'i okunur boyutta göster\">merkez</button>\
          <button type=\"button\" data-z=\"v-edge\" class=\"on\">Edge</button>\
-         <button type=\"button\" data-z=\"v-zones\">Customers</button>\
-         <button type=\"button\" data-z=\"collapse-all\" aria-label=\"Collapse all customers\">collapse all</button>\
-         <button type=\"button\" data-z=\"expand-all\" aria-label=\"Expand all customers\">expand all</button>\
-         <button type=\"button\" data-z=\"links\" class=\"on\" aria-label=\"Show or hide the links\">links</button>\
-         <button type=\"button\" data-z=\"layout\" aria-label=\"Reset the layout\">reset layout</button>\
-         <button type=\"button\" data-z=\"refresh\" aria-label=\"Load the latest data\">\u{21bb}</button></div>\
+         <button type=\"button\" data-z=\"v-zones\">Müşteriler</button>\
+         <button type=\"button\" data-z=\"collapse-all\" aria-label=\"Tüm müşterileri kapat\">tümünü kapat</button>\
+         <button type=\"button\" data-z=\"expand-all\" aria-label=\"Tüm müşterileri aç\">tümünü aç</button>\
+         <button type=\"button\" data-z=\"links\" class=\"on\" aria-label=\"Bağlantıları göster veya gizle\">bağlantılar</button>\
+         <button type=\"button\" data-z=\"layout\" aria-label=\"Yerleşimi sıfırla\">yerleşimi sıfırla</button>\
+         <button type=\"button\" data-z=\"refresh\" aria-label=\"Güncel veriyi yükle\">\u{21bb}</button></div>\
          <aside class=\"cvpanel\" id=\"cvpanel\" hidden></aside></div></div>\
          {}<script type=\"application/json\" id=\"cv-data\">{}</script>\
          <script src=\"/static/topology-layout.js\" defer></script>\
          <script src=\"/static/topology.js\" defer></script>",
-        select("customer", "all customers", &value["customers"], &filter.customer),
-        select("project", "all projects", &value["projects"], &filter.project),
+        select("customer", "tüm müşteriler", &value["customers"], &filter.customer),
+        select("project", "tüm projeler", &value["projects"], &filter.project),
         fallback(value),
         script_json(value),
     )
@@ -521,7 +541,7 @@ mod tests {
         assert!(links.contains(&format!("edge>{A}").as_str()), "edge -> app with a domain");
         assert_eq!(
             v["nodes"].as_array().unwrap().iter().find(|n| n["id"] == "edge").unwrap()["subtitle"],
-            "1 routes \u{b7} coolify-proxy"
+            "1 rota \u{b7} coolify-proxy"
         );
     }
 

@@ -206,16 +206,16 @@ pub struct Data {
 }
 
 impl Data {
-    /// " (5 min old)" for the page notes.
+    /// " (5 dk önce)" for the page notes.
     pub fn age(&self) -> String {
         let Some(secs) = self.taken.and_then(|at| at.elapsed().ok()).map(|age| age.as_secs())
         else {
             return String::new();
         };
         match secs {
-            0..120 => format!(" ({secs} s old)"),
-            120..7200 => format!(" ({} min old)", secs / 60),
-            _ => format!(" ({} h old)", secs / 3600),
+            0..120 => format!(" ({secs} sn önce)"),
+            120..7200 => format!(" ({} dk önce)", secs / 60),
+            _ => format!(" ({} saat önce)", secs / 3600),
         }
     }
 
@@ -418,19 +418,19 @@ impl Coolify {
             .map_err(|error| error.without_url().to_string())?;
         if !response.status().is_success() {
             return Err(format!(
-                "Coolify answered {} for {}",
+                "Coolify {} yanıtı verdi ({})",
                 response.status(),
                 path.split('/').nth(1).unwrap_or("")
             ));
         }
-        response.json().await.map_err(|_| "Coolify sent something that is not JSON".to_owned())
+        response.json().await.map_err(|_| "Coolify JSON olmayan bir yanıt gönderdi".to_owned())
     }
 
     /// One more `GET` for the manual import (an application's variable names). Same token,
     /// timeout and redirect rules as every other call; the caller allow-lists what it keeps.
     pub async fn get_json(&self, path: &str) -> Result<Value, String> {
         let Some(config) = &self.config else {
-            return Err("Coolify is not configured".to_owned());
+            return Err("Coolify tanımlı değil".to_owned());
         };
         self.json(config, path).await
     }
@@ -620,7 +620,7 @@ impl Coolify {
             Ok((Arc::new(Data { taken: Some(SystemTime::now()), ..data }), true))
         })
         .await
-        .unwrap_or_else(|_| Err("Coolify did not answer in time".to_owned()));
+        .unwrap_or_else(|_| Err("Coolify zamanında yanıt vermedi".to_owned()));
         match outcome {
             Ok((data, fetched)) => {
                 {
@@ -987,7 +987,7 @@ mod tests {
             panic!("the stored copy is served at once, and never as fresh")
         };
         assert!(data.restored);
-        assert_eq!(data.age(), " (3 h old)");
+        assert_eq!(data.age(), " (3 saat önce)");
         assert_eq!(data.applications[0]["fqdn"], "https://shop.example.com");
         assert_eq!(data.projects[0].environments[0]["name"], "production");
         assert_eq!(data.backups[0].executions[0]["size"], "1234");

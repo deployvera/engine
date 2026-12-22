@@ -7,10 +7,11 @@
 
 use super::coolify::Data;
 use super::host::{self, Group};
-use super::inventory::{Row, deploy_cell};
+use super::inventory::{Row, deploy_cell, kind_label};
 use super::owners::Owner;
 use super::pages::esc;
 use super::traffic::Report;
+use super::ui::{card, crumbs, empty, facts};
 use contract::host::{Container, Snapshot};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
@@ -183,24 +184,24 @@ pub fn index_page(
     };
     let mut out = format!(
         "<form method=\"get\" action=\"/customers\" class=\"find\"><input name=\"q\" value=\"{}\" maxlength=\"80\" \
-         placeholder=\"search code, email, plan, domain\"><button>Search</button></form>",
+         placeholder=\"kod, e-posta, plan veya alan adı ara\"><button>Ara</button></form>",
         esc(q)
     );
     if lines.is_empty() {
-        out.push_str("<p>No customer matches.</p>");
+        out.push_str(&empty("Eşleşen müşteri yok."));
         return out;
     }
     let _ = write!(
         out,
         "<table><tr>{}{}<th>Plan</th>{}{}{}{}{}{}</tr>",
-        th("code", "Customer"),
-        th("email", "Email"),
-        th("containers", "Containers"),
-        th("running", "Running"),
-        th("apps", "Apps"),
-        th("dbs", "DBs"),
-        th("domains", "Domains"),
-        th("requests", "Req 24h"),
+        th("code", "Müşteri"),
+        th("email", "E-posta"),
+        th("containers", "Konteyner"),
+        th("running", "Çalışan"),
+        th("apps", "Uygulama"),
+        th("dbs", "Veritabanı"),
+        th("domains", "Alan adı"),
+        th("requests", "İstek (24 saat)"),
     );
     for l in lines {
         let _ = write!(
@@ -230,32 +231,33 @@ pub fn detail_page(
     week: Option<&Report>,
     now: i64,
 ) -> String {
-    let mut out = format!(
-        "<p>{} \u{b7} {} \u{b7} {}</p>",
-        esc(&c.code),
-        esc(&c.email),
-        esc(&c.plans.iter().cloned().collect::<Vec<_>>().join(", "))
-    );
+    let joined = |set: &BTreeSet<String>| set.iter().cloned().collect::<Vec<_>>().join(", ");
+    let mut info = vec![("E-posta", esc(&c.email)), ("Plan", esc(&joined(&c.plans)))];
     if !c.labels.is_empty() {
-        let _ = write!(
-            out,
-            "<p>Services: {}</p>",
-            esc(&c.labels.iter().cloned().collect::<Vec<_>>().join(", "))
-        );
+        info.push(("Servisler", esc(&joined(&c.labels))));
     }
-    out.push_str("<h2>Containers</h2>");
+    let mut out =
+        crumbs(&[(Some("/customers".to_owned()), "Müşteriler".to_owned()), (None, c.code.clone())]);
+    let _ = write!(out, "<h1>{}</h1>", esc(&c.code));
+    out.push_str(&card("Bilgiler", "", &facts(&info)));
+    out.push_str("<h2>Konteynerler</h2>");
     if c.containers.is_empty() {
-        out.push_str("<p>No container of this customer is on the host.</p>");
+        out.push_str(&empty("Bu müşterinin sunucuda konteyneri yok."));
     } else {
         out.push_str(&host::board(&c.containers, owners, apps, Group::Customer));
     }
-    out.push_str("<h2>Coolify resources</h2>");
     let mine: Vec<&Row> = rows.iter().filter(|r| r.customer == c.code).collect();
     if mine.is_empty() {
-        out.push_str("<p>None (or Coolify is still loading).</p>");
+        out.push_str(&card(
+            "Coolify kaynakları",
+            "",
+            &empty("Kayıt yok (veya Coolify hâlâ yükleniyor)."),
+        ));
         return out;
     }
-    out.push_str("<table><tr><th>Name</th><th>Kind</th><th>Status</th><th>Domains</th><th>Source</th><th>Last deployment</th><th>Req 24h</th><th>Req 7d</th></tr>");
+    let mut table = String::from(
+        "<table><tr><th>Ad</th><th>Tür</th><th>Durum</th><th>Alan adları</th><th>Kaynak</th><th>Son yayın</th><th>İstek (24 saat)</th><th>İstek (7 gün)</th></tr>",
+    );
     for r in mine {
         let domains = r.domains.iter().map(|d| domain_link(d)).collect::<Vec<_>>().join("<br>");
         let day = r.requests.map_or("-".to_owned(), |n| n.to_string());
@@ -263,17 +265,18 @@ pub fn detail_page(
             w.traffic.get(&r.uuid).map_or(0, |s| s.requests).to_string()
         });
         let _ = write!(
-            out,
+            table,
             "<tr><td><a href=\"{}\">{}</a></td><td>{}</td><td>{}</td><td>{domains}</td><td class=\"mono\">{}</td><td>{}</td><td>{day}</td><td>{wk}</td></tr>",
             esc(&r.href),
             esc(&r.name),
-            r.kind,
+            kind_label(r.kind),
             r.status_html,
             esc(&r.source),
             deploy_cell(r.deploy.as_ref(), now),
         );
     }
-    out.push_str("</table>");
+    table.push_str("</table>");
+    out.push_str(&card("Coolify kaynakları", "", &table));
     out
 }
 
@@ -289,7 +292,7 @@ pub fn search_page(
     let needle = q.trim().to_lowercase();
     let mut out = format!(
         "<form method=\"get\" action=\"/search\" class=\"find\"><input name=\"q\" value=\"{}\" maxlength=\"80\" \
-         placeholder=\"customer, domain, app, container\"><button>Search</button></form>",
+         placeholder=\"müşteri, alan adı, uygulama veya konteyner\"><button>Ara</button></form>",
         esc(q)
     );
     if needle.is_empty() {
@@ -301,7 +304,7 @@ pub fn search_page(
         }
     };
     section(
-        "Customers",
+        "Müşteriler",
         customers
             .values()
             .filter(|c| format!("{} {}", c.code, c.email).to_lowercase().contains(&needle))
@@ -330,9 +333,9 @@ pub fn search_page(
             )
         })
         .collect();
-    section("Domains", domains);
+    section("Alan adları", domains);
     section(
-        "Applications, databases, services",
+        "Uygulama, veritabanı ve servisler",
         rows.iter()
             .filter(|r| {
                 r.kind != "engine"
@@ -346,14 +349,14 @@ pub fn search_page(
                     "<li><a href=\"{}\">{}</a> {} {}</li>",
                     esc(&r.href),
                     esc(&r.name),
-                    r.kind,
+                    kind_label(r.kind),
                     esc(&r.owner)
                 )
             })
             .collect(),
     );
     section(
-        "Containers",
+        "Konteynerler",
         snapshot
             .containers
             .iter()
@@ -469,7 +472,7 @@ mod tests {
         let rows = inventory::rows(&[], Some(&d), &snap, &owners, None);
         let idx = index_page(&customers, &rows, "shop.example", "", false);
         assert!(idx.contains("href=\"/customers/DV-1\"") && idx.contains("<td>1</td>"));
-        assert!(index_page(&customers, &rows, "nobody", "", false).contains("No customer matches"));
+        assert!(index_page(&customers, &rows, "nobody", "", false).contains("Eşleşen müşteri yok"));
         let detail = detail_page(&customers["DV-1"], &rows, &owners, &apps, None, 0);
         assert!(
             detail.contains("target=\"_blank\"")
@@ -478,8 +481,8 @@ mod tests {
         );
         let found = search_page("shop.example", &customers, &rows, &snap, &owners, &apps);
         assert!(
-            found.contains("Domains (1)")
-                && found.contains("Containers (1)")
+            found.contains("Alan adları (1)")
+                && found.contains("Konteynerler (1)")
                 && found.contains("/host/c/0123456789ab")
         );
         let by_email = search_page("a@example", &customers, &rows, &snap, &owners, &apps);

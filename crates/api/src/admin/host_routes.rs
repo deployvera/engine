@@ -56,7 +56,7 @@ pub async fn host_page(
     let text: String = query.q.unwrap_or_default().chars().take(80).collect();
     let mode = Group::parse(query.group.as_deref());
     let body = host::host_page(&snapshot, age, &owners, &apps, status, mode, &text);
-    Ok(page(&me, "host", "Host", &body))
+    Ok(page(&me, "host", "Konteynerler", &body))
 }
 
 /// What the open page polls every 5 seconds. Same session and `Host`/`Origin` guard as a page;
@@ -95,7 +95,7 @@ pub async fn actions_page(
         // No script needed: the browser reloads while a request is still open.
         body.push_str("<meta http-equiv=\"refresh\" content=\"5\">");
     }
-    Ok(page(&me, "host", "Container actions", &body))
+    Ok(page(&me, "host", "İşlem geçmişi", &body))
 }
 
 #[derive(Deserialize)]
@@ -112,14 +112,17 @@ pub(super) fn coolify_notes(found: &super::coolify::Fetched) -> Vec<String> {
     use super::coolify::Fetched;
     match found {
         Fetched::Disabled => {
-            vec!["Coolify is not configured on this engine (set COOLIFY_API_URL and COOLIFY_READ_TOKEN).".to_owned()]
+            vec![
+                "Bu motorda Coolify tanımlı değil (COOLIFY_API_URL ve COOLIFY_READ_TOKEN ayarla)."
+                    .to_owned(),
+            ]
         }
         Fetched::Failed(error, Some(data)) => {
-            vec![format!("{error}; showing an older answer{}.", data.age())]
+            vec![format!("{error}; eski yanıt gösteriliyor{}.", data.age())]
         }
         Fetched::Failed(error, None) => vec![format!("{error}.")],
         Fetched::Refreshing(data) => vec![format!(
-            "Showing the last answer from Coolify{}; a fresh one is being fetched, reload in a few seconds.",
+            "Coolify'ın son yanıtı gösteriliyor{}; yenisi alınıyor, birkaç saniye sonra sayfayı yenile.",
             data.age()
         )],
         Fetched::Loading => vec![LOADING.to_owned()],
@@ -161,7 +164,7 @@ pub async fn coolify_page(
             html
         }
     };
-    Ok(page(&me, "coolify", "Coolify", &body))
+    Ok(page(&me, "coolify", "Coolify kayıtları", &body))
 }
 
 /// Coolify against the host: what does not match, computed now.
@@ -182,7 +185,8 @@ pub async fn verify_page(
     let (snapshot, age) = current(&admin).await?;
     if age.is_none_or(|secs| secs > store::STALE_SECS) {
         notes.push(
-            "The container snapshot is stale or missing; open the Host page and retry.".to_owned(),
+            "Konteyner anlık görüntüsü eski veya yok. Konteynerler sayfasını açıp tekrar dene."
+                .to_owned(),
         );
     }
     let uuids: Vec<String> = data
@@ -195,9 +199,9 @@ pub async fn verify_page(
     let resolved = admin.owners.resolve(&uuids).await;
     match resolved.status {
         Lookup::Disabled => {
-            notes.push("Owner check skipped: the owner lookup is not configured.".to_owned())
+            notes.push("Sahip kontrolü atlandı: sahip sorgusu tanımlı değil.".to_owned())
         }
-        Lookup::Failed => notes.push("Owner check skipped: sahip bilgisi alınamadı.".to_owned()),
+        Lookup::Failed => notes.push("Sahip kontrolü atlandı: sahip bilgisi alınamadı.".to_owned()),
         Lookup::Ok => {}
     }
     let now = std::time::SystemTime::now()
@@ -233,11 +237,11 @@ pub struct ActionForm {
 
 fn refused(me: &Signed, status: u16, why: &str) -> Response {
     let body = format!(
-        "<p><a href=\"/host\">&larr; Host</a></p><p class=\"bad\">{}</p>",
+        "<p><a href=\"/host\">&larr; Konteynerler</a></p><p class=\"bad\">{}</p>",
         super::pages::esc(why)
     );
     let code = StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN);
-    (code, Html(super::pages::layout("Refused", Some(super::viewer(me, "host")), &body)))
+    (code, Html(super::pages::layout("Reddedildi", Some(super::viewer(me, "host")), &body)))
         .into_response()
 }
 
@@ -343,7 +347,7 @@ pub async fn post_action(
             Ok(refused(&me, status, &why))
         }
         (Decision::Accept, None) => {
-            Ok(refused(&me, 404, "no such container in the latest snapshot"))
+            Ok(refused(&me, 404, "son anlık görüntüde böyle bir konteyner yok"))
         }
     }
 }

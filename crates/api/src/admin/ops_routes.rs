@@ -35,10 +35,10 @@ fn refusal(me: &Signed, status: StatusCode, why: &str, id: &str) -> Response {
     let back = if valid_workload_id(id) {
         format!("<a href=\"/workloads/{0}\">&larr; {0}</a>", pages::esc(id))
     } else {
-        "<a href=\"/workloads\">&larr; Workloads</a>".to_owned()
+        "<a href=\"/workloads\">&larr; Tüm kaynaklar</a>".to_owned()
     };
     let body = format!("<p>{back}</p><p class=\"bad\">{}</p>", pages::esc(why));
-    (status, Html(pages::layout("Refused", Some(super::viewer(me, "workloads")), &body)))
+    (status, Html(pages::layout("Reddedildi", Some(super::viewer(me, "workloads")), &body)))
         .into_response()
 }
 
@@ -84,7 +84,7 @@ async fn finish(
 /// A body for a `/v1` handler, built from JSON this module made itself; the message never carries
 /// the offending value.
 fn typed<T: DeserializeOwned>(value: Value) -> Result<T, ApiError> {
-    serde_json::from_value(value).map_err(|_| ApiError::bad_request("the form is not valid"))
+    serde_json::from_value(value).map_err(|_| ApiError::bad_request("form geçersiz"))
 }
 
 #[derive(Default, Deserialize)]
@@ -119,7 +119,7 @@ async fn run(
             let release = match form.release.trim() {
                 "" => json!({}),
                 text => {
-                    json!({ "release": text.parse::<i64>().map_err(|_| ApiError::bad_request("release must be a number"))? })
+                    json!({ "release": text.parse::<i64>().map_err(|_| ApiError::bad_request("sürüm numarası sayı olmalı"))? })
                 }
             };
             lifecycle::rollback(State(app), id, Some(Json(typed(release)?))).await.map(|_| ())
@@ -154,10 +154,10 @@ pub async fn action(
     if action == Action::Delete && outcome.is_ok() {
         audit(&admin, &me, &path, 200).await;
         let body = format!(
-            "<p>Workload {} was deleted.</p><p><a href=\"/workloads\">Workloads</a></p>",
+            "<p>{} silindi.</p><p><a href=\"/workloads\">Tüm kaynaklar</a></p>",
             pages::esc(&id)
         );
-        return page(&me, "workloads", "Deleted", &body);
+        return page(&me, "workloads", "Silindi", &body);
     }
     finish(&admin, &me, &id, &path, outcome.map(|()| notice_code(action))).await
 }
@@ -173,17 +173,17 @@ fn with_status(status: StatusCode, mut response: Response) -> Response {
 
 fn needs_write(me: &Signed, title: &str) -> Option<Response> {
     (!me.actor.allows(Scope::Write)).then(|| {
-        let body = "<p>This session's token lacks the write scope; the page is read-only.</p>";
+        let body = "<p>Bu oturumun anahtarında write yetkisi yok; sayfa salt okunur.</p>";
         with_status(StatusCode::FORBIDDEN, page(me, "workloads", title, body))
     })
 }
 
 /// `GET /workloads/new`.
 pub async fn create_page(Extension(me): Extension<Signed>) -> Response {
-    if let Some(response) = needs_write(&me, "New workload") {
+    if let Some(response) = needs_write(&me, "Yeni uygulama") {
         return response;
     }
-    page(&me, "workloads", "New workload", &workload_form::create_form(&me.csrf))
+    page(&me, "workloads", "Yeni uygulama", &workload_form::create_form(&me.csrf))
 }
 
 /// `POST /workloads/new`.
@@ -221,16 +221,16 @@ pub async fn edit_page(
         return Ok(not_found(&me));
     };
     if ops::is_automation(&id) {
-        let body = "<p>This workload belongs to the shadow-build automation: read-only here.</p>";
-        return Ok(with_status(StatusCode::FORBIDDEN, page(&me, "workloads", "Edit", body)));
+        let body = "<p>Bu uygulama deneme derlemesi otomasyonuna ait, burada salt okunur.</p>";
+        return Ok(with_status(StatusCode::FORBIDDEN, page(&me, "workloads", "Düzenle", body)));
     }
-    if let Some(response) = needs_write(&me, "Edit") {
+    if let Some(response) = needs_write(&me, "Düzenle") {
         return Ok(response);
     }
     Ok(page(
         &me,
         "workloads",
-        &format!("Edit {}", found.id),
+        &format!("{}: düzenle", found.id),
         &workload_form::edit_form(&me.csrf, &found),
     ))
 }
@@ -312,7 +312,7 @@ pub async fn env_set(
     }
     let outcome = async {
         let scope = EnvScope::parse(&form.scope)
-            .ok_or_else(|| ApiError::bad_request("scope must be runtime, build or both"))?;
+            .ok_or_else(|| ApiError::bad_request("kapsam runtime, build veya both olmalı"))?;
         // Browsers send the line breaks of a text area as CRLF; a key file with those is broken.
         let value = form.value.replace("\r\n", "\n");
         releases::env_set_one(&admin.app, &id, key.clone(), value, scope).await?;
@@ -342,7 +342,7 @@ pub async fn env_remove(
     let outcome = async {
         let client = admin.app.pool.get().await?;
         if !store::remove_env_var(&client, &id, &key).await? {
-            return Err(ApiError::not_found(format!("{id} has no variable {key:?}")));
+            return Err(ApiError::not_found(format!("{id} uygulamasında {key:?} değişkeni yok")));
         }
         Ok::<_, ApiError>("env_removed")
     }
@@ -393,7 +393,7 @@ pub async fn task_save(
             "" => {}
             text => {
                 body["timeout_seconds"] = json!(text.parse::<u64>().map_err(|_| {
-                    ApiError::bad_request("timeout must be a whole number of seconds")
+                    ApiError::bad_request("zaman aşımı saniye olarak tam sayı olmalı")
                 })?);
             }
         }
@@ -432,7 +432,9 @@ pub async fn task_verb(
                 let client = admin.app.pool.get().await?;
                 let enable = verb == "enable";
                 if !contract::tasks::set_enabled(&client, &id, &name, enable).await? {
-                    return Err(ApiError::not_found(format!("{id} has no task {name:?}")));
+                    return Err(ApiError::not_found(format!(
+                        "{id} uygulamasında {name:?} görevi yok"
+                    )));
                 }
                 if enable { "task_enabled" } else { "task_disabled" }
             }

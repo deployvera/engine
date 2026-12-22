@@ -159,8 +159,8 @@
       var p = age.firstElementChild;
       if (p) {
         p.className = 'pill ' + (data.stale ? 'bad' : 'ok');
-        p.textContent = data.age === null ? 'no snapshot yet'
-          : (data.stale ? 'stale: ' : 'collected ') + Math.round(data.age) + ' s ago';
+        var ago = Math.round(data.age) + ' sn önce toplandı';
+        p.textContent = data.age === null ? 'henüz anlık görüntü yok' : (data.stale ? 'eski veri: ' : '') + ago;
       }
     }
   }

@@ -63,10 +63,10 @@ fn db_failed(error: tokio_postgres::Error) -> Response {
 
 fn refused(me: &Signed, status: StatusCode, why: &str) -> Response {
     let body = format!(
-        "<p><a href=\"{PATH}\">&larr; Import</a></p><p class=\"bad\">{}</p>",
+        "<p><a href=\"{PATH}\">&larr; İçe aktar</a></p><p class=\"bad\">{}</p>",
         pages::esc(why)
     );
-    (status, Html(pages::layout("Refused", Some(viewer(me, "import")), &body))).into_response()
+    (status, Html(pages::layout("Reddedildi", Some(viewer(me, "import")), &body))).into_response()
 }
 
 /// The dry run: what every Coolify application would become, nothing created.
@@ -84,17 +84,15 @@ pub async fn import_page(
         if matches!(found, Fetched::Loading) {
             html.push_str(RELOAD_WHILE_LOADING);
         }
-        return Ok(page(&me, "import", "Import from Coolify", &html));
+        return Ok(page(&me, "import", "İçe aktar", &html));
     };
     let mut notes = coolify_notes(&found);
     let uuids: Vec<String> =
         data.applications.iter().filter_map(|item| item.get("uuid").cloned()).collect();
     let resolved = admin.owners.resolve(&uuids).await;
     match resolved.status {
-        Lookup::Disabled => {
-            notes.push("Owners unknown: the owner lookup is not configured.".into())
-        }
-        Lookup::Failed => notes.push("Owners unknown: sahip bilgisi alınamadı.".into()),
+        Lookup::Disabled => notes.push("Sahipler bilinmiyor: sahip sorgusu tanımlı değil.".into()),
+        Lookup::Failed => notes.push("Sahipler bilinmiyor: sahip bilgisi alınamadı.".into()),
         Lookup::Ok => {}
     }
     let known = {
@@ -104,7 +102,7 @@ pub async fn import_page(
     let data = with_static_flags(&admin, (*data).clone(), None).await;
     let plan = import::plan(&data, &resolved.owners, &known, admin.app.allow_local_sources);
     let body = import::page(&plan, &me.csrf, me.actor.allows(Scope::Write), &notes);
-    Ok(page(&me, "import", "Import from Coolify", &body))
+    Ok(page(&me, "import", "İçe aktar", &body))
 }
 
 /// The names (never values) of an application's variables; `Err` is a short reason for the page.
@@ -276,20 +274,20 @@ async fn import_one(admin: &Admin, client: &Client, row: &import::Row<'_>, by: &
     };
     done.workload_id.clone_from(&proposal.workload_id);
     if !row.actionable() {
-        done.outcome = Outcome::Skipped("already imported and unchanged".into());
+        done.outcome = Outcome::Skipped("daha önce aktarılmış, değişmemiş".into());
         return done;
     }
     let names = match env_names(admin, &uuid).await {
         Ok(names) => names,
         Err(error) => {
-            done.note = format!("variable names could not be read ({error})");
+            done.note = format!("değişken adları okunamadı ({error})");
             Vec::new()
         }
     };
     let result = if row.state() == State::Changed {
         match update(client, proposal, &names, by).await {
             Ok(true) => Ok(Outcome::Updated),
-            Ok(false) => Ok(Outcome::Failed("the workload is gone".into())),
+            Ok(false) => Ok(Outcome::Failed("uygulama artık yok".into())),
             Err(error) => Err(error),
         }
     } else {
@@ -298,11 +296,11 @@ async fn import_one(admin: &Admin, client: &Client, row: &import::Row<'_>, by: &
     done.outcome = match result {
         Ok(outcome) => outcome,
         Err(error) if error.code() == Some(&SqlState::UNIQUE_VIOLATION) => {
-            Outcome::Skipped("a workload with this id (or an import of it) already exists".into())
+            Outcome::Skipped("bu kimlikte bir uygulama (veya aktarımı) zaten var".into())
         }
         Err(error) => {
             eprintln!("admin UI: import of {uuid} failed: {error}");
-            Outcome::Failed("database error, see the engine-api log".into())
+            Outcome::Failed("veritabanı hatası, engine-api loguna bak".into())
         }
     };
     done
@@ -330,22 +328,27 @@ pub async fn import_post(
             &admin,
             &me,
             StatusCode::FORBIDDEN,
-            "importing needs a token with the write scope",
+            "içe aktarmak için write yetkili anahtar gerekir",
         )
         .await;
     }
     let (confirm, uuids) = import::parse_form(&body);
     if uuids.is_empty() {
-        return deny(&admin, &me, StatusCode::BAD_REQUEST, "no row is ticked").await;
+        return deny(&admin, &me, StatusCode::BAD_REQUEST, "hiçbir satır işaretli değil").await;
     }
     if uuids.len() > import::MAX_PER_IMPORT {
-        let why = format!("at most {} rows per import", import::MAX_PER_IMPORT);
+        let why = format!("bir seferde en fazla {} satır", import::MAX_PER_IMPORT);
         return deny(&admin, &me, StatusCode::BAD_REQUEST, &why).await;
     }
     let expected = format!("import {}", uuids.len());
     if confirm.trim() != expected {
-        return deny(&admin, &me, StatusCode::BAD_REQUEST, &format!("type {expected} to confirm"))
-            .await;
+        return deny(
+            &admin,
+            &me,
+            StatusCode::BAD_REQUEST,
+            &format!("onaylamak için {expected} yaz"),
+        )
+        .await;
     }
     let found = admin.coolify.get_now(true).await;
     let Some(data) = coolify_data(&found).filter(|data| !data.restored) else {
@@ -364,7 +367,7 @@ pub async fn import_post(
     let mut done = Vec::with_capacity(uuids.len());
     for uuid in &uuids {
         let Some(row) = plan.apps.iter().find(|row| row.uuid() == uuid) else {
-            let skipped = Outcome::Skipped("not an application in Coolify (any more)".into());
+            let skipped = Outcome::Skipped("Coolify'da (artık) böyle bir uygulama yok".into());
             let shown: String = uuid.chars().take(40).collect();
             done.push(Done {
                 uuid: shown.clone(),
@@ -378,5 +381,5 @@ pub async fn import_post(
         done.push(import_one(&admin, &client, row, &me.actor.name).await);
     }
     record(&admin.app, &me.actor.name, &Method::POST, PATH, 200).await;
-    Ok(page(&me, "import", "Import from Coolify", &import::result_page(&done)))
+    Ok(page(&me, "import", "İçe aktar", &import::result_page(&done)))
 }

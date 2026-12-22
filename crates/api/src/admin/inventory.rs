@@ -7,8 +7,9 @@
 use super::coolify::{Data, Item};
 use super::coolify_view::status_pill;
 use super::owners::Owner;
-use super::pages::{esc, pill, source_line, state, state_pill};
+use super::pages::{esc, source_line, state, state_look};
 use super::traffic::Report;
+use super::ui::{dot, empty};
 use super::verify::parse_utc;
 use contract::host::Snapshot;
 use contract::model::Workload;
@@ -105,7 +106,10 @@ pub fn rows(
             customer: String::new(),
             email: String::new(),
             owner: "-".to_owned(),
-            status_html: pill(state_pill(w), &state(w)),
+            status_html: {
+                let (class, word) = state_look(w);
+                dot(class, &word)
+            },
             state: state_of(&state(w)),
             domains: w.hosts.clone(),
             source,
@@ -217,6 +221,28 @@ pub fn age(created_at: &str, now: i64) -> String {
     }
 }
 
+/// Coolify's deployment status in Turkish; an unknown one is shown as it came.
+pub(super) fn deploy_word(status: &str) -> &str {
+    match status {
+        "finished" | "success" => "Tamamlandı",
+        "failed" | "error" => "Başarısız",
+        "cancelled-by-user" => "İptal edildi",
+        "in_progress" => "Sürüyor",
+        "queued" => "Sırada",
+        other => other,
+    }
+}
+
+pub(super) fn kind_label(kind: &str) -> &str {
+    match kind {
+        "engine" => "motor",
+        "app" => "uygulama",
+        "db" => "veritabanı",
+        "service" => "servis",
+        other => other,
+    }
+}
+
 pub fn deploy_cell(d: Option<&Deploy>, now: i64) -> String {
     let Some(d) = d else { return "-".to_owned() };
     if d.created_at.is_empty() {
@@ -227,11 +253,15 @@ pub fn deploy_cell(d: Option<&Deploy>, now: i64) -> String {
         "failed" | "cancelled-by-user" | "error" => "bad",
         _ => "warn",
     };
+    let ago = match age(&d.created_at, now).as_str() {
+        "-" => "-".to_owned(),
+        age => format!("{age} önce"),
+    };
     format!(
         "{} <span class=\"mono\">{}</span> <span class=\"meta\">{}</span>",
-        pill(class, &d.status),
+        dot(class, deploy_word(&d.status)),
         esc(&d.commit),
-        esc(&age(&d.created_at, now))
+        esc(&ago)
     )
 }
 
@@ -265,7 +295,7 @@ pub fn workloads_page(
             if value == current { " selected" } else { "" }
         )
     };
-    let mut owners = String::from("<option value=\"\">all customers</option>");
+    let mut owners = String::from("<option value=\"\">tüm müşteriler</option>");
     for code in customers {
         let selected = if *code == filter.customer { " selected" } else { "" };
         let _ = write!(owners, "<option value=\"{0}\"{selected}>{0}</option>", esc(code));
@@ -274,36 +304,36 @@ pub fn workloads_page(
         "<form method=\"get\" action=\"/workloads\" class=\"find\">\
          <select name=\"customer\">{owners}</select>\
          <select name=\"kind\">{}{}{}{}{}</select><select name=\"status\">{}{}{}{}</select>\
-         <input name=\"q\" value=\"{}\" maxlength=\"80\" placeholder=\"search name, domain, customer, email\">\
+         <input name=\"q\" value=\"{}\" maxlength=\"80\" placeholder=\"ad, alan adı, müşteri veya e-posta ara\">\
          <input type=\"hidden\" name=\"sort\" value=\"{}\"><input type=\"hidden\" name=\"dir\" value=\"{}\">\
-         <button>Filter</button> <a href=\"/access\">Erişim</a></form>",
-        option("", "all kinds", &filter.kind),
-        option("engine", "engine", &filter.kind),
-        option("app", "apps", &filter.kind),
-        option("db", "databases", &filter.kind),
-        option("service", "services", &filter.kind),
-        option("", "any status", &filter.status),
-        option("running", "running", &filter.status),
-        option("stopped", "stopped", &filter.status),
-        option("other", "other", &filter.status),
+         <button>Süz</button> <a href=\"/access\">Erişim</a></form>",
+        option("", "tüm türler", &filter.kind),
+        option("engine", "motor", &filter.kind),
+        option("app", "uygulama", &filter.kind),
+        option("db", "veritabanı", &filter.kind),
+        option("service", "servis", &filter.kind),
+        option("", "tüm durumlar", &filter.status),
+        option("running", "çalışıyor", &filter.status),
+        option("stopped", "durmuş", &filter.status),
+        option("other", "diğer", &filter.status),
         esc(&filter.q),
         esc(&filter.sort),
         if filter.desc { "desc" } else { "asc" },
     );
     if rows.is_empty() {
-        out.push_str("<p>Nothing matches.</p>");
+        out.push_str(&empty("Eşleşen kayıt yok."));
         return out;
     }
     let _ = write!(
         out,
-        "<table><tr>{}{}{}{}<th>Domains</th><th>Source</th>{}<th>Container</th>{}<th></th></tr>",
-        link("name", "Name"),
-        link("kind", "Kind"),
-        link("owner", "Owner"),
-        link("status", "Status"),
-        link("deploy", "Last deployment"),
+        "<table><tr>{}{}{}{}<th>Alan adları</th><th>Kaynak</th>{}<th>Konteyner</th>{}<th></th></tr>",
+        link("name", "Ad"),
+        link("kind", "Tür"),
+        link("owner", "Sahibi"),
+        link("status", "Durum"),
+        link("deploy", "Son yayın"),
         if traffic_on {
-            format!("{}{}", link("requests", "Req 24h"), link("errors", "5xx 24h"))
+            format!("{}{}", link("requests", "İstek (24 saat)"), link("errors", "5xx (24 saat)"))
         } else {
             String::new()
         },
@@ -325,10 +355,10 @@ pub fn workloads_page(
         let _ = write!(
             out,
             "<tr><td><a class=\"mono\" href=\"{}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td class=\"mono\">{domains}</td>\
-             <td class=\"mono\">{}</td><td>{}</td><td>{container}</td>{traffic}<td><a href=\"{}\">Manage</a></td></tr>",
+             <td class=\"mono\">{}</td><td>{}</td><td>{container}</td>{traffic}<td><a href=\"{}\">Yönet</a></td></tr>",
             esc(&r.href),
             esc(&r.name),
-            r.kind,
+            kind_label(r.kind),
             esc(&r.owner),
             r.status_html,
             esc(&r.source),
@@ -518,7 +548,7 @@ pub(super) mod tests {
                 && html.contains("abcdef1")
                 && html.contains("href=\"/workloads/coolify/")
         );
-        assert!(html.contains("Req 24h") && html.contains(">Manage</a>"));
+        assert!(html.contains("İstek (24 saat)") && html.contains(">Yönet</a>"));
         assert!(html.contains("DV-&lt;1&gt;") && !html.contains("DV-<1>"), "the customer filter");
         let only = |customer: &str| {
             apply(all(), &Filter { customer: customer.into(), ..Filter::default() }).len()
@@ -526,7 +556,7 @@ pub(super) mod tests {
         assert_eq!((only("DV-1"), only("DV-")), (1, 0));
         assert!(
             !workloads_page(&all(), &BTreeSet::new(), &Filter::default(), 0, false)
-                .contains("Req 24h"),
+                .contains("İstek (24 saat)"),
             "blank when traffic is off"
         );
     }

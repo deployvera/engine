@@ -5,6 +5,7 @@
 //! draws the forms.
 
 use super::pages::{csrf_field, esc, source_line, without_userinfo};
+use super::ui::crumbs;
 use contract::model::{Source, Workload};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -43,19 +44,19 @@ fn number(label: &str, text: &str) -> Result<Option<i64>, String> {
     if text.is_empty() {
         return Ok(None);
     }
-    text.parse().map(Some).map_err(|_| format!("{label} must be a whole number"))
+    text.parse().map(Some).map_err(|_| format!("{label} tam sayı olmalı"))
 }
 
 fn source_of(form: &WorkloadForm) -> Result<Option<Value>, String> {
     let git_ref = form.git_ref.trim();
     match form.kind.as_str() {
-        "git" if form.url.trim().is_empty() => Err("a git source needs a URL".to_owned()),
+        "git" if form.url.trim().is_empty() => Err("git kaynağı için adres gerekli".to_owned()),
         "git" if git_ref.is_empty() => Ok(Some(json!({"kind": "git", "url": form.url.trim()}))),
         "git" => Ok(Some(json!({"kind": "git", "url": form.url.trim(), "ref": git_ref}))),
-        "image" if form.image.trim().is_empty() => Err("an image source needs an image".to_owned()),
+        "image" if form.image.trim().is_empty() => Err("imaj kaynağı için imaj gerekli".to_owned()),
         "image" => Ok(Some(json!({"kind": "image", "image": form.image.trim()}))),
         "" => Ok(None),
-        _ => Err("source must be git, image or none".to_owned()),
+        _ => Err("kaynak git, imaj veya boş olmalı".to_owned()),
     }
 }
 
@@ -63,7 +64,7 @@ fn strategy_of(form: &WorkloadForm) -> Result<Option<&str>, String> {
     match form.strategy.trim() {
         "" => Ok(None),
         s @ ("dockerfile" | "railpack" | "compose") => Ok(Some(s)),
-        _ => Err("strategy must be dockerfile, railpack, compose or empty".to_owned()),
+        _ => Err("yöntem dockerfile, railpack, compose veya boş olmalı".to_owned()),
     }
 }
 
@@ -81,7 +82,7 @@ pub fn create_body(form: &WorkloadForm) -> Result<Value, String> {
     if let Some(source) = source_of(form)? {
         body.insert("source".into(), source);
     }
-    if let Some(port) = number("port", &form.port)? {
+    if let Some(port) = number("Port", &form.port)? {
         body.insert("port".into(), json!(port));
     }
     body.insert("hosts".into(), json!(hosts_of(&form.hosts)));
@@ -99,7 +100,7 @@ pub fn create_body(form: &WorkloadForm) -> Result<Value, String> {
     if !spec.is_empty() {
         body.insert("spec".into(), Value::Object(spec));
     }
-    if let Some(replicas) = number("replicas", &form.replicas)? {
+    if let Some(replicas) = number("Kopya sayısı", &form.replicas)? {
         body.insert("replicas".into(), json!(replicas));
     }
     Ok(Value::Object(body))
@@ -115,7 +116,7 @@ pub struct Edit {
 
 pub fn edit_body(form: &WorkloadForm, current: &Workload) -> Result<Edit, String> {
     let mut patch = Map::new();
-    let port = number("port", &form.port)?;
+    let port = number("Port", &form.port)?;
     if port.is_some() && port != current.port.map(i64::from) {
         patch.insert("port".into(), json!(port));
     }
@@ -199,33 +200,33 @@ fn choice(name: &str, label: &str, current: &str, options: &[(&str, &str)]) -> S
 }
 
 const STRATEGIES: [(&str, &str); 3] = [
-    ("", "detect (Dockerfile if present, else Railpack)"),
+    ("", "otomatik (Dockerfile varsa o, yoksa Railpack)"),
     ("dockerfile", "dockerfile"),
     ("railpack", "railpack"),
 ];
 
 fn site_fields(publish: &str, spa: bool) -> String {
     let mut out = field(
-        "Static site: publish directory (empty for an app, / for the whole repository)",
+        "Statik site: yayın klasörü (uygulama için boş, deponun tamamı için /)",
         "publish_directory",
         publish,
         "dist",
     );
     out.push_str(&choice(
         "spa",
-        "Unknown paths of a static site",
+        "Statik sitede bilinmeyen yollar",
         if spa { "on" } else { "" },
-        &[("", "answer 404"), ("on", "answer index.html (single page app)")],
+        &[("", "404 döner"), ("on", "index.html döner (tek sayfa uygulaması)")],
     ));
     out
 }
 
 fn source_fields(kind: &str, url: &str, git_ref: &str, image: &str) -> String {
-    let kinds = [("", "none yet"), ("git", "git repository"), ("image", "ready-made image")];
-    let mut out = choice("kind", "Source", kind, &kinds);
-    out.push_str(&field("Git URL (https)", "url", url, "https://github.com/org/app.git"));
-    out.push_str(&field("Branch, tag or commit (optional)", "git_ref", git_ref, "main"));
-    out.push_str(&field("Image (for an image source)", "image", image, "ghcr.io/org/app:1.2"));
+    let kinds = [("", "henüz yok"), ("git", "git deposu"), ("image", "hazır imaj")];
+    let mut out = choice("kind", "Kaynak", kind, &kinds);
+    out.push_str(&field("Git adresi (https)", "url", url, "https://github.com/org/app.git"));
+    out.push_str(&field("Dal, etiket veya commit (isteğe bağlı)", "git_ref", git_ref, "main"));
+    out.push_str(&field("İmaj (imaj kaynağı için)", "image", image, "ghcr.io/org/app:1.2"));
     out
 }
 
@@ -234,19 +235,19 @@ pub fn create_form(csrf: &str) -> String {
         "<form method=\"post\" action=\"/workloads/new\" class=\"ops-form\">{}",
         csrf_field(csrf)
     );
-    out.push_str(&field("Id (lowercase letters, digits, hyphens)", "id", "", "my-app"));
+    out.push_str(&field("Kimlik (küçük harf, rakam, tire)", "id", "", "my-app"));
     out.push_str(&source_fields("git", "", "", ""));
-    out.push_str(&choice("strategy", "Build strategy", "", &STRATEGIES));
+    out.push_str(&choice("strategy", "Derleme yöntemi", "", &STRATEGIES));
     out.push_str(&site_fields("", false));
-    out.push_str(&field("Port the app listens on", "port", "", "3000"));
-    out.push_str(&field("Hosts (space or comma separated)", "hosts", "", "app.example.com"));
+    out.push_str(&field("Uygulamanın dinlediği port", "port", "", "3000"));
+    out.push_str(&field("Alan adları (boşluk veya virgülle ayır)", "hosts", "", "app.example.com"));
     out.push_str(&choice(
         "replicas",
-        "Replicas",
+        "Kopya sayısı",
         "1",
-        &[("1", "1 (run it)"), ("0", "0 (stopped)")],
+        &[("1", "1 (çalışsın)"), ("0", "0 (durmuş)")],
     ));
-    out.push_str("<p><button>Create workload</button></p></form>");
+    out.push_str("<p><button class=\"primary\">Uygulama oluştur</button></p></form>");
     out
 }
 
@@ -261,15 +262,20 @@ pub fn edit_form(csrf: &str, workload: &Workload) -> String {
         None => ("", String::new(), String::new(), String::new()),
     };
     let id = esc(&workload.id);
+    let trail = crumbs(&[
+        (Some("/projects".to_owned()), "Projeler".to_owned()),
+        (Some(format!("/workloads/{}", workload.id)), workload.id.clone()),
+        (None, "Düzenle".to_owned()),
+    ]);
     let mut out = format!(
-        "<p>Current source: {}</p><form method=\"post\" action=\"/workloads/{id}/edit\" class=\"ops-form\">{}",
+        "{trail}<h1>{id}: düzenle</h1><p>Şu anki kaynak: {}</p><form method=\"post\" action=\"/workloads/{id}/edit\" class=\"ops-form\">{}",
         esc(&source_line(workload.source.as_ref())),
         csrf_field(csrf)
     );
     out.push_str(&source_fields(kind, &url, &git_ref, &image));
     out.push_str(&choice(
         "strategy",
-        "Build strategy",
+        "Derleme yöntemi",
         workload.spec.strategy.as_deref().unwrap_or(""),
         &STRATEGIES,
     ));
@@ -282,15 +288,15 @@ pub fn edit_form(csrf: &str, workload: &Workload) -> String {
         "3000",
     ));
     out.push_str(&field(
-        "Hosts (space or comma separated)",
+        "Alan adları (boşluk veya virgülle ayır)",
         "hosts",
         &workload.hosts.join(" "),
         "",
     ));
     out.push_str(&format!(
-        "<p class=\"mute\">Changing hosts moves live traffic: type <b>{id}</b> to confirm.</p>\
+        "<p class=\"mute\">Alan adlarını değiştirmek canlı trafiği taşır: onaylamak için <b class=\"mono\">{id}</b> yaz.</p>\
          <p><input name=\"confirm\" placeholder=\"{id}\" autocomplete=\"off\"></p>\
-         <p><button>Save changes</button> <a href=\"/workloads/{id}\">Cancel</a></p></form>"
+         <p><button class=\"primary\">Kaydet</button> <a href=\"/workloads/{id}\">Vazgeç</a></p></form>"
     ));
     out
 }
