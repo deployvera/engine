@@ -12,6 +12,7 @@
 //! Design: `docs/admin-ui.md`.
 
 mod access;
+mod appinfo;
 mod canvas;
 mod coolify;
 mod coolify_view;

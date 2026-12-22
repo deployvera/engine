@@ -367,12 +367,25 @@ engine one.
 **Resource page** (`admin/resource.rs`): breadcrumb customer / project / resource, status, domains
 as links, the action bar top right, and plain-link tabs (`?tab=`): General (owner, allow-listed
 fields, backup schedules with executions for a database, traffic over 1, 7 and 30 days), Containers,
-and for an application Deployments (up to 20). The bar is the Host page's own forms posting to
+and for an application Deployments and Environment (below). The bar is the Host page's own forms posting to
 `/host/actions`, so every rule of [Host](#host-live-topology-and-container-actions-contract-9)
 applies unchanged; Stop and Restart open a field for the typed container name (`<details>`, no
 script). It is drawn for an `admin` session only, protected containers get disabled buttons, and a
 resource with several containers has one bar per container on the Containers tab. There is no Logs
-tab: the engine's log path finds containers by its own labels, and the API has no other. Deployments come from Coolify's `/deployments` list, which only holds recent ones, and
+tab: the engine's log path finds containers by its own labels, and the API has no other.
+
+**Asked on demand** (`admin/appinfo.rs`, applications only, read token, nothing cached; a failure is
+a short note in the tab). Checked against Coolify's v4.7.13 source, not against a live server:
+
+- Deployments: `GET /deployments/applications/{uuid}?skip=&take=20` returns `{count, deployments}`,
+  newest first (`?tab=deployments&skip=20` pages). `logs` is never picked. (`GET /deployments`, which
+  the table's "Last deployment" and Doğrulama still use, lists running deployments only.)
+- Git section on General: repository, branch, base directory and build pack from the cached list,
+  auto-deploy from `settings.is_auto_deploy_enabled` of `GET /applications/{uuid}`, and the commit of
+  the last finished deployment (and of the last attempt when that differs; previews excluded) among
+  the newest 20. The Git host is never asked, so nothing says whether the branch has moved on.
+- Environment: names from `GET /applications/{uuid}/envs` with the build, runtime and preview flags.
+  `value` and `real_value` are never picked. Deployments come from Coolify's `/deployments` list, which only holds recent ones, and
 are matched to an application by its name. Secrets cannot appear: the same allow-list as the
 Coolify page applies.
 

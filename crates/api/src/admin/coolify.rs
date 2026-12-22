@@ -61,6 +61,28 @@ pub const APPLICATION: &Allowed = &[
 ];
 /// The one field the import reads of an environment variable: its name, never its value.
 pub const ENV_NAME: &Allowed = &[("key", &["key"])];
+/// A variable's name and flags for the resource page; again never its value.
+pub const ENV_FLAGS: &Allowed = &[
+    ("key", &["key"]),
+    ("build", &["is_buildtime"]),
+    ("runtime", &["is_runtime"]),
+    ("preview", &["is_preview"]),
+];
+/// One entry of an application's deployment history; never its `logs`.
+pub const HISTORY: &Allowed = &[
+    ("status", &["status"]),
+    ("commit", &["commit"]),
+    ("created_at", &["created_at"]),
+    ("finished_at", &["finished_at"]),
+    ("is_webhook", &["is_webhook"]),
+    ("is_api", &["is_api"]),
+    ("is_mcp", &["is_mcp"]),
+    ("rollback", &["rollback"]),
+    ("force_rebuild", &["force_rebuild"]),
+    ("restart_only", &["restart_only"]),
+    ("pull_request_id", &["pull_request_id"]),
+];
+pub const COMMIT_MESSAGE: &Allowed = &[("message", &["commit_message"])];
 pub const DATABASE: &Allowed = &[
     ("uuid", &["uuid"]),
     ("name", &["name"]),

@@ -4,11 +4,11 @@
 //! CSRF, typed confirmation, protected names, rate limit and audit are the ones there. There is no
 //! log tab: the engine's log path reads containers with its own labels only.
 
+use super::appinfo;
 use super::coolify::{Data, Item};
 use super::coolify_view::status_pill;
 use super::host::{action_form, action_label, age_line, state_look};
 use super::host_routes::{RELOAD_WHILE_LOADING, coolify_data, coolify_notes, current};
-use super::inventory::age;
 use super::owners::Owner;
 use super::pages::{esc, pill};
 use super::traffic::{self, Fetched as Traffic, Report, Stat};
@@ -23,6 +23,7 @@ use std::fmt::Write;
 #[derive(Deserialize)]
 pub struct DetailQuery {
     tab: Option<String>,
+    skip: Option<String>,
 }
 
 pub async fn coolify_detail(
@@ -60,9 +61,26 @@ pub async fn coolify_detail(
         .collect();
     let refs: Vec<(u32, Option<&Report>)> =
         reports.iter().map(|(d, r)| (*d, r.as_deref())).collect();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+    let tab = Tab::parse(query.tab.as_deref());
+    let skip = query.skip.and_then(|s| s.parse().ok()).unwrap_or(0).min(appinfo::MAX_SKIP);
+    // Only what the open tab shows is asked for, and only for an application.
+    let client = &admin.coolify;
+    let asked = if !data.applications.iter().any(|a| a.get("uuid") == Some(&uuid)) {
+        Asked::Nothing
+    } else {
+        match tab {
+            Tab::General => {
+                let (auto, history) = tokio::join!(
+                    appinfo::auto_deploy(client, &uuid),
+                    appinfo::history(client, &uuid, 0)
+                );
+                Asked::Git(auto, history)
+            }
+            Tab::Deployments => Asked::History(appinfo::history(client, &uuid, skip).await, skip),
+            Tab::Environment => Asked::Variables(appinfo::variables(client, &uuid).await),
+            Tab::Containers => Asked::Nothing,
+        }
+    };
     let view = View {
         uuid: &uuid,
         data: &data,
@@ -70,8 +88,8 @@ pub async fn coolify_detail(
         snapshot_age,
         owner: resolved.owners.get(&uuid),
         traffic: &refs,
-        now,
-        tab: Tab::parse(query.tab.as_deref()),
+        asked: &asked,
+        tab,
         csrf: me.actor.allows(Scope::Admin).then_some(me.csrf.as_str()),
     };
     let Some((name, html)) = render(&view) else {
@@ -90,6 +108,15 @@ enum Tab {
     General,
     Containers,
     Deployments,
+    Environment,
+}
+
+/// What Coolify answered to the on-demand questions of the open tab (`appinfo`).
+enum Asked {
+    Nothing,
+    Git(Result<Option<bool>, String>, Result<appinfo::History, String>),
+    History(Result<appinfo::History, String>, u64),
+    Variables(Result<std::collections::BTreeMap<String, appinfo::Variable>, String>),
 }
 
 impl Tab {
@@ -97,6 +124,7 @@ impl Tab {
         match text {
             Some("containers") => Tab::Containers,
             Some("deployments") => Tab::Deployments,
+            Some("environment") => Tab::Environment,
             _ => Tab::General,
         }
     }
@@ -110,7 +138,7 @@ struct View<'a> {
     owner: Option<&'a Owner>,
     /// Traffic over 1, 7 and 30 days (`None`: not available yet).
     traffic: &'a [(u32, Option<&'a Report>)],
-    now: i64,
+    asked: &'a Asked,
     tab: Tab,
     /// The session's token, only when it has the `admin` scope: without it no action is drawn.
     csrf: Option<&'a str>,
@@ -218,6 +246,7 @@ fn render(view: &View) -> Option<(String, String)> {
         vec![(Tab::General, "general", "General"), (Tab::Containers, "containers", "Containers")];
     if kind == "application" {
         tabs.push((Tab::Deployments, "deployments", "Deployments"));
+        tabs.push((Tab::Environment, "environment", "Environment"));
     }
     for (tab, key, label) in tabs {
         let on = if tab == view.tab { " class=\"on\"" } else { "" };
@@ -228,7 +257,11 @@ fn render(view: &View) -> Option<(String, String)> {
     match view.tab {
         Tab::General => general(&mut out, view, kind, item),
         Tab::Containers => container_list(&mut out, view, &containers),
-        Tab::Deployments => deployments(&mut out, view, &name),
+        Tab::Deployments | Tab::Environment => match view.asked {
+            Asked::History(found, skip) => out.push_str(&appinfo::deployments_tab(found, *skip)),
+            Asked::Variables(found) => out.push_str(&appinfo::environment_tab(found)),
+            Asked::Nothing | Asked::Git(..) => {}
+        },
     }
     Some((name, out))
 }
@@ -245,6 +278,9 @@ fn general(out: &mut String, view: &View, kind: &str, item: &Item) {
             );
         }
         None => out.push_str("<p>Owner: sahibi bilinmiyor</p>"),
+    }
+    if let Asked::Git(auto, history) = view.asked {
+        out.push_str(&appinfo::git_section(item, auto, history));
     }
     out.push_str("<h2>Fields</h2>");
     out.push_str(&kv_table(item));
@@ -308,35 +344,6 @@ fn container_list(out: &mut String, view: &View, containers: &[&Container]) {
     }
 }
 
-/// Coolify's recent deployment list, matched to the application by its name.
-fn deployments(out: &mut String, view: &View, name: &str) {
-    let mut deploys: Vec<_> = view
-        .data
-        .deployments
-        .iter()
-        .filter(|d| d.get("application").is_some_and(|a| a == name))
-        .collect();
-    deploys.sort_by(|a, b| b.get("created_at").cmp(&a.get("created_at")));
-    if deploys.is_empty() {
-        out.push_str("<p>None in Coolify's recent deployment list.</p>");
-        return;
-    }
-    out.push_str("<table><tr><th>Status</th><th>Commit</th><th>Created</th><th>Age</th></tr>");
-    for d in deploys.iter().take(20) {
-        let cell = |k: &str| esc(d.get(k).map_or("-", String::as_str));
-        let commit: String = d.get("commit").map_or("", String::as_str).chars().take(7).collect();
-        let _ = write!(
-            out,
-            "<tr><td>{}</td><td class=\"mono\">{}</td><td>{}</td><td>{}</td></tr>",
-            cell("status"),
-            esc(&commit),
-            cell("created_at"),
-            esc(&age(d.get("created_at").map_or("", String::as_str), view.now))
-        );
-    }
-    out.push_str("</table>");
-}
-
 fn kv_table(item: &Item) -> String {
     let mut out = String::from("<table>");
     for (key, value) in item {
@@ -372,7 +379,7 @@ mod tests {
             snapshot_age: Some(1.0),
             owner: owners.get(A),
             traffic: &[(1, Some(&report)), (7, None)],
-            now: 0,
+            asked: &Asked::Nothing,
             tab,
             csrf,
         };
@@ -388,8 +395,11 @@ mod tests {
         assert!(html.contains("href=\"/customers/DV-1\"") && html.contains("shop &lt;b&gt;"));
         assert!(html.contains("href=\"https://a.example.com\""));
         assert!(html.contains("<td>200</td>") && html.contains("not available"));
-        assert!(html.contains("?tab=deployments") && !html.contains(">Logs<"));
-        assert!(page(vec![container()], Tab::Deployments, None).contains("failed"));
+        assert!(
+            html.contains("?tab=deployments")
+                && html.contains("?tab=environment")
+                && !html.contains(">Logs<")
+        );
         assert!(
             page(vec![container()], Tab::Containers, None)
                 .contains("href=\"/host/c/0123456789ab\"")
