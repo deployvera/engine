@@ -14,6 +14,7 @@ use std::time::Duration;
 const TOKEN: &str = "test-token-0123456789";
 const COOLIFY_TOKEN: &str = "coolify-read-token-0123";
 const ENV_VALUE: &str = "SECRET-ENV-VALUE-xyz";
+const LOG_SECRET: &str = "SECRET-BUILD-LOG-xyz";
 
 type Apps = Arc<Mutex<Vec<Value>>>;
 type Seen = Arc<Mutex<Vec<String>>>;
@@ -36,9 +37,15 @@ async fn mock_coolify(apps: Apps, seen: Seen, db_uuid: String) -> String {
                     json!([{"uuid": db_uuid, "name": "main-db", "type": "standalone-postgresql", "environment_id": 1}])
                 }
                 "/services" | "/servers" | "/deployments" => json!([]),
+                p if p.starts_with("/deployments/applications/") => {
+                    json!({"count": 1, "deployments": [
+                        {"status": "finished", "commit": "c0ffee0123456", "commit_message": "a <b>",
+                         "created_at": "2026-12-21T10:00:00.000000Z", "logs": LOG_SECRET}
+                    ]})
+                }
                 p if p.ends_with("/backups") => json!([]),
                 p if p.ends_with("/envs") => json!([
-                    {"key": "DATABASE_URL", "value": ENV_VALUE},
+                    {"key": "DATABASE_URL", "value": ENV_VALUE, "real_value": ENV_VALUE},
                     {"key": "not a valid key", "value": "x"}
                 ]),
                 _ => return (StatusCode::NOT_FOUND, "no").into_response(),
@@ -215,6 +222,51 @@ async fn the_import_is_a_dry_run_until_a_write_token_types_the_words_and_never_w
         !seen.lock().unwrap().iter().any(|line| line.contains("/envs")),
         "variable names are fetched at import, not for the dry run"
     );
+
+    // The resource page draws the container actions for an `admin` session only.
+    let snapshot = contract::host::Snapshot {
+        containers: vec![contract::host::Container {
+            id: "0123456789ab".into(),
+            name: format!("{a}-1"),
+            image: "repo/app:1".into(),
+            kind: contract::host::Kind::CoolifyApp,
+            resource_uuid: Some(a.clone()),
+            networks: Vec::new(),
+            ports: Vec::new(),
+            state: "running".into(),
+            health: None,
+            restarts: 0,
+            status: String::new(),
+            started_at: None,
+            cpu_percent: None,
+            mem_bytes: None,
+            mem_limit: None,
+            uses: Vec::new(),
+        }],
+        facts: None,
+        detail_age_secs: None,
+    };
+    contract::host::snapshot_put(&db, &snapshot).await.unwrap();
+    let boss = ui.session(&make(format!("ia{nonce:x}"), json!(["admin"])).await).await;
+    for (cookie, allowed) in [(&reader, false), (&writer, false), (&boss, true)] {
+        let path = format!("/workloads/coolify/{a}");
+        let page = ui.get(&path, cookie).await.text().await.unwrap();
+        assert_eq!(page.contains("action=\"/host/actions\""), allowed, "{page}");
+        assert!(!page.contains(ENV_VALUE) && !page.contains("<i>A</i>"));
+    }
+
+    // History, Git and variable names are asked on demand; a read session may see them.
+    for (tab, shown) in
+        [("general", "c0ffee0"), ("deployments", "a &lt;b&gt;"), ("environment", "DATABASE_URL")]
+    {
+        let response = ui.get(&format!("/workloads/coolify/{a}?tab={tab}&skip=x"), &reader).await;
+        assert_eq!(response.status(), StatusCode::OK, "{tab}");
+        let page = response.text().await.unwrap();
+        assert!(page.contains(shown), "{tab}: {page}");
+        assert!(!page.contains(ENV_VALUE) && !page.contains(LOG_SECRET), "{tab}");
+        // The mock has no single-application route: a note, not a broken page.
+        assert_eq!(page.contains("Auto-deploy setting unavailable"), tab == "general");
+    }
 
     // Refusals write nothing: no write scope, no CSRF token, wrong words, nothing ticked, too many.
     let csrf = csrf_of(&page);
