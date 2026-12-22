@@ -6,11 +6,13 @@
 //! plus a slow resync as a safety net. There is no per-container polling. Each pass compares
 //! wanted and existing state ([`plan`]) and runs the jobs that follow ([`work`]): build and deploy
 //! queued releases with a health-gated swap ([`swap`]), converge replicas and routes, and remove
-//! containers whose workload is gone. It also runs the workloads' scheduled tasks ([`tasks`]).
+//! containers whose workload is gone. It also runs the workloads' scheduled tasks ([`tasks`]) and
+//! the backups and restores of managed databases ([`backups`]).
 //!
 //! One controller runs per database (a session advisory lock enforces it). It runs on one thread:
 //! jobs are futures polled together, not threads.
 
+pub mod backups;
 pub mod compose;
 pub mod compose_policy;
 pub mod compose_work;
@@ -114,6 +116,7 @@ pub async fn run_with<R: Runtime>(
     let builds = Semaphore::new(config.build_concurrency);
     let ctx = Ctx { client: &client, runtime, config, builds: &builds };
     tasks::recover(&ctx).await?;
+    backups::recover(&ctx).await?;
     let mut in_flight: FuturesUnordered<Job<'_>> = FuturesUnordered::new();
     let mut busy: HashSet<String> = HashSet::new();
     let mut cooling: HashMap<String, Instant> = HashMap::new();
@@ -180,6 +183,23 @@ pub async fn run_with<R: Runtime>(
                 }
             }
             Err(error) => eprintln!("scheduled task pass failed: {error}"),
+        }
+        let due = alongside(&mut in_flight, &mut ended, backups::pass(&client, &skip));
+        match watched("the backup pass", SLOW_CALL, due).await {
+            Ok(found) => {
+                until_tick = until_tick.into_iter().chain(found.next_minute).min();
+                for job in found.jobs {
+                    let id = job.blocks();
+                    skip.insert(id.clone());
+                    busy.insert(id.clone());
+                    let ctx = &ctx;
+                    in_flight.push(Box::pin(async move {
+                        backups::run(ctx, job).await;
+                        (id, false)
+                    }));
+                }
+            }
+            Err(error) => eprintln!("backup pass failed: {error}"),
         }
         if let Some(settings) = sleeping {
             let reading =

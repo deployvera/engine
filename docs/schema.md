@@ -111,8 +111,13 @@ notes are in the header of `0018_scheduled_tasks.sql`.
 
 **Contract 20** (the admin UI's copy of Coolify, see [admin-ui.md](admin-ui.md)) is additive: the
 table `engine.admin_copy`. Older binaries ignore it. Migrate before starting the new API. Rollback
-notes are in the header of `0020_admin_copy.sql`. Version 19 belongs to another change and must be
-in the build that applies 20: migrations at or below the recorded version are skipped.
+notes are in the header of `0020_admin_copy.sql`. Version 19 is unused.
+
+**Contract 21** (database backups) is additive: `engine.backup_schedules` (one per database, deleted
+with it), `engine.database_backups` (one row per backup with the workload's id, `uid` and spec, size,
+sha256 and error) and `engine.database_restores`. The last two have no foreign key to the workload:
+they outlive it. A partial unique index allows one queued or running backup per database. `migrate`
+applies every version that is not recorded; `/v1/status` compares the highest version only.
 
 One writer per table keeps reasoning simple. `instances` has no foreign key to `nodes` on
 purpose: an agent may report before its node is registered.

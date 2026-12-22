@@ -57,6 +57,9 @@ cannot be pruned is logged and the others are still pruned. Check it with
 | `ENGINE_MIN_FREE_GB` | 15 | A build is refused (release `failed`, the log says how much is free) while the Docker root has less free space; shadow builds end as `skipped_busy` with reason `low_disk`. 0 turns the refusal off. If the free space cannot be measured nothing is held back (logged once) |
 | `ENGINE_WARN_FREE_GB` | 25 | Below this a build still runs but its release log starts with a warning. Never lower than the floor |
 
+The floor also holds for the disk of `ENGINE_DATABASE_BACKUP_DIR` (backups of managed databases, off
+when unset; see [databases.md](databases.md#backups)).
+
 The controller also writes the Docker root's total and free bytes and the time into the `local` row
 of `engine.nodes` once a minute (`disk_total_bytes`, `disk_free_bytes`, `last_seen_at`). A release
 whose built image is larger than 1 GiB gets a warning line in its log. When the image cleanup
@@ -140,6 +143,10 @@ A real restore:
 Not covered: continuous archiving (point-in-time recovery). A daily dump loses up to a day of
 state; for the engine that is releases, tokens and audit rows, never customer data, and running
 containers keep serving. Move to WAL archiving if that day matters.
+
+The managed databases have backups of their own ([databases.md](databases.md#backups)). Their rows are
+in the `engine` schema, so the engine's dump and that directory belong together: copy both off the
+server.
 
 ## 7. "Is the engine healthy?"
 

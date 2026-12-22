@@ -178,8 +178,12 @@ pub async fn verify_page(
     use super::owners::Lookup;
     let found = admin.coolify.get_now(false).await;
     let mut notes = coolify_notes(&found);
+    let client = admin.app.pool.get().await.map_err(super::failed)?;
+    let problems = contract::backups::problems(&client).await.map_err(super::failed)?;
+    drop(client);
+    let mut findings = super::backups_view::findings(&problems);
     let Some(data) = coolify_data(&found) else {
-        let mut body = super::verify::page(&[], &notes);
+        let mut body = super::verify::page(&findings, &notes);
         if matches!(found, super::coolify::Fetched::Loading) {
             body.push_str(RELOAD_WHILE_LOADING);
         }
@@ -212,12 +216,8 @@ pub async fn verify_page(
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
     let owners = (resolved.status == Lookup::Ok).then_some(&resolved.owners);
     let input = super::verify::Inputs { data: &data, snapshot: &snapshot, owners, now };
-    Ok(page(
-        &me,
-        "verify",
-        "Doğrulama",
-        &super::verify::page(&super::verify::findings(&input), &notes),
-    ))
+    findings.extend(super::verify::findings(&input));
+    Ok(page(&me, "verify", "Doğrulama", &super::verify::page(&findings, &notes)))
 }
 
 pub async fn server_page(

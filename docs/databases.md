@@ -1,8 +1,8 @@
 # Managed databases
 
 The engine runs Postgres, Redis and Valkey as workloads of its own, so that databases can move off
-Coolify. Slices 1 (the databases) and 2 (links from applications) are built. Slices 3 to 7 are the
-design and are not built; "not verified" marks what nobody has run.
+Coolify. The databases, links from applications, and backup and restore are built. The slices under
+"Next slices" are the design and are not built; "not verified" marks what nobody has run.
 
 ## The database
 
@@ -87,17 +87,77 @@ the first customer database, see [security-review.md](security-review.md)). The 
 script reads these names. The API and the admin UI return names, never values. Container output
 copied into a release log has the password blanked.
 
+## Backups
+
+Off until the controller has `ENGINE_DATABASE_BACKUP_DIR` (an absolute path); without it every
+backup fails with a text that names the setting.
+
+- **When:** `PUT .../backups/schedule` with a five-field cron in UTC and `keep` (1 to 365, default
+  7), or `POST .../backups` for one now. One backup at a time per database, two backups or restores
+  at a time on the node, the rest wait. A tick that passed while the controller was down is not
+  made up for, and a stopped database is not backed up.
+- **What:** Postgres: `pg_dump -Fc` of the database `postgres`, over the local socket. Redis and
+  Valkey: `redis-cli --rdb -` with the password in `REDISCLI_AUTH`. Both run in the database's own
+  container, so client and server have the same version, and are streamed to the file.
+- **When it counts as good:** the command ended with 0, the mark the engine prints after it is at
+  the end of the file, and the server's own tool read the whole file (`pg_restore -f /dev/null`,
+  `redis-check-rdb`). `pg_restore --list` alone accepts half a file, and a full read still accepts a
+  file that lost its last few hundred bytes; hence the mark, which is taken off again. Then the file
+  is synced and renamed, and size, sha256 and the number of tables or keys are recorded. Anything
+  else is `failed` with a reason, and its file is removed.
+- **Where:** `<dir>/<workload id>-<workload uid>/<backup id>.dump` (or `.rdb`), directories `0700`,
+  files `0600`. While it is written it is called `.partial`.
+- **Disk:** a backup does not start, and one that is running is stopped, when the disk of that
+  directory has less free space than `ENGINE_MIN_FREE_GB`.
+- **Retention** runs after a good backup, only while there is a schedule. It keeps the newest `keep`
+  good files that are on disk with the recorded size, and removes older ones recorded for the same
+  database. Nothing else in the directory is touched, and a backup being restored stays.
+- **Deleting a database keeps its files and their rows**, and `GET .../backups` still lists them. Only
+  an operator removes them, by hand. A later database with the same id has its own directory; the
+  older backups are marked `earlier_workload`.
+- **Off-site copies are not the engine's.** The server's own backup job has to copy the directory. A
+  finished file never changes, and `.partial` files can be skipped.
+- **Not in a Postgres backup:** other databases of the same server (named in the backup's `note`),
+  roles, and on restore the owners and grants. **Not in a Redis backup:** ACL users.
+- The dump and the check run inside the container and count against its memory limit; Redis also forks.
+  How much a large database needs is not measured.
+- A deploy, restart or stop of the database during a backup makes that backup fail.
+
+A scheduled database whose last backup failed, or whose last good one is older than two intervals,
+is listed in `summary.backup_problems` of `/v1/status` and on the status and verification pages. It
+does not make `healthy` false. A schedule rarer than about once a month is not checked for age.
+
+## Restoring
+
+`POST /v1/workloads/shop-db/backups/12/restore` with `{"id": "shop-db-2"}`:
+
+1. The engine creates the database `shop-db-2` with the engine, version and limits of the backed up
+   one and a new password, and deploys it. An id that is taken is refused, so nothing is overwritten.
+2. When it is live, the controller compares the file with the recorded size and sha256, checks that
+   the new database is empty, has its tools read the file, and loads it. Redis and Valkey get the
+   dump as the base of their append-only file and are restarted once.
+3. It counts tables or keys. Fewer than in the backup is a failure (keys with an expiry may be
+   missing). Row counts are not compared.
+
+A failed restore says why and leaves the half-filled new database for the operator to delete. The
+source is only ever read. It may be deleted already.
+
+`POST /v1/workloads/shop/databases/shop-db/move` with `{"to": "shop-db-2"}` then points the
+application's link at the new database. It is refused unless `shop-db-2` holds a finished restore of
+`shop-db`. The network follows at once and the variable with the application's next deploy or
+restart, so restart it right away. What was written to the old database after the backup is not in
+the new one: stop the application before the backup when nothing may be lost. The old database keeps
+running until somebody deletes it.
+
 ## Next slices
 
 | # | Slice | Proving tests | Needs from the server |
 |---|---|---|---|
-| 3 | Rotation: store the value, restart the database, `ALTER ROLE` over the local socket through stdin with statement logging off, redeploy linked apps | Old password refused; a crash between steps recovers | Nothing |
-| 4 | Local dumps (`pg_dump -Fc`, `redis-cli --rdb -`, not verified) daily and on demand to `/var/backups/engine/databases`, newest 7, never the last good one; `/v1/status` fails after 36 h without success | Large dump with flat memory; the free-space floor stops it; a killed dump leaves no "done" row | Backup directory; one healthcheck line; one offsite and one drill run with an engine database |
-| 5 | Restore into a new database (`restore_from`), then switch the link | Row counts match; a damaged file fails and leaves the source untouched | Nothing |
-| 6 | Volume size (XFS project quota; the production Docker disk is XFS with `prjquota`) and an alert at 80% | A full volume does not affect a neighbour | One manual test volume (the `size` driver option is not verified) |
-| 7 | Coolify import, host script, panel changes (Adminer, Redis browser, instant dump) | Rehearsal both ways on a copy | Root script; an explicit go per database |
+| 3 | Password rotation: store the value, restart the database, `ALTER ROLE` over the local socket through stdin with statement logging off, redeploy linked apps | Old password refused; a crash between steps recovers | Nothing |
+| 4 | Volume size (XFS project quota; the production Docker disk is XFS with `prjquota`) and an alert at 80% | A full volume does not affect a neighbour | One manual test volume (the `size` driver option is not verified) |
+| 5 | Coolify import, host script, panel changes (Adminer, Redis browser, instant dump) | Rehearsal both ways on a copy | Root script; an explicit go per database |
 
-Slices 1 to 6 come before any customer data. The offsite script (`offsite-backup.sh`, platform) and
+Slices 3 and 4 come before any customer data. The offsite script (`offsite-backup.sh`, platform) and
 the weekly restore drill pick containers by image name, so they should cover engine databases
 unchanged (not verified). That script runs with `set -e`: one database that is not ready fails the
 whole night.
@@ -114,16 +174,17 @@ the same service** before linking them. Compose apps cannot link to a managed da
 - No public databases. None in production is public.
 - The panel shows the connection URL from its own encrypted copy; the engine never returns it.
 - Redis data moves unless the owner says it is only a cache.
-- The plan's disk size is the hard limit of a database (slice 6).
+- The plan's disk size is the hard limit of a database (slice 4).
 
-## Moving one database from Coolify (slice 7)
+## Moving one database from Coolify (slice 5)
 
 1. Inventory: major, extensions, extra roles and databases, size, which apps use it.
 2. Rehearse on a copy and time it, the way back too.
 3. Import the app. Name the database `dv-<coolify uuid>`, the hostname the panel hands out today.
 4. Announce the window, stop the app and every other client.
 5. A root-run host script takes the final dump, registers it and passes the password on stdin.
-6. Create the database with `restore_from`; compare row counts, sequences, extensions, key counts.
+6. Restore it into the new database (slice 5 has to bring a Coolify dump in; today only the engine's
+   own backups can be restored); compare row counts, sequences, extensions, key counts.
 7. Start the app linked, test one write, switch the domain.
 8. Keep the stopped Coolify copy for 30 days.
 

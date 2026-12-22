@@ -95,7 +95,11 @@ fn check_database(
 
 /// Every linked id must be a managed database. Whether app and database belong to the same owner
 /// is the platform's to check; a runtime token at least stays within `dv-*`.
-async fn check_links(client: &Client, spec: &Spec, runtime_only: bool) -> Result<(), ApiError> {
+pub(crate) async fn check_links(
+    client: &Client,
+    spec: &Spec,
+    runtime_only: bool,
+) -> Result<(), ApiError> {
     for link in &spec.databases {
         if runtime_only && !link.id.starts_with(RUNTIME_PREFIX) {
             return Err(ApiError::forbidden_because(

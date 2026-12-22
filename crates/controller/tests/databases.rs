@@ -4,16 +4,19 @@
 //! image, keeps its data over restart, redeploy and `kill -9`, gets its old container back after a
 //! start that fails, is not redeployed by converge passes, and its password shows up nowhere. An
 //! interrupted first initialization is done again, and only linked applications reach a database.
+//! Every engine is backed up, restored into a new database, compared and linked in place of the old.
 
 mod common;
 
+use contract::backups;
 use contract::model::{
     Database, DatabaseEngine, DatabaseLink, Source, Spec, Workload, volume_name,
 };
 use contract::store::{self, NewWorkload, WorkloadPatch};
-use controller::config::Config;
+use controller::config::{Config, Policy};
 use controller::link::network_name;
 use controller::runtime::{DockerRuntime, Instance, Runtime};
+use controller::watch::Watched;
 use std::future::Future;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -382,7 +385,6 @@ const QUERY: &str = "psql \"$POSTGRES_URL\" -Atc 'select 1'";
 
 async fn links(client: &Client, runtime: &DockerRuntime, nonce: u128) {
     eprintln!("=== links");
-    build_app_image();
     let database = Database { engine: DatabaseEngine::Postgres, version: "18".into() };
     let [db, app, other] = ["ldb", "lapp", "lother"].map(|name| format!("{name}-{nonce:x}"));
     let password = "Zk3-linked_password.for~apps";
@@ -480,6 +482,168 @@ async fn links(client: &Client, runtime: &DockerRuntime, nonce: u128) {
     docker(&["volume", "rm", &volume_name(&db, "data")]);
 }
 
+/// Fills a database with a bit of everything a dump could lose.
+fn fill(database: &Database, container: &str) {
+    let script = match database.engine {
+        DatabaseEngine::Postgres => {
+            "psql -XqU postgres -v ON_ERROR_STOP=1 -c \"\
+             CREATE EXTENSION pg_trgm; CREATE SCHEMA shop; CREATE ROLE owner_only; \
+             CREATE TABLE shop.orders (id serial PRIMARY KEY, note text) PARTITION BY RANGE (id); \
+             CREATE TABLE shop.orders_1 PARTITION OF shop.orders FOR VALUES FROM (1) TO (9999999); \
+             INSERT INTO shop.orders (note) SELECT md5(random()::text) FROM generate_series(1, 200000); \
+             CREATE TABLE \\\"odd name\\\" (v text); ALTER TABLE \\\"odd name\\\" OWNER TO owner_only; \
+             INSERT INTO \\\"odd name\\\" VALUES ('ışık'); SELECT lo_from_bytea(77, 'large');\" \
+             && psql -XqU postgres -c 'CREATE DATABASE second'"
+            .to_owned()
+        }
+        engine => {
+            let cli = if engine == DatabaseEngine::Valkey { "valkey-cli" } else { "redis-cli" };
+            let json = if database.version == "8" { "JSON.SET doc $ {\\\"a\\\":1}" } else { "PING" };
+            format!(
+                "export REDISCLI_AUTH=\"$REDIS_PASSWORD\"; {{ \
+                 for i in $(seq 1 5000); do echo \"SET key:$i value-$i\"; done; \
+                 echo 'RPUSH list a b c'; echo 'HSET hash f v'; echo 'SET soon 1 EX 100000'; \
+                 echo 'XADD stream 1-1 k v'; echo \"{json}\"; echo 'SELECT 3'; echo 'SET third 1'; \
+                 }} | {cli} | grep -ci err | grep -qx 0"
+            )
+        }
+    };
+    assert!(succeeds(container, &script), "cannot fill {database:?}");
+}
+
+/// Everything that was filled in, as text to compare.
+fn contents(database: &Database, container: &str) -> String {
+    let script = match database.engine {
+        DatabaseEngine::Postgres => {
+            "psql -XAtU postgres -c \"SELECT count(*), md5(string_agg(id || note, ',' ORDER BY id)) \
+             FROM shop.orders\" -c 'SELECT * FROM \"odd name\"' -c 'SELECT lo_get(77)' \
+             -c \"SELECT nextval('shop.orders_id_seq') > 200000, similarity('word', 'words') > 0\""
+                .to_owned()
+        }
+        engine => {
+            let cli = if engine == DatabaseEngine::Valkey { "valkey-cli" } else { "redis-cli" };
+            let json = if database.version == "8" { "JSON.GET doc" } else { "PING" };
+            format!(
+                "export REDISCLI_AUTH=\"$REDIS_PASSWORD\"; printf '%s\\n' DBSIZE \
+                 'GET key:4999' 'LRANGE list 0 -1' 'HGETALL hash' 'XRANGE stream - +' '{json}' \
+                 'TYPE soon' 'EXISTS late' 'SELECT 3' 'GET third' | {cli}; {cli} TTL soon | \
+                 awk '{{ print ($1 > 90000) }}'"
+            )
+        }
+    };
+    let text = docker(&["exec", container, "sh", "-c", &script]);
+    assert!(!text.to_lowercase().contains("err"), "{text}");
+    text
+}
+
+/// Back up, go on writing, restore into a new database, compare, move the link of an application.
+async fn round_trip(
+    client: &Client,
+    runtime: &DockerRuntime,
+    database: &Database,
+    nonce: u128,
+    dir: &std::path::Path,
+) {
+    eprintln!("=== backup and restore of {:?} {}", database.engine, database.version);
+    let [old, new, app] = ["bold", "bnew", "bapp"].map(|name| format!("{name}-{nonce:x}"));
+    let created = create(client, &old, database, "Bq7-the.source~password_00").await;
+    let source = live(client, runtime, &old, &database.image()).await;
+    create_app(client, &app, &[(&old, Some("DB_URL"))]).await;
+    let mut app_container = live(client, runtime, &app, APP_IMAGE).await;
+    fill(database, &source);
+    let before = contents(database, &source);
+
+    let asked = backups::request_backup(client, &old).await.unwrap().unwrap();
+    let backup = eventually("the backup", 300, || async {
+        let (found, _) = backups::backup(client, &old, asked.id).await.unwrap().unwrap();
+        assert_ne!(found.status, "failed", "{found:?}");
+        (found.status == "succeeded").then_some(found)
+    })
+    .await;
+    eprintln!("{backup:?}");
+    let postgres = database.engine == DatabaseEngine::Postgres;
+    if postgres {
+        assert!(backup.note.unwrap().contains("second"), "the other database is named");
+        assert_eq!(backup.items, Some(3));
+    } else {
+        assert!(backup.items.unwrap() >= 5004, "{:?}", backup.items);
+    }
+    let extension = if postgres { "dump" } else { "rdb" };
+    let file =
+        dir.join(format!("{old}-{}", created.uid)).join(format!("{}.{extension}", backup.id));
+    assert_eq!(std::fs::metadata(&file).unwrap().len(), backup.bytes.unwrap().unsigned_abs());
+
+    // Written after the backup: in the old database only.
+    let late = if postgres {
+        "psql -XqU postgres -c 'DELETE FROM shop.orders'".to_owned()
+    } else {
+        let cli =
+            if database.engine == DatabaseEngine::Valkey { "valkey-cli" } else { "redis-cli" };
+        format!("REDISCLI_AUTH=\"$REDIS_PASSWORD\" {cli} SET late 1")
+    };
+    assert!(succeeds(&source, &late));
+
+    let target = create(client, &new, database, "Tw2-the.target~password_00").await;
+    store::enqueue_image(client, &new, &database.image(), "image").await.unwrap();
+    backups::request_restore(client, backup.id, &target).await.unwrap().unwrap();
+    let restored = eventually("the restore", 600, || async {
+        let found = backups::restore_into(client, &target).await.unwrap().unwrap();
+        assert_ne!(found.status, "failed", "{found:?}");
+        (found.status == "succeeded").then_some(found)
+    })
+    .await;
+    assert_eq!(restored.items, backup.items);
+    let filled = containers(runtime, &new).await[0].id.clone();
+    assert_eq!(contents(database, &filled), before);
+    // It is durable, not only in memory.
+    docker(&["kill", "--signal=KILL", &filled]);
+    eventually("the new database to come back", 120, || async {
+        let up = containers(runtime, &new).await.first()?.running;
+        let probe: Vec<&str> =
+            [&["exec", &filled as &str], database.probe()].into_iter().flatten().copied().collect();
+        let healthy = Command::new("docker").args(probe).output().unwrap().status.success();
+        (up && healthy).then_some(())
+    })
+    .await;
+    let back = contents(database, &filled);
+    if postgres {
+        assert_eq!(back, before);
+    } else {
+        assert_eq!(back.lines().count(), before.lines().count(), "{back}");
+    }
+    assert_eq!(containers(runtime, &old).await[0].id, source, "the source was not touched");
+    assert_ne!(contents(database, &source), before, "and has its later writes");
+
+    // The link moves with the application's next deploy.
+    relink(client, &app, &[(&new, Some("DB_URL"))]).await;
+    app_container = {
+        assert!(succeeds(&app_container, &format!("echo $DB_URL | grep -q '@{old}:'")));
+        live(client, runtime, &app, APP_IMAGE).await
+    };
+    let port = database.port();
+    let moved = format!("echo $DB_URL | grep -q '@{new}:' && nc -z -w 2 {new} {port}");
+    eventually("the app to reach the new database", 60, || async {
+        succeeds(&app_container, &moved).then_some(())
+    })
+    .await;
+    if postgres {
+        let count = "psql \"$DB_URL\" -Atc 'SELECT count(*) FROM shop.orders' | grep -qx 200000";
+        assert!(succeeds(&app_container, count), "the app reads the restored rows");
+    }
+
+    for id in [&app, &new, &old] {
+        assert!(store::delete_workload(client, id).await.unwrap());
+        eventually("the orphan to go", 120, || async {
+            containers(runtime, id).await.is_empty().then_some(())
+        })
+        .await;
+    }
+    assert!(file.exists(), "the backup outlives its database");
+    for id in [&old, &new] {
+        docker(&["volume", "rm", &volume_name(id, "data")]);
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn databases_go_live_keep_their_data_and_keep_their_password_to_themselves() {
     let (Ok(url), Ok(_)) =
@@ -492,26 +656,45 @@ async fn databases_go_live_keep_their_data_and_keep_their_password_to_themselves
     contract::migrate(&mut client).await.unwrap();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
     let work_dir = tempfile::tempdir().unwrap();
+    let backup_dir = tempfile::tempdir().unwrap();
     let config = Config {
         database_url: url.clone(),
         work_dir: work_dir.path().to_path_buf(),
         build_concurrency: 1,
         resync: Duration::from_secs(2),
         tools: builder::Tools::default(),
-        policy: Default::default(),
+        policy: Policy { backup_dir: Some(backup_dir.path().to_path_buf()), ..Default::default() },
     };
     let runtime = DockerRuntime::connect().unwrap();
 
     LocalSet::new()
         .run_until(async {
             let controller = spawn_local(async move {
-                let runtime = DockerRuntime::connect().unwrap();
+                // As in production, so that a method that is not forwarded shows.
+                let runtime = Watched(DockerRuntime::connect().unwrap());
                 loop {
-                    let result = controller::run_with(&config, &runtime, None).await;
+                    let result = Box::pin(controller::run_with(&config, &runtime, None)).await;
                     eprintln!("the controller stopped: {result:?}");
                     tokio::time::sleep(Duration::from_millis(300)).await;
                 }
             });
+            build_app_image();
+            for (index, (engine, version)) in [
+                (DatabaseEngine::Postgres, "18"),
+                (DatabaseEngine::Redis, "8"),
+                (DatabaseEngine::Postgres, "16"),
+                (DatabaseEngine::Redis, "7"),
+                (DatabaseEngine::Redis, "7.2"),
+                (DatabaseEngine::Valkey, "9"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let database = Database { engine, version: version.into() };
+                let nonce = now.as_nanos() + index as u128;
+                // Boxed: a test's stack is 2 MiB.
+                Box::pin(round_trip(&client, &runtime, &database, nonce, backup_dir.path())).await;
+            }
             for (engine, version, short) in [
                 (DatabaseEngine::Postgres, "16", "p16"),
                 (DatabaseEngine::Postgres, "18", "p18"),
@@ -522,7 +705,7 @@ async fn databases_go_live_keep_their_data_and_keep_their_password_to_themselves
             ] {
                 let database = Database { engine, version: version.into() };
                 let id = format!("{short}-{:x}", now.as_nanos());
-                exercise(&client, &runtime, &database, &id).await;
+                Box::pin(exercise(&client, &runtime, &database, &id)).await;
                 if engine == DatabaseEngine::Redis {
                     a_quoted_configuration_line_is_blanked(&client, &id).await;
                 }
@@ -533,7 +716,7 @@ async fn databases_go_live_keep_their_data_and_keep_their_password_to_themselves
                 .await;
                 docker(&["volume", "rm", &volume_name(&id, "data")]);
             }
-            links(&client, &runtime, now.as_nanos()).await;
+            Box::pin(links(&client, &runtime, now.as_nanos())).await;
             controller.abort();
         })
         .await;
