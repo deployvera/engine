@@ -139,6 +139,7 @@ the JSON those functions take and refuse what is not even a number.
 | Environment | Names and scopes are listed, **values are never rendered**. "Save variable" adds or replaces one (write-only password input), "Remove variable" drops one (**type the id**). Both read the stored variables inside the handler, change one, and call `env_replace`, so the others are kept; values live only in that request's memory. | `write` |
 | Scheduled tasks (workload page) | List with cron, command, timeout and state; a form that creates or replaces a task by name (a replaced one stays enabled or disabled); enable, disable, remove (**type the workload id**); the last 10 runs with exit code and output. Not shown for Compose workloads. The post-deploy command is shown with the workload's details and set through the API. | `write` |
 | Run now | Queues one run of a task. | `deploy` |
+| Backups (page of a managed database) | The schedule, "back up now", the list with state, size, duration and error, and the restores. Restoring into a new database and moving an application's link **need the database's id typed**. Problems also show on `/status` and `/verify`. | `write` |
 | `/workloads/{id}/logs` | The last 200 lines as text; `/static/logs.js` replaces them with the server-sent event stream `/workloads/{id}/logs/stream` (the `/v1` follow path, same origin). Without a script the page still shows the tail. | `read` |
 
 **Rules, enforced by the server (`admin/ops.rs::check`), not by what a page shows:**

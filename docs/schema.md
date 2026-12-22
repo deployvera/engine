@@ -108,6 +108,13 @@ workload. `spec.post_deploy` needs no column, but binaries before 18 cannot read
 has it (`spec` refuses unknown fields), so set it only after every component is updated. Rollback
 notes are in the header of `0018_scheduled_tasks.sql`.
 
+**Contract 21** (database backups) is additive: `engine.backup_schedules` (one per database, deleted
+with it), `engine.database_backups` (one row per backup with the workload's id, `uid` and spec, size,
+sha256 and error) and `engine.database_restores`. The last two have no foreign key to the workload:
+they outlive it. A partial unique index allows one queued or running backup per database. Contracts
+19 and 20 are left to other work. `migrate` applies every version that is not recorded, so 20 may
+come after 21; `/v1/status` compares the highest version only.
+
 One writer per table keeps reasoning simple. `instances` has no foreign key to `nodes` on
 purpose: an agent may report before its node is registered.
 
