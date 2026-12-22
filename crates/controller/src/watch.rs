@@ -75,12 +75,15 @@ impl<R: Runtime> Runtime for Watched<R> {
     async fn log_tail(&self, id: &str, lines: usize) -> String {
         watched(format!("docker logs of {id}"), SLOW_CALL, self.0.log_tail(id, lines)).await
     }
-    async fn prune_images(&self, keep: &HashSet<String>) -> Result<usize, String> {
+    async fn prune_images(&self, keep: &HashSet<String>) -> Result<Vec<String>, String> {
         watched("docker image cleanup", SLOW_CALL, self.0.prune_images(keep)).await
     }
     async fn image_size(&self, image: &str) -> Result<u64, String> {
         watched(format!("docker inspect of image {image}"), SLOW_CALL, self.0.image_size(image))
             .await
+    }
+    async fn image_id(&self, image: &str) -> Result<String, String> {
+        watched(format!("docker inspect of image {image}"), SLOW_CALL, self.0.image_id(image)).await
     }
     async fn remove_image(&self, image: &str) -> Result<(), String> {
         watched(format!("docker removal of image {image}"), SLOW_CALL, self.0.remove_image(image))

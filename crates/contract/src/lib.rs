@@ -16,7 +16,7 @@ use tokio_postgres::{Client, Error};
 
 /// Schema version this build of the engine expects. Newer schemas are accepted: within one
 /// contract version changes are additive.
-pub const SCHEMA_VERSION: i32 = 13;
+pub const SCHEMA_VERSION: i32 = 14;
 
 /// Channel that fires on every change of `engine.routes`.
 pub const ROUTES_CHANNEL: &str = "engine_routes";
@@ -46,6 +46,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (11, include_str!("../schema/0011_shadow_compare.sql")),
     (12, include_str!("../schema/0012_coolify_import.sql")),
     (13, include_str!("../schema/0013_compose.sql")),
+    (14, include_str!("../schema/0014_nodes_and_release_ledger.sql")),
 ];
 
 /// Arbitrary constant: serializes concurrent `migrate` calls.

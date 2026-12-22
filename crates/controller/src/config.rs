@@ -4,6 +4,10 @@ use builder::{DEFAULT_RAILPACK_FRONTEND, Tools};
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// The node record this controller runs on (`engine.nodes`; `node_id IS NULL` on a workload means
+/// the same node). Recorded as the builder of every image and as the owner of every build claim.
+pub const LOCAL_NODE: &str = "local";
+
 /// Resource and retention rules. The defaults keep a single host's disk and memory bounded.
 #[derive(Debug, Clone)]
 pub struct Policy {
@@ -29,7 +33,15 @@ pub struct Policy {
     /// (`ENGINE_COMPOSE_POOL`, a /16 to /24 IPv4 block that nothing else on the host uses). Docker's
     /// own default pools hold only a few hundred networks, so the engine draws from its own.
     pub compose_pool: String,
+    /// A build is refused while the Docker root has less free space than this
+    /// (`ENGINE_MIN_FREE_GB`, GiB, default 15; 0 turns the refusal off). In bytes.
+    pub min_free_bytes: u64,
+    /// Below this (`ENGINE_WARN_FREE_GB`, default 25) a build runs but its log says the disk is
+    /// low. Never below `min_free_bytes`. In bytes.
+    pub warn_free_bytes: u64,
 }
+
+const GIB: u64 = 1 << 30;
 
 impl Default for Policy {
     fn default() -> Self {
@@ -44,6 +56,10 @@ impl Default for Policy {
             stuck_after: Duration::from_secs(10 * 60),
             shadow_max_load: 0.0,
             compose_pool: "10.250.0.0/16".into(),
+            // Off here (tests and embedders build on `default()`); `from_env` applies the
+            // documented 15 and 25 GiB.
+            min_free_bytes: 0,
+            warn_free_bytes: 0,
         }
     }
 }
@@ -188,6 +204,8 @@ impl Config {
             stuck_after: Duration::from_secs(number("ENGINE_STUCK_MINUTES", 10)?.max(1) * 60),
             shadow_max_load: shadow_max_load()?,
             compose_pool: std::env::var("ENGINE_COMPOSE_POOL").unwrap_or(defaults.compose_pool),
+            min_free_bytes: number("ENGINE_MIN_FREE_GB", 15)?.saturating_mul(GIB),
+            warn_free_bytes: number("ENGINE_WARN_FREE_GB", 25)?.saturating_mul(GIB),
         };
         crate::compose::pool_range(&policy.compose_pool)?;
         Ok(Self {

@@ -168,6 +168,12 @@ async fn builds_swaps_survives_a_bad_release_restarts_and_stops() {
             let workload = store::get_workload(&client, &id).await.unwrap().unwrap();
             assert_eq!(workload.current_release, Some(first.id));
             assert_eq!(workload.image, format!("engine/{id}:{}", first.id));
+            // The build recorded its claim and what it produced (local image id, size, node).
+            let built = store::get_release(&client, &id, first.id).await.unwrap().unwrap();
+            assert_eq!(built.attempts, 1);
+            assert!(built.image_digest.as_deref().is_some_and(|d| d.starts_with("sha256:")));
+            assert!(built.image_bytes.is_some_and(|bytes| bytes > 0));
+            assert_eq!(built.built_node_id.as_deref(), Some("local"));
 
             // Second release: swapped in, the old container retired, the route moved.
             commit(repo.path(), &dockerfile(2));

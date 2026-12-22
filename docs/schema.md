@@ -13,11 +13,11 @@ version are additive (new tables, new nullable or defaulted columns).
 
 | Table | Meaning | Written by | Read by |
 |---|---|---|---|
-| `engine.nodes` | Desired: the servers, their private address, `draining` flag | client / operator | scheduler |
+| `engine.nodes` | Desired: the servers, their private address, `draining` flag; roles, capacity and `last_seen_at` (contract 14). The `local` row is the one node of a single-server install | client / operator | scheduler |
 | `engine.workloads` | Desired: image, replicas, port, hosts, spec, `generation` | client | scheduler |
 | `engine.instances` | Observed: containers per node (state, exit code, health) | agent | client, scheduler |
 | `engine.routes` | Routing: host to ready upstreams (`address:port`); `workload_id` is set on routes the controller wrote | controller, or a client for static setups | edge |
-| `engine.releases` | One row per deploy attempt: status, image, log, error (contract 2); `kind`, `external`, `build_stats` for shadow builds (contract 6) | client (queues), controller (progress) | client |
+| `engine.releases` | One row per deploy attempt: status, image, log, error (contract 2); `kind`, `external`, `build_stats` for shadow builds (contract 6); claim, image and idempotency columns (contract 14) | client (queues), controller (progress) | client |
 | `engine.api_tokens` | Management API tokens: SHA-256 of the token, scopes, usage, revocation (contract 3) | API | API |
 | `engine.audit_log` | One row per state-changing or refused API call; no request bodies (contract 3) | API | API |
 | `engine.workload_env` | Environment variables of a workload; `scope` says runtime, build or both (contract 2, scope in 4) | client | controller |
@@ -68,6 +68,21 @@ workload's variables at build time, so it is as sensitive as `workload_env` and 
 it) and the table `engine.compose_purge`. Purely additive: binaries of version 12 keep working
 against a version 13 database and ignore both. Migrate before starting the new controller and API.
 Rollback notes are in the header of `0013_compose.sql`.
+
+Contract 14 (the node record and the release ledger of the decision record `multi-node.md`, sections 3
+and 4) is additive and changes no behaviour by itself. `engine.nodes` gets `roles` (`control`, `run`,
+`build`, `edge`; default all four), `memory_mb`, `cpus`, `disk_total_bytes`, `disk_free_bytes` and
+`last_seen_at`, and a row `local` (address `127.0.0.1`): `workloads.node_id IS NULL` still means
+that node. `engine.releases` gets `claimed_by`, `claimed_at` and `attempts` (the controller writes
+them when it takes a queued release; `lease_expires_at` is reserved, nothing renews or reaps leases
+yet), `image_digest`, `image_bytes` and `built_node_id` (written after a successful build;
+`image_digest` is today the local Docker image id, `sha256:...`, and becomes the registry manifest
+digest once images are pushed), `client_request_id` (the optional key of a deploy request;
+a partial unique index on `(workload_id, client_request_id)` makes a repeated request return the
+first release) and `image_purged_at` (set when the image was removed from the node). Binaries of
+version 13 keep working against a version 14 database and ignore the columns. Migrate before
+starting the new controller and API. Rollback notes are in the header of
+`0014_nodes_and_release_ledger.sql`.
 
 One writer per table keeps reasoning simple. `instances` has no foreign key to `nodes` on
 purpose: an agent may report before its node is registered.

@@ -41,6 +41,28 @@ machine, not for a shared server). CI creates such a builder and checks that its
 carries the limits (`a_build_on_a_resource_limited_builder_...`). The build cache lives in that
 builder's volume; the cache cap in `ENGINE_BUILD_CACHE_MB` is applied to it.
 
+**The cap is one total over every engine builder.** A build with its own limits (the workload's
+`build` limits or `ENGINE_BUILD_MEMORY_MB` / `ENGINE_BUILD_CPUS`) runs on a builder of its own,
+`engine-build-<MiB>m-<millicpu>c`, and each builder has its own cache. After every build and every
+hour the controller lists the builders (`docker buildx ls`), takes those whose name starts with
+`engine-build` plus the configured `ENGINE_BUILDER`, and prunes each to `ENGINE_BUILD_CACHE_MB`
+divided by their number, so the total stays under the cap whatever each one holds. A builder that
+cannot be pruned is logged and the others are still pruned. Check it with
+`docker buildx du --builder <name>` per builder.
+
+**Disk guard** (controller environment; sizes in GiB):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ENGINE_MIN_FREE_GB` | 15 | A build is refused (release `failed`, the log says how much is free) while the Docker root has less free space; shadow builds end as `skipped_busy` with reason `low_disk`. 0 turns the refusal off. If the free space cannot be measured nothing is held back (logged once) |
+| `ENGINE_WARN_FREE_GB` | 25 | Below this a build still runs but its release log starts with a warning. Never lower than the floor |
+
+The controller also writes the Docker root's total and free bytes and the time into the `local` row
+of `engine.nodes` once a minute (`disk_total_bytes`, `disk_free_bytes`, `last_seen_at`). A release
+whose built image is larger than 1 GiB gets a warning line in its log. When the image cleanup
+removes an image it sets `image_purged_at` on the releases that used it; a rollback is then not
+offered those releases (the API answers 409 and says to deploy that commit again).
+
 ## 3. The seam to a separate build host
 
 There is no separate build server for now. The builder is written so that moving it later changes

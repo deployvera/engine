@@ -165,13 +165,18 @@ pub trait Runtime {
     /// The last lines a container wrote, for failure reports.
     async fn log_tail(&self, id: &str, lines: usize) -> String;
     /// Removes every engine-built image tag (`engine/...`) that is not in `keep`, and the layers
-    /// nothing uses any more. Returns the number of tags removed. Runtimes without images do
-    /// nothing.
-    async fn prune_images(&self, _keep: &HashSet<String>) -> Result<usize, String> {
-        Ok(0)
+    /// nothing uses any more. Returns the tags removed (the caller records them on the releases).
+    /// Runtimes without images do nothing.
+    async fn prune_images(&self, _keep: &HashSet<String>) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
     }
     /// Size in bytes of a local image (shadow builds report it before removing the image).
     async fn image_size(&self, _image: &str) -> Result<u64, String> {
+        Err("this runtime has no images".into())
+    }
+    /// The local image id (`sha256:...`, what `docker image inspect --format '{{.Id}}'` prints) of
+    /// an image tag. Not a registry digest: once images are pushed, the release records that.
+    async fn image_id(&self, _image: &str) -> Result<String, String> {
         Err("this runtime has no images".into())
     }
     /// Removes one image tag (and the layers only it used); succeeds when it is already gone.
@@ -624,6 +629,15 @@ impl Runtime for DockerRuntime {
         Ok(info.size.and_then(|size| u64::try_from(size).ok()).unwrap_or(0))
     }
 
+    async fn image_id(&self, image: &str) -> Result<String, String> {
+        let info = self
+            .docker
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await
+            .map_err(describe)?;
+        info.id.ok_or_else(|| format!("Docker reported no id for image {image}"))
+    }
+
     async fn remove_image(&self, image: &str) -> Result<(), String> {
         // Removing the last tag also removes the layers nothing else uses; the hourly cleanup
         // prunes what is left (it must not run while another build is importing its image).
@@ -634,17 +648,17 @@ impl Runtime for DockerRuntime {
         }
     }
 
-    async fn prune_images(&self, keep: &HashSet<String>) -> Result<usize, String> {
+    async fn prune_images(&self, keep: &HashSet<String>) -> Result<Vec<String>, String> {
         let filters = HashMap::from([("reference", vec!["engine/*".to_owned()])]);
         let options = ListImagesOptionsBuilder::default().filters(&filters).build();
         let images = self.docker.list_images(Some(options)).await.map_err(describe)?;
-        let mut removed = 0;
+        let mut removed = Vec::new();
         for tag in images.into_iter().flat_map(|image| image.repo_tags) {
             // Not forced: an image a container still uses stays.
             if !keep.contains(&tag)
                 && self.docker.remove_image(&tag, None::<RemoveImageOptions>, None).await.is_ok()
             {
-                removed += 1;
+                removed.push(tag);
             }
         }
         // No `docker image prune`: it removes every dangling image of the host, the engine's or

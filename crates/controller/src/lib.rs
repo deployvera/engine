@@ -15,6 +15,7 @@ pub mod compose;
 pub mod compose_policy;
 pub mod compose_work;
 pub mod config;
+pub mod disk;
 pub mod facts;
 pub mod host;
 pub mod plan;
@@ -47,6 +48,10 @@ const CONVERGE_COOLDOWN: Duration = Duration::from_secs(5);
 
 /// The controller says it is alive at most this often (the status check allows several misses).
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(10);
+
+/// The `local` node row (disk, last seen) is refreshed at most this often; it runs `docker info`
+/// and `df`.
+const NODE_REFRESH_EVERY: Duration = Duration::from_secs(60);
 
 /// The workload a job worked on, and whether it was a converge pass.
 pub type Job<'a> = Pin<Box<dyn Future<Output = (String, bool)> + 'a>>;
@@ -111,6 +116,7 @@ pub async fn run_with<R: Runtime>(
     eprintln!("controller running");
     let mut next_housekeeping = Instant::now();
     let mut next_heartbeat = Instant::now();
+    let mut next_node_refresh = Instant::now();
 
     // LISTEN is active before the first read, so no change can fall between the two.
     loop {
@@ -136,6 +142,10 @@ pub async fn run_with<R: Runtime>(
                 eprintln!("heartbeat failed: {error}");
             }
             next_heartbeat = Instant::now() + HEARTBEAT_EVERY;
+        }
+        if Instant::now() >= next_node_refresh {
+            alongside(&mut in_flight, &mut ended, disk::refresh_node(&client)).await;
+            next_node_refresh = Instant::now() + NODE_REFRESH_EVERY;
         }
         cooling.retain(|_, until| *until > Instant::now());
         let mut skip: HashSet<String> = busy.iter().chain(cooling.keys()).cloned().collect();
