@@ -8,22 +8,22 @@ use bollard::Docker;
 use bollard::errors::Error as DockerError;
 use bollard::models::{
     ContainerCreateBody, ContainerInspectResponse, ContainerSummaryNetworkSettings,
-    ContainerSummaryStateEnum, HostConfig, HostConfigLogConfig, NetworkCreateRequest, PortBinding,
-    RestartPolicy, RestartPolicyNameEnum,
+    ContainerSummaryStateEnum, HostConfig, HostConfigLogConfig, Mount, MountType,
+    NetworkCreateRequest, PortBinding, RestartPolicy, RestartPolicyNameEnum, VolumeCreateRequest,
 };
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectContainerOptions,
     InspectImageOptions, ListContainersOptionsBuilder, ListImagesOptionsBuilder,
-    LogsOptionsBuilder, RemoveContainerOptionsBuilder, RemoveImageOptions, StartContainerOptions,
-    StopContainerOptionsBuilder,
+    ListVolumesOptionsBuilder, LogsOptionsBuilder, RemoveContainerOptionsBuilder,
+    RemoveImageOptions, StartContainerOptions, StopContainerOptionsBuilder,
 };
-use contract::model::{ClientIpMode, is_engine_image};
+use contract::model::{ClientIpMode, VOLUME_PREFIX, is_engine_image, within};
 use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 // Marks containers the engine created; everything else on the host is left alone.
-pub use contract::{LABEL_COMPOSE, LABEL_MANAGED, LABEL_RELEASE, LABEL_WORKLOAD};
+pub use contract::{LABEL_COMPOSE, LABEL_MANAGED, LABEL_RELEASE, LABEL_UID, LABEL_WORKLOAD};
 
 /// Containers publish their port on the loopback address only; the edge runs on the same host.
 const HOST_ADDRESS: &str = "127.0.0.1";
@@ -69,6 +69,8 @@ pub struct ContainerSpec {
     pub name: String,
     pub image: String,
     pub workload: String,
+    /// The workload's `uid`: its volumes carry it, and no other workload's may be mounted.
+    pub uid: String,
     pub release: i64,
     pub container_port: u16,
     pub env: Vec<(String, String)>,
@@ -76,6 +78,8 @@ pub struct ContainerSpec {
     pub nano_cpus: Option<i64>,
     pub read_only: bool,
     pub user: Option<String>,
+    /// `(Docker volume name, container path)`: named volumes of this workload only.
+    pub volumes: Vec<(String, String)>,
 }
 
 /// A container of a Compose workload's project. These are not [`Instance`]s: they carry no
@@ -132,7 +136,18 @@ impl Instance {
 // The controller runs on one thread, so the futures need not be `Send`.
 #[allow(async_fn_in_trait)]
 pub trait Runtime {
-    /// Pulls the image if it is not present, creates and starts the container.
+    /// Everything [`Runtime::start`] needs that can be done while the old container still runs:
+    /// the image, the network and the volumes. Returns the directories the image declares as
+    /// volumes that no volume of the spec covers (what is written there does not survive).
+    async fn prepare(&self, _spec: &ContainerSpec) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+    /// Names of the volumes labelled with this workload. Nothing in the engine removes them.
+    async fn volumes_of(&self, _workload: &str) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+    /// Pulls the image if it is not present, creates and starts the container. Refuses when
+    /// another container that is not stopped mounts one of the volumes.
     async fn start(&self, spec: &ContainerSpec) -> Result<Instance, String>;
     /// Stops (waiting up to `grace`) and removes a container; succeeds when it is already gone.
     async fn stop(&self, id: &str, grace: Duration) -> Result<(), String>;
@@ -334,6 +349,64 @@ impl DockerRuntime {
         }
     }
 
+    /// Creates the volume if it is not there, and refuses one that is not labelled as this
+    /// workload's (created by hand, or by Docker for a mount of a missing volume) or that belongs
+    /// to a deleted workload of the same id. Never relabels or removes one.
+    async fn ensure_volume(&self, name: &str, workload: &str, uid: &str) -> Result<(), String> {
+        let volume = match self.docker.inspect_volume(name).await {
+            Ok(volume) => volume,
+            Err(error) if is_not_found(&error) => {
+                let request = VolumeCreateRequest {
+                    name: Some(name.to_owned()),
+                    labels: Some(HashMap::from([
+                        (LABEL_MANAGED.to_owned(), "true".to_owned()),
+                        (LABEL_WORKLOAD.to_owned(), workload.to_owned()),
+                        (LABEL_UID.to_owned(), uid.to_owned()),
+                    ])),
+                    ..Default::default()
+                };
+                self.docker.create_volume(request).await.map_err(describe)?
+            }
+            Err(error) => return Err(describe(error)),
+        };
+        if volume.labels.get(LABEL_WORKLOAD).map(String::as_str) != Some(workload) {
+            return Err(format!("volume {name} exists and does not belong to {workload}"));
+        }
+        if volume.labels.get(LABEL_UID).map(String::as_str) != Some(uid) {
+            return Err(format!(
+                "volume {name} belongs to an earlier workload named {workload}: it is not \
+                 mounted, and an operator must decide what happens to it"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The last line of defence of the rule "a volume is mounted by one running container":
+    /// every start and resume goes through here. Looks at all containers of the host.
+    async fn ensure_unused(&self, volume: &str, except: &str) -> Result<(), String> {
+        let filters = HashMap::from([("volume", vec![volume.to_owned()])]);
+        let options = ListContainersOptionsBuilder::default().all(true).filters(&filters).build();
+        let containers = self.docker.list_containers(Some(options)).await.map_err(describe)?;
+        let holder = containers.into_iter().find(|container| {
+            container.id.as_deref() != Some(except)
+                && !matches!(
+                    container.state,
+                    Some(
+                        ContainerSummaryStateEnum::EXITED
+                            | ContainerSummaryStateEnum::CREATED
+                            | ContainerSummaryStateEnum::DEAD
+                    )
+                )
+        });
+        match holder {
+            Some(holder) => Err(format!(
+                "volume {volume} is still in use by container {}",
+                holder.id.unwrap_or_default()
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// The published loopback port and the address on the `engine` network of a container.
     async fn published(&self, id: &str) -> (Option<u16>, Option<String>) {
         match self.docker.inspect_container(id, None::<InspectContainerOptions>).await {
@@ -371,11 +444,54 @@ fn published_of(info: &ContainerInspectResponse) -> (Option<u16>, Option<String>
 }
 
 impl Runtime for DockerRuntime {
-    async fn start(&self, spec: &ContainerSpec) -> Result<Instance, String> {
+    async fn prepare(&self, spec: &ContainerSpec) -> Result<Vec<String>, String> {
         self.ensure_image(&spec.image).await?;
         self.ensure_network().await?;
+        for (name, _) in &spec.volumes {
+            self.ensure_volume(name, &spec.workload, &spec.uid).await?;
+        }
+        if spec.volumes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let info = self
+            .docker
+            .inspect_image(&spec.image, None::<InspectImageOptions>)
+            .await
+            .map_err(describe)?;
+        let declared = info.config.and_then(|config| config.volumes).unwrap_or_default();
+        Ok(declared
+            .into_iter()
+            .filter(|dir| {
+                let dir = dir.trim_end_matches('/');
+                !spec.volumes.iter().any(|(_, path)| within(dir, path))
+            })
+            .collect())
+    }
+
+    async fn volumes_of(&self, workload: &str) -> Result<Vec<String>, String> {
+        let filters = HashMap::from([("label", vec![format!("{LABEL_WORKLOAD}={workload}")])]);
+        let options = ListVolumesOptionsBuilder::default().filters(&filters).build();
+        let list = self.docker.list_volumes(Some(options)).await.map_err(describe)?;
+        Ok(list.volumes.unwrap_or_default().into_iter().map(|volume| volume.name).collect())
+    }
+
+    async fn start(&self, spec: &ContainerSpec) -> Result<Instance, String> {
+        self.prepare(spec).await?;
         // A leftover of a crashed earlier attempt of this release would hold the name.
         self.remove(&spec.name).await?;
+        for (name, _) in &spec.volumes {
+            self.ensure_unused(name, "").await?;
+        }
+        let mounts: Vec<Mount> = spec
+            .volumes
+            .iter()
+            .map(|(name, path)| Mount {
+                typ: Some(MountType::VOLUME),
+                source: Some(name.clone()),
+                target: Some(path.clone()),
+                ..Default::default()
+            })
+            .collect();
 
         let memory = Some(spec.memory_bytes.unwrap_or(self.hardening.default_memory_bytes));
         let key = format!("{}/tcp", spec.container_port);
@@ -403,6 +519,7 @@ impl Runtime for DockerRuntime {
                 nano_cpus: spec.nano_cpus,
                 pids_limit: Some(self.hardening.pids_limit),
                 network_mode: Some(NETWORK.into()),
+                mounts: (!mounts.is_empty()).then_some(mounts),
                 cap_drop: Some(vec!["ALL".into()]),
                 cap_add: Some(KEPT_CAPABILITIES.iter().map(|name| (*name).to_owned()).collect()),
                 // Docker's default seccomp profile stays on: it is only off with `unconfined`.
@@ -465,6 +582,16 @@ impl Runtime for DockerRuntime {
     }
 
     async fn resume(&self, instance: &Instance) -> Result<Instance, String> {
+        let info = self
+            .docker
+            .inspect_container(&instance.id, None::<InspectContainerOptions>)
+            .await
+            .map_err(describe)?;
+        for mount in info.mounts.unwrap_or_default() {
+            if let Some(name) = mount.name.filter(|name| name.starts_with(VOLUME_PREFIX)) {
+                self.ensure_unused(&name, &instance.id).await?;
+            }
+        }
         self.docker
             .start_container(&instance.id, None::<StartContainerOptions>)
             .await

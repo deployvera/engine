@@ -155,6 +155,7 @@ mod tests {
     fn workload(id: &str) -> Workload {
         Workload {
             id: id.into(),
+            uid: String::new(),
             image: "engine/x:1".into(),
             replicas: 1,
             node_id: None,

@@ -421,6 +421,7 @@ mod tests {
         Entry {
             workload: Workload {
                 id: "demo".into(),
+                uid: String::new(),
                 image: String::new(),
                 replicas: 1,
                 node_id: None,

@@ -8,10 +8,11 @@ use crate::config::{Config, LOCAL_NODE};
 use crate::disk;
 use crate::plan::{self, RouteView, WorkloadView};
 use crate::runtime::{ComposeContainer, ContainerSpec, Instance, Runtime};
+use crate::stateful;
 use crate::swap::{Plan, retire, start_and_wait};
 use crate::watch::watched;
 use builder::{Build, BuildOptions, Log, Strategy};
-use contract::model::{Source, Workload};
+use contract::model::{Source, Workload, volume_name};
 use contract::store;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -102,6 +103,7 @@ fn view(workload: &Workload, latest_release: Option<String>) -> WorkloadView {
         latest_release,
         compose: workload.spec.compose.as_ref().map(|compose| compose.routes.clone()),
         client_ip_mode: workload.spec.client_ip_mode,
+        stateful: !workload.spec.volumes.is_empty(),
     }
 }
 
@@ -151,6 +153,10 @@ struct Pending {
 /// shadow ones. A newer queued release replaces older queued ones that have not started building
 /// (shadow builds are never replaced: each one is a comparison data point).
 pub async fn release_job<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &str) {
+    // A crash may have left a workload with volumes down: it must not wait for a build.
+    if let Err(error) = recover(ctx, workload_id).await {
+        eprintln!("cannot restore the live release of {workload_id}: {error}");
+    }
     loop {
         match next_release(ctx.client, workload_id).await {
             Ok(Some(pending)) => {
@@ -165,6 +171,21 @@ pub async fn release_job<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &str) {
                 return;
             }
         }
+    }
+}
+
+async fn recover<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &str) -> Result<(), String> {
+    match store::get_workload(ctx.client, workload_id).await.map_err(text)? {
+        Some(workload) if !workload.spec.volumes.is_empty() => {
+            // A restarted container has a new port, and the job may build for minutes.
+            if let Some(kept) = stateful::restore(ctx, &workload).await?
+                && let Some(upstream) = kept.route_upstream(workload.spec.client_ip_mode)
+            {
+                sync_routes(ctx.client, workload_id, &workload.hosts, &[upstream]).await?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -710,6 +731,7 @@ async fn deploy_phase<R: Runtime>(
             name: format!("engine-{}-r{}", workload.id, pending.id),
             image: image.clone(),
             workload: workload.id.clone(),
+            uid: workload.uid.clone(),
             release: pending.id,
             container_port: port,
             env,
@@ -719,6 +741,12 @@ async fn deploy_phase<R: Runtime>(
             nano_cpus: limits.cpus.map(|cpus| (cpus * 1e9) as i64),
             read_only: workload.spec.read_only,
             user: workload.spec.user.clone(),
+            volumes: workload
+                .spec
+                .volumes
+                .iter()
+                .map(|v| (volume_name(&workload.id, &v.name), v.path.clone()))
+                .collect(),
         },
         health_path: health.path.clone(),
         timeout: Duration::from_secs(health.timeout_seconds),
@@ -729,6 +757,9 @@ async fn deploy_phase<R: Runtime>(
     let drain = Duration::from_secs(workload.spec.drain_seconds);
 
     let outcome = logged(ctx.client, pending.id, |log| async move {
+        if !plan.spec.volumes.is_empty() {
+            return stateful::deploy(ctx, workload, pending.id, &image, &plan, &log).await;
+        }
         let started = start_and_wait(ctx.runtime, &plan, &log).await?;
         let upstream = started
             .route_upstream(workload.spec.client_ip_mode)
@@ -813,7 +844,7 @@ pub async fn housekeeping<R: Runtime>(ctx: &Ctx<'_, R>) {
 
 /// Points the workload's routes at the new container and records the release as live. Reads the
 /// workload again: its hosts may have changed while the build ran.
-async fn go_live(
+pub(crate) async fn go_live(
     client: &Client,
     workload_id: &str,
     release_id: i64,
@@ -839,24 +870,19 @@ pub(crate) async fn go_live_table(
         return Err("the workload was deleted during the deploy".into());
     };
     sync_route_table(client, workload_id, &table).await?;
+    // One statement: the statuses and `current_release` change together or not at all, so a
+    // crash never leaves them disagreeing about which release is live.
     client
         .execute(
-            "UPDATE engine.releases SET status = 'superseded', finished_at = COALESCE(finished_at, now())
-             WHERE workload_id = $1 AND status = 'live' AND id <> $2",
-            &[&workload_id, &release_id],
-        )
-        .await
-        .map_err(text)?;
-    client
-        .execute(
-            "UPDATE engine.releases SET status = 'live', error = NULL, finished_at = now() WHERE id = $1",
-            &[&release_id],
-        )
-        .await
-        .map_err(text)?;
-    client
-        .execute(
-            "UPDATE engine.workloads SET image = $2, current_release = $3, observed_generation = $4
+            "WITH old AS (
+                 UPDATE engine.releases
+                    SET status = 'superseded', finished_at = COALESCE(finished_at, now())
+                  WHERE workload_id = $1 AND status = 'live' AND id <> $3
+             ), new AS (
+                 UPDATE engine.releases SET status = 'live', error = NULL, finished_at = now()
+                  WHERE id = $3
+             )
+             UPDATE engine.workloads SET image = $2, current_release = $3, observed_generation = $4
              WHERE id = $1",
             &[&workload_id, &image, &release_id, &workload.generation],
         )
@@ -873,7 +899,7 @@ pub async fn remove_compose_project<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &
 
 /// Makes the routes this workload owns exactly `hosts` -> `upstreams`. Only rows the workload
 /// owns are changed: a host that belongs to someone else is left alone.
-async fn sync_routes(
+pub(crate) async fn sync_routes(
     client: &Client,
     workload_id: &str,
     hosts: &[String],
@@ -925,6 +951,9 @@ async fn converge<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &str) -> Result<(),
     let Some(workload) = store::get_workload(client, workload_id).await.map_err(text)? else {
         return Ok(());
     };
+    if !workload.spec.volumes.is_empty() && workload.replicas > 0 {
+        stateful::restore(ctx, &workload).await?;
+    }
     let instances: Vec<Instance> = ctx
         .runtime
         .list()
@@ -948,8 +977,13 @@ async fn converge<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &str) -> Result<(),
             return Ok(());
         }
     } else if workload.replicas <= 0 {
+        let grace = if workload.spec.volumes.is_empty() {
+            STOP_GRACE
+        } else {
+            stateful::grace(&workload.spec)
+        };
         for instance in &instances {
-            ctx.runtime.stop(&instance.id, STOP_GRACE).await?;
+            ctx.runtime.stop(&instance.id, grace).await?;
         }
         sync_routes(client, workload_id, &[], &[]).await?;
     } else {
