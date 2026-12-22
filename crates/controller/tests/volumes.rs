@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 //! Persistent volumes against real Postgres and Docker (`ENGINE_TEST_DATABASE_URL` and
 //! `DOCKER_TESTS` set; CI sets both): the data survives releases, restart, stop/start, a broken
-//! release, rollback, a killed controller and the deletion of the workload; no two containers
-//! ever have the volume at once.
+//! release, rollback, sleep, a killed controller and the deletion of the workload; no two
+//! containers ever have the volume at once, and a new workload with the same id gets none of it.
 
 mod common;
 
@@ -11,6 +11,7 @@ use contract::model::{Health, Source, Spec, Volume, volume_name};
 use contract::store::{self, NewWorkload, WorkloadPatch};
 use controller::config::Config;
 use controller::runtime::{ContainerSpec, DockerRuntime, Instance, Runtime};
+use controller::sleep::Settings as SleepSettings;
 use std::future::Future;
 use std::path::Path;
 use std::process::Command;
@@ -125,6 +126,37 @@ fn config(url: &str, work_dir: &Path) -> Config {
     }
 }
 
+async fn asleep(client: &Client, id: &str) -> bool {
+    let sql = "SELECT asleep FROM engine.workloads WHERE id = $1";
+    client.query_one(sql, &[&id]).await.unwrap().get(0)
+}
+
+/// Marked asleep, with the one container kept but stopped.
+async fn wait_asleep(client: &Client, runtime: &DockerRuntime, id: &str) {
+    eventually("the idle app to sleep", 90, || async {
+        let found = containers(runtime, id).await;
+        (asleep(client, id).await && found.len() == 1 && !found[0].running).then_some(())
+    })
+    .await;
+}
+
+/// Longer than several resync passes and a converge cooldown.
+async fn stays_asleep(client: &Client, runtime: &DockerRuntime, id: &str, container: &str) {
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(12) {
+        let found = containers(runtime, id).await;
+        assert!(asleep(client, id).await, "woke without a request");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].id == container && !found[0].running, "{found:?}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// The file on the volume, read without the engine.
+fn on_volume(volume: &str) -> String {
+    docker(&["run", "--rm", "-v", &format!("{volume}:/d:ro"), "busybox", "cat", "/d/index.html"])
+}
+
 fn remove_images(id: &str) {
     let listed =
         docker(&["images", "--format", "{{.Repository}}:{{.Tag}}", &format!("engine/{id}")]);
@@ -170,7 +202,7 @@ async fn data_outlives_releases_restarts_crashes_and_the_workload() {
         replicas: 1,
         node_id: None,
     };
-    store::create_workload(&client, &new).await.unwrap();
+    let uid = store::create_workload(&client, &new).await.unwrap().uid;
 
     let work_dir = tempfile::tempdir().unwrap();
     let runtime = DockerRuntime::connect().unwrap();
@@ -178,9 +210,10 @@ async fn data_outlives_releases_restarts_crashes_and_the_workload() {
         let config = config(&url, work_dir.path());
         spawn_local(async move {
             let runtime = DockerRuntime::connect().unwrap();
+            let sleeping = SleepSettings { min_awake: Duration::from_secs(1) };
             // The previous controller's lock is released when its connection has closed.
             loop {
-                let result = controller::run(&config, &runtime).await;
+                let result = controller::run_with(&config, &runtime, Some(&sleeping)).await;
                 eprintln!("the controller stopped: {result:?}");
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
@@ -190,7 +223,7 @@ async fn data_outlives_releases_restarts_crashes_and_the_workload() {
     LocalSet::new()
         .run_until(async {
             let events = common::Watch::start(&id);
-            let controller = start_controller();
+            let mut controller = start_controller();
 
             let first = store::enqueue_build(&client, &id, None).await.unwrap();
             wait_for_status(&client, &id, first.id, "live").await;
@@ -261,6 +294,41 @@ async fn data_outlives_releases_restarts_crashes_and_the_workload() {
             expected.push("v1".into());
             assert_eq!(served(&client, &runtime, &id, started).await, expected);
 
+            // Asleep it stays stopped, over converge passes and a controller restart.
+            let kept = containers(&runtime, &id).await[0].id.clone();
+            store::set_sleep_policy(&client, &id, Some(5)).await.unwrap();
+            wait_asleep(&client, &runtime, &id).await;
+            stays_asleep(&client, &runtime, &id, &kept).await;
+            controller.abort();
+            let _ = controller.await;
+            controller = start_controller();
+            stays_asleep(&client, &runtime, &id, &kept).await;
+
+            // A request (what the edge and the waker record) wakes the same container.
+            store::touch_active(&client, std::slice::from_ref(&id)).await.unwrap();
+            eventually("the app to wake", 60, || async {
+                let found = containers(&runtime, &id).await;
+                (!asleep(&client, &id).await && found[0].running).then_some(())
+            })
+            .await;
+            store::set_sleep_policy(&client, &id, Some(3600)).await.unwrap();
+            expected.push("v1".into());
+            assert_eq!(served(&client, &runtime, &id, started).await, expected);
+            assert_eq!(containers(&runtime, &id).await[0].id, kept);
+
+            // A deploy that fails while it sleeps leaves the live release awake and routed.
+            store::set_sleep_policy(&client, &id, Some(5)).await.unwrap();
+            wait_asleep(&client, &runtime, &id).await;
+            commit(repo.path(), SILENT);
+            let failed = store::enqueue_build(&client, &id, None).await.unwrap();
+            store::set_sleep_policy(&client, &id, Some(3600)).await.unwrap();
+            wait_for_status(&client, &id, failed.id, "failed").await;
+            let page = served(&client, &runtime, &id, started).await;
+            assert!(page.starts_with(&expected), "{page:?}");
+            assert_eq!(containers(&runtime, &id).await[0].id, kept);
+            assert!(!asleep(&client, &id).await);
+            expected = page;
+
             // Never two at once, in all of the above (Docker's own record).
             let (most, starts) = events.most_at_once();
             assert_eq!(most, 1, "two containers had the volume at the same time");
@@ -271,6 +339,7 @@ async fn data_outlives_releases_restarts_crashes_and_the_workload() {
                 name: format!("engine-{id}-extra"),
                 image: format!("engine/{id}:{}", first.id),
                 workload: id.clone(),
+                uid: uid.clone(),
                 release: 999_999,
                 container_port: 8080,
                 env: vec![("PORT".into(), "8080".into())],
@@ -299,12 +368,19 @@ async fn data_outlives_releases_restarts_crashes_and_the_workload() {
             let _ = controller.await;
             let found = containers(&runtime, &id).await;
             assert!(found.iter().any(|i| i.release == started && !i.running), "{found:?}");
-            let controller = start_controller();
+            controller = start_controller();
             wait_for_status(&client, &id, cut.id, "failed").await;
             let page = served(&client, &runtime, &id, started).await;
             assert!(page.starts_with(&expected), "{page:?}");
             let (most, _) = events.most_at_once();
             assert_eq!(most, 1, "two containers had the volume at the same time");
+
+            // Edits, restarts, redeploys and controller restarts kept the identity.
+            assert_eq!(store::get_workload(&client, &id).await.unwrap().unwrap().uid, uid);
+            let label = "{{index .Labels \"engine.uid\"}}";
+            assert_eq!(docker(&["volume", "inspect", "-f", label, &volume]), uid);
+            let data = on_volume(&volume);
+            assert!(data.starts_with("v1\nv2"), "{data}");
 
             // Deleting the workload removes the container and keeps the volume.
             assert!(store::delete_workload(&client, &id).await.unwrap());
@@ -313,6 +389,21 @@ async fn data_outlives_releases_restarts_crashes_and_the_workload() {
             })
             .await;
             assert_eq!(runtime.volumes_of(&id).await.unwrap(), std::slice::from_ref(&volume));
+            let data = on_volume(&volume);
+
+            // Somebody else's workload of the same id never gets the old data.
+            let next = store::create_workload(&client, &new).await.unwrap();
+            assert_ne!(next.uid, uid);
+            commit(repo.path(), &dockerfile(9));
+            let refused = store::enqueue_build(&client, &id, None).await.unwrap();
+            wait_for_status(&client, &id, refused.id, "failed").await;
+            let report = store::get_release(&client, &id, refused.id).await.unwrap().unwrap();
+            let error = report.error.unwrap();
+            assert!(error.contains("earlier workload"), "{error}");
+            assert_eq!(docker(&["ps", "-aq", "--filter", &format!("volume={volume}")]), "");
+            assert!(containers(&runtime, &id).await.is_empty());
+            assert_eq!(on_volume(&volume), data);
+            assert!(store::delete_workload(&client, &id).await.unwrap());
             controller.abort();
         })
         .await;

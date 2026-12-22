@@ -177,7 +177,13 @@ pub async fn release_job<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &str) {
 async fn recover<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &str) -> Result<(), String> {
     match store::get_workload(ctx.client, workload_id).await.map_err(text)? {
         Some(workload) if !workload.spec.volumes.is_empty() => {
-            stateful::restore(ctx, &workload).await.map(drop)
+            // A restarted container has a new port, and the job may build for minutes.
+            if let Some(kept) = stateful::restore(ctx, &workload).await?
+                && let Some(upstream) = kept.route_upstream(workload.spec.client_ip_mode)
+            {
+                sync_routes(ctx.client, workload_id, &workload.hosts, &[upstream]).await?;
+            }
+            Ok(())
         }
         _ => Ok(()),
     }
@@ -725,6 +731,7 @@ async fn deploy_phase<R: Runtime>(
             name: format!("engine-{}-r{}", workload.id, pending.id),
             image: image.clone(),
             workload: workload.id.clone(),
+            uid: workload.uid.clone(),
             release: pending.id,
             container_port: port,
             env,

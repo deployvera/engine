@@ -259,6 +259,7 @@ mod tests {
     fn workload() -> Workload {
         Workload {
             id: "app".into(),
+            uid: String::new(),
             image: String::new(),
             replicas: 1,
             node_id: None,

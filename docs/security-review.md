@@ -137,12 +137,12 @@ is still the controller's, so a Docker or Compose parsing bug is not covered by 
 Only Docker named volumes: no host paths, bind mounts, drivers or driver options, and no mount
 over `/`, `/proc`, `/sys`, `/dev`, `/etc`, `/run` or `/var/run`. The name is derived from the
 workload id (`engine_<workload>_<name>`), so a client cannot name another workload's volume, and
-the controller also checks the `engine.workload` label before mounting. Every start and resume
+the controller also checks the `engine.workload` and `engine.uid` labels before mounting; `uid`
+is new for every workload, so a reused id cannot reach a deleted workload's data. Every start and resume
 refuses when another container that is not stopped mounts the volume. Container hardening is the
 same as without volumes.
 
-Open risks: no size limit (one workload can fill the disk of all); a reused workload id gets the
-kept volumes of the deleted one, so the platform must not reassign ids; kept volumes of deleted
+Open risks: no size limit (one workload can fill the disk of all); kept volumes of deleted
 workloads are only removed by an operator.
 
 ## How the review closes

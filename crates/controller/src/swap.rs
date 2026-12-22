@@ -180,6 +180,7 @@ mod tests {
                 name: "engine-app-r2".into(),
                 image: "app:2".into(),
                 workload: "app".into(),
+                uid: "u".into(),
                 release: 2,
                 container_port: 8080,
                 env: vec![],

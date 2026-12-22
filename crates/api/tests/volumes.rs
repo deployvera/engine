@@ -34,6 +34,19 @@ async fn volumes_are_stored_returned_and_validated() {
     let (status, body) = call(&base, Method::POST, "/v1/workloads", create.clone()).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["spec"]["volumes"], volumes);
+    assert!(body.get("uid").is_none(), "{body}");
+    let uid =
+        || async { contract::store::get_workload(&db, &id).await.unwrap().unwrap().uid.clone() };
+    let first = uid().await;
+    assert_eq!(first.len(), 36, "{first}");
+
+    // The identity cannot be chosen or changed.
+    let forged = "00000000-0000-0000-0000-000000000000";
+    let other = json!({"id": format!("{id}b"), "replicas": 0, "uid": forged});
+    let (status, body) = call(&base, Method::POST, "/v1/workloads", other).await;
+    assert!(status.is_client_error(), "{status} {body}");
+    let (status, _) = call(&base, Method::PATCH, &one, json!({"uid": forged})).await;
+    assert!(status.is_client_error(), "{status}");
 
     for (patch, why) in [
         (json!({"replicas": 2}), "replicas"),
@@ -59,5 +72,6 @@ async fn volumes_are_stored_returned_and_validated() {
         call(&base, Method::PATCH, &one, json!({"spec": {"volumes": moved}})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["spec"]["volumes"], moved);
+    assert_eq!(uid().await, first, "an edit keeps the identity");
     assert!(contract::store::delete_workload(&db, &id).await.unwrap());
 }

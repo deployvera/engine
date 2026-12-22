@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 // Marks containers the engine created; everything else on the host is left alone.
-pub use contract::{LABEL_COMPOSE, LABEL_MANAGED, LABEL_RELEASE, LABEL_WORKLOAD};
+pub use contract::{LABEL_COMPOSE, LABEL_MANAGED, LABEL_RELEASE, LABEL_UID, LABEL_WORKLOAD};
 
 /// Containers publish their port on the loopback address only; the edge runs on the same host.
 const HOST_ADDRESS: &str = "127.0.0.1";
@@ -69,6 +69,8 @@ pub struct ContainerSpec {
     pub name: String,
     pub image: String,
     pub workload: String,
+    /// The workload's `uid`: its volumes carry it, and no other workload's may be mounted.
+    pub uid: String,
     pub release: i64,
     pub container_port: u16,
     pub env: Vec<(String, String)>,
@@ -348,8 +350,9 @@ impl DockerRuntime {
     }
 
     /// Creates the volume if it is not there, and refuses one that is not labelled as this
-    /// workload's (created by hand, or by Docker for a mount of a missing volume).
-    async fn ensure_volume(&self, name: &str, workload: &str) -> Result<(), String> {
+    /// workload's (created by hand, or by Docker for a mount of a missing volume) or that belongs
+    /// to a deleted workload of the same id. Never relabels or removes one.
+    async fn ensure_volume(&self, name: &str, workload: &str, uid: &str) -> Result<(), String> {
         let volume = match self.docker.inspect_volume(name).await {
             Ok(volume) => volume,
             Err(error) if is_not_found(&error) => {
@@ -358,6 +361,7 @@ impl DockerRuntime {
                     labels: Some(HashMap::from([
                         (LABEL_MANAGED.to_owned(), "true".to_owned()),
                         (LABEL_WORKLOAD.to_owned(), workload.to_owned()),
+                        (LABEL_UID.to_owned(), uid.to_owned()),
                     ])),
                     ..Default::default()
                 };
@@ -367,6 +371,12 @@ impl DockerRuntime {
         };
         if volume.labels.get(LABEL_WORKLOAD).map(String::as_str) != Some(workload) {
             return Err(format!("volume {name} exists and does not belong to {workload}"));
+        }
+        if volume.labels.get(LABEL_UID).map(String::as_str) != Some(uid) {
+            return Err(format!(
+                "volume {name} belongs to an earlier workload named {workload}: it is not \
+                 mounted, and an operator must decide what happens to it"
+            ));
         }
         Ok(())
     }
@@ -438,7 +448,7 @@ impl Runtime for DockerRuntime {
         self.ensure_image(&spec.image).await?;
         self.ensure_network().await?;
         for (name, _) in &spec.volumes {
-            self.ensure_volume(name, &spec.workload).await?;
+            self.ensure_volume(name, &spec.workload, &spec.uid).await?;
         }
         if spec.volumes.is_empty() {
             return Ok(Vec::new());

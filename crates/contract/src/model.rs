@@ -475,6 +475,9 @@ impl Spec {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Workload {
     pub id: String,
+    /// Set by the database at creation, never changed and never reused (ids can be).
+    #[serde(skip)]
+    pub uid: String,
     /// Image of the live release; empty until the first release is live.
     pub image: String,
     pub replicas: i32,

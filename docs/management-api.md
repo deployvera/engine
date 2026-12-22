@@ -169,15 +169,20 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
 ### Volumes
 
 Each entry of `spec.volumes` is a Docker named volume, `engine_<workload>_<name>`, labelled
-`engine.workload=<id>`. The controller mounts no volume that lacks the workload's label.
+`engine.workload=<id>` and `engine.uid=<uid>`. `uid` is given to each workload by the database,
+never changes, is never reused and is not part of any API body. The controller mounts no volume
+whose two labels do not match.
 
 - **The name is the data.** Changing `path` keeps it. Renaming a volume mounts a new, empty one;
   the old one stays on the node. Because `PATCH` replaces `spec`, a `spec` without `volumes`
   detaches them at the next deploy (nothing is deleted; sending the same name brings it back).
 - **Nothing deletes a volume**: not a deploy, stop, sleep, cleanup or restart, and not deleting the
   workload (the controller logs the kept names). There is no endpoint for it; an operator uses
-  `docker volume rm`. A new workload created with a deleted workload's id and the same volume name
-  gets the old data, so never hand an id to another customer while its volumes exist.
+  `docker volume rm`.
+- **A reused id gets none of it.** A new workload with a deleted workload's id and the same volume
+  name has another `uid`: its deploy fails before any container is touched ("belongs to an earlier
+  workload"). An operator decides: remove the volume, rename it in `spec.volumes`, or copy the
+  data. The engine never relabels or removes a volume.
 - **Deploys have downtime.** Deploy, restart and rollback stop the running container (SIGTERM, then
   `drain_seconds`, at least 10 s, before SIGKILL) and then start the new one; two containers never
   have the volume at once. The app is unreachable until the new one passes its health check. If it
