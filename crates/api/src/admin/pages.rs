@@ -427,6 +427,7 @@ mod tests {
             external,
             build_stats: Some(stats),
             log: Some("last line <script>".into()),
+            ..Release::default()
         }
     }
 

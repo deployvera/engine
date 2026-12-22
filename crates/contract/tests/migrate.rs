@@ -221,3 +221,67 @@ async fn open_releases_are_read_through_their_own_index() {
     }
     assert!(store::delete_workload(&client, &id).await.unwrap());
 }
+
+/// Contract 14: the node record, the release ledger and the idempotency index (docs/schema.md).
+#[tokio::test]
+async fn the_node_record_and_release_ledger_exist_and_round_trip() {
+    let Ok(url) = std::env::var("ENGINE_TEST_DATABASE_URL") else {
+        eprintln!("ENGINE_TEST_DATABASE_URL not set, skipped");
+        return;
+    };
+    let mut client = contract::connect(&url).await.unwrap();
+    contract::migrate(&mut client).await.unwrap();
+
+    // The controller and the disk guard refresh capacity and `last_seen_at` of this row, so only
+    // what nothing writes is asserted here.
+    let local = client
+        .query_one(
+            "SELECT address, draining, roles, memory_mb FROM engine.nodes WHERE id = 'local'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(local.get::<_, String>(0), "127.0.0.1");
+    assert!(!local.get::<_, bool>(1));
+    assert_eq!(local.get::<_, Vec<String>>(2), ["control", "run", "build", "edge"]);
+    assert_eq!(local.get::<_, Option<i32>>(3), None);
+
+    let nonce =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let id = format!("l{nonce:x}");
+    let new = NewWorkload {
+        id: id.clone(),
+        source: None,
+        port: None,
+        hosts: vec![],
+        spec: Spec::default(),
+        replicas: 0,
+        node_id: None,
+    };
+    store::create_workload(&client, &new).await.unwrap();
+    let first =
+        store::enqueue_build_with_token(&client, &id, None, None, Some("req-1")).await.unwrap();
+    assert_eq!((first.attempts, first.image_digest.as_deref()), (0, None));
+    client
+        .execute(
+            "UPDATE engine.releases SET image_digest = 'sha256:abc', image_bytes = 42,
+                 built_node_id = 'local', image_purged_at = now() WHERE id = $1",
+            &[&first.id],
+        )
+        .await
+        .unwrap();
+    let read = store::get_release(&client, &id, first.id).await.unwrap().unwrap();
+    assert_eq!(read.image_digest.as_deref(), Some("sha256:abc"));
+    assert_eq!((read.image_bytes, read.built_node_id.as_deref()), (Some(42), Some("local")));
+    assert!(read.image_purged_at.is_some());
+
+    // The key is unique per workload; releases without one are not limited.
+    let again = store::enqueue_build_with_token(&client, &id, None, None, Some("req-1")).await;
+    assert!(again.unwrap_err().is_unique_violation());
+    let found = store::release_by_request_id(&client, &id, "req-1").await.unwrap();
+    assert_eq!(found.map(|release| release.id), Some(first.id));
+    assert!(store::release_by_request_id(&client, &id, "req-2").await.unwrap().is_none());
+    store::enqueue_build(&client, &id, None).await.unwrap();
+    store::enqueue_build(&client, &id, None).await.unwrap();
+    assert!(store::delete_workload(&client, &id).await.unwrap());
+}

@@ -217,6 +217,7 @@ mod tests {
             external: None,
             build_stats: None,
             log: None,
+            ..Release::default()
         };
         let list = [
             release(3, "live", "normal", "engine/x:3"),

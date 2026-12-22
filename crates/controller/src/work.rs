@@ -4,7 +4,7 @@
 //! (and the operator) can see why a deploy failed.
 
 use crate::compose_work;
-use crate::config::Config;
+use crate::config::{Config, LOCAL_NODE};
 use crate::plan::{self, RouteView, WorkloadView};
 use crate::runtime::{ComposeContainer, ContainerSpec, Instance, Runtime};
 use crate::swap::{Plan, retire, start_and_wait};
@@ -281,13 +281,17 @@ pub(crate) async fn set_status(
         .map_err(text)
 }
 
-/// Moves a queued release to `building`. `false` when it is no longer queued (cancelled while it
-/// waited for a build slot): it must not start.
-async fn claim_build(client: &Client, release_id: i64) -> Result<bool, String> {
+/// Moves a queued release to `building` and records who claimed it and how often (no lease is
+/// kept yet: `fail_interrupted` still fails what a restart interrupted). `false` when it is no
+/// longer queued (cancelled while it waited for a build slot): it must not start.
+pub async fn claim_build(client: &Client, release_id: i64) -> Result<bool, String> {
+    let claimant = format!("controller:{LOCAL_NODE}");
     client
         .execute(
-            "UPDATE engine.releases SET status = 'building' WHERE id = $1 AND status = 'queued'",
-            &[&release_id],
+            "UPDATE engine.releases SET status = 'building', claimed_by = $2, claimed_at = now(),
+                 attempts = attempts + 1
+             WHERE id = $1 AND status = 'queued'",
+            &[&release_id, &claimant],
         )
         .await
         .map(|changed| changed > 0)
@@ -328,6 +332,17 @@ pub(crate) async fn fail_release(
     store::drop_git_token(client, release_id).await.map_err(text)
 }
 
+/// The id and size of a built image, for the release record. A failed read leaves the value empty
+/// and says so in the controller's log; the build stands.
+async fn image_facts<R: Runtime>(runtime: &R, image: &str) -> (Option<String>, Option<i64>) {
+    let id = runtime.image_id(image).await;
+    let size = runtime.image_size(image).await;
+    for error in [id.as_ref().err(), size.as_ref().err()].into_iter().flatten() {
+        eprintln!("cannot inspect the built image {image}: {error}");
+    }
+    (id.ok(), size.ok().and_then(|bytes| i64::try_from(bytes).ok()))
+}
+
 /// Fetches and builds. `Ok(None)` means the build failed and was recorded; `Err` is a database
 /// problem (the periodic resync retries).
 async fn build_phase<R: Runtime>(
@@ -354,12 +369,14 @@ async fn build_phase<R: Runtime>(
     };
     match built.map(|(image, _)| image) {
         Ok(image) => {
+            let (digest, bytes) = image_facts(ctx.runtime, &image).await;
             let kept = ctx
                 .client
                 .execute(
-                    "UPDATE engine.releases SET status = 'built', image = $2
+                    "UPDATE engine.releases SET status = 'built', image = $2, image_digest = $3,
+                         image_bytes = $4, built_node_id = $5
                      WHERE id = $1 AND status = 'building'",
-                    &[&pending.id, &image],
+                    &[&pending.id, &image, &digest, &bytes, &LOCAL_NODE],
                 )
                 .await
                 .map_err(text)?;

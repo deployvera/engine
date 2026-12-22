@@ -4,6 +4,10 @@ use builder::{DEFAULT_RAILPACK_FRONTEND, Tools};
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// The node record this controller runs on (`engine.nodes`; `node_id IS NULL` on a workload means
+/// the same node). Recorded as the builder of every image and as the owner of every build claim.
+pub const LOCAL_NODE: &str = "local";
+
 /// Resource and retention rules. The defaults keep a single host's disk and memory bounded.
 #[derive(Debug, Clone)]
 pub struct Policy {

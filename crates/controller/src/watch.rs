@@ -82,6 +82,9 @@ impl<R: Runtime> Runtime for Watched<R> {
         watched(format!("docker inspect of image {image}"), SLOW_CALL, self.0.image_size(image))
             .await
     }
+    async fn image_id(&self, image: &str) -> Result<String, String> {
+        watched(format!("docker inspect of image {image}"), SLOW_CALL, self.0.image_id(image)).await
+    }
     async fn remove_image(&self, image: &str) -> Result<(), String> {
         watched(format!("docker removal of image {image}"), SLOW_CALL, self.0.remove_image(image))
             .await
