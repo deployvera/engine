@@ -133,6 +133,16 @@ fn trigger(item: &Item) -> String {
     out
 }
 
+/// `2026-12-22T18:00:00.000000Z` as `2026-12-22 18:00:00`; anything else escaped as it came.
+pub fn when(text: &str) -> String {
+    match text.get(..19) {
+        Some(short) if text.ends_with('Z') && parse_utc(text).is_some() => {
+            esc(&short.replace('T', " "))
+        }
+        _ => esc(text),
+    }
+}
+
 fn duration(item: &Item) -> String {
     match item.get("finished_at").and_then(|t| parse_utc(t)) {
         Some(end) => age(field(item, "created_at"), end),
@@ -165,9 +175,9 @@ pub fn deployments_tab(found: &Result<History, String>, skip: u64) -> String {
                 commit_of(d),
                 esc(&message),
                 esc(&trigger(d)),
-                esc(field(d, "created_at")),
+                when(field(d, "created_at")),
                 esc(&duration(d)),
-                esc(field(d, "finished_at")),
+                when(field(d, "finished_at")),
             );
         }
         out.push_str("</table>");
@@ -234,8 +244,7 @@ pub fn git_section(
 }
 
 pub fn environment_tab(found: &Result<BTreeMap<String, Variable>, String>) -> String {
-    let mut out =
-        String::from("<p>Values are hidden here; they are edited in the customer panel.</p>");
+    let mut out = String::from("<p>Values are never shown here.</p>");
     let variables = match found {
         Ok(variables) => variables,
         Err(why) => {
@@ -305,6 +314,8 @@ mod tests {
         assert!(html.contains("webhook") && html.contains("API") && html.contains("90 s"));
         assert!(html.contains("fix &lt;b&gt;x") && !html.contains("<b>"));
         assert!(!html.contains("LOG-SECRET") && !html.contains("BODY-LINE"));
+        assert!(html.contains("<td>2026-12-21 10:00:00</td>") && !html.contains("000000Z"));
+        assert_eq!(when("<soon>"), "&lt;soon&gt;");
         assert!(!deployments_tab(&Ok(history_of(2)), 0).contains("older"));
         assert!(deployments_tab(&Err("<x>".into()), 0).contains("unavailable: &lt;x&gt;"));
     }

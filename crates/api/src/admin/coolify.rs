@@ -599,6 +599,13 @@ impl Coolify {
         }
     }
 
+    /// After a change made through the platform: fetch again now, so the next page shows it.
+    pub async fn refresh(self: &Arc<Self>) {
+        if let Some(config) = &self.config {
+            self.load(config, Duration::ZERO).await;
+        }
+    }
+
     /// One fetch, single flight, within the timeout; fills the cache or the failure memory, and
     /// stores what was fetched.
     async fn load(&self, config: &Config, min_age: Duration) -> Fetched {

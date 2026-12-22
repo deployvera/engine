@@ -5,6 +5,7 @@
 //! log tab: the engine's log path reads containers with its own labels only.
 
 use super::appinfo;
+use super::control::{self, Access, Outcome};
 use super::coolify::{Data, Item};
 use super::coolify_view::status_pill;
 use super::host::{action_form, action_label, age_line, protected, state_look};
@@ -19,6 +20,7 @@ use axum::response::Response;
 use contract::host::{Container, Snapshot, is_resource_uuid};
 use serde::Deserialize;
 use std::fmt::Write;
+use std::time::Instant;
 
 #[derive(Deserialize)]
 pub struct DetailQuery {
@@ -81,6 +83,31 @@ pub async fn coolify_detail(
             Tab::Containers => Asked::Nothing,
         }
     };
+    let writer = me.actor.allows(Scope::Admin)
+        && !admin.protected.contains(&uuid)
+        && data.applications.iter().any(|a| a.get("uuid") == Some(&uuid));
+    let grant = admin.sessions().grant(&me.id, Instant::now());
+    let mut access = match (admin.control.enabled(), &grant) {
+        (false, _) => Access::Off,
+        (true, None) => Access::Locked,
+        (true, Some(_)) => Access::Open,
+    };
+    let mut rollback = None;
+    if let (true, Access::Open, Tab::Deployments, Some(grant)) = (writer, access, tab, &grant) {
+        match admin.control.rollback_options(grant, &uuid).await {
+            Outcome::Done(_, data) => rollback = Some(Ok(data)),
+            Outcome::Failed(_, why) => rollback = Some(Err(why)),
+            Outcome::Locked => {
+                admin.sessions().drop_grant(&me.id);
+                access = Access::Locked;
+            }
+        }
+    }
+    let flash = admin.sessions().take_flash(&me.id, &uuid);
+    if let Some((ok, message)) = &flash {
+        let class = if *ok { "note" } else { "bad" };
+        let _ = write!(body, "<p class=\"{class}\">{}</p>", esc(message));
+    }
     let view = View {
         uuid: &uuid,
         data: &data,
@@ -92,13 +119,16 @@ pub async fn coolify_detail(
         tab,
         csrf: me.actor.allows(Scope::Admin).then_some(me.csrf.as_str()),
         protected: &admin.protected,
+        access,
+        rollback: rollback.as_ref(),
     };
     let Some((name, html)) = render(&view) else {
         return Err(not_found(&me));
     };
     body.push_str(&html);
     let waiting = view.tab == Tab::General && reports.iter().any(|(_, r)| r.is_none());
-    if waiting && admin.traffic.enabled() {
+    // A reload would wipe a half typed code and the message of the last change.
+    if waiting && admin.traffic.enabled() && flash.is_none() && !(writer && access != Access::Off) {
         body.push_str(RELOAD_WHILE_LOADING);
     }
     Ok(page(&me, "workloads", &name, &body))
@@ -145,6 +175,17 @@ struct View<'a> {
     csrf: Option<&'a str>,
     /// `ENGINE_PROTECTED_RESOURCES`.
     protected: &'a [String],
+    access: Access,
+    /// The platform's roll back list, asked for on the Deployments tab of an unlocked session.
+    rollback: Option<&'a Result<serde_json::Value, String>>,
+}
+
+impl<'a> View<'a> {
+    /// The CSRF token when this viewer may change this resource through the platform.
+    fn writer(&self, kind: &str) -> Option<&'a str> {
+        let listed = self.protected.iter().any(|one| one == self.uuid);
+        self.csrf.filter(|_| kind == "application" && !listed)
+    }
 }
 
 /// Coolify's project and environment of a resource.
@@ -183,6 +224,24 @@ fn actions(container: &Container, csrf: Option<&str>, listed: &[String]) -> Stri
     out.push_str(&action_form(container, "start", csrf));
     out.push_str("</div>");
     out
+}
+
+/// The switches that go through the controller: one container here, more on their own tab.
+fn switches(out: &mut String, view: &View, containers: &[&Container]) {
+    match containers[..] {
+        [] if view.protected.iter().any(|one| one == view.uuid) => out.push_str(
+            "<p class=\"note\">Protected: part of the platform itself: act on it in Coolify.</p>",
+        ),
+        [] => out.push_str("<p class=\"note\">No container carries this uuid.</p>"),
+        [one] => out.push_str(&actions(one, view.csrf, view.protected)),
+        _ => {
+            let _ = write!(
+                out,
+                "<p class=\"note\">{} containers: <a href=\"?tab=containers\">actions per container</a></p>",
+                containers.len()
+            );
+        }
+    }
 }
 
 /// Name and body of the page; `None` when Coolify knows no such uuid.
@@ -231,16 +290,20 @@ fn render(view: &View) -> Option<(String, String)> {
         let _ = write!(out, "<p>{}</p>", domains.join(" \u{b7} "));
     }
     out.push_str("</div>");
-    match containers[..] {
-        [] => out.push_str("<p class=\"note\">No container carries this uuid.</p>"),
-        [one] => out.push_str(&actions(one, view.csrf, view.protected)),
-        _ => {
-            let _ = write!(
-                out,
-                "<p class=\"note\">{} containers: <a href=\"?tab=containers\">actions per container</a></p>",
-                containers.len()
-            );
+    let platform = view.writer(kind).filter(|_| view.access != Access::Off);
+    if let Some(csrf) = platform {
+        let tab = match view.tab {
+            Tab::General => "general",
+            Tab::Containers => "containers",
+            Tab::Deployments => "deployments",
+            Tab::Environment => "environment",
+        };
+        out.push_str(&control::bar(uuid, &name, csrf, tab, view.access));
+    } else {
+        if view.writer(kind).is_some() {
+            out.push_str(control::OFF_NOTE);
         }
+        switches(&mut out, view, &containers);
     }
     out.push_str("</div>");
 
@@ -261,8 +324,30 @@ fn render(view: &View) -> Option<(String, String)> {
         Tab::General => general(&mut out, view, kind, item),
         Tab::Containers => container_list(&mut out, view, &containers),
         Tab::Deployments | Tab::Environment => match view.asked {
-            Asked::History(found, skip) => out.push_str(&appinfo::deployments_tab(found, *skip)),
-            Asked::Variables(found) => out.push_str(&appinfo::environment_tab(found)),
+            Asked::History(found, skip) => {
+                out.push_str(&appinfo::deployments_tab(found, *skip));
+                if let Some(csrf) = platform {
+                    match view.rollback {
+                        Some(found) => out.push_str(&control::rollback_section(uuid, csrf, found)),
+                        None => out.push_str(
+                            "<p class=\"note\">Unlock changes above to see roll back options.</p>",
+                        ),
+                    }
+                }
+            }
+            Asked::Variables(found) => {
+                out.push_str(&appinfo::environment_tab(found));
+                if let Some(csrf) = platform {
+                    if view.access == Access::Open {
+                        let names = found.iter().flat_map(|variables| variables.keys());
+                        out.push_str(&control::env_forms(uuid, csrf, names));
+                    } else {
+                        out.push_str(
+                            "<p class=\"note\">Unlock changes above to edit variables.</p>",
+                        );
+                    }
+                }
+            }
             Asked::Nothing | Asked::Git(..) => {}
         },
     }
@@ -284,6 +369,19 @@ fn general(out: &mut String, view: &View, kind: &str, item: &Item) {
     }
     if let Asked::Git(auto, history) = view.asked {
         out.push_str(&appinfo::git_section(item, auto, history));
+        if let Some(csrf) = view.writer(kind) {
+            match view.access {
+                Access::Open => {
+                    let branch = item.get("git_branch").map_or("", String::as_str);
+                    let auto = auto.as_ref().ok().copied().flatten();
+                    out.push_str(&control::git_forms(view.uuid, csrf, branch, auto));
+                }
+                Access::Locked => out.push_str(
+                    "<p class=\"note\">Unlock changes above to edit branch or auto-deploy.</p>",
+                ),
+                Access::Off => {}
+            }
+        }
     }
     out.push_str("<h2>Fields</h2>");
     out.push_str(&kv_table(item));
@@ -341,7 +439,10 @@ fn container_list(out: &mut String, view: &View, containers: &[&Container]) {
             esc(&c.status)
         );
         // With one container the bar at the top already acts on it.
-        if containers.len() > 1 {
+        // With platform access the bar above is the way to act on an application.
+        let platform = view.access != Access::Off
+            && view.data.applications.iter().any(|a| a.get("uuid").is_some_and(|u| u == view.uuid));
+        if containers.len() > 1 && !platform {
             out.push_str(&actions(c, view.csrf, view.protected));
         }
     }
@@ -386,6 +487,8 @@ mod tests {
             tab,
             csrf,
             protected: &[],
+            access: Access::Off,
+            rollback: None,
         };
         let (name, html) = render(&view).unwrap();
         assert_eq!(name, "shop <b>");

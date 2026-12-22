@@ -17,6 +17,10 @@ struct Entry {
     token: String,
     csrf: String,
     expires: Instant,
+    /// The platform's write grant and when it ends. Only ever here, in memory.
+    grant: Option<(String, Instant)>,
+    /// The answer to the last change, shown once on that resource's page: uuid, success, text.
+    flash: Option<(String, bool, String)>,
 }
 
 /// Oldest first, so the entry to evict is always the first one.
@@ -46,7 +50,8 @@ impl Sessions {
         while self.entries.len() >= MAX_SESSIONS {
             self.entries.remove(0);
         }
-        self.entries.push(Entry { id, token, csrf, expires: now + SESSION_LIFETIME });
+        let expires = now + SESSION_LIFETIME;
+        self.entries.push(Entry { id, token, csrf, expires, grant: None, flash: None });
     }
 
     /// The API token and the CSRF token of a live session.
@@ -54,6 +59,40 @@ impl Sessions {
         self.prune(now);
         let entry = self.entries.iter().find(|entry| same(&entry.id, id))?;
         Some((entry.token.clone(), entry.csrf.clone()))
+    }
+
+    fn entry(&mut self, id: &str) -> Option<&mut Entry> {
+        self.entries.iter_mut().find(|entry| same(&entry.id, id))
+    }
+
+    pub fn set_grant(&mut self, id: &str, grant: String, until: Instant) {
+        if let Some(entry) = self.entry(id) {
+            entry.grant = Some((grant, until));
+        }
+    }
+
+    /// The session's write grant; an expired one is dropped.
+    pub fn grant(&mut self, id: &str, now: Instant) -> Option<String> {
+        let entry = self.entry(id)?;
+        entry.grant.take_if(|(_, until)| *until <= now);
+        entry.grant.as_ref().map(|(grant, _)| grant.clone())
+    }
+
+    pub fn drop_grant(&mut self, id: &str) {
+        if let Some(entry) = self.entry(id) {
+            entry.grant = None;
+        }
+    }
+
+    pub fn set_flash(&mut self, id: &str, uuid: &str, ok: bool, message: String) {
+        if let Some(entry) = self.entry(id) {
+            entry.flash = Some((uuid.to_owned(), ok, message));
+        }
+    }
+
+    pub fn take_flash(&mut self, id: &str, uuid: &str) -> Option<(bool, String)> {
+        let entry = self.entry(id)?;
+        entry.flash.take_if(|(of, ..)| of == uuid).map(|(_, ok, message)| (ok, message))
     }
 
     pub fn remove(&mut self, id: &str) {
@@ -115,6 +154,23 @@ mod tests {
         sessions.remove("a");
         assert_eq!(sessions.lookup("a", now), None);
         assert_eq!(sessions.lookup("b", now), Some(("tb".into(), "cb".into())));
+    }
+
+    #[test]
+    fn a_grant_ends_on_time_and_with_its_session() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(600);
+        let mut sessions = Sessions::default();
+        sessions.insert("a".into(), "t".into(), "c".into(), now);
+        sessions.insert("b".into(), "t".into(), "c".into(), now);
+        sessions.set_grant("a", "g".into(), later);
+        assert_eq!(sessions.grant("a", now).as_deref(), Some("g"));
+        assert_eq!(sessions.grant("b", now), None, "another session has none");
+        assert_eq!(sessions.grant("a", later), None);
+        assert_eq!(sessions.grant("a", now), None, "an expired grant is gone for good");
+        sessions.set_grant("a", "g".into(), later);
+        sessions.remove("a");
+        assert_eq!(sessions.grant("a", now), None);
     }
 
     #[test]
