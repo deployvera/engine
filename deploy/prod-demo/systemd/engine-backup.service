@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Daily backup of the engine schema, then a restore rehearsal of the dump just written (bin/engine-backup-run
+# runs both in a throw-away container of the Postgres image). Started by engine-backup.timer; also runnable
+# by hand: `systemctl start engine-backup.service`. Deliberately not PartOf engine.target: it must outlive
+# `engine-stop`, and it fails loudly when Postgres is not running.
+[Unit]
+Description=Backup of the engine database and a restore rehearsal
+After=docker.service network-online.target
+Wants=docker.service
+
+[Service]
+Type=oneshot
+# Optional: ENGINE_BACKUP_DIR, ENGINE_BACKUP_KEEP and the other settings listed in bin/engine-backup-run.
+EnvironmentFile=-/etc/engine/backup.env
+ExecStart=/usr/local/sbin/engine-backup-run backup
+ExecStart=/usr/local/sbin/engine-backup-run rehearse
+TimeoutStartSec=30min
+# These two reach only the docker client; the container has its own CPU weight and 256 MiB limit.
+Nice=19
+IOSchedulingClass=idle
