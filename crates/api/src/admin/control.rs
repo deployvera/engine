@@ -12,7 +12,7 @@ use crate::access::{Scope, record};
 use axum::extract::{Extension, Form, Path, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use contract::host::{RATE_PER_MINUTE, is_resource_uuid};
+use contract::host::is_resource_uuid;
 use contract::model::valid_env_key;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -31,6 +31,9 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 /// The roll back list is part of drawing a page, so it may not hold it for long.
 const OPTIONS_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_OPTIONS: usize = 30;
+/// More than the Host page allows: entering an application's variables is many short requests.
+/// The API has its own limit (60 in ten minutes per admin).
+const PER_MINUTE: usize = 30;
 
 const UNKNOWN: &str = "No answer from the platform: the result is unknown, check Deployments.";
 const UNREACHABLE: &str = "Could not reach the platform; nothing was changed.";
@@ -120,7 +123,7 @@ impl Control {
         lock(&self.busy).insert(uuid.to_owned()).then(|| Busy(self, uuid.to_owned()))
     }
 
-    /// At most `RATE_PER_MINUTE` requests per token name and minute, unlock tries included.
+    /// At most `PER_MINUTE` requests per token name and minute, unlock tries included.
     fn admit(&self, actor: &str) -> bool {
         let now = Instant::now();
         let mut recent = lock(&self.recent);
@@ -128,7 +131,7 @@ impl Control {
         while mine.front().is_some_and(|at| now - *at >= Duration::from_secs(60)) {
             mine.pop_front();
         }
-        let ok = (mine.len() as i64) < RATE_PER_MINUTE;
+        let ok = mine.len() < PER_MINUTE;
         if ok {
             mine.push_back(now);
         }

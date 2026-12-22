@@ -351,6 +351,16 @@ async fn changes_go_to_the_platform_only_when_unlocked_allowed_and_confirmed() {
     let down = Ui::start(&url, &admin, Some("http://127.0.0.1:1"), &inventory).await;
     assert!(down.unlock().await.contains("Could not reach the platform"));
 
+    // Too many in a minute is refused.
+    let off_limit = Ui::start(&url, &admin, Some(&stub), &inventory).await;
+    let mut answers = Vec::new();
+    for _ in 0..31 {
+        let fields = format!("csrf={}&action=set_branch&branch=", off_limit.csrf);
+        answers.push(off_limit.post(APP, "control", &fields).await.status());
+    }
+    assert_eq!(answers[29], StatusCode::SEE_OTHER);
+    assert_eq!(answers[30], StatusCode::TOO_MANY_REQUESTS);
+
     // Slow: the result is unknown, and a second click meanwhile is not a second change.
     let slow = tokio::spawn({
         let ui = ui.clone();
