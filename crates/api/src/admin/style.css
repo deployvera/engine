@@ -158,3 +158,16 @@ body:has(.zoomwrap,.cv) main>.zoomwrap,body:has(.zoomwrap,.cv) main>.cv.on{flex:
 .actions summary:hover,.actions details[open] summary{border-color:var(--lime)}
 .actions form.act{margin:0}.actions details form.act{margin-top:6px}
 .tabs.res{display:inline-flex;margin:4px 0 16px}
+
+/* The search box shrinks and the bar wraps: with `flex-end` an overflow would slide under the
+   sidebar. Below 1000px a wide table scrolls inside its own box, never the page. */
+.top{flex-wrap:wrap}
+.top .gsearch{flex:1 1 160px;min-width:0;max-width:360px;margin-right:auto}.top .gsearch input{width:100%}
+main{overflow-x:auto}
+.reshead>div{min-width:0;overflow-wrap:break-word}
+@media (max-width:1000px){
+.side{width:150px;padding:16px 8px}
+.top{padding:10px 14px}
+main{padding:16px 14px}
+main table{display:block;width:fit-content;max-width:100%;min-width:0;overflow:auto}
+}
