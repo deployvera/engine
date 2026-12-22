@@ -328,24 +328,25 @@ pub fn bar(uuid: &str, name: &str, csrf: &str, tab: &str, access: Access, stoppe
             form(uuid, "control", csrf, tab, &fields)
         };
         let stop = format!("{}{}", typed(name), danger("stop", "Durdur"));
-        let run = if stopped {
+        let first = if stopped {
             send("start", "", &face("play", "Başlat"))
         } else {
-            format!(
-                "{}{}",
-                send("restart", "", &face("restart", "Yeniden başlat")),
-                dialog(
-                    "stop",
-                    "danger",
-                    &face("stop", "Durdur"),
-                    "Uygulamayı durdur",
-                    &format!(
-                        "<p>Site, yeniden başlatılana kadar açılmaz.</p>{}",
-                        form(uuid, "control", csrf, tab, &stop)
-                    ),
-                )
-            )
+            send("restart", "", &face("restart", "Yeniden başlat"))
         };
+        // Stop stays even when the status says stopped: the status can be an old copy.
+        let run = format!(
+            "{first}{}",
+            dialog(
+                "stop",
+                "danger",
+                &face("stop", "Durdur"),
+                "Uygulamayı durdur",
+                &format!(
+                    "<p>Site, yeniden başlatılana kadar açılmaz.</p>{}",
+                    form(uuid, "control", csrf, tab, &stop)
+                ),
+            )
+        );
         format!("{run}{}", send("deploy", "primary", &face("deploy", "Yayınla")))
     } else {
         let fields = "<label>Yönetici e-postan<input type=\"email\" name=\"email\" required \

@@ -267,7 +267,8 @@ pub fn environment_tab(
         Ok(variables) => variables,
         Err(why) => {
             note(&mut out, "Ortam değişkenleri", why);
-            return out;
+            // Writing goes through the platform, so it works while the list does not.
+            return card("Ortam değişkenleri", "", &format!("{head}{out}"));
         }
     };
     if variables.is_empty() {

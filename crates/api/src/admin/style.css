@@ -229,7 +229,7 @@ button.locked{color:var(--mute);border-style:dashed}
 .deploys{list-style:none;margin:0 0 16px;padding:0;display:grid;gap:8px}
 .deploys li{padding:12px 16px;background:var(--panel);border:1px solid var(--line);border-radius:10px}
 .deploys li{color:var(--text)}.deploys li>p{margin:6px 0 0}.deploys li.bad{border-color:#5a2727}.deploys li.warn{border-color:#5c4818}
-.deploys div{display:flex;flex-wrap:wrap;gap:4px 14px;align-items:baseline;margin-bottom:2px}.deploys .state{min-width:104px}
+.deploys li>div{display:flex;flex-wrap:wrap;gap:4px 14px;align-items:baseline;margin-bottom:2px}.deploys .state{min-width:104px}
 .pager{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:24px}
 .empty{color:var(--mute);padding:22px;border:1px dashed var(--line2);border-radius:12px;text-align:center;margin:0 0 16px}.sec .empty{border:0;padding:8px 0;margin:0;text-align:left}
 .lockline{display:flex;flex-wrap:wrap;align-items:center;gap:8px;color:var(--mute);margin:0 0 14px}
@@ -264,3 +264,5 @@ button,.btn{min-height:40px}
 }
 .tabbar,.sidemenu,.side nav{scrollbar-width:none}.tabbar{overflow-y:hidden}
 .rows form.act{align-items:center}.rows form.act button{margin:0}
+/* Author display rules must never open a closed dialog. */
+.dialog:not(:popover-open){display:none}

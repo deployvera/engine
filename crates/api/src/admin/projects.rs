@@ -44,6 +44,8 @@ struct Card {
     counts: [usize; 3],
     running: usize,
     failing: usize,
+    /// Coolify's answer about its environments has arrived; until then nothing is known of it.
+    known: bool,
     /// Everything the search looks at, in lower case.
     search: String,
 }
@@ -83,7 +85,8 @@ fn cards(data: &Data, owners: &Owners) -> Vec<Card> {
                 None => (name, text(&project.item, "description").to_owned()),
             };
             let search = search.to_lowercase();
-            Some(Card { uuid, title, sub, counts, running, failing, search })
+            let known = !project.environments.is_empty();
+            Some(Card { uuid, title, sub, counts, running, failing, known, search })
         })
         .collect();
     // What needs a look first, then the projects with something in them.
@@ -99,7 +102,7 @@ const KINDS: [(&str, &str); 3] =
 fn grid(cards: &[Card], q: &str) -> String {
     let wanted = q.trim().to_lowercase();
     let shown: Vec<&Card> = cards.iter().filter(|c| c.search.contains(&wanted)).collect();
-    let empty = |c: &&Card| c.counts.iter().sum::<usize>() == 0;
+    let empty = |c: &&Card| c.known && c.counts.iter().sum::<usize>() == 0;
     let mut out = format!(
         "<form method=\"get\" class=\"find\"><input type=\"search\" name=\"q\" maxlength=\"80\" \
          value=\"{}\" placeholder=\"Bu listede ara\" aria-label=\"Proje ara\">\
@@ -107,6 +110,14 @@ fn grid(cards: &[Card], q: &str) -> String {
         esc(q),
         shown.len()
     );
+    let missing = cards.iter().filter(|c| !c.known).count();
+    if missing > 0 {
+        let _ = write!(
+            out,
+            "<p class=\"note\">{missing} projenin bilgisi henüz gelmedi. Arama bunları bulamayabilir, \
+             birazdan sayfayı yenile.</p>"
+        );
+    }
     if shown.is_empty() {
         out.push_str(&ui::empty("Aramaya uyan proje yok."));
         return out;
@@ -134,7 +145,11 @@ fn grid(cards: &[Card], q: &str) -> String {
             esc(&c.uuid),
             esc(&c.title),
             esc(&c.sub),
-            if what.is_empty() { "Boş".to_owned() } else { what.join(", ") },
+            match (c.known, what.is_empty()) {
+                (false, _) => "Bilgi henüz gelmedi".to_owned(),
+                (_, true) => "Boş".to_owned(),
+                _ => what.join(", "),
+            },
         );
     };
     out.push_str("<div class=\"tiles\">");
@@ -307,7 +322,9 @@ pub async fn project_page(
     let mut body: String =
         coolify_notes(&found).iter().map(|n| format!("<p class=\"note\">{}</p>", esc(n))).collect();
     let Some(data) = coolify_data(&found) else {
-        body.push_str(RELOAD_WHILE_LOADING);
+        if matches!(found, super::coolify::Fetched::Loading) {
+            body.push_str(RELOAD_WHILE_LOADING);
+        }
         return Ok(page(&me, "projects", "Proje", &body));
     };
     let owners = admin.owners.resolve(&resource_uuids(&data)).await.owners;
@@ -351,6 +368,8 @@ mod tests {
         let html = grid(&cards, "B.example.com");
         assert!(html.contains(&format!("/projects/{P}")) && !html.contains("/projects/empty"));
         assert!(html.contains("DV-1 \u{b7} pro \u{b7} deployvera-x"));
+        let all = grid(&cards, "");
+        assert!(all.contains("1 projenin bilgisi henüz gelmedi") && !all.contains("boş proje"));
         assert!(grid(&cards, "yok-boyle").contains("uyan proje yok"));
     }
 
