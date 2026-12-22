@@ -7,6 +7,7 @@
 use super::customers::Apps;
 use super::owners::{Lookup, Owner};
 use super::pages::{esc, pill};
+use super::ui::{crumbs, dialog, dot, empty, facts};
 use contract::host::{self, ActionRow, Container, Kind, Snapshot};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
@@ -52,9 +53,27 @@ pub fn state_look(container: &Container) -> (&'static str, String) {
         ("restarting" | "paused" | "removing", _) => "warn",
         _ => "mute",
     };
+    let word = match container.state.as_str() {
+        "running" => "Çalışıyor",
+        "restarting" => "Yeniden başlıyor",
+        "paused" => "Duraklatıldı",
+        "removing" => "Siliniyor",
+        "created" => "Oluşturuldu",
+        "exited" => "Durmuş",
+        "dead" => "Ölü",
+        other => other,
+    };
     let label = match health {
-        Some(health) if container.state == "running" => format!("running, {health}"),
-        _ => container.state.clone(),
+        Some(health) if container.state == "running" => {
+            let health = match health {
+                "healthy" => "sağlıklı",
+                "unhealthy" => "sağlıksız",
+                "starting" => "başlıyor",
+                other => other,
+            };
+            format!("{word}, {health}")
+        }
+        _ => word.to_owned(),
     };
     (class, label)
 }
@@ -87,6 +106,16 @@ pub fn usage(container: &Container) -> String {
         parts.push(format!("{} kez yeniden başladı", container.restarts));
     }
     parts.join(" \u{b7} ")
+}
+
+/// `Kind::label` in Turkish.
+fn kind_word(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Engine => "motor",
+        Kind::CoolifyApp => "Coolify uygulaması",
+        Kind::CoolifyCore => "Coolify çekirdeği",
+        Kind::System => "sistem",
+    }
 }
 
 fn owner_of<'a>(container: &Container, owners: &'a HashMap<String, Owner>) -> Option<&'a Owner> {
@@ -155,7 +184,7 @@ fn group_key(
 ) -> (String, String) {
     match mode {
         Group::Network => (
-            primary_network(container).cloned().unwrap_or_else(|| "(no network)".to_owned()),
+            primary_network(container).cloned().unwrap_or_else(|| "(ağ yok)".to_owned()),
             match (container.kind, owner_of(container, owners)) {
                 (Kind::CoolifyApp, Some(owner)) => [owner.customer.as_str(), owner.plan.as_str()]
                     .iter()
@@ -166,7 +195,7 @@ fn group_key(
                 _ => String::new(),
             },
         ),
-        Group::Owner => (container.kind.label().to_owned(), String::new()),
+        Group::Owner => (kind_word(container.kind).to_owned(), String::new()),
         Group::Customer => match (container.kind, owner_of(container, owners)) {
             (Kind::CoolifyApp, Some(owner)) => (
                 owner.customer.clone(),
@@ -179,7 +208,7 @@ fn group_key(
             ),
             (Kind::CoolifyApp, None) => (UNKNOWN_OWNER.to_owned(), String::new()),
             // Our own processes (Coolify core, engine, host helpers) are one lane, listed first.
-            _ => (PLATFORM_LANE.to_owned(), "coolify, engine, host helpers".to_owned()),
+            _ => (PLATFORM_LANE.to_owned(), "Coolify, motor, sunucu yardımcıları".to_owned()),
         },
     }
 }
@@ -203,7 +232,7 @@ fn card(
             format!("{} \u{b7} {}", owner.customer, service)
         }
         (Kind::CoolifyApp, None) => UNKNOWN_OWNER.to_owned(),
-        (kind, _) => kind.label().to_owned(),
+        (kind, _) => kind_word(kind).to_owned(),
     };
     let app = container.resource_uuid.as_ref().and_then(|uuid| apps.get(uuid));
     // The human name on top, the container's own name small underneath (never the same twice).
@@ -226,7 +255,7 @@ fn card(
         let more = others.len().saturating_sub(MAX_ALSO_ON);
         let more = if more > 0 { format!(" +{more}") } else { String::new() };
         format!(
-            "<span class=\"meta\" title=\"also on these networks\">also on: {}{more}</span>",
+            "<span class=\"meta\" title=\"bağlı olduğu diğer ağlar\">ayrıca: {}{more}</span>",
             shown.join(", ")
         )
     } else {
@@ -262,7 +291,7 @@ pub fn board(
     mode: Group,
 ) -> String {
     if containers.is_empty() {
-        return "<p>No containers match.</p>".to_owned();
+        return empty("Eşleşen konteyner yok.");
     }
     let mut groups: BTreeMap<(bool, String), Placed> = BTreeMap::new();
     for &container in containers {
@@ -298,27 +327,28 @@ pub fn board(
 
 /// How old the snapshot is, as a line above the board.
 pub fn age_line(age: Option<f64>) -> String {
-    age_line_within(age, host::STALE_SECS, "snapshot")
+    age_line_within(age, host::STALE_SECS, "anlık görüntü")
 }
 
 /// The same line for anything collected on its own schedule (`limit` seconds before it is stale).
 pub fn age_line_within(age: Option<f64>, limit: f64, what: &str) -> String {
     match age {
-        None => {
-            pill("warn", &format!("no {what} yet: the controller collects while this page is open"))
-        }
-        Some(secs) if secs > limit => {
-            pill("bad", &format!("stale: collected {secs:.0} s ago, the controller may be down"))
-        }
-        Some(secs) => pill("ok", &format!("collected {secs:.0} s ago")),
+        None => pill("warn", &format!("henüz {what} yok: denetleyici bu sayfa açıkken toplar")),
+        Some(secs) if secs > limit => pill(
+            "bad",
+            &format!("eski veri: {secs:.0} sn önce toplandı, denetleyici kapalı olabilir"),
+        ),
+        Some(secs) => pill("ok", &format!("{secs:.0} sn önce toplandı")),
     }
 }
 
 /// Restart counts, cpu and memory come from a slower pass than the container list.
 fn detail_note(age: Option<u64>) -> String {
     match age {
-        Some(secs) => pill("mute", &format!("cpu, memory and restarts: {secs} s old")),
-        None => pill("mute", "cpu, memory and restarts: still being collected"),
+        Some(secs) => {
+            pill("mute", &format!("işlemci, bellek ve yeniden başlatma: {secs} sn önceki veri"))
+        }
+        None => pill("mute", "işlemci, bellek ve yeniden başlatma: henüz toplanıyor"),
     }
 }
 
@@ -332,7 +362,7 @@ pub fn facts_age(facts: Option<&contract::host::Facts>) -> Option<f64> {
 pub fn owner_note(status: Lookup) -> &'static str {
     match status {
         Lookup::Disabled => {
-            "<p class=\"note\">sahibi bilinmiyor: the owner lookup is not configured on this engine.</p>"
+            "<p class=\"note\">sahibi bilinmiyor: bu motorda sahip sorgusu tanımlı değil.</p>"
         }
         Lookup::Failed => "<p class=\"note\">sahip bilgisi alınamadı</p>",
         Lookup::Ok => "",
@@ -364,15 +394,15 @@ pub fn host_page(
         "<div class=\"bar\"><form method=\"get\" action=\"/host\" class=\"find\">\
          <input type=\"hidden\" name=\"group\" value=\"{group}\">\
          <input id=\"q\" type=\"search\" name=\"q\" value=\"{query}\" maxlength=\"80\" \
-          placeholder=\"search email, customer, domain, name\" autocomplete=\"off\">\
-         <button>Search</button></form>\
+          placeholder=\"e-posta, müşteri, alan adı veya ad ara\" autocomplete=\"off\">\
+         <button>Ara</button></form>\
          <span class=\"tabs\">{}{}{}</span>\
          <span id=\"host-age\">{}</span>\
-         <a href=\"/host/actions\">Action history</a></div>{}{}\
+         <a href=\"/host/actions\">İşlem geçmişi</a></div>{}{}\
          <script src=\"/static/canvas.js\" defer></script>",
-        tab(Group::Customer, "By customer"),
-        tab(Group::Network, "By network"),
-        tab(Group::Owner, "By owner"),
+        tab(Group::Customer, "Müşteriye göre"),
+        tab(Group::Network, "Ağa göre"),
+        tab(Group::Owner, "Sahibine göre"),
         age_html,
         owner_note(status),
         board(&shown, owners, apps, mode),
@@ -412,10 +442,6 @@ pub fn live_json(snapshot: &Snapshot, age: Option<f64>) -> serde_json::Value {
     })
 }
 
-fn row(label: &str, value: &str) -> String {
-    format!("<tr><th>{label}</th><td>{}</td></tr>", esc(value))
-}
-
 /// One container, its owner and the three action forms (or the reason it is protected).
 pub fn container_page(
     container: &Container,
@@ -425,60 +451,91 @@ pub fn container_page(
     listed: &[String],
 ) -> String {
     let (class, label) = state_look(container);
-    let mut out = format!(
-        "<p><a href=\"/host\">&larr; Host</a></p><table><tr><th>State</th><td>{}</td></tr>",
-        pill(class, &label)
-    );
     let none = "-".to_owned();
-    out.push_str(&row("Name", &container.name));
-    out.push_str(&row("Id", &container.id));
-    out.push_str(&row("Image", &container.image));
-    out.push_str(&row("Owner", container.kind.label()));
-    out.push_str(&row("Coolify resource", container.resource_uuid.as_ref().unwrap_or(&none)));
-    out.push_str(&row("Networks", &container.networks.join(", ")));
-    out.push_str(&row("Ports", &container.ports.join(", ")));
-    out.push_str(&row("Restarts", &container.restarts.to_string()));
-    out.push_str(&row("Status", &container.status));
-    out.push_str(&row("Started", container.started_at.as_ref().unwrap_or(&none)));
-    out.push_str(&row("Stats", &stats_line(container)));
+    let mut rows = vec![
+        ("Durum", dot(class, &label)),
+        ("Ad", esc(&container.name)),
+        ("Kimlik", esc(&container.id)),
+        ("İmaj", esc(&container.image)),
+        ("Tür", esc(kind_word(container.kind))),
+        ("Coolify kaynağı", esc(container.resource_uuid.as_ref().unwrap_or(&none))),
+        ("Ağlar", esc(&container.networks.join(", "))),
+        ("Portlar", esc(&container.ports.join(", "))),
+        ("Yeniden başlatma", container.restarts.to_string()),
+        ("Docker durumu", esc(&container.status)),
+        ("Başlangıç", esc(container.started_at.as_ref().unwrap_or(&none))),
+        ("Kullanım", esc(&stats_line(container))),
+    ];
     if container.kind == Kind::CoolifyApp {
         match owner {
             Some(owner) => {
-                out.push_str(&row("Customer", &owner.customer));
-                out.push_str(&row("Email", &owner.email));
-                out.push_str(&row("Service", owner.service_label.as_ref().unwrap_or(&none)));
-                out.push_str(&row("Plan", &owner.plan));
-                out.push_str(&row("Project", &owner.project));
+                rows.push(("Müşteri", esc(&owner.customer)));
+                rows.push(("E-posta", esc(&owner.email)));
+                rows.push(("Servis", esc(owner.service_label.as_ref().unwrap_or(&none))));
+                rows.push(("Plan", esc(&owner.plan)));
+                rows.push(("Proje", esc(&owner.project)));
             }
-            None => out.push_str(&row("Customer", UNKNOWN_OWNER)),
+            None => rows.push(("Müşteri", UNKNOWN_OWNER.to_owned())),
         }
     }
-    out.push_str("</table>");
+    let mut body = facts(&rows);
     if let Some(uuid) = &container.resource_uuid {
         let _ =
-            write!(out, "<p><a href=\"/coolify?q={}\">Open in the Coolify view</a></p>", esc(uuid));
+            write!(body, "<p><a href=\"/coolify?q={}\">Coolify kayıtlarında aç</a></p>", esc(uuid));
     }
+    let mut out = crumbs(&[
+        (Some("/host".to_owned()), "Konteynerler".to_owned()),
+        (None, container.name.clone()),
+    ]);
+    let _ = write!(out, "<h1>{}</h1>", esc(&container.name));
     out.push_str(owner_note(status));
-    out.push_str("<h2>Actions</h2>");
-    if let Some(reason) = protected(container, listed) {
-        let _ = write!(
-            out,
-            "<p><span class=\"pill mute\">protected</span> {}</p>\
-             <p><button disabled>Start</button> <button disabled>Stop</button> <button disabled>Restart</button></p>",
+    out.push_str(&super::ui::card("Bilgiler", "", &body));
+    let actions = match protected(container, listed) {
+        Some(reason) => format!(
+            "<p><span class=\"pill mute\">korumalı</span> {}</p>\
+             <p><button disabled>Başlat</button> <button disabled>Durdur</button> \
+             <button disabled>Yeniden başlat</button></p>",
             esc(reason)
-        );
-        return out;
-    }
-    for action in host::ACTIONS {
-        out.push_str(&action_form(container, action, csrf));
-    }
+        ),
+        None => {
+            let mut html = String::from("<div class=\"acts\">");
+            for action in host::ACTIONS {
+                let form = action_form(container, action, csrf);
+                if action == "start" {
+                    html.push_str(&form);
+                } else {
+                    let label = action_label(action);
+                    let look = if action == "stop" { "danger" } else { "" };
+                    let title = format!("{label}: {}", container.name);
+                    html.push_str(&dialog(&format!("act-{action}"), look, label, &title, &form));
+                }
+            }
+            html.push_str("</div>");
+            html
+        }
+    };
+    out.push_str(&super::ui::card("İşlemler", "", &actions));
     out
 }
 
 /// `contract::host::protected_reason` for a container of the snapshot.
 pub fn protected(container: &Container, listed: &[String]) -> Option<&'static str> {
     let uuid = container.resource_uuid.as_deref();
-    host::protected_reason(&container.name, container.kind, uuid, listed)
+    host::protected_reason(&container.name, container.kind, uuid, listed).map(reason_word)
+}
+
+/// The contract crate words its reasons in English (the controller logs them).
+fn reason_word(reason: &'static str) -> &'static str {
+    match reason.split(':').next().unwrap_or("") {
+        "Coolify core container" => "Coolify çekirdek konteyneri: durdurulursa platform kapanır",
+        "part of the engine (database, API, edge)" => {
+            "motorun parçası (veritabanı, API, edge): buradan dokunulmaz"
+        }
+        "tailnet proxy" => "tailnet vekili: durdurulursa kendi erişimin kesilir",
+        "engine workload" => "motor uygulaması: denetleyici yönetir, yönetim API'sini kullan",
+        "part of the platform itself" => "platformun kendi parçası: Coolify'dan yönet",
+        _ => reason,
+    }
 }
 
 /// The form that queues `action` through `/host/actions`; stop and restart ask for the typed name.
@@ -512,23 +569,43 @@ pub fn action_label(action: &str) -> &'static str {
     }
 }
 
-fn action_pill(status: &str) -> String {
-    let class = match status {
-        "done" => "ok",
-        "failed" | "refused" => "bad",
-        _ => "warn",
+fn action_state(status: &str) -> String {
+    let (class, word) = match status {
+        "done" => ("ok", "Tamamlandı"),
+        "failed" => ("bad", "Başarısız"),
+        "refused" => ("bad", "Reddedildi"),
+        "pending" => ("warn", "Sırada"),
+        "running" => ("warn", "Çalışıyor"),
+        other => ("warn", other),
     };
-    pill(class, status)
+    dot(class, word)
+}
+
+fn history_action(action: &str) -> &str {
+    match action {
+        "start" => "Başlat",
+        "stop" => "Durdur",
+        "restart" => "Yeniden başlat",
+        "prune-builder" => "Derleme önbelleğini temizle",
+        "prune-images" => "Etiketsiz imajları sil",
+        other => other,
+    }
 }
 
 /// The last requests, newest first. `refresh` adds a 5 second reload while one is still open.
 pub fn actions_page(rows: &[ActionRow]) -> String {
+    let mut out = crumbs(&[
+        (Some("/host".to_owned()), "Konteynerler".to_owned()),
+        (None, "İşlem geçmişi".to_owned()),
+    ]);
+    out.push_str("<h1>İşlem geçmişi</h1>");
     if rows.is_empty() {
-        return "<p><a href=\"/host\">&larr; Host</a></p><p>No actions yet.</p>".to_owned();
+        out.push_str(&empty("Henüz işlem yok."));
+        return out;
     }
-    let mut out = String::from(
-        "<p><a href=\"/host\">&larr; Host</a></p><table><tr><th>#</th><th>When (UTC)</th>\
-         <th>Container</th><th>Action</th><th>By</th><th>Status</th><th>Detail</th></tr>",
+    out.push_str(
+        "<table><tr><th>#</th><th>Zaman (UTC)</th><th>Konteyner</th><th>İşlem</th><th>Kim</th>\
+         <th>Durum</th><th>Ayrıntı</th></tr>",
     );
     for row in rows {
         let _ = write!(
@@ -537,9 +614,9 @@ pub fn actions_page(rows: &[ActionRow]) -> String {
             row.id,
             esc(&row.created_at),
             esc(&row.container_name),
-            esc(&row.action),
+            esc(history_action(&row.action)),
             esc(&row.requested_by),
-            action_pill(&row.status),
+            action_state(&row.status),
             esc(row.detail.as_deref().unwrap_or("")),
         );
     }
@@ -559,16 +636,16 @@ pub fn decide_maintenance(
     accepted_last_minute: i64,
 ) -> Decision {
     if !is_admin {
-        return Decision::Refuse(403, "host maintenance needs a token with the admin scope".into());
+        return Decision::Refuse(403, "sunucu bakımı için yönetici yetkili anahtar gerekir".into());
     }
     if !host::is_maintenance(action) {
-        return Decision::Refuse(400, "unknown maintenance action".into());
+        return Decision::Refuse(400, "bilinmeyen bakım işlemi".into());
     }
     if confirm != host::CONFIRM_WORD {
-        return Decision::Refuse(400, format!("type {} to confirm", host::CONFIRM_WORD));
+        return Decision::Refuse(400, format!("onaylamak için {} yaz", host::CONFIRM_WORD));
     }
     if accepted_last_minute >= host::RATE_PER_MINUTE {
-        return Decision::Refuse(429, "too many actions in the last minute".into());
+        return Decision::Refuse(429, "son bir dakikada çok fazla işlem yapıldı".into());
     }
     Decision::Accept
 }
@@ -592,22 +669,25 @@ pub fn decide(
     listed: &[String],
 ) -> Decision {
     if !is_admin {
-        return Decision::Refuse(403, "container actions need a token with the admin scope".into());
+        return Decision::Refuse(
+            403,
+            "konteyner işlemleri için yönetici yetkili anahtar gerekir".into(),
+        );
     }
     if !host::ACTIONS.contains(&action) {
-        return Decision::Refuse(400, "unknown action".into());
+        return Decision::Refuse(400, "bilinmeyen işlem".into());
     }
     let Some(container) = container else {
-        return Decision::Refuse(404, "no such container in the latest snapshot".into());
+        return Decision::Refuse(404, "son anlık görüntüde böyle bir konteyner yok".into());
     };
     if let Some(reason) = protected(container, listed) {
-        return Decision::Refuse(403, format!("protected: {reason}"));
+        return Decision::Refuse(403, format!("korumalı: {reason}"));
     }
     if action != "start" && confirm != container.name {
-        return Decision::Refuse(400, "the typed name does not match the container".into());
+        return Decision::Refuse(400, "yazdığın ad konteynerin adıyla uyuşmuyor".into());
     }
     if accepted_last_minute >= host::RATE_PER_MINUTE {
-        return Decision::Refuse(429, "too many actions in the last minute".into());
+        return Decision::Refuse(429, "son bir dakikada çok fazla işlem yapıldı".into());
     }
     Decision::Accept
 }
@@ -686,8 +766,8 @@ mod tests {
         let html = board(&[&known, &unknown], &owners(), &Apps::new(), Group::Customer);
         assert!(html.contains("sahibi bilinmiyor") && html.contains("DV-&lt;1&gt;"));
         let network = board(&[&known, &unknown], &owners(), &Apps::new(), Group::Network);
-        assert!(network.contains("also on: "), "a container on two networks names the second");
-        assert!(!html.contains("also on: "), "only the network view shows it");
+        assert!(network.contains("ayrıca: "), "a container on two networks names the second");
+        assert!(!html.contains("ayrıca: "), "only the network view shows it");
         assert!(
             network.contains("class=\"cols\"") && !network.contains("left:"),
             "flowing, not placed"
@@ -703,7 +783,7 @@ mod tests {
         assert_eq!(primary_network(&app).map(String::as_str), Some("dvsvc_abc"));
         assert_eq!(primary_network(&core).map(String::as_str), Some("coolify"));
         let html = board(&[&app, &core], &owners(), &Apps::new(), Group::Network);
-        assert!(html.contains("dvsvc_abc") && html.contains("also on: coolify"));
+        assert!(html.contains("dvsvc_abc") && html.contains("ayrıca: coolify"));
         assert!(html.contains("DV-&lt;1&gt; \u{b7} Pro"), "the group names its owner");
     }
 
@@ -789,7 +869,7 @@ mod tests {
         let protected = container("coolify-db", Kind::CoolifyCore);
         let page = container_page(&protected, None, Lookup::Ok, "c", &[]);
         assert!(
-            page.contains("protected")
+            page.contains("korumalı")
                 && page.contains("disabled")
                 && !page.contains("name=\"action\"")
         );
@@ -798,7 +878,7 @@ mod tests {
         let owner = owners.get("aaaaaaaaaaaaaaaaaaaa1111");
         let listed = ["aaaaaaaaaaaaaaaaaaaa1111".to_owned()];
         let page = container_page(&free, owner, Lookup::Ok, "c", &listed);
-        assert!(page.contains("part of the platform itself") && !page.contains("name=\"action\""));
+        assert!(page.contains("platformun kendi parçası") && !page.contains("name=\"action\""));
         assert!(matches!(
             decide(true, "start", Some(&free), "", 0, &listed),
             Decision::Refuse(403, _)

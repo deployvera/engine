@@ -440,7 +440,7 @@ async fn require_csrf(request: Request, next: Next) -> Response {
 }
 
 fn server_error() -> Response {
-    let body = pages::layout("Error", None, "<p>The request could not be completed.</p>");
+    let body = pages::layout("Hata", None, "<p>İstek tamamlanamadı.</p>");
     (StatusCode::INTERNAL_SERVER_ERROR, Html(body)).into_response()
 }
 
@@ -474,9 +474,9 @@ struct LoginForm {
 /// Asks the source to come back later, without touching the database.
 fn too_many(refused: Refused) -> Response {
     let body = pages::layout(
-        "Sign in",
+        "Giriş",
         None,
-        "<p class=\"bad\">Too many sign-in attempts. Try again later.</p>",
+        "<p class=\"bad\">Çok fazla giriş denemesi oldu. Biraz sonra tekrar dene.</p>",
     );
     let headers = [(RETRY_AFTER, refused.retry_after_secs.to_string())];
     (StatusCode::TOO_MANY_REQUESTS, headers, Html(body)).into_response()
@@ -554,7 +554,7 @@ async fn logout(State(admin): State<Admin>, Extension(me): Extension<Signed>) ->
 
 async fn index(State(admin): State<Admin>, Extension(me): Extension<Signed>) -> Response {
     let (_, axum::Json(report)) = crate::status::status(State(admin.app)).await;
-    page(&me, "status", "Status", &pages::status(&report))
+    page(&me, "status", "Motor durumu", &pages::status(&report))
 }
 
 async fn favicon() -> Response {
@@ -675,7 +675,7 @@ async fn release(
     let Some(found) = store::get_release(&client, &id, number).await.map_err(failed)? else {
         return Ok(not_found(&me));
     };
-    Ok(page(&me, "workloads", &format!("Release {number}"), &pages::release(&found)))
+    Ok(page(&me, "projects", &format!("Sürüm {number}"), &pages::release(&found)))
 }
 
 #[cfg(test)]

@@ -221,15 +221,15 @@ async fn the_import_is_a_dry_run_until_a_write_token_types_the_words_and_never_w
     let ours = [a.as_str(), b.as_str(), c.as_str(), p.as_str(), l.as_str(), s.as_str(), v.as_str()];
 
     // The dry run: every application mapped, platform apart, databases listed, nothing created.
-    let page = ui.page(&reader, "", "Not supported yet").await;
+    let page = ui.page(&reader, "", "Henüz desteklenmeyenler").await;
     assert!(page.contains("Shop &lt;i&gt;A&lt;/i&gt;") && !page.contains("<i>A</i>"));
     assert!(page.contains(&format!("cf-{a}")) && page.contains("railpack"));
     assert!(
         page.contains("unsupported_path") && page.contains("compose:") && page.contains("(SPA)")
     );
-    assert!(page.contains("standalone-postgresql") && page.contains("Platform resources"));
+    assert!(page.contains("standalone-postgresql") && page.contains("Platform kaynakları"));
     assert!(!page.contains("name=\"confirm\""), "a read-only session cannot import");
-    let page = ui.page(&writer, "", "Not supported yet").await;
+    let page = ui.page(&writer, "", "Henüz desteklenmeyenler").await;
     assert!(page.contains(&format!("value=\"{a}\" checked")), "new customer rows are ticked");
     assert!(
         page.contains(&format!("value=\"{p}\""))
@@ -315,7 +315,7 @@ async fn the_import_is_a_dry_run_until_a_write_token_types_the_words_and_never_w
     let response = ui.post(&writer, form(&csrf, "import+1", &[&a])).await;
     assert_eq!(response.status(), StatusCode::OK);
     let text = response.text().await.unwrap();
-    assert!(text.contains("1 created, 0 updated, 0 skipped, 0 failed"), "{text}");
+    assert!(text.contains("1 oluşturuldu, 0 güncellendi, 0 atlandı, 0 başarısız"), "{text}");
     assert!(!text.contains(ENV_VALUE));
     let id = format!("cf-{a}");
     let w = db
@@ -354,7 +354,7 @@ async fn the_import_is_a_dry_run_until_a_write_token_types_the_words_and_never_w
 
     // Idempotent: the same import again changes nothing.
     let again = ui.post(&writer, form(&csrf, "import+1", &[&a])).await.text().await.unwrap();
-    assert!(again.contains("0 created, 0 updated, 1 skipped"), "{again}");
+    assert!(again.contains("0 oluşturuldu, 0 güncellendi, 1 atlandı"), "{again}");
     let still: i64 = db
         .query_one("SELECT generation FROM engine.workloads WHERE id = $1", &[&id])
         .await
@@ -367,17 +367,17 @@ async fn the_import_is_a_dry_run_until_a_write_token_types_the_words_and_never_w
     let skipped =
         ui.post(&writer, form(&csrf, "import+3", &[&b, &c, "nosuchapplication0000000"])).await;
     let skipped = skipped.text().await.unwrap();
-    assert!(skipped.contains("0 created, 0 updated, 3 skipped"), "{skipped}");
+    assert!(skipped.contains("0 oluşturuldu, 0 güncellendi, 3 atlandı"), "{skipped}");
     assert!(skipped.contains("unsupported_path") && skipped.contains("compose"));
     assert_eq!(row_count(&db, &[b.as_str(), c.as_str()]).await, 0);
 
     // Platform resources are imported only when somebody ticks them.
     let platform = ui.post(&writer, form(&csrf, "import+1", &[&p])).await.text().await.unwrap();
-    assert!(platform.contains("1 created"), "{platform}");
+    assert!(platform.contains("1 oluşturuldu"), "{platform}");
 
     // A nested layout keeps its directory and Dockerfile in the source.
     let nested = ui.post(&writer, form(&csrf, "import+1", &[&l])).await.text().await.unwrap();
-    assert!(nested.contains("1 created"), "{nested}");
+    assert!(nested.contains("1 oluşturuldu"), "{nested}");
     let source: Value = db
         .query_one("SELECT source FROM engine.workloads WHERE id = $1", &[&format!("cf-{l}")])
         .await
@@ -388,7 +388,7 @@ async fn the_import_is_a_dry_run_until_a_write_token_types_the_words_and_never_w
 
     // Static sites keep their publish directory and SPA switch.
     let sites = ui.post(&writer, form(&csrf, "import+2", &[&s, &v])).await.text().await.unwrap();
-    assert!(sites.contains("2 created"), "{sites}");
+    assert!(sites.contains("2 oluşturuldu"), "{sites}");
     for (uuid, publish, spa) in [(&s, "/", None), (&v, "/dist", Some("true"))] {
         let row = db
             .query_one(
@@ -411,8 +411,8 @@ async fn the_import_is_a_dry_run_until_a_write_token_types_the_words_and_never_w
     .await
     .unwrap();
     tokio::time::sleep(Duration::from_secs(6)).await; // a forced refresh is honoured every 5 s
-    let page = ui.page(&writer, "?refresh=1", ">Coolify changed</span>").await;
-    assert!(page.contains("serves traffic now"), "an imported workload that got hosts is flagged");
+    let page = ui.page(&writer, "?refresh=1", ">Coolify tarafı değişti</span>").await;
+    assert!(page.contains("trafik alıyor"), "an imported workload that got hosts is flagged");
     assert!(!page.contains(&format!("value=\"{a}\" checked")), "changed rows are never ticked");
     let port: i32 = db
         .query_one("SELECT port FROM engine.workloads WHERE id = $1", &[&id])
@@ -421,7 +421,7 @@ async fn the_import_is_a_dry_run_until_a_write_token_types_the_words_and_never_w
         .get(0);
     assert_eq!(port, 3000, "looking never updates");
     let patched = ui.post(&writer, form(&csrf, "import+1", &[&a])).await.text().await.unwrap();
-    assert!(patched.contains("0 created, 1 updated"), "{patched}");
+    assert!(patched.contains("0 oluşturuldu, 1 güncellendi"), "{patched}");
     let w = db
         .query_one(
             "SELECT port, replicas, hosts, spec->'limits'->>'memory_mb', spec->>'strategy', generation FROM engine.workloads WHERE id = $1",

@@ -204,7 +204,7 @@ async fn a_read_session_sees_no_buttons_and_the_server_refuses_what_it_posts_any
         let response = env.ui.post(&path, &cookie, Some(&csrf), &fields).await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
         let body = response.text().await.unwrap();
-        assert!(body.contains("lacks the"), "{path}: says why");
+        assert!(body.contains("yetkisi yok"), "{path}: says why");
         assert!(!body.contains(SECRET));
     }
     assert_eq!(env.audit(&name, &format!("/workloads/{id}/actions/stop"), 403).await, 1);
@@ -289,7 +289,7 @@ async fn shadow_workloads_are_read_only_even_for_an_admin_session() {
         let path = format!("/workloads/{id}/{action}");
         let response = env.ui.post(&path, &cookie, Some(&csrf), &fields).await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{action}");
-        assert!(response.text().await.unwrap().contains("shadow-build automation"));
+        assert!(response.text().await.unwrap().contains("deneme derlemesi otomasyonu"));
     }
     let made = env
         .ui
@@ -345,7 +345,7 @@ async fn destructive_buttons_need_the_workload_id_typed_and_work_with_it() {
             )
             .await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{action} {typed:?}");
-            assert!(response.text().await.unwrap().contains("type the workload id"));
+            assert!(response.text().await.unwrap().contains("uygulama kimliğini"));
         }
     }
     let host_change = vec![

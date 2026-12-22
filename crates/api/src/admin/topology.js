@@ -37,10 +37,14 @@
     if (/(^|:)(running|healthy|live)/.test(s)) return 'ok';
     return 'idle';
   }
+  var STATE_WORDS = { running: 'Çalışıyor', restarting: 'Yeniden başlıyor', starting: 'Başlıyor', degraded: 'Bir kısmı çalışıyor',
+    exited: 'Durmuş', stopped: 'Durmuş', paused: 'Duraklatıldı', created: 'Oluşturuldu', removing: 'Siliniyor', dead: 'Ölü', idle: 'Uykuda' };
+  var HEALTH_WORDS = { healthy: 'sağlıklı', unhealthy: 'sağlıksız', starting: 'başlıyor' };
+  var TYPE_WORDS = { application: 'uygulama', database: 'veritabanı', service: 'servis', engine: 'motor', container: 'konteyner', customer: 'müşteri' };
   function label(status) {
     var p = (status || '').split(':');
-    var w = p[0] ? p[0].charAt(0).toUpperCase() + p[0].slice(1) : 'Unknown';
-    return p[1] ? w + ' (' + p[1] + ')' : w;
+    var w = p[0] ? STATE_WORDS[p[0]] || p[0] : 'Bilinmiyor';
+    return p[1] ? w + ' (' + (HEALTH_WORDS[p[1]] || p[1]) + ')' : w;
   }
   var ORDER = { application: 0, engine: 0, service: 1, database: 2, container: 3, edge: -1 };
 
@@ -217,14 +221,14 @@
       c.appendChild(a);
     }
     if (n.owner || n.req != null) {
-      c.appendChild(el('div', 'meta', [n.owner, n.req != null ? n.req + ' req / 24h' : ''].filter(Boolean).join(' · ')));
+      c.appendChild(el('div', 'meta', [n.owner, n.req != null ? n.req + ' istek / 24 saat' : ''].filter(Boolean).join(' · ')));
     }
     if (n.children && n.children.length) {
       var ul = el('ul', 'kids');
       n.children.slice(0, 5).forEach(function (k) {
         var li = el('li'); li.appendChild(dot(k.status)); li.appendChild(el('span', 'mono', k.name)); ul.appendChild(li);
       });
-      if (n.children.length > 5) ul.appendChild(el('li', 'meta', '+' + (n.children.length - 5) + ' more'));
+      if (n.children.length > 5) ul.appendChild(el('li', 'meta', '+' + (n.children.length - 5) + ' tane daha'));
       c.appendChild(ul);
     }
     return c;
@@ -471,7 +475,7 @@
     var u = el('div', 'url mono', sub || ''); u.title = sub || ''; c.appendChild(u);
     return c;
   }
-  var PLATFORM_ORDER = { DeployVera: 0, Coolify: 1, Engine: 2, 'Host helpers': 3 };
+  var PLATFORM_ORDER = { DeployVera: 0, Coolify: 1, Motor: 2, 'Sunucu yardımcıları': 3 };
   function mkCluster(id, z, nodes, lane) {
     var req = 0, dbs = 0;
     nodes.forEach(function (n) { if (n.req) req += n.req; if (n.type === 'database') dbs++; });
@@ -515,9 +519,9 @@
       c.open = !!c.lane || !collapsed[c.id];
       c.items = c.open ? c.nodes.slice().sort(function (a, b) { return a.name.localeCompare(b.name); }) : [];
       nodesById[c.id] = { id: c.id, type: 'customer', name: c.z.name, subtitle: c.z.sub, status: '', req: c.req, link: c.z.link, zone: c.z.id, context: '' };
-      var sub = c.lane ? c.nodes.length + ' items' : c.apps + ' apps' + (c.dbs ? ' \u00b7 ' + c.dbs + ' db' : '') + (c.open ? '' : ' \u00b7 +' + c.nodes.length);
+      var sub = c.lane ? c.nodes.length + ' öğe' : c.apps + ' uygulama' + (c.dbs ? ' \u00b7 ' + c.dbs + ' veritabanı' : '') + (c.open ? '' : ' \u00b7 +' + c.nodes.length);
       var d = mini(c.id, 'customer', c.z.name, (c.z.sub && !c.lane ? c.z.sub + ' \u00b7 ' : '') + sub, c.req);
-      if (!c.lane) { var ch = el('span', 'chev', c.open ? '\u25be' : '\u25b8'); ch.title = c.open ? 'Collapse' : 'Expand'; d.firstChild.insertBefore(ch, d.firstChild.firstChild); }
+      if (!c.lane) { var ch = el('span', 'chev', c.open ? '\u25be' : '\u25b8'); ch.title = c.open ? 'Kapat' : 'Aç'; d.firstChild.insertBefore(ch, d.firstChild.firstChild); }
       d.style.width = CW + 'px'; world.appendChild(d); els.cards[c.id] = d;
       c.items.forEach(function (n) {
         var m = mini(n.id, n.type, n.name, (n.urls && n.urls[0] ? n.urls[0].replace(/^https?:\/\//, '') : n.subtitle) || '', n.req, n.status);
@@ -589,30 +593,30 @@
     if (!n) { panel.hidden = true; return; }
     panel.hidden = false;
     var h = el('div', 'ph'); h.appendChild(el('b', '', n.name));
-    var x = el('button', 'px', '×'); x.type = 'button'; x.setAttribute('aria-label', 'Close'); x.onclick = function () { select(null); };
+    var x = el('button', 'px', '×'); x.type = 'button'; x.setAttribute('aria-label', 'Kapat'); x.onclick = function () { select(null); };
     h.appendChild(x); panel.appendChild(h);
-    var s = el('div', 'pr'); s.appendChild(el('span', 'meta', n.type)); s.appendChild(dot(n.status)); s.appendChild(el('span', '', label(n.status))); panel.appendChild(s);
-    row(panel, 'Details', n.subtitle); row(panel, 'Service', n.service); row(panel, 'Group', n.context); row(panel, 'Owner', n.owner);
-    row(panel, 'Requests 24h', n.req); row(panel, 'Requests 7d', n.req7); row(panel, '5xx 24h', n.err);
+    var s = el('div', 'pr'); s.appendChild(el('span', 'meta', TYPE_WORDS[n.type] || n.type)); s.appendChild(dot(n.status)); s.appendChild(el('span', '', label(n.status))); panel.appendChild(s);
+    row(panel, 'Ayrıntı', n.subtitle); row(panel, 'Servis', n.service); row(panel, 'Grup', n.context); row(panel, 'Sahibi', n.owner);
+    row(panel, 'İstek (24 saat)', n.req); row(panel, 'İstek (7 gün)', n.req7); row(panel, '5xx (24 saat)', n.err);
     (n.urls || []).forEach(function (u) {
       var a = el('a', 'mono', u.replace(/^https?:\/\//, ''));
       if (/^https?:\/\//.test(u)) { a.href = u; a.target = '_blank'; a.rel = 'noopener noreferrer'; }
-      var r = el('div', 'pr'); r.appendChild(el('span', 'meta', 'Domain')); r.appendChild(a); panel.appendChild(r);
+      var r = el('div', 'pr'); r.appendChild(el('span', 'meta', 'Alan adı')); r.appendChild(a); panel.appendChild(r);
     });
     if (n.children && n.children.length) {
-      panel.appendChild(el('div', 'meta', 'Containers'));
+      panel.appendChild(el('div', 'meta', 'Konteynerler'));
       n.children.forEach(function (k) { var r = el('div', 'pr'); r.appendChild(dot(k.status)); r.appendChild(el('span', 'mono', k.name)); panel.appendChild(r); });
     }
     var rel = data.links.filter(related(id));
-    if (n.type === 'database' && !rel.length) panel.appendChild(el('div', 'meta', 'Connected apps: none recorded'));
+    if (n.type === 'database' && !rel.length) panel.appendChild(el('div', 'meta', 'Bağlı uygulama kaydı yok'));
     if (rel.length) {
-      panel.appendChild(el('div', 'meta', 'Links'));
+      panel.appendChild(el('div', 'meta', 'Bağlantılar'));
       rel.forEach(function (l) {
         var o = nodesById[l.source === id ? l.target : l.source]; if (!o) return;
         var b = el('button', 'lk', o.name + (l.via ? ' (' + l.via + ')' : '')); b.type = 'button'; b.onclick = function () { select(o.id); }; panel.appendChild(b);
       });
     }
-    if (n.link) { var open = el('a', 'open', 'Open'); open.href = n.link; panel.appendChild(open); }
+    if (n.link) { var open = el('a', 'open', 'Aç'); open.href = n.link; panel.appendChild(open); }
   }
 
   // ---- input ----

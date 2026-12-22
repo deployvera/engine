@@ -86,21 +86,21 @@ pub fn check(id: &str, allowed: bool, needed: Scope, confirm: Confirm) -> Result
         return refuse(
             StatusCode::FORBIDDEN,
             format!(
-                "{id} belongs to the shadow-build automation and is read-only here; \
-                 the console never changes workloads named {SHADOW_PREFIX}*"
+                "{id} deneme derlemesi otomasyonuna ait, burada salt okunur; \
+                 {SHADOW_PREFIX}* adlı uygulamalar buradan değiştirilmez"
             ),
         );
     }
     if !allowed {
         return refuse(
             StatusCode::FORBIDDEN,
-            format!("this session's token lacks the {} scope", needed.name()),
+            format!("bu oturumun anahtarında {} yetkisi yok", needed.name()),
         );
     }
     match confirm {
         Confirm::Typed(typed) if typed.trim() != id => refuse(
             StatusCode::BAD_REQUEST,
-            format!("confirmation missing: type the workload id ({id}) exactly to continue"),
+            format!("onay eksik: devam etmek için uygulama kimliğini ({id}) aynen yaz"),
         ),
         _ => Ok(()),
     }
@@ -165,7 +165,7 @@ mod tests {
         // Even an admin (allowed) cannot touch shadow-*.
         let shadow = ok("shadow-1", true, Confirm::NotNeeded).unwrap_err();
         assert_eq!(shadow.status, StatusCode::FORBIDDEN);
-        assert!(shadow.why.contains("shadow-build automation"));
+        assert!(shadow.why.contains("deneme derlemesi otomasyonu"));
         assert_eq!(ok("app", false, Confirm::NotNeeded).unwrap_err().status, StatusCode::FORBIDDEN);
         assert_eq!(ok("app", true, Confirm::NotNeeded), Ok(()));
         assert_eq!(ok("app", true, Confirm::Typed("app")), Ok(()));
