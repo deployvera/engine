@@ -23,6 +23,8 @@
 //! - `ENGINE_KEEP_IMAGES` (3), `ENGINE_KEEP_RELEASE_LOGS` (50), `ENGINE_AUDIT_RETENTION_DAYS`
 //!   (365), `ENGINE_BUILD_CACHE_MB` (5120): what is kept; the rest is removed hourly and after
 //!   deploys and builds.
+//! - `ENGINE_MIN_FREE_GB` (15), `ENGINE_WARN_FREE_GB` (25): a build is refused while the Docker root
+//!   has less free space than the first (0: never), and warned about below the second.
 //! - `ENGINE_STUCK_MINUTES` (10): a release job running longer than this is reported once in the
 //!   log (and again when it ends); Docker calls and loop steps are reported after 60 seconds.
 //! - `ENGINE_COMPOSE_POOL` (10.250.0.0/16): IPv4 block the project networks of Compose workloads are

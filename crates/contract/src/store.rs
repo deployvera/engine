@@ -443,7 +443,9 @@ pub async fn get_release(
 }
 
 /// The release a rollback would redeploy: `requested` when given (it must have run before),
-/// otherwise the most recent superseded one.
+/// otherwise the most recent superseded one. A release whose image the pruner removed
+/// (`image_purged_at`) is never offered: asking for it, or having only such releases, gives `None`
+/// here instead of a failed deploy later.
 pub async fn rollback_target(
     client: &Client,
     workload_id: &str,
@@ -452,6 +454,7 @@ pub async fn rollback_target(
     let sql = format!(
         "SELECT {RELEASE_COLUMNS} FROM engine.releases
          WHERE workload_id = $1 AND kind = 'normal' AND COALESCE(image, '') <> ''
+           AND image_purged_at IS NULL
            AND (($2::bigint IS NULL AND status = 'superseded')
              OR ($2::bigint IS NOT NULL AND id = $2 AND status IN ('live', 'superseded')))
          ORDER BY id DESC LIMIT 1"
@@ -649,6 +652,38 @@ pub async fn take_compose_purge(client: &Client, workload_id: &str) -> Result<bo
         .execute("DELETE FROM engine.compose_purge WHERE workload_id = $1", &[&workload_id])
         .await?
         > 0)
+}
+
+/// Stamps a node as seen now and records its disk (`None`: not measurable, stored as unknown).
+/// `false` when there is no such node row.
+pub async fn touch_node(
+    client: &Client,
+    id: &str,
+    disk_total_bytes: Option<i64>,
+    disk_free_bytes: Option<i64>,
+) -> Result<bool, Error> {
+    Ok(client
+        .execute(
+            "UPDATE engine.nodes SET disk_total_bytes = $2, disk_free_bytes = $3, last_seen_at = now()
+             WHERE id = $1",
+            &[&id, &disk_total_bytes, &disk_free_bytes],
+        )
+        .await?
+        > 0)
+}
+
+/// Records that the image tags in `images` were removed from the node: every release that points
+/// at one of them (a restart or rollback release shares its tag with the release it copied) gets
+/// `image_purged_at`, so a rollback is not offered a release that cannot start. Returns the number
+/// of releases marked.
+pub async fn mark_images_purged(client: &Client, images: &[String]) -> Result<u64, Error> {
+    Ok(client
+        .execute(
+            "UPDATE engine.releases SET image_purged_at = now()
+             WHERE image = ANY($1) AND image_purged_at IS NULL",
+            &[&images],
+        )
+        .await?)
 }
 
 /// Releases being built right now. An image that was just built may not be recorded yet, so image

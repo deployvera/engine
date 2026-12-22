@@ -141,6 +141,19 @@ async fn backup_age(dir: &str) -> Option<u64> {
     std::time::SystemTime::now().duration_since(newest?).ok().map(|age| age.as_secs())
 }
 
+/// `df -P -B1` of the Docker root directory (the disk the build guard measures); `None` when
+/// Docker or `df` does not answer, or the root is not a plain absolute path.
+pub async fn docker_root_df() -> Option<String> {
+    let info = run(
+        "docker",
+        &["info", "--format", "{{.ServerVersion}}|{{.DockerRootDir}}"],
+        COMMAND_TIMEOUT,
+    )
+    .await?;
+    let root = parse_docker_info(&info).1?;
+    run("df", &["-P", "-B1", &root], COMMAND_TIMEOUT).await
+}
+
 pub async fn collect() -> Facts {
     let (total, available, swap_total, swap_free) = parse_meminfo(&proc("/proc/meminfo").await);
     let info = run(
