@@ -543,6 +543,8 @@ application (`/workloads/coolify/{uuid}`) asks the DeployVera API to make the ch
   grant that lasts 10 minutes. It is kept only in your session in the engine's memory: not in a
   cookie, the page, the database or a log. Logout, expiry or a `LOCKED` answer drops it. The email
   and code are passed on and not kept.
+  With `DEPLOYVERA_ADMIN_NO_UNLOCK=true` this step is left out ([prod-install.md](prod-install.md));
+  only for a page that the VPN alone can reach.
 - **Controls** (admin scope only): Deploy, Restart, Stop (type the application's name), Start in the
   top bar; branch and auto-deploy under General; add, replace or remove a variable under
   Environment; Roll back under Deployments. Databases and services keep the container switches,

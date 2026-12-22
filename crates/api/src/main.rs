@@ -35,6 +35,8 @@
 //!   lets an admin who unlocks with their platform 2FA code change applications through the
 //!   DeployVera API (`.../admin/unlock` and `.../admin/actions` next to the lookup's `/owners`).
 //!   Unset: no such controls.
+//! - `DEPLOYVERA_ADMIN_NO_UNLOCK=true`: skips that 2FA step. The platform must name the admin it
+//!   acts as (`ENGINE_ADMIN_NO_UNLOCK_USER_ID`). Only where the admin UI is reachable over the VPN alone.
 //! - `COOLIFY_API_URL` (e.g. `http://10.0.1.1:8000/api/v1`), `COOLIFY_READ_TOKEN` (both or neither):
 //!   the read-only Coolify explorer of the admin UI. Use a token with the `read` permission only.
 
@@ -86,7 +88,11 @@ async fn serve() -> Result<(), String> {
             };
             // Changes through the platform: its own secret, next to the lookup address.
             let settings = match std::env::var("DEPLOYVERA_ADMIN_ACTION_TOKEN") {
-                Ok(token) if !token.trim().is_empty() => settings.with_admin_actions(&token)?,
+                Ok(token) if !token.trim().is_empty() => {
+                    let no_unlock = std::env::var("DEPLOYVERA_ADMIN_NO_UNLOCK")
+                        .is_ok_and(|v| v.trim() == "true");
+                    settings.with_admin_actions(&token, no_unlock)?
+                }
                 _ => settings,
             };
             // Optional; a value that is not "lat,lon" stops the start, like the other settings.

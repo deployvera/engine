@@ -127,8 +127,9 @@ impl Settings {
 
     /// Turns changes through the platform on (`DEPLOYVERA_ADMIN_ACTION_TOKEN`); call it after
     /// `with_owner_lookup`, whose address it sits next to.
-    pub fn with_admin_actions(mut self, token: &str) -> Result<Self, String> {
-        self.actions = Some(control::Config::new(self.owners.as_ref(), token)?);
+    /// `no_unlock` (`DEPLOYVERA_ADMIN_NO_UNLOCK`) skips the 2FA step; the platform must allow it.
+    pub fn with_admin_actions(mut self, token: &str, no_unlock: bool) -> Result<Self, String> {
+        self.actions = Some(control::Config::new(self.owners.as_ref(), token, no_unlock)?);
         Ok(self)
     }
 
