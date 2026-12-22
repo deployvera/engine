@@ -158,6 +158,9 @@ value as its `ENGINE_ADMIN_ACTION_TOKEN`. It must differ from the owner lookup t
 `DEPLOYVERA_OWNER_LOOKUP_URL` ending in `/owners`. Unset: no such controls
 ([admin-ui.md](admin-ui.md)).
 
+This file sets no `ENGINE_SECRET_KEY_FILE`, so environment values are stored in clear text until
+step 21. That is enough for the demos, not for a customer.
+
 `ENGINE_SLEEP` is **not** set; `ENGINE_ALLOW_LOCAL_SOURCES` is not set. Plain-text Postgres is
 allowed only because the address is the loopback.
 
@@ -352,7 +355,7 @@ Retention: the newest 30 dumps are kept (a month of daily ones). Change it with
 `systemctl start engine-backup.service`. The laptop test dump of a near-empty schema was 58 KB; the real size is not known yet. The directory is
 on the same disk as the database, so **it is not an off-site copy**.
 
-**The dump holds the workloads' environment variables in clear text.** It is `0600` in a `0700`
+**The dump holds the workloads' environment variables**, in clear text until step 21 is done. It is `0600` in a `0700`
 directory; keep it so, and anything that copies it off this machine must encrypt it first.
 
 **Off-site copy: TODO, not part of this step.** The platform's own backup units and its off-site job
@@ -527,6 +530,57 @@ that was killed at any point (the state file is written before the first change)
 `PATCH /v1/workloads/<id>` with `{"hosts":[],"replicas":0}`. `engine-stop` removes every `engine-cutover-*.yaml` first when `PROXY_DIR`
 is set, so stopping the engine never leaves a host pointing at a stopped edge.
 
+**21. Encrypt the stored environment values (before the first customer database).** Without this step
+the values are in clear text in Postgres. The engine keeps running; the API and the controller are
+restarted once. The order matters: **every engine binary must know the encrypted format before the
+key is set**, because an older one gives the encrypted text to the container as the value.
+
+```sh
+# a. The new binaries are installed and running (step 6, then restart), still without a key.
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:18080/v1/status; echo
+# b. A dump to fall back on. It holds the values in clear text.
+systemctl start engine-backup.service
+# c. The key: root owns it, the engine group may read it.
+test ! -e /etc/engine/secret.key && (umask 077; openssl rand -hex 32 > /etc/engine/secret.key)
+chown root:engine /etc/engine/secret.key; chmod 0640 /etc/engine/secret.key
+```
+
+**d. Copy the key into the password manager now**, not next to the dumps. If it is lost, every
+encrypted value is lost with it.
+
+```sh
+# e. New writes are encrypted from here on.
+echo 'ENGINE_SECRET_KEY_FILE=/etc/engine/secret.key' >> /etc/engine/engine.env
+systemctl restart engine-controller engine-api
+systemctl --no-pager status engine-controller engine-api | grep Active      # an unusable key file stops the start
+# f. The rows that are already there: one transaction, safe to repeat.
+E=$(grep -E '^ENGINE_(DATABASE|SECRET_KEY)' /etc/engine/engine.env | xargs)
+env $E /opt/engine/current/engine-migrate encrypt-secrets      # encrypted N value(s)
+env $E /opt/engine/current/engine-migrate encrypt-secrets      # encrypted 0 value(s): all of them open
+docker exec engine-postgres psql -U engine -d engine -Atc \
+  "select count(*) from engine.workload_env where value not like 'engine-sealed:v1:%'"     # 0
+# g. Drop the old row versions from the table files (a short exclusive lock on each table).
+docker exec engine-postgres psql -U engine -d engine -c 'vacuum full engine.workload_env' \
+  -c 'vacuum full engine.releases' -c 'vacuum full engine.release_credentials'
+# h. The first dump with encrypted values.
+systemctl start engine-backup.service
+```
+
+Then deploy one demo workload that has a variable and check that the app sees it. The dumps made
+before step h still hold clear values: they leave with the retention (30 days) unless you delete
+them. The same goes for Postgres's write-ahead log until it is recycled.
+
+*Going back to a binary without encryption*, in this order:
+
+```sh
+systemctl stop engine-controller engine-api
+E=$(grep -E '^ENGINE_(DATABASE|SECRET_KEY)' /etc/engine/engine.env | xargs)
+env $E /opt/engine/current/engine-migrate decrypt-secrets      # with the new binary and the key
+sed -i '/^ENGINE_SECRET_KEY_FILE=/d' /etc/engine/engine.env
+# point /opt/engine/current at the older release, then:
+systemctl start engine-controller engine-api
+```
+
 ## Expected changes on the server
 
 | Kind | What |
@@ -539,6 +593,7 @@ is set, so stopping the engine never leaves a host pointing at a stopped edge.
 | Firewall and routing | chain `DV_ENGINE_EDGE_IN` and one jump to it at position 1 of INPUT (iptables); step 19 only: chain `ENGINE_HOP_DIVERT` with one jump at position 1 of `mangle/PREROUTING`, `ip rule` preference 5110 (fwmark `0x10000000`) and routing table 1530; nothing else in the firewall changes, no sysctl is written |
 | Transparent client IP (step 19, optional) | `/usr/local/sbin/engine-hop-apply`, `engine-hop-apply.{service,timer}`, `engine-hop.service`, `engine-hop-reload.{path,service}`, `/etc/engine/hop.env`, `/etc/systemd/networkd.conf.d/90-engine-foreign.conf`, `/var/lib/engine/hop/`, `/run/engine-hop/ready`; two lines in `engine.env`; container `engine-hop` (HAProxy, host network, loopback ports 19280/19281); ip rule 5110, table 1530, mangle chain `ENGINE_HOP_DIVERT` |
 | Moving one project (step 20, optional) | `/usr/local/sbin/engine-cutover`, `/etc/engine/cutover.env` (0600), `/var/lib/engine-cutover/<workload>.json` (0600); while a project is moved: one file `engine-cutover-<workload>.yaml` in the proxy's dynamic directory, and on the engine workload `hosts` and `replicas` set. Nothing of the old copy changes |
+| Encrypted values (step 21) | `/etc/engine/secret.key` (0640, `root:engine`) and one line in `engine.env` |
 | Not changed | the platform's database, Coolify, Traefik's own configuration, the rest of the firewall, sysctl, cron, other timers, the proxy's networks |
 
 ## Disk
@@ -573,6 +628,7 @@ might prune what the engine needs (step 4 asks).
 | step 18 | `systemctl disable --now engine-backup.timer`, then `rm /etc/systemd/system/engine-backup.{service,timer} /usr/local/sbin/engine-backup-run`, `rm -r /usr/local/libexec/engine`, `systemctl daemon-reload` (`engine-remove` does all of this); the dumps in `/var/backups/engine` stay unless `engine-remove --delete-data` |
 | step 19 | In this order, engine names only: `systemctl disable --now engine-hop-apply.timer engine-hop-reload.path engine-hop.service`; then `engine-hop-apply remove` (after the timer is gone, so nothing re-adds the rules; it deletes only the rule with the engine's mark and table, the chain `ENGINE_HOP_DIVERT` and its jump, table 1530, the state file); then `docker rm -f engine-hop`; then `rm /etc/systemd/system/engine-hop-apply.{service,timer} /etc/systemd/system/engine-hop.service /etc/systemd/system/engine-hop-reload.{path,service} /usr/local/sbin/engine-hop-apply /etc/systemd/networkd.conf.d/90-engine-foreign.conf`, delete the two `ENGINE_HOP` lines (`ENGINE_HOP`, `ENGINE_HOP_KEY`) from `/etc/engine/engine.env`; then `systemctl daemon-reload` (and restart `engine-edge` if it stays up). `engine-remove` does all of it; `engine-stop` deliberately leaves the host rules in place (they only touch packets with the engine's mark; the hop's units stop with `engine.target`). The pinned `haproxy` image and `/etc/engine/hop.env` (removed with `/etc/engine`) stay until you remove them; without the networkd file networkd's default applies again (it may delete rules it does not manage at its next restart) |
 | step 20, a moved project | `engine-cutover back <workload-id>` (removes the route file, resets the workload, checks the old copy answers); or `rm "$PROXY_DIR/engine-cutover-<id>.yaml"` and PATCH `{"hosts":[],"replicas":0}` |
+| step 21 | the "going back" commands at its end; never delete the key file while encrypted rows exist (`engine-remove` keeps it with the data; `--delete-data` removes both) |
 | a bad Postgres minor | `engine-backup-run backup` first (it dumps with the running container's own image), then recreate `engine-postgres` from the previous digest on the same volume |
 
 ## Measured on the server (first run, 2026-12-21; reported by the operator, not re-measured here)

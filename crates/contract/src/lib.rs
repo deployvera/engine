@@ -7,6 +7,7 @@
 pub mod bind;
 pub mod host;
 pub mod model;
+pub mod secret;
 pub mod store;
 mod tls;
 

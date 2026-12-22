@@ -23,7 +23,7 @@ version are additive (new tables, new nullable or defaulted columns).
 | `engine.workload_env` | Environment variables of a workload; `scope` says runtime, build or both (contract 2, scope in 4) | client | controller |
 | `engine.host_topology` | One row: the controller's sanitized snapshot of every container on the host (jsonb), `collected_at`, and `wanted_until` (set by the API while an admin Host page is open; the controller collects only then) (contract 9) | controller (snapshot), API (`wanted_until`) | API |
 | `engine.container_actions` | The operator's start/stop/restart requests: container, action, token name, `status` (`pending`, `running`, `done`, `failed`, `refused`), detail; never deleted (contract 9) | API (inserts), controller (executes) | API |
-| `engine.release_credentials` | A repository read token for one shadow release, clear text, at most an hour, deleted when the release ends (contract 11) | API | controller |
+| `engine.release_credentials` | A repository read token for one shadow release, encrypted like `workload_env`, at most an hour, deleted when the release ends (contract 11) | API | controller |
 | `engine.coolify_import` | Which Coolify resource the operator copied into which workload: `coolify_uuid`, `kind`, `workload_id` (deleted with the workload), `spec_hash` of the mapped fields, variable *names* only, `imported_at`, `imported_by` (contract 12) | API (admin UI import) | API |
 | `engine.coolify_inventory` | One row: the last successful Coolify answer, allow-listed fields only (jsonb), and `taken_at` (contract 15) | API | API |
 | `engine.compose_purge` | A request to delete the named volumes of a deleted Compose workload's project (`workload_id`, `requested_at`); without a row the volumes are kept (contract 13) | API | controller |
@@ -194,9 +194,12 @@ you change a workload's spec. For a static setup, write `engine.routes` directly
 - A change is a new numbered SQL file; released files are never edited.
 - Within version 1, changes are additive. Removing or repurposing a column needs a new major
   version of the contract and a migration period where both are supported.
-- Secrets never go into these tables in clear text: `spec` carries references, not values.
-  Exception for now: `workload_env` stores values in clear text (the management API never returns
-  them) until an encrypted secret store lands in a later contract version.
+- `spec` carries references to secrets, never values. The values are in `workload_env.value`,
+  `releases.compose` (its `file`) and `release_credentials.git_token`. With `ENGINE_SECRET_KEY_FILE`
+  set they are stored as `engine-sealed:v1:<key id>:<base64>`, without it in clear text. The columns
+  and the schema version are the same in both cases. Read and write them through `contract::store`;
+  a binary older than this format hands the encrypted text on as if it were the value, so run
+  `engine-migrate decrypt-secrets` before going back to one.
 
 ## Known limits
 

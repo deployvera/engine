@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: FSL-1.1-ALv2
 # Removes the engine from this host. Deliberately separate from engine-stop. Keeps the database
-# volume and the dumps unless told otherwise.
+# volume, the dumps and the key of their encrypted values unless told otherwise.
 #   engine-remove [--delete-data]
 # Touches only: the route file, the edge firewall chain DV_ENGINE_EDGE_IN and its jump, engine-*
 # units and slice, the engine user, /opt/engine, /etc/engine, /var/lib/engine, containers named
@@ -39,13 +39,21 @@ docker rm -f engine-caddy engine-postgres 2>/dev/null || true
 sudo -u engine -g docker -H docker buildx rm engine-build 2>/dev/null || true
 images=$(docker image ls --format '{{.Repository}}:{{.Tag}}' 'engine/*')
 [ -z "$images" ] || docker image rm $images 2>/dev/null || true
-rm -rf /opt/engine /etc/engine /var/lib/engine
+rm -rf /opt/engine /var/lib/engine
+key=/etc/engine/secret.key   # step 21: the kept data cannot be read without it
 if [ "${1:-}" = --delete-data ]; then
   docker volume rm engine-pgdata 2>/dev/null || true
-  rm -rf /var/backups/engine
+  rm -rf /var/backups/engine /etc/engine
   echo "data deleted"
 else
   echo "kept: docker volume engine-pgdata and /var/backups/engine (engine-remove --delete-data removes them)"
+  if [ -f "$key" ]; then
+    find /etc/engine -mindepth 1 ! -path "$key" -delete
+    chown root:root "$key"; chmod 0600 "$key"   # the engine group goes away below
+    echo "kept: $key, the key of the encrypted values in that data"
+  else
+    rm -rf /etc/engine
+  fi
 fi
 userdel engine 2>/dev/null || true
 echo "engine removed"
