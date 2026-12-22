@@ -14,7 +14,8 @@
 //!
 //! Why Caddy may be trusted for the client address: it is the first hop, and with no
 //! `trusted_proxies` configured it deletes the `X-Forwarded-For` the client sent and sets its own
-//! (the peer address). The hop reads the last value.
+//! (the peer address). The hop reads the last value. For the same reason `ENGINE_TRUSTED_PROXIES`
+//! (`trusted.rs`) must stay empty while the hop is used; the edge refuses both together.
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
@@ -30,6 +31,9 @@ pub const HEALTH_PATH: &str = "/__engine_hop_health";
 const MIN_KEY_BYTES: usize = 32;
 /// Where HAProxy's container sees the directory the edge writes to.
 const MAP_PATH_IN_CONTAINER: &str = "/usr/local/etc/engine-hop/targets.map";
+/// Not 19180/19181: the platform's own web IP proxy uses those on the same host.
+const DEFAULT_LISTEN: &str = "127.0.0.1:19280";
+const DEFAULT_HEALTH_LISTEN: &str = "127.0.0.1:19281";
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
 const CONFIRM_STEP: Duration = Duration::from_millis(200);
 
@@ -186,7 +190,7 @@ pub fn group(key: &Key, state: &State, upstreams: &[String]) -> Option<Group> {
 /// The hop as seen by the Caddy renderer.
 #[derive(Debug, Clone)]
 pub struct Link {
-    /// Where Caddy dials the hop, e.g. `127.0.0.1:19180`.
+    /// Where Caddy dials the hop, e.g. `127.0.0.1:19280`.
     pub dial: String,
     pub key: Key,
     /// `Some` only while the hop may be used: the host rules are in place and HAProxy runs the
@@ -235,7 +239,7 @@ pub fn render(
 
     let config = format!(
         "# Written by engine-edge; do not edit. Generation {generation}.\n\
-global\n    maxconn 4000\n    log stdout format raw local0 notice\n\n\
+global\n    maxconn 4000\n    # Default is SO_REUSEPORT: another HAProxy could share these ports. A clash must fail instead.\n    noreuseport\n    log stdout format raw local0 notice\n\n\
 defaults\n    mode http\n    log global\n    option dontlognull\n    maxconn 4000\n    \
 timeout connect 5s\n    timeout client 5m\n    timeout server 5m\n    timeout http-request 30s\n    \
 timeout http-keep-alive 60s\n    timeout tunnel 1h\n    \
@@ -305,12 +309,12 @@ impl Settings {
             confirm_timeout: CONFIRM_TIMEOUT,
             listen: checked_listen(
                 "ENGINE_HOP_LISTEN",
-                &get("ENGINE_HOP_LISTEN", "127.0.0.1:19180"),
+                &get("ENGINE_HOP_LISTEN", DEFAULT_LISTEN),
                 Reach::Loopback,
             )?,
             health: checked_listen(
                 "ENGINE_HOP_HEALTH_LISTEN",
-                &get("ENGINE_HOP_HEALTH_LISTEN", "127.0.0.1:19181"),
+                &get("ENGINE_HOP_HEALTH_LISTEN", DEFAULT_HEALTH_LISTEN),
                 Reach::Loopback,
             )?,
         }))
@@ -447,7 +451,7 @@ mod tests {
     }
 
     fn addrs() -> (SocketAddr, SocketAddr) {
-        ("127.0.0.1:19180".parse().unwrap(), "127.0.0.1:19181".parse().unwrap())
+        ("127.0.0.1:19280".parse().unwrap(), "127.0.0.1:19281".parse().unwrap())
     }
 
     #[test]
@@ -562,10 +566,23 @@ mod tests {
         assert!(!config.contains("X-DV-Hop-Dst"), "the target never comes from a request header");
         // transparent source only in the transparent backend
         assert_eq!(config.matches("usesrc").count(), 2);
-        assert!(config.contains("bind 127.0.0.1:19180") && config.contains("bind 127.0.0.1:19181"));
+        assert!(config.contains("bind 127.0.0.1:19280") && config.contains("bind 127.0.0.1:19281"));
         assert!(config.contains(&format!("string \"{generation}\"")));
         assert!(config.contains("http-reuse never"));
+        assert!(config.contains("\n    noreuseport\n"), "no port shared with another HAProxy");
         assert!(!config.contains("0123456789abcdef"), "the key is nowhere in the files");
+    }
+
+    #[test]
+    fn the_default_ports_leave_the_platforms_web_ip_proxy_alone() {
+        for default in [DEFAULT_LISTEN, DEFAULT_HEALTH_LISTEN] {
+            let port = default.parse::<SocketAddr>().unwrap().port();
+            assert!(
+                ![19180, 19181].contains(&port),
+                "{default} is the platform's proxy or health port"
+            );
+        }
+        assert_ne!(DEFAULT_LISTEN, DEFAULT_HEALTH_LISTEN);
     }
 
     #[test]

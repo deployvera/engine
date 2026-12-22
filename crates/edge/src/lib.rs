@@ -9,6 +9,7 @@
 pub mod ask;
 pub mod caddy;
 pub mod hop;
+pub mod trusted;
 pub mod waker;
 
 use ask::Hosts;
@@ -192,6 +193,7 @@ mod tests {
             on_demand_ask: None,
             internal_ca: false,
             hop: None,
+            ..Default::default()
         }
     }
 

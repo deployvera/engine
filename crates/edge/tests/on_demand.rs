@@ -60,6 +60,7 @@ async fn certificates_are_issued_only_for_names_the_routing_table_knows() {
             on_demand_ask: Some(ask_url.clone()),
             internal_ca: true,
             hop: None,
+            ..Default::default()
         },
         hop: None,
         resync: Duration::from_secs(60),
