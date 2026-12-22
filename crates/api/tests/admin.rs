@@ -70,6 +70,10 @@ fn cookie_pair(response: &Response) -> String {
 
 /// Starts the public API (to set data up) and the admin UI on loopback ports.
 async fn start(url: &str) -> (String, Ui) {
+    start_protecting(url, Vec::new()).await
+}
+
+async fn start_protecting(url: &str, protected: Vec<String>) -> (String, Ui) {
     let state = api::AppState::new(url, TOKEN, true).unwrap().with_node_capacity(None, None);
     let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let public_base = format!("http://{}", public.local_addr().unwrap());
@@ -78,7 +82,8 @@ async fn start(url: &str) -> (String, Ui) {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let authority = listener.local_addr().unwrap().to_string();
-    let settings = api::admin::settings(&authority, None).unwrap();
+    let settings =
+        api::admin::settings(&authority, None).unwrap().with_protected_resources(protected);
     let router = api::admin::router(state, &settings);
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let http = Client::builder().redirect(Policy::none()).build().unwrap();
@@ -767,6 +772,36 @@ async fn host_pages_show_the_snapshot_and_actions_are_checked_queued_and_audited
         last = act(&ui, &cookie, Some(&csrf), web, "start", "").await.status();
     }
     assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+
+    // A second admin UI with a protected resource list: the listed one is drawn disabled and
+    // refused, another one is still accepted.
+    let listed = "aaaaaaaaaaaaaaaaaaaa1111";
+    let url = std::env::var("ENGINE_TEST_DATABASE_URL").unwrap();
+    let (_, guarded) = start_protecting(&url, vec![listed.to_owned()]).await;
+    let other = "00aa11bb22cc";
+    let snapshot = Snapshot {
+        containers: vec![
+            host_container(web, "web-app", Kind::CoolifyApp),
+            host_container(other, "other-app", Kind::CoolifyApp),
+        ],
+        ..snapshot
+    };
+    contract::host::snapshot_put(&db, &snapshot).await.unwrap();
+    let second = format!("g{nonce:x}");
+    let token = make_token(&http, &public, &second, json!(["admin"])).await;
+    let cookie = guarded.session(token["token"].as_str().unwrap()).await;
+    let csrf = csrf_of(&guarded.get("/host/actions", Some(&cookie)).await.text().await.unwrap());
+    let page = guarded.get(&format!("/host/c/{web}"), Some(&cookie)).await.text().await.unwrap();
+    assert!(page.contains("part of the platform itself") && !page.contains("value=\"restart\""));
+    let refused = act(&guarded, &cookie, Some(&csrf), web, "restart", "web-app").await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let accepted = act(&guarded, &cookie, Some(&csrf), other, "restart", "other-app").await;
+    assert_eq!(accepted.status(), StatusCode::SEE_OTHER);
+    assert_eq!(action_status(&db, web, &second).await, [("restart".into(), "refused".into())]);
+
+    db.execute("DELETE FROM engine.container_actions WHERE requested_by = $1", &[&second])
+        .await
+        .unwrap();
     db.execute("DELETE FROM engine.container_actions WHERE requested_by = $1", &[&name])
         .await
         .unwrap();

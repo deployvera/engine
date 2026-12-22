@@ -102,11 +102,17 @@ async fn a_busy_host_skips_shadow_builds_and_a_token_never_leaves_its_row() {
                 )
                 .await
                 .unwrap();
-            let skipped =
-                store::enqueue_shadow_with_token(&client, &id, None, None, Some(TOKEN), 3)
-                    .await
-                    .unwrap()
-                    .unwrap();
+            let skipped = store::enqueue_shadow_with_token(
+                &mut contract::connect(&url).await.unwrap(),
+                &id,
+                None,
+                None,
+                Some(TOKEN),
+                3,
+            )
+            .await
+            .unwrap()
+            .unwrap();
             eventually("the shadow build to be skipped", 60, || async {
                 (status(skipped.id).await.status == "skipped_busy").then_some(())
             })
@@ -133,11 +139,17 @@ async fn a_busy_host_skips_shadow_builds_and_a_token_never_leaves_its_row() {
                 )
                 .await
                 .unwrap();
-            let private =
-                store::enqueue_shadow_with_token(&client, &id, None, None, Some(TOKEN), 3)
-                    .await
-                    .unwrap()
-                    .unwrap();
+            let private = store::enqueue_shadow_with_token(
+                &mut contract::connect(&url).await.unwrap(),
+                &id,
+                None,
+                None,
+                Some(TOKEN),
+                3,
+            )
+            .await
+            .unwrap()
+            .unwrap();
             assert_eq!(
                 store::git_token(&client, private.id).await.unwrap().as_deref(),
                 Some(TOKEN)

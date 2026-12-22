@@ -53,7 +53,7 @@ pub async fn build<R: Runtime>(
     let dir = root(ctx, &workload.id).join(release.to_string());
     let _ = tokio::fs::remove_dir_all(&dir).await;
     let outcome =
-        build_in(ctx, workload, spec, (url, git_ref.as_deref().or(source_ref)), &dir, release, log)
+        build_in(ctx, workload, spec, (url, source_ref.or(git_ref.as_deref())), &dir, release, log)
             .await;
     if outcome.is_err() {
         let _ = tokio::fs::remove_dir_all(&dir).await;

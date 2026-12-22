@@ -95,6 +95,10 @@ a workload that a later one with the same id does not share; volumes carry it as
 label. Binaries of version 15 keep working and ignore it. Migrate before starting the new
 controller and API. Rollback notes are in the header of `0016_workload_uid.sql`.
 
+Contract 17 makes `engine.routes.workload_id` a foreign key (`ON DELETE CASCADE`), so a route cannot
+outlive its workload; hand-written routes keep `NULL`. Binaries of version 16 keep working. Rollback
+notes are in the header of `0017_routes_of_workload.sql`.
+
 One writer per table keeps reasoning simple. `instances` has no foreign key to `nodes` on
 purpose: an agent may report before its node is registered.
 

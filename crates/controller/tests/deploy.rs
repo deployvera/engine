@@ -21,8 +21,8 @@ const BROKEN: &str = "FROM busybox\nCMD [\"sh\", \"-c\", \"echo crashing on purp
 
 fn dockerfile(version: u32) -> String {
     format!(
-        "FROM busybox\nRUN mkdir /www && echo version-{version} > /www/index.html\n\
-         CMD [\"sh\", \"-c\", \"exec httpd -f -p $PORT -h /www\"]\n"
+        "FROM busybox\nRUN mkdir -p /www/commit && echo version-{version} > /www/index.html\n\
+         CMD [\"sh\", \"-c\", \"echo $SOURCE_COMMIT > /www/commit/index.html; exec httpd -f -p $PORT -h /www\"]\n"
     )
 }
 
@@ -177,6 +177,9 @@ async fn builds_swaps_survives_a_bad_release_restarts_and_stops() {
             assert!(built.image_digest.as_deref().is_some_and(|d| d.starts_with("sha256:")));
             assert!(built.image_bytes.is_some_and(|bytes| bytes > 0));
             assert_eq!(built.built_node_id.as_deref(), Some("local"));
+            // The app is told which commit it runs, as Coolify does.
+            let told = page(&format!("{first_upstream}/commit")).await;
+            assert_eq!(Some(told.trim()), built.source_ref.as_deref());
 
             // Second release: swapped in, the old container retired, the route moved.
             commit(repo.path(), &dockerfile(2));
@@ -219,6 +222,13 @@ async fn builds_swaps_survives_a_bad_release_restarts_and_stops() {
             .await;
             let restarted = eventually("the route", 30, || upstream_of(&client, &host)).await;
             assert_eq!(page(&restarted).await.trim(), "version-2");
+            let built = store::get_release(&client, &id, second.id).await.unwrap().unwrap();
+            let told = page(&format!("{restarted}/commit")).await;
+            assert_eq!(
+                Some(told.trim()),
+                built.source_ref.as_deref(),
+                "a restart keeps the commit"
+            );
 
             // Stopping removes the containers and the route; deleting leaves nothing behind.
             let stop = WorkloadPatch { replicas: Some(0), ..WorkloadPatch::default() };

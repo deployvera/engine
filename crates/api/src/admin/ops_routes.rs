@@ -16,12 +16,11 @@ use axum::Json;
 use axum::extract::{Extension, Form, Path, Query, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use contract::model::{valid_env_key, valid_workload_id};
+use contract::model::{EnvScope, valid_env_key, valid_workload_id};
 use contract::store;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
 
 /// What the live-log page and a plain read return at most.
 const LOG_TAIL_LINES: u32 = 200;
@@ -278,36 +277,6 @@ pub async fn edit(
     finish(&admin, &me, &id, &path, outcome).await
 }
 
-/// Variables as `(value, scope)` by name. The values live in this map and in the body handed to
-/// `releases::env_replace` only: they are never rendered, logged or put in an error.
-async fn current_env(
-    admin: &Admin,
-    id: &str,
-) -> Result<BTreeMap<String, (String, &'static str)>, ApiError> {
-    let client = admin.app.pool.get().await?;
-    let scopes = store::env_entries(&client, id).await?;
-    let mut values: HashMap<String, String> =
-        store::env_pairs(&client, id).await?.into_iter().collect();
-    values.extend(store::build_pairs(&client, id).await?);
-    Ok(scopes
-        .into_iter()
-        .filter_map(|(key, scope)| values.remove(&key).map(|value| (key, (value, scope.as_str()))))
-        .collect())
-}
-
-async fn replace_env(
-    admin: &Admin,
-    id: &str,
-    vars: BTreeMap<String, (String, &'static str)>,
-) -> Result<(), ApiError> {
-    let vars: serde_json::Map<String, Value> = vars
-        .into_iter()
-        .map(|(key, (value, scope))| (key, json!({ "value": value, "scope": scope })))
-        .collect();
-    let body = Json(typed(json!({ "vars": vars }))?);
-    releases::env_replace(State(admin.app.clone()), Path(id.to_owned()), body).await.map(|_| ())
-}
-
 /// No `Debug`: the value must never reach a log through a derived impl.
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -342,13 +311,11 @@ pub async fn env_set(
         return response;
     }
     let outcome = async {
-        let scope = ["runtime", "build", "both"]
-            .into_iter()
-            .find(|scope| *scope == form.scope)
+        let scope = EnvScope::parse(&form.scope)
             .ok_or_else(|| ApiError::bad_request("scope must be runtime, build or both"))?;
-        let mut vars = current_env(&admin, &id).await?;
-        vars.insert(key.clone(), (form.value.clone(), scope));
-        replace_env(&admin, &id, vars).await?;
+        // Browsers send the line breaks of a text area as CRLF; a key file with those is broken.
+        let value = form.value.replace("\r\n", "\n");
+        releases::env_set_one(&admin.app, &id, key.clone(), value, scope).await?;
         Ok::<_, ApiError>("env_set")
     }
     .await;
@@ -373,11 +340,10 @@ pub async fn env_remove(
         return response;
     }
     let outcome = async {
-        let mut vars = current_env(&admin, &id).await?;
-        if vars.remove(&key).is_none() {
+        let client = admin.app.pool.get().await?;
+        if !store::remove_env_var(&client, &id, &key).await? {
             return Err(ApiError::not_found(format!("{id} has no variable {key:?}")));
         }
-        replace_env(&admin, &id, vars).await?;
         Ok::<_, ApiError>("env_removed")
     }
     .await;

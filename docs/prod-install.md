@@ -147,6 +147,11 @@ echo "API token (once): $TOKEN"
 printf 'PROXY_NETWORK=%s\nPROXY_CONTAINER=%s\nEDGE_PORT=%s\n' "$PROXY_NETWORK" "$PROXY_CONTAINER" "$EDGE_PORT" > /etc/engine/edge-firewall.env
 ```
 
+If the platform's own website or API run as Coolify resources, add
+`ENGINE_PROTECTED_RESOURCES=<uuid>,<uuid>` (their resource uuids) so the admin UI can never start,
+stop or restart them ([admin-ui.md](admin-ui.md)). `engine-api` and `engine-controller` both read
+this file, so one line covers both; with separate environment files, set it in both.
+
 `ENGINE_SLEEP` is **not** set; `ENGINE_ALLOW_LOCAL_SOURCES` is not set. Plain-text Postgres is
 allowed only because the address is the loopback.
 

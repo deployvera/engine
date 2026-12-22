@@ -65,9 +65,11 @@ an architecture question for the founder, not a quiet substitution.
 
 Done in slice 3c (2026-12-20): container logs are capped (three files of 10 MB), images of old
 releases and unused layers are removed (newest three releases per workload are kept), the Docker
-build cache is capped (5 GB by default), old release logs are emptied (newest 50 per workload are
-kept), audit entries expire (a year), every container has a default memory and process limit, and
+build cache is capped (5 GB by default), every container has a default memory and process limit, and
 build tools no longer inherit the controller's environment.
+
+Release logs and audit entries are kept forever unless `ENGINE_KEEP_RELEASE_LOGS` or
+`ENGINE_AUDIT_RETENTION_DAYS` is set.
 
 Still open: the audit and release tables themselves are not partitioned or vacuumed beyond
 Postgres's own autovacuum; the memory numbers above have never been measured (slice 3e); idle

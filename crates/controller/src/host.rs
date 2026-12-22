@@ -300,15 +300,19 @@ pub async fn collect_list(docker: &Docker) -> Result<Vec<Container>, String> {
 
 /// Why this container may not be touched, judged from what Docker says now (name and labels), not
 /// from what the request or the snapshot claimed.
-pub fn refusal(name: &str, labels: Option<&HashMap<String, String>>) -> Option<&'static str> {
+pub fn refusal(
+    name: &str,
+    labels: Option<&HashMap<String, String>>,
+    listed: &[String],
+) -> Option<&'static str> {
     let label = |key: &str| labels.and_then(|labels| labels.get(key));
-    let (kind, _): (Kind, _) = host::classify(
+    let (kind, uuid): (Kind, _) = host::classify(
         name.trim_start_matches('/'),
         label(contract::LABEL_MANAGED).is_some_and(|value| value == "true"),
         label("coolify.managed").is_some(),
         label("coolify.name").map(String::as_str),
     );
-    host::protected_reason(name, kind)
+    host::protected_reason(name, kind, uuid.as_deref(), listed)
 }
 
 enum Outcome {
@@ -317,7 +321,7 @@ enum Outcome {
     Refused(String),
 }
 
-async fn execute(docker: &Docker, row: &host::ActionRow) -> Outcome {
+async fn execute(docker: &Docker, row: &host::ActionRow, listed: &[String]) -> Outcome {
     // Defense in depth: a maintenance action must name the host and a container action a container.
     let maintenance = host::is_maintenance(&row.action);
     if maintenance != (row.container_id == host::MAINTENANCE_TARGET) {
@@ -336,7 +340,7 @@ async fn execute(docker: &Docker, row: &host::ActionRow) -> Outcome {
         };
     let name = info.name.clone().unwrap_or_default();
     let labels = info.config.as_ref().and_then(|config| config.labels.as_ref());
-    if let Some(reason) = refusal(&name, labels) {
+    if let Some(reason) = refusal(&name, labels, listed) {
         return Outcome::Refused(format!("protected: {reason}"));
     }
     let id = info.id.as_deref().unwrap_or(&row.container_id);
@@ -363,11 +367,15 @@ async fn execute(docker: &Docker, row: &host::ActionRow) -> Outcome {
     }
 }
 
-async fn run_actions(client: &tokio_postgres::Client, docker: &Docker) -> Result<(), String> {
+async fn run_actions(
+    client: &tokio_postgres::Client,
+    docker: &Docker,
+    listed: &[String],
+) -> Result<(), String> {
     let rows =
         host::claim_actions(client, ACTIONS_PER_PASS).await.map_err(|error| error.to_string())?;
     for row in rows {
-        let (status, detail) = match execute(docker, &row).await {
+        let (status, detail) = match execute(docker, &row, listed).await {
             Outcome::Done(text) => ("done", text),
             Outcome::Failed(text) => ("failed", text),
             Outcome::Refused(text) => ("refused", text),
@@ -380,7 +388,7 @@ async fn run_actions(client: &tokio_postgres::Client, docker: &Docker) -> Result
     Ok(())
 }
 
-async fn session(database_url: &str) -> Result<(), String> {
+async fn session(database_url: &str, listed: &[String]) -> Result<(), String> {
     let docker = Docker::connect_with_local_defaults().map_err(|error| error.to_string())?;
     let (client, mut notified) = contract::listen(database_url).await?;
     contract::check(&client).await?;
@@ -394,7 +402,7 @@ async fn session(database_url: &str) -> Result<(), String> {
     let (last, _) = host::snapshot_get(&client).await.map_err(|error| error.to_string())?;
     pass.remember(&last.containers);
     loop {
-        run_actions(&client, &docker).await?;
+        run_actions(&client, &docker, listed).await?;
         let looked_at = host::wanted(&client).await.map_err(|error| error.to_string())?;
         if looked_at {
             // Host facts are slower and cost process spawns: once a minute, not every 5 seconds.
@@ -447,9 +455,9 @@ async fn session(database_url: &str) -> Result<(), String> {
 }
 
 /// Never returns: a failed session (no Docker, a lost connection) is logged and started again.
-pub async fn run(database_url: &str) {
+pub async fn run(database_url: &str, listed: &[String]) {
     loop {
-        if let Err(error) = session(database_url).await {
+        if let Err(error) = session(database_url, listed).await {
             eprintln!("host topology stopped: {error}");
         }
         tokio::time::sleep(RETRY_DELAY).await;
@@ -513,12 +521,15 @@ mod tests {
 
     #[test]
     fn the_controller_refuses_protected_containers_by_what_docker_says() {
-        assert!(refusal("/coolify-proxy", None).is_some());
-        assert!(refusal("engine-postgres", None).is_some());
-        assert!(refusal("tailscale-sidecar", None).is_some());
+        assert!(refusal("/coolify-proxy", None, &[]).is_some());
+        assert!(refusal("engine-postgres", None, &[]).is_some());
+        assert!(refusal("tailscale-sidecar", None, &[]).is_some());
         let managed = HashMap::from([(contract::LABEL_MANAGED.to_owned(), "true".to_owned())]);
-        assert!(refusal("w-1", Some(&managed)).is_some(), "engine workload");
-        assert!(refusal("/qwerty0123456789abcdefgh", None).is_none());
+        assert!(refusal("w-1", Some(&managed), &[]).is_some(), "engine workload");
+        assert!(refusal("/qwerty0123456789abcdefgh", None, &[]).is_none());
+        let listed = ["qwerty0123456789abcdefgh".to_owned()];
+        assert!(refusal("/qwerty0123456789abcdefgh-20261221T073657", None, &listed).is_some());
+        assert!(refusal("/zzzzzzzzzzzzzzzzzzzz9999", None, &listed).is_none());
     }
 
     #[test]

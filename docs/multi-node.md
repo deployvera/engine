@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- SPDX-License-Identifier: FSL-1.1-ALv2 -->
 # Decision record: more nodes, a separate build server, and the disk
 
 Status: decided 2026-12-22 on the operator's direction (grow sideways later, build on a separate
@@ -144,7 +144,7 @@ tags.
 | Build cache | One total cap across **all** engine builders, default 5 GiB, enforced after every build and hourly |
 | Local release images | Running image plus the newest 2 releases per workload; older ones leave the node |
 | Image size | Recorded per release; a warning in the release log above 1 GiB |
-| Logs on the node | Container logs 10 MB x 3 (today); release logs 50 per workload; application logs older than that are archived, not kept |
+| Logs on the node | Container logs 10 MB x 3 (today); release logs are kept; older application logs are archived, not kept |
 
 **Cleanup never touches** volumes, an image a container uses, the workload's current release, the
 release before it (the fast rollback), or anything not labelled by the engine.
