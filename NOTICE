@@ -51,7 +51,7 @@ Source:      Natural Earth country polygons, 110m, plus 10m for a few small stat
              and docs/THIRD_PARTY_DATA.md, which state this origin; no generator script for that
              file exists there, so the origin is documented, not reproducible from a script.
 Licence:     Public domain (as stated in the panel repository's docs/THIRD_PARTY_DATA.md);
-             world-atlas, the packaging, is ISC (not re-checked here). Credit is given here anyway.
+             world-atlas, the packaging, is ISC (checked against the npm registry entry, 2026-12-22; Natural Earth's terms page says public domain, same day). Credit is given here anyway.
 Copyright:   none claimed on the Natural Earth data
 Changes:     simplified (0.25 box units), tiny islands dropped, three entries without an ISO
              code merged (Somaliland into SO, Northern Cyprus into CY, Kosovo kept as XK),
