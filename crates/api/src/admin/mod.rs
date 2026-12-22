@@ -14,6 +14,7 @@
 mod access;
 mod appinfo;
 mod canvas;
+mod control;
 mod coolify;
 mod coolify_view;
 mod customers;
@@ -93,6 +94,7 @@ pub struct Settings {
     coolify: Option<coolify::Config>,
     server_location: Option<geomap::Location>,
     protected: Vec<String>,
+    actions: Option<control::Config>,
 }
 
 impl Settings {
@@ -116,6 +118,13 @@ impl Settings {
     pub fn with_protected_resources(mut self, uuids: Vec<String>) -> Self {
         self.protected = uuids;
         self
+    }
+
+    /// Turns changes through the platform on (`DEPLOYVERA_ADMIN_ACTION_TOKEN`); call it after
+    /// `with_owner_lookup`, whose address it sits next to.
+    pub fn with_admin_actions(mut self, token: &str) -> Result<Self, String> {
+        self.actions = Some(control::Config::new(self.owners.as_ref(), token)?);
+        Ok(self)
     }
 
     /// Turns the on-demand owner lookup on (`DEPLOYVERA_OWNER_LOOKUP_URL` and `_TOKEN`); without
@@ -168,6 +177,7 @@ pub fn settings(listen: &str, allowed_hosts: Option<&str>) -> Result<Settings, S
         coolify: None,
         server_location: None,
         protected: Vec::new(),
+        actions: None,
     })
 }
 
@@ -176,6 +186,7 @@ struct Admin {
     app: AppState,
     hosts: Arc<[String]>,
     protected: Arc<[String]>,
+    control: Arc<control::Control>,
     sessions: Arc<Mutex<Sessions>>,
     throttle: Arc<Mutex<Throttle>>,
     owners: Arc<owners::Owners>,
@@ -235,6 +246,7 @@ pub fn router(
         app,
         hosts: settings.hosts.clone().into(),
         protected: settings.protected.clone().into(),
+        control: Arc::new(control::Control::new(settings.actions.clone())),
         sessions: Arc::new(Mutex::new(Sessions::default())),
         throttle: Arc::new(Mutex::new(Throttle::default())),
         owners: Arc::new(owners::Owners::new(settings.owners.clone(), OWNER_LOOKUP_TIMEOUT)),
@@ -273,6 +285,12 @@ pub fn router(
         .route("/import", get(import_routes::import_page).post(import_routes::import_post))
         .route("/workloads", get(inventory_routes::workloads))
         .route("/workloads/coolify/{uuid}", get(resource::coolify_detail))
+        .route("/workloads/coolify/{uuid}/unlock", post(control::unlock))
+        .route("/workloads/coolify/{uuid}/control", post(control::control))
+        .route(
+            "/workloads/coolify/{uuid}/env",
+            post(control::env).layer(DefaultBodyLimit::max(control::ENV_FORM_LIMIT)),
+        )
         .route("/access", get(inventory_routes::access))
         .route("/customers", get(inventory_routes::customers))
         .route("/customers/{code}", get(inventory_routes::customer))
@@ -393,7 +411,14 @@ async fn require_csrf(request: Request, next: Next) -> Response {
         return refused();
     };
     let (parts, body) = request.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, FORM_LIMIT).await else { return refused() };
+    // Only a resource's variable form may be larger than the rest.
+    let path = parts.uri.path();
+    let limit = if path.starts_with("/workloads/coolify/") && path.ends_with("/env") {
+        control::ENV_FORM_LIMIT
+    } else {
+        FORM_LIMIT
+    };
+    let Ok(bytes) = axum::body::to_bytes(body, limit).await else { return refused() };
     if !session::csrf_matches(&csrf, submitted_csrf(&bytes)) {
         return refused();
     }
