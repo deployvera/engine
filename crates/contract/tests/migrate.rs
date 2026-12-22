@@ -32,6 +32,7 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
             "compose_purge",
             "container_actions",
             "coolify_import",
+            "coolify_inventory",
             "heartbeats",
             "host_topology",
             "instances",
@@ -366,4 +367,55 @@ async fn pruned_images_are_marked_and_a_rollback_skips_them() {
     assert!(store::touch_node(&client, "local", None, None).await.unwrap());
     assert!(!store::touch_node(&client, "no-such-node", None, None).await.unwrap());
     assert!(store::delete_workload(&client, &id).await.unwrap());
+}
+
+/// Contract 15 on a database left at version 14, as an installation that upgrades has it.
+#[tokio::test]
+async fn version_fourteen_upgrades_to_the_coolify_inventory() {
+    let Ok(url) = std::env::var("ENGINE_TEST_DATABASE_URL") else {
+        eprintln!("ENGINE_TEST_DATABASE_URL not set, skipped");
+        return;
+    };
+    let admin = contract::connect(&url).await.unwrap();
+    let name = format!("upgrade_{}", std::process::id());
+    admin.batch_execute(&format!("DROP DATABASE IF EXISTS {name}")).await.unwrap();
+    admin.batch_execute(&format!("CREATE DATABASE {name}")).await.unwrap();
+    let (base, query) = url.split_once('?').map_or((url.as_str(), ""), |(b, q)| (b, q));
+    let (server, _) = base.rsplit_once('/').unwrap();
+    let separator = if query.is_empty() { "" } else { "?" };
+    let mut client =
+        contract::connect(&format!("{server}/{name}{separator}{query}")).await.unwrap();
+
+    client
+        .batch_execute(
+            "CREATE SCHEMA engine;
+             CREATE TABLE engine.schema_version (
+                 version    integer PRIMARY KEY,
+                 applied_at timestamptz NOT NULL DEFAULT now());",
+        )
+        .await
+        .unwrap();
+    let mut files: Vec<_> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/schema"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    files.sort();
+    for (version, file) in (1..=14_i32).zip(&files) {
+        client.batch_execute(&std::fs::read_to_string(file).unwrap()).await.unwrap();
+        client
+            .execute("INSERT INTO engine.schema_version (version) VALUES ($1)", &[&version])
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(contract::migrate(&mut client).await.unwrap(), contract::SCHEMA_VERSION);
+    assert!(contract::host::coolify_get(&client).await.unwrap().is_none());
+    for n in [1, 2] {
+        contract::host::coolify_put(&client, &serde_json::json!({ "n": n })).await.unwrap();
+    }
+    let (data, age) = contract::host::coolify_get(&client).await.unwrap().unwrap();
+    assert_eq!(data["n"], 2, "one row, replaced");
+    assert!((0.0..60.0).contains(&age));
+    drop(client);
+    admin.batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)")).await.unwrap();
 }

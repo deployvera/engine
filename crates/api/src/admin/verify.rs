@@ -85,6 +85,15 @@ fn container_states(containers: &[&Container]) -> String {
 }
 
 pub fn findings(input: &Inputs) -> Vec<Finding> {
+    // A stored copy against the live host would report differences that may be long gone.
+    if input.data.restored {
+        return vec![Finding {
+            severity: Severity::Low,
+            resource: "Coolify".to_owned(),
+            link: "/coolify".to_owned(),
+            text: format!("Not checked: only a stored copy of Coolify is in{}.", input.data.age()),
+        }];
+    }
     let mut out = Vec::new();
     let data = input.data;
     let mut by_uuid: HashMap<&str, Vec<&Container>> = HashMap::new();
