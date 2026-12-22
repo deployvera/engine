@@ -280,6 +280,21 @@ file at once**. Before it, validate once more on the server: `ruby -ryaml -e 'YA
 place-route /root/engine-install/engine-demo.yaml "$HELLO_HOST" $CUSTOMERS
 ```
 
+*The visitor's address behind the proxy.* Traefik forwards to Caddy over the private edge address,
+so Caddy sees Traefik as the peer, drops the `X-Forwarded-For` Traefik sent and the app would see
+Traefik's address. If an app must see the visitor (header mode), add to `/etc/engine/engine.env`
+`ENGINE_TRUSTED_PROXIES=<range>`, the private range Traefik reaches the edge from (placeholder:
+`10.0.0.0/8` style; take the real, narrowest range from the proxy network read in step 4, never a
+public one), and restart `engine-edge`. Caddy then believes `X-Forwarded-For` only from that range
+and gives the app exactly `X-Forwarded-For: <visitor>` and `X-Real-IP: <visitor>`; from any other
+peer both are the peer's own address. Default (unset): nobody is trusted, the app sees the peer,
+that is Traefik. Rules: header mode only, **leave it empty when `ENGINE_HOP` is on** (the edge
+refuses both together; the hop acts on the address Caddy reports); `0.0.0.0/0` and `::/0` are always
+refused; wider than `/8` (IPv4) or `/32` (IPv6), and any range that is not private, loopback or
+CGNAT, need `ENGINE_TRUSTED_PROXIES_ALLOW_WIDE=1` (do not set it: the trusted proxy is our own).
+Check with `curl -H 'X-Forwarded-For: 6.6.6.6' https://<demo host>/` on an app that echoes its
+request headers: it must show your address, not `6.6.6.6` and not Traefik's.
+
 Then the second demo host by hand, same eyes: `curl -sS -o /dev/null -w '%{http_code}\n' https://$MCP_HOST/`
 and the three customer hosts once more. To remove it at any time: `rm "$PROXY_DIR/engine-demo.yaml"`.
 
@@ -354,8 +369,8 @@ does not need it.
 
 *Topology.* The hop trusts the address Caddy sees as the visitor, which is right only while Caddy
 is the first hop (see the box above). Behind another proxy (the demo's Traefik in front of the
-edge) do not enable the mode, or first decide which proxy ranges Caddy may trust
-(`trusted_proxies`, not part of this change; a test asserts it is not set).
+edge) do not enable the mode: `ENGINE_TRUSTED_PROXIES` (step 16) is for header mode only, and the
+edge refuses to start with both set.
 
 *Preflight (read only, before anything is installed).* Write down what each prints:
 

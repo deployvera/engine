@@ -14,7 +14,8 @@
 //!
 //! Why Caddy may be trusted for the client address: it is the first hop, and with no
 //! `trusted_proxies` configured it deletes the `X-Forwarded-For` the client sent and sets its own
-//! (the peer address). The hop reads the last value.
+//! (the peer address). The hop reads the last value. For the same reason `ENGINE_TRUSTED_PROXIES`
+//! (`trusted.rs`) must stay empty while the hop is used; the edge refuses both together.
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
