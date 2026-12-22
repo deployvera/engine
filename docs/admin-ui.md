@@ -545,7 +545,7 @@ application (`/workloads/coolify/{uuid}`) asks the DeployVera API to make the ch
 - **Answers.** Each change is one request; while one runs, another for the same application is
   refused. If no answer arrives in 20 seconds the page says the result is unknown: check
   Deployments before trying again. Nothing is retried by itself.
-- Every attempt is a row of the audit log (`/coolify/<uuid>/<action>` and the outcome). Ten a
+- Every attempt is a row of the audit log (`/coolify/<uuid>/<action>` and the outcome). Thirty a
   minute per token, unlock tries included. Resources in `ENGINE_PROTECTED_RESOURCES` take none.
 
 The API side: `POST .../admin/unlock` and `.../admin/actions` next to the lookup's `/owners` URL,
