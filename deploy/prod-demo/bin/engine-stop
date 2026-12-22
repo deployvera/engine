@@ -13,6 +13,9 @@
 # remove`, takes them away.
 set -eu
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+# Hosts moved by bin/engine-cutover go back to their old copy first: a route file must never point at a stopped edge.
+if [ -n "${PROXY_DIR:-}" ]; then rm -f "$PROXY_DIR"/engine-cutover-*.yaml
+elif ls /var/lib/engine-cutover/*.json >/dev/null 2>&1; then echo "WARNING: engine-cutover state exists but PROXY_DIR is not set: remove the engine-cutover-*.yaml route files by hand" >&2; fi
 systemctl stop engine.target || true
 # The firewall rule, its timer and units go too (a restart reinstalls them: step 14 of
 # docs/prod-install.md). The timer is stopped first, so nothing recreates the chain.
