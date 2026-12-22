@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# The transparent hop: HAProxy in the host network, listening on loopback only. engine-edge writes
+# its configuration (haproxy.cfg and targets.map in /var/lib/engine/hop) and this unit reloads on
+# every change (engine-hop-reload.path). The image is pinned by digest in /etc/engine/hop.env
+# (ENGINE_HOP_IMAGE=haproxy@sha256:...). It does not start before the edge has written a
+# configuration. Root inside the container with only NET_ADMIN (IP_TRANSPARENT) and
+# DAC_READ_SEARCH (read the 0640 files of the engine user), read-only root file system.
+[Unit]
+Description=Engine transparent hop (HAProxy)
+PartOf=engine.target
+After=docker.service
+Requires=docker.service
+ConditionPathExists=/var/lib/engine/hop/haproxy.cfg
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/engine/hop.env
+ExecStartPre=-/usr/bin/docker rm -f engine-hop
+ExecStart=/usr/bin/docker run --rm --name engine-hop \
+  --network host --user 0:0 --cap-drop ALL --cap-add NET_ADMIN --cap-add DAC_READ_SEARCH \
+  --read-only --tmpfs /tmp:size=8m --security-opt no-new-privileges \
+  --pids-limit 256 --memory 512m --log-driver journald \
+  -v /var/lib/engine/hop:/usr/local/etc/engine-hop:ro \
+  ${ENGINE_HOP_IMAGE} haproxy -W -db -f /usr/local/etc/engine-hop/haproxy.cfg
+# A new configuration is loaded without dropping connections (the master starts new workers and
+# the old ones finish theirs). A broken configuration keeps the old one running; the edge notices
+# that the hop does not report the new generation and serves 503 for the transparent hosts.
+ExecReload=/usr/bin/docker kill --signal HUP engine-hop
+ExecStop=/usr/bin/docker stop -t 10 engine-hop
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=engine.target

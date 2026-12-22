@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: FSL-1.1-ALv2
 # Starting, stopping or enabling this target starts, stops or enables the three daemons; the
 # services themselves are not enabled one by one. Postgres and Caddy are containers with
 # `--restart unless-stopped`; the daemons retry until they answer.

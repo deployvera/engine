@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! What the controller needs from a container runtime, and the Docker implementation.
 //!
 //! The trait exists so the swap logic can be tested without Docker and so a remote node (an agent
@@ -7,8 +7,9 @@
 use bollard::Docker;
 use bollard::errors::Error as DockerError;
 use bollard::models::{
-    ContainerCreateBody, ContainerSummaryStateEnum, HostConfig, HostConfigLogConfig,
-    NetworkCreateRequest, PortBinding, RestartPolicy, RestartPolicyNameEnum,
+    ContainerCreateBody, ContainerInspectResponse, ContainerSummaryNetworkSettings,
+    ContainerSummaryStateEnum, HostConfig, HostConfigLogConfig, NetworkCreateRequest, PortBinding,
+    RestartPolicy, RestartPolicyNameEnum,
 };
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectContainerOptions,
@@ -16,13 +17,13 @@ use bollard::query_parameters::{
     LogsOptionsBuilder, RemoveContainerOptionsBuilder, RemoveImageOptions, StartContainerOptions,
     StopContainerOptionsBuilder,
 };
-use contract::model::is_engine_image;
+use contract::model::{ClientIpMode, is_engine_image};
 use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 // Marks containers the engine created; everything else on the host is left alone.
-pub use contract::{LABEL_MANAGED, LABEL_RELEASE, LABEL_WORKLOAD};
+pub use contract::{LABEL_COMPOSE, LABEL_MANAGED, LABEL_RELEASE, LABEL_WORKLOAD};
 
 /// Containers publish their port on the loopback address only; the edge runs on the same host.
 const HOST_ADDRESS: &str = "127.0.0.1";
@@ -76,6 +77,28 @@ pub struct ContainerSpec {
     pub user: Option<String>,
 }
 
+/// A container of a Compose workload's project. These are not [`Instance`]s: they carry no
+/// `engine.managed` label, so the single-container logic (swap, leftovers, orphans) never sees them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposeContainer {
+    pub id: String,
+    pub workload: String,
+    pub release: i64,
+    /// The Compose service (`com.docker.compose.service`).
+    pub service: String,
+    pub running: bool,
+    /// Address on the edge network; only routed services have one.
+    pub edge_ip: Option<String>,
+}
+
+/// An image the engine will run: a reference that cannot move, and the local image id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedImage {
+    /// `repository@sha256:...` for a registry image, the tag itself for an image built here.
+    pub reference: String,
+    pub id: String,
+}
+
 /// A container the engine manages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instance {
@@ -85,11 +108,23 @@ pub struct Instance {
     pub running: bool,
     /// Port published on the host's loopback address.
     pub host_port: Option<u16>,
+    /// `ip:port` of the container on the `engine` network (what the transparent hop dials).
+    pub address: Option<String>,
 }
 
 impl Instance {
     pub fn upstream(&self) -> Option<String> {
         self.host_port.map(|port| format!("{HOST_ADDRESS}:{port}"))
+    }
+
+    /// The address the workload's routes point at. A transparent workload is routed to the
+    /// container's own address; without one it keeps the loopback upstream, which the edge
+    /// refuses for a transparent route (503, fail closed) rather than serving it as header mode.
+    pub fn route_upstream(&self, mode: ClientIpMode) -> Option<String> {
+        match mode {
+            ClientIpMode::Transparent => self.address.clone().or_else(|| self.upstream()),
+            ClientIpMode::Header => self.upstream(),
+        }
     }
 }
 
@@ -142,6 +177,22 @@ pub trait Runtime {
     /// Removes one image tag (and the layers only it used); succeeds when it is already gone.
     async fn remove_image(&self, _image: &str) -> Result<(), String> {
         Ok(())
+    }
+    /// Makes sure the shared edge network exists (Compose declares it as external).
+    async fn ensure_edge_network(&self) -> Result<(), String> {
+        Ok(())
+    }
+    /// Every container of a Compose workload, running or not.
+    async fn compose_containers(&self) -> Result<Vec<ComposeContainer>, String> {
+        Ok(Vec::new())
+    }
+    /// Pulls the image when it is not here and returns what it resolved to.
+    async fn pin_image(&self, _image: &str) -> Result<PinnedImage, String> {
+        Err("this runtime has no images".into())
+    }
+    /// `(network name, subnet)` of every Docker network, to cut a free subnet for a new project.
+    async fn network_subnets(&self) -> Result<Vec<(String, String)>, String> {
+        Ok(Vec::new())
     }
 }
 
@@ -277,11 +328,40 @@ impl DockerRuntime {
         }
     }
 
-    async fn published_port(&self, id: &str, key: &str) -> Option<u16> {
-        let info = self.docker.inspect_container(id, None::<InspectContainerOptions>).await.ok()?;
-        let bindings = info.network_settings?.ports?.get(key)?.clone()?;
-        bindings.into_iter().find_map(|binding| binding.host_port?.parse().ok())
+    /// The published loopback port and the address on the `engine` network of a container.
+    async fn published(&self, id: &str) -> (Option<u16>, Option<String>) {
+        match self.docker.inspect_container(id, None::<InspectContainerOptions>).await {
+            Ok(info) => published_of(&info),
+            Err(_) => (None, None),
+        }
     }
+}
+
+/// The container's IPv4 address on the `engine` network.
+fn address_on_network(settings: &Option<ContainerSummaryNetworkSettings>) -> Option<String> {
+    let endpoint = settings.as_ref()?.networks.as_ref()?.get(NETWORK)?;
+    endpoint.ip_address.clone().filter(|ip| !ip.is_empty())
+}
+
+/// Host port and `ip:container-port` of the first published port of an inspected container. The
+/// port of an address comes from the container's side of the binding.
+fn published_of(info: &ContainerInspectResponse) -> (Option<u16>, Option<String>) {
+    let Some(settings) = info.network_settings.as_ref() else { return (None, None) };
+    let Some((key, host_port)) = settings.ports.iter().flatten().find_map(|(key, bindings)| {
+        let host_port =
+            bindings.iter().flatten().find_map(|b| b.host_port.as_ref()?.parse().ok())?;
+        Some((key, host_port))
+    }) else {
+        return (None, None);
+    };
+    let ip = settings
+        .networks
+        .as_ref()
+        .and_then(|networks| networks.get(NETWORK))
+        .and_then(|endpoint| endpoint.ip_address.clone())
+        .filter(|ip| !ip.is_empty());
+    let container_port = key.split('/').next().and_then(|port| port.parse::<u16>().ok());
+    (Some(host_port), ip.zip(container_port).map(|(ip, port)| format!("{ip}:{port}")))
 }
 
 impl Runtime for DockerRuntime {
@@ -345,13 +425,14 @@ impl Runtime for DockerRuntime {
             let _ = self.remove(&created.id).await;
             return Err(format!("starting container: {error}"));
         }
-        let host_port = self.published_port(&created.id, &key).await;
+        let (host_port, address) = self.published(&created.id).await;
         Ok(Instance {
             id: created.id,
             workload: spec.workload.clone(),
             release: spec.release,
             running: true,
             host_port,
+            address,
         })
     }
 
@@ -388,15 +469,8 @@ impl Runtime for DockerRuntime {
             .inspect_container(&instance.id, None::<InspectContainerOptions>)
             .await
             .map_err(describe)?;
-        let host_port = info
-            .network_settings
-            .and_then(|settings| settings.ports)
-            .into_iter()
-            .flatten()
-            .filter_map(|(_, bindings)| bindings)
-            .flatten()
-            .find_map(|binding| binding.host_port?.parse().ok());
-        Ok(Instance { running: true, host_port, ..instance.clone() })
+        let (host_port, address) = published_of(&info);
+        Ok(Instance { running: true, host_port, address, ..instance.clone() })
     }
 
     async fn inbound_connections(&self, id: &str, port: u16) -> Result<usize, String> {
@@ -431,16 +505,19 @@ impl Runtime for DockerRuntime {
             .into_iter()
             .filter_map(|container| {
                 let labels = container.labels?;
+                let published = container
+                    .ports
+                    .as_ref()
+                    .and_then(|ports| ports.iter().find(|port| port.public_port.is_some()));
                 Some(Instance {
                     id: container.id?,
                     workload: labels.get(LABEL_WORKLOAD)?.clone(),
                     release: labels.get(LABEL_RELEASE)?.parse().ok()?,
                     running: matches!(container.state, Some(ContainerSummaryStateEnum::RUNNING)),
-                    host_port: container
-                        .ports
-                        .unwrap_or_default()
-                        .iter()
-                        .find_map(|port| port.public_port),
+                    host_port: published.and_then(|port| port.public_port),
+                    address: published
+                        .zip(address_on_network(&container.network_settings))
+                        .map(|(port, ip)| format!("{ip}:{}", port.private_port)),
                 })
             })
             .collect())
@@ -473,6 +550,69 @@ impl Runtime for DockerRuntime {
             text.push_str(&output.to_string());
         }
         text
+    }
+
+    async fn ensure_edge_network(&self) -> Result<(), String> {
+        self.ensure_network().await
+    }
+
+    async fn compose_containers(&self) -> Result<Vec<ComposeContainer>, String> {
+        let filters = HashMap::from([("label", vec![format!("{LABEL_COMPOSE}=true")])]);
+        let options = ListContainersOptionsBuilder::default().all(true).filters(&filters).build();
+        let containers = self.docker.list_containers(Some(options)).await.map_err(describe)?;
+        Ok(containers
+            .into_iter()
+            .filter_map(|container| {
+                let labels = container.labels?;
+                let edge_ip = container
+                    .network_settings
+                    .and_then(|settings| settings.networks)
+                    .and_then(|networks| networks.get(NETWORK).cloned())
+                    .and_then(|endpoint| endpoint.ip_address)
+                    .filter(|ip| !ip.is_empty());
+                Some(ComposeContainer {
+                    id: container.id?,
+                    workload: labels.get(LABEL_WORKLOAD)?.clone(),
+                    release: labels.get(LABEL_RELEASE)?.parse().ok()?,
+                    service: labels.get("com.docker.compose.service")?.clone(),
+                    running: matches!(container.state, Some(ContainerSummaryStateEnum::RUNNING)),
+                    edge_ip,
+                })
+            })
+            .collect())
+    }
+
+    async fn pin_image(&self, image: &str) -> Result<PinnedImage, String> {
+        self.ensure_image(image).await?;
+        let info = self
+            .docker
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await
+            .map_err(describe)?;
+        let id = info.id.ok_or("the image has no id")?;
+        let reference = if image.contains('@') || is_engine_image(image) {
+            image.to_owned()
+        } else {
+            let repository = image.rsplit_once(':').filter(|(_, tag)| !tag.contains('/'));
+            let repository = repository.map_or(image, |(name, _)| name);
+            let digests = info.repo_digests.unwrap_or_default();
+            let pinned =
+                digests.iter().find(|digest| digest.starts_with(&format!("{repository}@")));
+            pinned.or(digests.first()).cloned().unwrap_or_else(|| image.to_owned())
+        };
+        Ok(PinnedImage { reference, id })
+    }
+
+    async fn network_subnets(&self) -> Result<Vec<(String, String)>, String> {
+        let networks = self.docker.list_networks(None).await.map_err(describe)?;
+        Ok(networks
+            .into_iter()
+            .flat_map(|network| {
+                let name = network.name.unwrap_or_default();
+                let configs = network.ipam.and_then(|ipam| ipam.config).unwrap_or_default();
+                configs.into_iter().filter_map(move |config| Some((name.clone(), config.subnet?)))
+            })
+            .collect())
     }
 
     async fn image_size(&self, image: &str) -> Result<u64, String> {

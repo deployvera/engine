@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Reload benchmark: how long Caddy takes to load the routing table at realistic sizes, and
 //! how many requests a reload costs. Needs `ENGINE_TEST_CADDY_ADMIN_URL` (CI sets it) and Caddy on
 //! the host network. The numbers are printed (`cargo test -p edge --test reload -- --nocapture`);
@@ -25,6 +25,7 @@ fn options() -> Options {
         automatic_https: false,
         on_demand_ask: None,
         internal_ca: false,
+        hop: None,
     }
 }
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The operator console against a real Postgres (`ENGINE_TEST_DATABASE_URL`): a read session
 //! cannot act, a missing CSRF token is refused, `shadow-*` workloads are untouchable, destructive
 //! buttons need the workload id typed, environment values never come back in any body, and every

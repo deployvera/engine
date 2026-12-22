@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: FSL-1.1-ALv2
 # Step 16 of docs/prod-install.md, on the server, as root: puts the rendered route file into the
 # reverse proxy's file-provider directory, checks that nothing else changed, and removes the file
 # again at the first sign of trouble.

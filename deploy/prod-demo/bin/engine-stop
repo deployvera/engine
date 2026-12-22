@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: FSL-1.1-ALv2
 # Stops everything the engine runs on this host, in order, and keeps all data. Removes the edge
 # firewall chain, its jump and its units (the proxy then cannot reach the edge, which is stopped anyway).
 #   engine-stop [--remove-route]

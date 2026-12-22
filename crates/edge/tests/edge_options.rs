@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The edge options of a workload (`spec.edge`) reach exactly the routes of that workload, from the
 //! database to the Caddy document (`ENGINE_TEST_DATABASE_URL`; CI sets it).
 
@@ -64,6 +64,7 @@ async fn only_the_hosts_of_a_workload_with_edge_options_get_them() {
         automatic_https: false,
         on_demand_ask: None,
         internal_ca: false,
+        hop: None,
     };
     let (document, skipped) = caddy::render(&routes, &options);
     assert!(!skipped.iter().any(|host| host.contains("edge-opts")));

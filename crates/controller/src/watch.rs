@@ -1,10 +1,10 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! A stall must not be silent. The controller runs on one thread, so one call that never returns
 //! (a Docker request, a database read) freezes every job without an error. [`watched`] wraps such
 //! a call: when it runs longer than a limit, one line says what is waiting and for how long, and
 //! another says when it ended. Nothing is cancelled or retried; this only makes the wait visible.
 
-use crate::runtime::{ContainerSpec, Instance, Runtime};
+use crate::runtime::{ComposeContainer, ContainerSpec, Instance, PinnedImage, Runtime};
 use std::collections::HashSet;
 use std::fmt::Display;
 use std::future::Future;
@@ -85,6 +85,19 @@ impl<R: Runtime> Runtime for Watched<R> {
     async fn remove_image(&self, image: &str) -> Result<(), String> {
         watched(format!("docker removal of image {image}"), SLOW_CALL, self.0.remove_image(image))
             .await
+    }
+    async fn ensure_edge_network(&self) -> Result<(), String> {
+        watched("docker network check", SLOW_CALL, self.0.ensure_edge_network()).await
+    }
+    async fn compose_containers(&self) -> Result<Vec<ComposeContainer>, String> {
+        watched("docker list of the Compose containers", SLOW_CALL, self.0.compose_containers())
+            .await
+    }
+    async fn pin_image(&self, image: &str) -> Result<PinnedImage, String> {
+        watched(format!("docker pull of {image}"), SLOW_CALL, self.0.pin_image(image)).await
+    }
+    async fn network_subnets(&self) -> Result<Vec<(String, String)>, String> {
+        watched("docker list of networks", SLOW_CALL, self.0.network_subnets()).await
     }
 }
 

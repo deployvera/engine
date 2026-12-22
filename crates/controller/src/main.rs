@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! `engine-controller`: builds, deploys and keeps running the workloads of the engine schema on
 //! this machine's Docker.
 //!
@@ -25,6 +25,9 @@
 //!   deploys and builds.
 //! - `ENGINE_STUCK_MINUTES` (10): a release job running longer than this is reported once in the
 //!   log (and again when it ends); Docker calls and loop steps are reported after 60 seconds.
+//! - `ENGINE_COMPOSE_POOL` (10.250.0.0/16): IPv4 block the project networks of Compose workloads are
+//!   cut from, one /27 each; `ENGINE_COMPOSE_IMAGE` (docker:29-cli): image whose `docker compose`
+//!   reads a repository's Compose file in a sandbox (pin it by digest).
 //! - `ENGINE_ALLOW_LOCAL_SOURCES=true`: accept `file://` repositories (local trials only).
 
 use controller::config::Config;

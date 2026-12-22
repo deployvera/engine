@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Sets up and verifies the host rules of the transparent client IP (apply.sh). Started by the
+# timer next to it; also runnable by hand. Install apply.sh as /usr/local/sbin/engine-hop-apply.
+[Unit]
+Description=Host rules for the engine's transparent client IP
+PartOf=engine.target
+After=docker.service network-online.target
+Wants=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/engine/hop.env
+ExecStart=/usr/local/sbin/engine-hop-apply
+TimeoutStartSec=60

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Scale to zero, edge side (docs/scale-to-zero.md), behind `ENGINE_SLEEP=true`. With the flag off
 //! none of this runs: no listener, no extra query, no change to the Caddy configuration.
 //!
@@ -227,6 +227,8 @@ impl Waker {
         for route in &mut routes {
             if entries.get(&route.host.to_ascii_lowercase()).is_some_and(|entry| entry.asleep) {
                 route.upstreams = vec![self.0.addr.clone()];
+                // The waker is a local service, not a container: it is served directly.
+                route.client_ip = Default::default();
             }
         }
         self.replace(entries);

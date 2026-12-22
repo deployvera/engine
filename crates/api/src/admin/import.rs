@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The manual "Import from Coolify" page, pure part: what a Coolify application would become as
 //! an engine workload, whether it was imported before, and the page that shows it. Nothing here
 //! touches the network or the database (`import_routes.rs` does), and nothing is ever written to

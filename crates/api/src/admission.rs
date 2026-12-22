@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Per-node admission: a workload that would push the memory limits of a node's running
 //! workloads past the node's capacity is refused with 409 instead of being started and killed by
 //! the kernel later.

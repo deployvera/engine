@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: AGPL-3.0-only
+-- SPDX-License-Identifier: FSL-1.1-ALv2
 -- Engine schema contract, version 9: host topology and container actions (docs/admin-ui.md).
 -- Additive only: two new tables, nothing existing is touched, so older binaries keep working.
 --

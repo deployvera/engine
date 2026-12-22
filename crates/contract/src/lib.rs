@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The Postgres schema contract between the engine's components and its clients.
 //!
 //! The tables are documented in `docs/schema.md`. This crate ships the numbered SQL files,
@@ -16,7 +16,7 @@ use tokio_postgres::{Client, Error};
 
 /// Schema version this build of the engine expects. Newer schemas are accepted: within one
 /// contract version changes are additive.
-pub const SCHEMA_VERSION: i32 = 12;
+pub const SCHEMA_VERSION: i32 = 13;
 
 /// Channel that fires on every change of `engine.routes`.
 pub const ROUTES_CHANNEL: &str = "engine_routes";
@@ -26,6 +26,8 @@ pub const ROUTES_CHANNEL: &str = "engine_routes";
 pub const LABEL_MANAGED: &str = "engine.managed";
 pub const LABEL_WORKLOAD: &str = "engine.workload";
 pub const LABEL_RELEASE: &str = "engine.release";
+/// On every container of a Compose workload (which has no `engine.managed` label).
+pub const LABEL_COMPOSE: &str = "engine.compose";
 
 /// Channel that fires when the controller has new work (workload changes, new releases).
 pub const WORK_CHANNEL: &str = "engine_work";
@@ -43,6 +45,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (10, include_str!("../schema/0010_host_maintenance.sql")),
     (11, include_str!("../schema/0011_shadow_compare.sql")),
     (12, include_str!("../schema/0012_coolify_import.sql")),
+    (13, include_str!("../schema/0013_compose.sql")),
 ];
 
 /// Arbitrary constant: serializes concurrent `migrate` calls.

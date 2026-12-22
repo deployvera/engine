@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: AGPL-3.0-only
+-- SPDX-License-Identifier: FSL-1.1-ALv2
 -- Engine schema contract, version 5: liveness of the components.
 -- Additive only. Each long-running component upserts its own row every time it finishes a pass
 -- (at most every few seconds), so "is the controller alive" is one read, not a guess.

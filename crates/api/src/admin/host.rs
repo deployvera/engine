@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The Host pages: every container on the server (from the controller's snapshot), grouped on a
 //! board by network, by owner kind or by DeployVera customer, plus the operator's start / stop /
 //! restart requests and their history. The API never touches Docker: it reads the snapshot the

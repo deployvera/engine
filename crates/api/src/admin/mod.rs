@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The operator's admin UI: read-only HTML pages on a second listener of this daemon, meant for
 //! the VPN address only (`ENGINE_ADMIN_LISTEN`; unset means no listener and no cost).
 //!
@@ -11,10 +11,12 @@
 //! every request that changes anything must carry the session's CSRF token (`require_csrf`).
 //! Design: `docs/admin-ui.md`.
 
+mod access;
 mod canvas;
 mod coolify;
 mod coolify_view;
 mod customers;
+mod geomap;
 mod host;
 mod host_routes;
 mod import;
@@ -84,6 +86,7 @@ pub struct Settings {
     hosts: Vec<String>,
     owners: Option<owners::Config>,
     coolify: Option<coolify::Config>,
+    server_location: Option<geomap::Location>,
 }
 
 impl Settings {
@@ -94,6 +97,12 @@ impl Settings {
     /// Turns the read-only Coolify explorer on (`COOLIFY_API_URL`, `COOLIFY_READ_TOKEN`).
     pub fn with_coolify(mut self, url: &str, token: &str) -> Result<Self, String> {
         self.coolify = Some(coolify::Config::new(url, token)?);
+        Ok(self)
+    }
+
+    /// Where the server stands (`ENGINE_SERVER_LOCATION=lat,lon`), for the lines on the Erişim map.
+    pub fn with_server_location(mut self, value: &str) -> Result<Self, String> {
+        self.server_location = Some(geomap::Location::parse(value)?);
         Ok(self)
     }
 
@@ -140,7 +149,7 @@ pub fn settings(listen: &str, allowed_hosts: Option<&str>) -> Result<Settings, S
         }
         hosts.push(entry.to_ascii_lowercase());
     }
-    Ok(Settings { listen, hosts, owners: None, coolify: None })
+    Ok(Settings { listen, hosts, owners: None, coolify: None, server_location: None })
 }
 
 #[derive(Clone)]
@@ -152,6 +161,7 @@ struct Admin {
     owners: Arc<owners::Owners>,
     coolify: Arc<coolify::Coolify>,
     traffic: Arc<traffic::Traffic>,
+    server_location: Option<geomap::Location>,
 }
 
 /// A std mutex, never held across an await point.
@@ -207,6 +217,7 @@ pub fn router(
         traffic: Arc::new(traffic::Traffic::new(
             settings.owners.as_ref().and_then(|config| config.sibling("traffic")),
         )),
+        server_location: settings.server_location,
     };
     // Warm the Coolify cache once, in the background, so the first click after a start is instant.
     if tokio::runtime::Handle::try_current().is_ok() {

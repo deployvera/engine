@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Runs against a real Postgres when `ENGINE_TEST_DATABASE_URL` is set (CI sets it).
 
 use contract::model::Spec;
@@ -29,6 +29,7 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
         [
             "api_tokens",
             "audit_log",
+            "compose_purge",
             "container_actions",
             "coolify_import",
             "heartbeats",
@@ -43,6 +44,17 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
             "workloads"
         ]
     );
+
+    let compose: i64 = client
+        .query_one(
+            "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'engine'
+               AND table_name = 'releases' AND column_name = 'compose'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(compose, 1, "contract 13 adds releases.compose");
 
     let columns = client
         .query(

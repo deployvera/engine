@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The Workloads table (engine workloads and every Coolify application, database and service in
-//! one list), the Coolify resource detail page and the Erişim (access map) page. Pure functions
+//! one list) and the Coolify resource detail page. Pure functions
 //! over data the handlers already fetched; every text goes through `esc`, and Coolify data only
 //! arrives allow-listed (see `coolify::pick`), so no secret can be drawn here.
 
@@ -485,106 +485,13 @@ pub fn flag(code: &str) -> String {
     }
 }
 
-fn bar(value: u64, max: u64) -> String {
+pub(super) fn bar(value: u64, max: u64) -> String {
     let pct = (value * 100).checked_div(max).unwrap_or(0);
     format!("<span class=\"hbar\"><i style=\"width:{pct}%\"></i></span>")
 }
 
-fn rate(part: u64, whole: u64) -> String {
-    if whole == 0 { "-".to_owned() } else { format!("{:.1}%", part as f64 * 100.0 / whole as f64) }
-}
-
-/// The access map: totals, countries as bars, the busiest resources and a per-customer roll-up.
-pub fn access_page(
-    days: u32,
-    report: &Report,
-    data: &Data,
-    owners: &HashMap<String, Owner>,
-) -> String {
-    let mut out = String::from("<div class=\"tabs\">");
-    for d in super::traffic::RANGES {
-        let label = if d == 1 { "24 h".to_owned() } else { format!("{d} d") };
-        let on = if d == days { " class=\"on\"" } else { "" };
-        let _ = write!(out, "<a{on} href=\"/access?days={d}\">{label}</a>");
-    }
-    out.push_str("</div>");
-    let _ = write!(
-        out,
-        "<p>{} requests \u{b7} {} unique IPs</p>",
-        report.totals.requests, report.totals.unique_ips
-    );
-    let max = report.totals.countries.iter().map(|c| c.1).max().unwrap_or(0);
-    out.push_str("<h2>Countries</h2><table>");
-    for (code, requests) in &report.totals.countries {
-        let _ = write!(
-            out,
-            "<tr><td>{} {}</td><td>{}</td><td>{}</td></tr>",
-            flag(code),
-            esc(code),
-            requests,
-            bar(*requests, max)
-        );
-    }
-    out.push_str("</table>");
-    let names: HashMap<&str, (&str, &str)> = data
-        .applications
-        .iter()
-        .map(|i| ("app", i))
-        .chain(data.services.iter().map(|i| ("service", i)))
-        .filter_map(|(kind, i)| Some((i.get("uuid")?.as_str(), (i.get("name")?.as_str(), kind))))
-        .collect();
-    let mut ranked: Vec<(&String, &Stat)> = report.traffic.iter().collect();
-    ranked.sort_by(|a, b| b.1.requests.cmp(&a.1.requests).then_with(|| a.0.cmp(b.0)));
-    let top = ranked.first().map_or(0, |r| r.1.requests);
-    out.push_str("<h2>Busiest resources</h2><table><tr><th>Resource</th><th>Owner</th><th>Requests</th><th></th><th>4xx</th><th>5xx</th><th>Avg</th><th>Last request</th></tr>");
-    for (uuid, s) in ranked.iter().take(20) {
-        let (name, kind) = names.get(uuid.as_str()).copied().unwrap_or((uuid.as_str(), "?"));
-        let owner = owners.get(*uuid).map_or("-".to_owned(), |o| o.customer.clone());
-        let _ = write!(
-            out,
-            "<tr><td><a class=\"mono\" href=\"/workloads/coolify/{}\">{}</a> <span class=\"meta\">{}</span></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.0} ms</td><td class=\"meta\">{}</td></tr>",
-            esc(uuid),
-            esc(name),
-            kind,
-            esc(&owner),
-            s.requests,
-            bar(s.requests, top),
-            rate(s.s4xx, s.requests),
-            rate(s.s5xx, s.requests),
-            s.avg_ms,
-            esc(s.last_request_at.as_deref().unwrap_or("-"))
-        );
-    }
-    out.push_str("</table>");
-    let mut by_customer: HashMap<String, (u64, u64, u64)> = HashMap::new();
-    for (uuid, s) in &report.traffic {
-        let customer =
-            owners.get(uuid).map_or_else(|| "sahibi bilinmiyor".to_owned(), |o| o.customer.clone());
-        let e = by_customer.entry(customer).or_default();
-        e.0 += s.requests;
-        e.1 += s.s4xx;
-        e.2 += s.s5xx;
-    }
-    let mut customers: Vec<_> = by_customer.into_iter().collect();
-    customers.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
-    let cmax = customers.first().map_or(0, |c| c.1.0);
-    out.push_str("<h2>By customer</h2><table><tr><th>Customer</th><th>Requests</th><th></th><th>4xx</th><th>5xx</th></tr>");
-    for (customer, (requests, s4, s5)) in customers.iter().take(50) {
-        let _ = write!(
-            out,
-            "<tr><td>{}</td><td>{requests}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            esc(customer),
-            bar(*requests, cmax),
-            rate(*s4, *requests),
-            rate(*s5, *requests)
-        );
-    }
-    out.push_str("</table>");
-    out
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::admin::coolify::{APPLICATION, DATABASE, DEPLOYMENT, pick};
     use contract::host::{Container, Kind};
@@ -592,7 +499,7 @@ mod tests {
     const A: &str = "aaaaaaaaaaaaaaaaaaaa1111";
     const D: &str = "bbbbbbbbbbbbbbbbbbbb2222";
 
-    fn data() -> Data {
+    pub(crate) fn data() -> Data {
         Data {
             applications: vec![pick(
                 &serde_json::json!({"uuid": A, "name": "shop <b>", "fqdn": "https://a.example.com,https://b.example.com",
@@ -639,7 +546,7 @@ mod tests {
         }
     }
 
-    fn owners() -> HashMap<String, Owner> {
+    pub(crate) fn owners() -> HashMap<String, Owner> {
         HashMap::from([(
             A.to_owned(),
             Owner {
@@ -654,7 +561,7 @@ mod tests {
         )])
     }
 
-    fn report() -> Report {
+    pub(crate) fn report() -> Report {
         let mut r = Report::default();
         r.traffic.insert(
             A.to_owned(),
@@ -766,23 +673,6 @@ mod tests {
         assert!(html.contains("<td>200</td>") && html.contains("not available"));
         assert!(!html.contains("KEY-SECRET") && !html.contains("pw@") && !html.contains("<b>"));
         assert!(coolify_detail("nope", &data(), &snap, None, &[], 0).is_none());
-    }
-
-    #[test]
-    fn the_access_page_has_countries_resources_and_a_customer_rollup() {
-        let html = access_page(7, &report(), &data(), &owners());
-        assert!(
-            html.contains("\u{1f1f9}\u{1f1f7}") && html.contains("\u{1f310}"),
-            "flag and globe"
-        );
-        assert!(
-            html.contains("class=\"on\" href=\"/access?days=7\"")
-                && html.contains("shop &lt;b&gt;")
-        );
-        assert!(html.contains("5.0%") && html.contains("1.0%"), "4xx and 5xx rates");
-        assert!(html.contains("By customer") && html.contains("DV-1"));
-        assert_eq!(flag("TR"), "\u{1f1f9}\u{1f1f7}");
-        assert_eq!(flag("<b>"), "\u{1f310}");
     }
 
     #[test]

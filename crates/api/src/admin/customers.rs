@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Customers as a first-class view: the `/customers` index, one customer's page (containers,
 //! Coolify resources with clickable domains, traffic) and the global `/search`. A customer is
 //! whatever the owner lookup says (`Owner::customer`); everything else is joined to it by the

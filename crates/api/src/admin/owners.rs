@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Which DeployVera customer a Coolify resource belongs to, asked of the DeployVera API on demand.
 //!
 //! The engine has no access to the platform's database and keeps no copy of it: when a topology

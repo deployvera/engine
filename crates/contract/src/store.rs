@@ -1,8 +1,9 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Queries every client of the contract needs: workloads, releases and environment variables.
 //! The controller's own bookkeeping (build state, routes) lives in the controller crate.
 
 use crate::model::{EnvScope, EnvVar, Release, Source, Spec, Workload};
+use std::collections::HashSet;
 use std::fmt;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, Row};
@@ -520,6 +521,97 @@ pub async fn images_to_keep(
         )
         .await?;
     Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
+/// Queues a release that runs what an earlier release of the same workload ran (a restart or a
+/// rollback of a Compose workload): the image marker and the pinned Compose file are copied, so
+/// nothing is built. `None` when `from` has no Compose file.
+pub async fn enqueue_compose_copy(
+    client: &Client,
+    workload_id: &str,
+    from: i64,
+    origin: &str,
+) -> Result<Option<Release>, Error> {
+    let sql = format!(
+        "INSERT INTO engine.releases (workload_id, status, source_ref, image, compose)
+         SELECT workload_id, 'built', $3, image, compose FROM engine.releases
+         WHERE id = $2 AND workload_id = $1 AND compose IS NOT NULL
+         RETURNING {RELEASE_COLUMNS}"
+    );
+    let row = client.query_opt(&sql, &[&workload_id, &from, &origin]).await?;
+    Ok(row.map(|row| to_release(&row, None)))
+}
+
+/// The pinned Compose file of a release (see `0013_compose.sql`).
+pub async fn release_compose(
+    client: &Client,
+    release_id: i64,
+) -> Result<Option<serde_json::Value>, Error> {
+    let row = client
+        .query_opt("SELECT compose FROM engine.releases WHERE id = $1", &[&release_id])
+        .await?;
+    Ok(row.and_then(|row| row.get(0)))
+}
+
+pub async fn set_release_compose(
+    client: &Client,
+    release_id: i64,
+    compose: &serde_json::Value,
+) -> Result<(), Error> {
+    client
+        .execute("UPDATE engine.releases SET compose = $2 WHERE id = $1", &[&release_id, compose])
+        .await?;
+    Ok(())
+}
+
+/// Image references and `(workload, checkout id)` pairs that cleanup must leave alone.
+pub type ComposeKeep = (HashSet<String>, HashSet<(String, String)>);
+
+/// Image tags and checkout ids of the Compose releases that must survive cleanup: the newest
+/// `keep` of each workload (a rollback needs both) and each workload's live release. Checkouts
+/// come as `(workload, checkout id)`.
+pub async fn compose_to_keep(client: &Client, keep: i64) -> Result<ComposeKeep, Error> {
+    let rows = client
+        .query(
+            "SELECT workload_id, compose FROM (
+                 SELECT workload_id, compose,
+                        row_number() OVER (PARTITION BY workload_id ORDER BY id DESC) AS rank
+                 FROM engine.releases WHERE kind = 'normal' AND compose IS NOT NULL
+             ) recent WHERE rank <= $1
+             UNION SELECT r.workload_id, r.compose FROM engine.releases r
+                 JOIN engine.workloads w ON w.current_release = r.id AND r.compose IS NOT NULL",
+            &[&keep],
+        )
+        .await?;
+    let (mut images, mut checkouts) = (HashSet::new(), HashSet::new());
+    for row in rows {
+        let (workload, compose): (String, serde_json::Value) = (row.get(0), row.get(1));
+        for service in compose["images"].as_object().into_iter().flat_map(|map| map.values()) {
+            images.extend(service["ref"].as_str().map(str::to_owned));
+        }
+        checkouts.extend(compose["checkout"].as_str().map(|id| (workload.clone(), id.to_owned())));
+    }
+    Ok((images, checkouts))
+}
+
+/// Asks the controller to delete the volumes of the workload's project once it is deleted.
+pub async fn request_compose_purge(client: &Client, workload_id: &str) -> Result<(), Error> {
+    client
+        .execute(
+            "INSERT INTO engine.compose_purge (workload_id) VALUES ($1)
+             ON CONFLICT (workload_id) DO UPDATE SET requested_at = now()",
+            &[&workload_id],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Whether a purge was requested; the request is consumed.
+pub async fn take_compose_purge(client: &Client, workload_id: &str) -> Result<bool, Error> {
+    Ok(client
+        .execute("DELETE FROM engine.compose_purge WHERE workload_id = $1", &[&workload_id])
+        .await?
+        > 0)
 }
 
 /// Releases being built right now. An image that was just built may not be recorded yet, so image

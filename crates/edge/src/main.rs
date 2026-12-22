@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! `engine-edge`: keeps Caddy's configuration in line with the `engine.routes` table.
 //!
 //! Configuration (environment):
@@ -12,6 +12,12 @@
 //!   Caddy asks it before requesting a certificate; loopback only (anything else is refused at
 //!   start-up, as is a non-loopback `ENGINE_CADDY_ADMIN_URL`).
 //! - `ENGINE_EDGE_RESYNC_SECS`: safety-net resync and heartbeat interval (default 60).
+//! - `ENGINE_HOP=true`: the transparent hop for workloads with `spec.client_ip_mode =
+//!   "transparent"` (docs/prod-install.md, `ops/transparent-ip/`). Needs `ENGINE_HOP_KEY` (32+
+//!   characters, a secret). Optional: `ENGINE_HOP_DIR` (default `/var/lib/engine/hop`),
+//!   `ENGINE_HOP_STATE` (`/run/engine-hop/ready`), `ENGINE_HOP_STATE_MAX_AGE_SECS` (300),
+//!   `ENGINE_HOP_LISTEN` (`127.0.0.1:19180`), `ENGINE_HOP_HEALTH_LISTEN` (`127.0.0.1:19181`);
+//!   loopback only. Off: transparent routes answer 503.
 //! - `ENGINE_SLEEP=true`: scale to zero (docs/scale-to-zero.md). Off by default; when off, no
 //!   listener is opened and nothing else changes. `ENGINE_WAKER_LISTEN`: where the waker listens
 //!   (default `127.0.0.1:9124`, loopback only).
@@ -57,6 +63,13 @@ async fn main() {
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|seconds| *seconds > 0)
         .unwrap_or(60);
+    let hop = match edge::hop::Settings::from_env() {
+        Ok(settings) => settings,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    };
     let config = Config {
         database_url,
         admin_url,
@@ -65,7 +78,9 @@ async fn main() {
             automatic_https,
             on_demand_ask: on_demand.then(|| format!("http://{ask_listen}/ask")),
             internal_ca: false,
+            hop: None,
         },
+        hop,
         resync: Duration::from_secs(resync),
     };
     let hosts = Hosts::default();

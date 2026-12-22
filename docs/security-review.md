@@ -33,6 +33,7 @@ learn secrets from build output.
 | Logs and audit | Can a customer read another's logs; can logs hold secrets? | The API's `read` scope can read every workload's logs by design (the panel enforces ownership); builds mask secrets | A token has no per-workload restriction yet. The panel's API must be the only holder of tokens; per-workload scopes are a possible later change |
 | Certificate permission endpoint | Can a stranger make the edge request certificates for names that are not ours? Can the endpoint be abused? | Ask for registered, unregistered, wildcard-child and missing names (done, unit and CI tests) | Answers 200 only for a name with a valid route; unauthenticated by necessity (Caddy cannot send a token), reveals one bit, listens on loopback by default. **Closed 2026-12-21:** `engine-edge` refuses to start when `ENGINE_EDGE_ASK_LISTEN` is not a loopback address |
 | Backups | Do backups leak the environment variables? Do they restore? | Backup mode, restore rehearsal (CI) | Dumps are owner-only, contain `workload_env` in clear text; the off-site copy must be encrypted by the operator's tooling (documented, **not enforced** by the script) |
+| Transparent client IP (`spec.client_ip_mode`, hop) | Can a visitor or a tenant make a container see an address of their choice, or aim the hop at another tenant's container, the host or the database? Does a missing host rule ever serve traffic in the weaker mode? | `hop.rs` and `caddy.rs` unit tests (token over the exact target set, constant-time verify, a changed port or replica set fails; only IPv4 addresses of the `engine` subnet other than the gateway are targets; the HAProxy file has fixed servers and never reads a target from a request; Caddy document has no `trusted_proxies`; no usable hop renders 503, never the header-mode upstream); `ops/transparent-ip/tests/e2e.sh` against real HAProxy, ip rule, mangle chain and a namespace (spoofed `X-Forwarded-For` and chains, missing, unknown and doubled tokens, 24 parallel visitors, rules removed) | Caddy is the first hop and, with no trusted proxies, replaces `X-Forwarded-For` with the peer address; the hop reads the last value. Caddy sets `X-DV-Hop-Sig` (replacing a client's), an HMAC-SHA256 of the route's sorted container addresses keyed by `ENGINE_HOP_KEY` (edge only, never logged, absent from Caddy's JSON and from HAProxy's files); HAProxy maps token to a backend with fixed servers, so even a leaked token reaches only that route's containers, and the hop listens on loopback only (tenant containers cannot reach the host's loopback). Routes come from `engine.routes` (written by the controller, not by a tenant). Host rules are verified by a root timer, the edge ignores a state file older than five minutes and waits until the hop reports the generation it just wrote. **Open:** the mode is only as trustworthy as "Caddy is the first hop" (do not enable it behind another proxy); `ENGINE_HOP_KEY` rotation means a restart of the edge; HAProxy runs as root inside its container with `NET_ADMIN` and `DAC_READ_SEARCH`; any local root or `NET_ADMIN` process can still forge sources; a tenant's own app can of course log whatever it likes; the tokens in `targets.map` are readable by root and the engine user only (mode 0640), not secrets against them; IPv6 and private-network visitors are served through the host's address; the systemd units and the path-triggered reload are not rehearsed here |
 | Admin UI (planned, 3h) | Can anyone off the VPN reach it? Can a page in the operator's browser act on it? | Listener bound to the tailnet address only, no route in the public edge (test: the edge's route table and Caddy config never mention it); requests with a foreign `Host` or `Origin` refused; token in a header, no cookies | **Design only.** Risks to close when it exists: DNS rebinding and cross-site requests from a browser on the VPN, a token in the page, UI actions missing from the audit log |
 | Shadow builds (3f engine side done, 3g planned) | What does a build of a customer's repository read and keep? Can it start anything? | Build only, never run; build-time variables only, no runtime environment; copies of build variables cleaned after the report; builds on the limited builder | **Engine side built (3f), unreviewed.** Private repositories: a per-release read token (https only, at most one hour) is kept in `engine.release_credentials`, in clear text like `workload_env` (a documented exception: it is the one place, never on a release row, never returned, deleted when the release ends or is skipped, expired rows never read); git receives it only through a credential helper that reads `$ENGINE_GIT_TOKEN` (no URL, no argument, no file), it is masked in git's output, and tests assert it is in no release field, log or error. Still open: the platform must mint tokens scoped read-only to one repository; Needs the build-time variables and git access of real projects on the server: scope per project, retention of the copies, and a switch that turns the hook off |
 | Runtime token (`read`/`deploy`/`write`, private listener) | What can the token the DeployVera API uses to run customer apps do if it leaks? Can it touch platform workloads? | `runtime_scope.rs`: admin and bootstrap tokens get 403 on the private listener; a write token works on `dv-*` and gets 403 on `demo-*`, `shadow-*`, `cf-*` for every route that names a workload (existing or not) and for creating a non-`dv-` id; the list is filtered to `dv-*`; tokens, audit and the shadow report are 403; the loopback listener is unchanged | Blast radius: deploy, change, env and delete of `dv-*` workloads (all customer apps, not one tenant: the API is the tenant boundary) and creating new `dv-*` workloads (bounded by node admission). Platform workloads are unreachable from a container. **Open:** the marker is the name prefix, so `dv-*` is reserved for the API; the token has no per-customer scope, so a leak exposes every customer app's environment variables (`GET .../env` returns keys only, `PUT` replaces them); the loopback listener still accepts the same token for every workload, so keep it off the API container's reach (firewall) |
@@ -74,6 +75,62 @@ scrubbing, secrets off command lines, error bodies, Caddy JSON generation, the b
 Not checked: Docker, Postgres and Caddy runtime behaviour, dependency CVEs, the agent and scheduler
 crates. The earlier line "request body size limit: to review" is covered: axum's default JSON limit
 of 2 MB applies.
+
+## Compose workloads
+
+A repository's Compose file is the most powerful input the engine takes (Coolify applies no deny
+list: `privileged`, the Docker socket or host mounts run as written). The engine never runs the
+file it was given.
+
+1. **Resolve in a sandbox.** `docker compose config --format json` runs in a throwaway
+   `docker:29-cli` container: no network, all capabilities dropped, `no-new-privileges`, non-root,
+   read-only root, memory and PID limits, and it sees only a copy of the checkout streamed in as a
+   tar (without `.git`). `include`, `extends` and `env_file` can therefore read the repository and
+   nothing else on the host (for example the controller's database password). Interpolation
+   variables are the workload's runtime variables, passed through a private env file (mode 0600,
+   deleted afterwards), never a command line. Symbolic links that leave the tree are refused first.
+2. **Validate the resolved model against an allowlist** (`controller/src/compose_policy.rs`),
+   because anchors, `extends` and `${VAR}` can turn a safe-looking field unsafe. Every problem is
+   reported, naming the service and the key; unknown keys are refused.
+3. **Run only the engine's file** (`engine.compose.json`, mode 0600, project `dv-<id>`).
+
+*Accepted:* top level `name`, `services`, `networks` (the project's own plain bridge only),
+`volumes` (named, prefixed by the project, no driver or driver options) and `x-*`; per service
+`image` (a registry reference, never `engine/*` or a local id), `build` (`context` inside the
+checkout, `dockerfile`, `args`, `target`, `network` none or default), `command`, `entrypoint`,
+`working_dir`, `user`, `hostname`, `domainname`, `tty`, `stdin_open`, `read_only`, `stop_signal`,
+`stop_grace_period`, `platform`, `environment`, `expose`, `healthcheck`, `depends_on`, `volumes`
+(relative bind mounts inside the checkout, project named volumes, tmpfs up to 256 MiB), `tmpfs`,
+`labels` (not `com.docker.compose.*` or `engine.*`), `networks` (aliases only), `network_mode`
+(`none`, or `service:<sibling>`), `security_opt` (only `no-new-privileges`), `mem_limit`,
+`mem_reservation`, `shm_size`, `cpu_shares`, `cpus`, `pids_limit`, `scale` (1) and
+`deploy.resources.limits|reservations` (`cpus`, `memory`) with `replicas` 1.
+
+*Refused unless empty or false:* `privileged`, `cap_add`, `devices`, `device_cgroup_rules`,
+`gpus` and device reservations, `pid`/`uts`/`userns_mode`, `ipc`/`cgroup` other than private or
+shareable, `network_mode` of the host or another container, `sysctls`, `cgroup_parent`, `runtime`,
+`storage_opt`, `container_name`, `links`, `external_links`, `extends`, `env_file` (already inlined by
+Compose), `provider`, `post_start`, `pre_stop`, `use_api_socket`, `secrets`, `configs`,
+`volumes_from`, `extra_hosts`, `dns`, `ulimits`, `group_add`, `oom_kill_disable`, `oom_score_adj`,
+`mac_address`; published ports (`published`, `host_ip`); the Docker socket or any bind mount
+outside the checkout (and `.git`); `bind.propagation`, image and other mount types; external
+networks, volumes, secrets and configs; volume drivers; remote or outside build contexts,
+`additional_contexts`, build `secrets` and `ssh`; top-level `include`, `secrets`, `configs`,
+`models`.
+
+*Injected on every service (overriding the file):* `cap_drop: [ALL]` with `CHOWN`, `DAC_OVERRIDE`,
+`FOWNER`, `SETGID`, `SETUID`, `NET_BIND_SERVICE` added back, `no-new-privileges`, `init`, a PID
+limit, a memory limit (the workload's limit split between the services, else the engine default;
+a service may ask for less, never more; no swap), CPU limit, `restart: unless-stopped`,
+`json-file` logging 10 MB x 3, and the labels `engine.compose`, `engine.workload`,
+`engine.release`. Compose containers carry no `engine.managed` label, so the single-container
+logic never touches them.
+
+Open risks: the in-place deploy is not health-gated blue/green; the pinned file holds interpolated
+values in `releases.compose` (same sensitivity as `workload_env`); the sandbox image is pulled by
+tag unless `ENGINE_COMPOSE_IMAGE` pins a digest; admission counts a Compose workload once, not per
+service; bind-mounted data lives in per-release checkouts (use named volumes); the Docker socket
+is still the controller's, so a Docker or Compose parsing bug is not covered by the allowlist.
 
 ## How the review closes
 

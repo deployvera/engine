@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Handlers of the Host pages. Everything that changes anything is a `POST` on the signed-in
 //! router, so the session and the CSRF layer cover it; the API only queues the request, the
 //! controller (which has Docker) executes it.

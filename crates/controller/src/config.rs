@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 
 use builder::{DEFAULT_RAILPACK_FRONTEND, Tools};
 use std::path::PathBuf;
@@ -25,6 +25,10 @@ pub struct Policy {
     /// A shadow build is skipped (`skipped_busy`) while the host's one-minute load average is above
     /// this (`ENGINE_SHADOW_MAX_LOAD`); 0 turns the check off. Default: 70% of the CPUs.
     pub shadow_max_load: f64,
+    /// Address block the project networks of Compose workloads are cut from, one /27 each
+    /// (`ENGINE_COMPOSE_POOL`, a /16 to /24 IPv4 block that nothing else on the host uses). Docker's
+    /// own default pools hold only a few hundred networks, so the engine draws from its own.
+    pub compose_pool: String,
 }
 
 impl Default for Policy {
@@ -39,6 +43,7 @@ impl Default for Policy {
             housekeeping: Duration::from_secs(3600),
             stuck_after: Duration::from_secs(10 * 60),
             shadow_max_load: 0.0,
+            compose_pool: "10.250.0.0/16".into(),
         }
     }
 }
@@ -164,6 +169,8 @@ impl Config {
                 .filter(|mb| *mb > 0),
             default_cpus: limit::<f64>("ENGINE_BUILD_CPUS", "a number of CPUs")?
                 .filter(|cpus| cpus.is_finite() && *cpus > 0.0),
+            compose_image: std::env::var("ENGINE_COMPOSE_IMAGE")
+                .unwrap_or_else(|_| builder::DEFAULT_COMPOSE_IMAGE.into()),
             allow_local_sources: std::env::var("ENGINE_ALLOW_LOCAL_SOURCES").as_deref()
                 == Ok("true"),
         };
@@ -180,7 +187,9 @@ impl Config {
             housekeeping: defaults.housekeeping,
             stuck_after: Duration::from_secs(number("ENGINE_STUCK_MINUTES", 10)?.max(1) * 60),
             shadow_max_load: shadow_max_load()?,
+            compose_pool: std::env::var("ENGINE_COMPOSE_POOL").unwrap_or(defaults.compose_pool),
         };
+        crate::compose::pool_range(&policy.compose_pool)?;
         Ok(Self {
             database_url,
             work_dir,

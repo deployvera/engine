@@ -3,9 +3,9 @@
 Thanks for helping. The project is early; open an issue first to discuss anything larger than a
 small fix.
 
-The engine is licensed AGPL-3.0-only. By contributing you agree that your contribution is
-licensed under the same terms. Every source file starts with
-`// SPDX-License-Identifier: AGPL-3.0-only` (`-- ...` in SQL); new files need it too.
+The engine is licensed FSL-1.1-ALv2 (source-available, see [LICENSE](LICENSE)). Outside code contributions
+are not merged until a contributor agreement exists; issues are welcome. Every source file starts with
+`// SPDX-License-Identifier: FSL-1.1-ALv2` (`-- ...` in SQL); new files need it too.
 
 ## Ground rules
 

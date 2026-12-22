@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Scale to zero (docs/scale-to-zero.md), behind `ENGINE_SLEEP=true`. Nothing here runs, and no
 //! query is made, when the flag is off.
 //!
@@ -124,7 +124,8 @@ pub fn choose(
             pass.skip.insert(state.id.clone());
         }
         let Some(view) = views.get(state.id.as_str()) else { continue };
-        if busy.contains(&state.id) || room == 0 {
+        // A Compose stack is not one container that can be stopped and woken by a request.
+        if view.compose.is_some() || busy.contains(&state.id) || room == 0 {
             continue;
         }
         let running = snapshot
@@ -285,7 +286,7 @@ async fn wake<R: Runtime>(ctx: &Ctx<'_, R>, id: &str, start: bool) -> Result<(),
             let health = &workload.spec.health;
             let timeout = Duration::from_secs(health.timeout_seconds);
             match start_and_check(ctx.runtime, &kept, &health.path, timeout).await {
-                Ok(instance) => upstream = instance.upstream(),
+                Ok(instance) => upstream = instance.route_upstream(workload.spec.client_ip_mode),
                 Err(error) => {
                     // The normal planner finds no running container and redeploys the live image.
                     eprintln!("{id}: the kept container did not wake up ({error}); redeploying");
@@ -350,6 +351,8 @@ mod tests {
             observed_generation: 2,
             current_release: Some(1),
             latest_release: Some("live".into()),
+            compose: None,
+            client_ip_mode: Default::default(),
         }
     }
 
@@ -430,6 +433,7 @@ mod tests {
 
     fn snapshot(running: bool) -> Snapshot {
         Snapshot {
+            containers: vec![],
             views: vec![view()],
             pending: HashSet::new(),
             instances: vec![Instance {
@@ -438,6 +442,7 @@ mod tests {
                 release: 1,
                 running,
                 host_port: Some(40_000),
+                address: None,
             }],
             routes: vec![],
         }
@@ -463,9 +468,16 @@ mod tests {
                 release: 1,
                 running: true,
                 host_port: Some(40_000 + n),
+                address: None,
             })
             .collect();
-        let crowd = Snapshot { views, pending: HashSet::new(), instances, routes: vec![] };
+        let crowd = Snapshot {
+            views,
+            pending: HashSet::new(),
+            instances,
+            routes: vec![],
+            containers: vec![],
+        };
         let pass = choose(&settings(), &many, &crowd, &HashSet::new());
         assert_eq!(pass.steps.len(), MAX_CONCURRENT);
         let busy = HashSet::from(["a0".to_owned()]);

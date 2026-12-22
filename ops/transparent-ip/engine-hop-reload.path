@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Reload the hop when engine-edge writes a new configuration. reload.trigger is rewritten by the
+# edge when the hop did not pick the last change up, so a missed event heals within a minute.
+[Unit]
+Description=Reload the engine hop when its configuration changes
+PartOf=engine.target
+
+[Path]
+PathChanged=/var/lib/engine/hop/haproxy.cfg
+PathChanged=/var/lib/engine/hop/targets.map
+PathChanged=/var/lib/engine/hop/reload.trigger
+Unit=engine-hop-reload.service
+
+[Install]
+WantedBy=engine.target

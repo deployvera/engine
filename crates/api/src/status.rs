@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! `GET /v1/status`: one answer to "is the engine healthy?". 200 when every check passes, 503
 //! otherwise, with the same body either way so a person can see which check failed.
 

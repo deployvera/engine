@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! On-demand TLS end to end: a real Caddy asks the permission endpoint before it signs a
 //! certificate. A registered name gets one at the first handshake (from Caddy's own local CA, so
 //! no ACME server is needed); a name nobody registered gets none. Needs the same environment as
@@ -59,7 +59,9 @@ async fn certificates_are_issued_only_for_names_the_routing_table_knows() {
             automatic_https: true,
             on_demand_ask: Some(ask_url.clone()),
             internal_ca: true,
+            hop: None,
         },
+        hop: None,
         resync: Duration::from_secs(60),
     };
     let edge = tokio::spawn(async move { edge::run(&config, &hosts).await });

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The manual "Import from Coolify" page against a real Postgres (`ENGINE_TEST_DATABASE_URL`; CI
 //! sets it) and a mock Coolify: the dry run creates nothing, an import needs the `write` scope, the
 //! session's CSRF token and the typed words, created workloads are inert (0 replicas, no hosts, no

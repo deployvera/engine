@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The permission endpoint of on-demand TLS: Caddy asks `GET /ask?domain=NAME` before it requests
 //! a certificate for a name nobody has seen yet. Without this check anyone could point a DNS
 //! record at the server and make it request certificates for any name (and hit the CA's rate

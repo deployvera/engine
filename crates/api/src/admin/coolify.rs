@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! A read-only view of Coolify's REST API v1, fetched on demand for the "Coolify" and "Doğrulama"
 //! pages. Nothing is stored in the engine database; the answer lives in memory for 30 seconds.
 //!

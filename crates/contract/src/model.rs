@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Typed views of the desired tables and of the JSON documents stored in them.
 
 use serde::{Deserialize, Serialize};
@@ -156,6 +156,19 @@ impl Edge {
     }
 }
 
+/// How a workload learns the visitor's IP address.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientIpMode {
+    /// The edge connects to the container itself: the peer address is the host, the visitor's
+    /// address is in `X-Forwarded-For` (the only value, the edge overwrites what the client sent).
+    #[default]
+    Header,
+    /// The edge hands the request to a local transparent hop that connects to the container
+    /// from the visitor's address, so `getpeername` shows it (docs/management-api.md).
+    Transparent,
+}
+
 /// `nixpacks` is accepted from clients that still send it and stored as `railpack`: Nixpacks
 /// builds are converted to Railpack (what a client reads back is what really builds).
 fn strategy_from_input<'de, D: serde::Deserializer<'de>>(
@@ -172,6 +185,85 @@ pub struct Limits {
     pub cpus: Option<f64>,
 }
 
+/// Where a Docker Compose workload is routed: `service`'s `port` answers for `hosts`. Only a
+/// routed service joins the edge network; every other service stays on the project's own network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComposeRoute {
+    pub service: String,
+    pub port: u16,
+    pub hosts: Vec<String>,
+}
+
+/// `spec.compose` of a workload with the `compose` strategy: the repository's Compose file and the
+/// routes to its services. The workload's own `hosts` and `port` stay unused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComposeSpec {
+    /// Path of the Compose file inside the repository, as `source.git.dockerfile` is written.
+    #[serde(default = "default_compose_file")]
+    pub file: String,
+    #[serde(default)]
+    pub routes: Vec<ComposeRoute>,
+}
+
+pub const DEFAULT_COMPOSE_FILE: &str = "docker-compose.yml";
+pub const MAX_COMPOSE_ROUTES: usize = 20;
+pub const MAX_COMPOSE_HOSTS: usize = 20;
+pub const COMPOSE_STRATEGY: &str = "compose";
+
+fn default_compose_file() -> String {
+    DEFAULT_COMPOSE_FILE.into()
+}
+
+/// A Compose service name: what Compose itself accepts for a key that becomes a DNS name.
+pub fn valid_service_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    name.len() <= 63
+        && chars.next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_.-".contains(c))
+}
+
+impl ComposeSpec {
+    /// Shape only; the file path is judged by the API (it needs the builder's path rules) and the
+    /// service names against the resolved file at build time.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.routes.len() > MAX_COMPOSE_ROUTES {
+            return Err(format!("compose.routes: at most {MAX_COMPOSE_ROUTES} routes"));
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        for route in &self.routes {
+            if !valid_service_name(&route.service) {
+                return Err(format!("compose.routes: {:?} is not a service name", route.service));
+            }
+            if route.port == 0 {
+                return Err("compose.routes: port must be between 1 and 65535".into());
+            }
+            if route.hosts.is_empty() {
+                return Err(format!("compose.routes: {} has no hosts", route.service));
+            }
+            for host in &route.hosts {
+                if !valid_host(host) || host.to_ascii_lowercase() != *host {
+                    return Err(format!("compose.routes: {host:?} is not a valid host name"));
+                }
+                if seen.contains(&host.as_str()) {
+                    return Err(format!("compose.routes: host {host} is routed twice"));
+                }
+                seen.push(host);
+            }
+        }
+        if seen.len() > MAX_COMPOSE_HOSTS {
+            return Err(format!("compose.routes: at most {MAX_COMPOSE_HOSTS} hosts in all"));
+        }
+        Ok(())
+    }
+
+    /// Every host of every route.
+    pub fn hosts(&self) -> Vec<String> {
+        self.routes.iter().flat_map(|route| route.hosts.iter().cloned()).collect()
+    }
+}
+
 /// The `spec` column: everything about running a workload that is not a column of its own.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -181,8 +273,8 @@ pub struct Spec {
     /// How long the old container keeps running after traffic has moved, so requests in flight
     /// can finish.
     pub drain_seconds: u64,
-    /// `dockerfile` or `railpack` (`nixpacks` is read as `railpack`); unset picks by looking for a
-    /// Dockerfile.
+    /// `dockerfile`, `railpack` (`nixpacks` is read as `railpack`) or `compose`; unset picks by
+    /// looking for a Dockerfile.
     #[serde(deserialize_with = "strategy_from_input")]
     pub strategy: Option<String>,
     /// Run with a read-only root file system and a small in-memory `/tmp`. Off by default because
@@ -194,6 +286,12 @@ pub struct Spec {
     pub build: BuildLimits,
     /// Per-workload edge options: `X-Robots-Tag` and basic authentication.
     pub edge: Edge,
+    /// Set exactly when `strategy` is `compose`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compose: Option<ComposeSpec>,
+    /// `header` (default) or `transparent`: whether the container sees the visitor's IP as the
+    /// peer address of the connection (IPv4 visitors; needs the host step in docs/prod-install.md).
+    pub client_ip_mode: ClientIpMode,
 }
 
 impl Default for Spec {
@@ -207,6 +305,8 @@ impl Default for Spec {
             user: None,
             build: BuildLimits::default(),
             edge: Edge::default(),
+            compose: None,
+            client_ip_mode: ClientIpMode::default(),
         }
     }
 }
@@ -267,8 +367,24 @@ impl Spec {
         if self.drain_seconds > 300 {
             return Err("drain_seconds must be at most 300".into());
         }
-        if self.strategy.as_deref().is_some_and(|s| s != "dockerfile" && s != "railpack") {
-            return Err("strategy must be dockerfile or railpack".into());
+        if self
+            .strategy
+            .as_deref()
+            .is_some_and(|s| !["dockerfile", "railpack", COMPOSE_STRATEGY].contains(&s))
+        {
+            return Err("strategy must be dockerfile, railpack or compose".into());
+        }
+        match (self.strategy.as_deref() == Some(COMPOSE_STRATEGY), &self.compose) {
+            (true, None) => return Err("the compose strategy needs spec.compose".into()),
+            (false, Some(_)) => return Err("spec.compose needs strategy compose".into()),
+            (true, Some(_)) if self.client_ip_mode == ClientIpMode::Transparent => {
+                // The hop routes to one container's own address; a stack has no such single one.
+                return Err(
+                    "client_ip_mode transparent is not supported for Compose workloads".into()
+                );
+            }
+            (true, Some(compose)) => compose.validate()?,
+            (false, None) => {}
         }
         if self.user.as_deref().is_some_and(|user| !valid_user(user)) {
             return Err("user must be a numeric uid or uid:gid".into());
@@ -460,6 +576,37 @@ mod tests {
         assert!(tiny.validate().is_err());
         let unknown = Spec { strategy: Some("buildpacks".into()), ..Spec::default() };
         assert!(unknown.validate().is_err());
+    }
+
+    #[test]
+    fn compose_strategy_and_spec_come_together_and_routes_are_checked() {
+        let compose = |routes: &str| {
+            serde_json::from_str::<Spec>(&format!(
+                r#"{{"strategy":"compose","compose":{{"routes":{routes}}}}}"#
+            ))
+            .unwrap()
+        };
+        let good = compose(r#"[{"service":"web","port":3000,"hosts":["app.example.com"]}]"#);
+        assert!(good.validate().is_ok());
+        assert_eq!(good.compose.as_ref().unwrap().file, "docker-compose.yml");
+        assert!(compose("[]").validate().is_ok());
+        for bad in [
+            r#"[{"service":"Web","port":3000,"hosts":["a.example.com"]}]"#,
+            r#"[{"service":"web","port":0,"hosts":["a.example.com"]}]"#,
+            r#"[{"service":"web","port":3000,"hosts":[]}]"#,
+            r#"[{"service":"web","port":3000,"hosts":["com"]}]"#,
+            r#"[{"service":"web","port":3000,"hosts":["A.example.com"]}]"#,
+            r#"[{"service":"web","port":3000,"hosts":["a.example.com"]},{"service":"api","port":1,"hosts":["a.example.com"]}]"#,
+        ] {
+            assert!(compose(bad).validate().is_err(), "{bad}");
+        }
+        let alone = Spec { strategy: Some("compose".into()), ..Spec::default() };
+        assert!(alone.validate().is_err());
+        let stray = Spec { compose: good.compose.clone(), ..Spec::default() };
+        assert!(stray.validate().is_err());
+        assert!(serde_json::from_str::<Spec>(r#"{"compose":{"fle":"x"}}"#).is_err());
+        let plain = serde_json::to_value(Spec::default()).unwrap();
+        assert!(plain.get("compose").is_none(), "an absent compose spec is not stored");
     }
 
     #[test]
@@ -724,5 +871,33 @@ mod tests {
         assert!(serde_json::from_str::<Spec>(plain).unwrap().validate().is_err());
         assert!(serde_json::from_str::<Spec>(r#"{"edge":{"password":"x"}}"#).is_err());
         assert!(!Spec::default().edge.noindex && Spec::default().edge.basic_auth.is_none());
+    }
+
+    #[test]
+    fn compose_workloads_refuse_the_transparent_client_ip_mode() {
+        let mut spec = Spec {
+            strategy: Some(COMPOSE_STRATEGY.into()),
+            compose: Some(serde_json::from_str("{}").unwrap()),
+            ..Spec::default()
+        };
+        assert_eq!(spec.validate(), Ok(()));
+        spec.client_ip_mode = ClientIpMode::Transparent;
+        assert!(spec.validate().unwrap_err().contains("transparent"));
+    }
+
+    #[test]
+    fn client_ip_mode_defaults_to_header_and_rejects_other_values() {
+        assert_eq!(Spec::default().client_ip_mode, ClientIpMode::Header);
+        let spec: Spec = serde_json::from_str(r#"{"client_ip_mode":"transparent"}"#).unwrap();
+        assert_eq!(spec.client_ip_mode, ClientIpMode::Transparent);
+        assert!(spec.validate().is_ok());
+        assert_eq!(serde_json::to_value(&spec).unwrap()["client_ip_mode"], "transparent");
+        assert_eq!(
+            serde_json::from_str::<Spec>("{}").unwrap().client_ip_mode,
+            ClientIpMode::Header
+        );
+        for bad in [r#"{"client_ip_mode":"proxy_protocol"}"#, r#"{"client_ip_mode":"Header"}"#] {
+            assert!(serde_json::from_str::<Spec>(bad).is_err(), "{bad}");
+        }
     }
 }

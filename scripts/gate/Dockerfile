@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: FSL-1.1-ALv2
 # The test container of scripts/local-gate.sh: the Rust toolchain of the tested ref plus what the
 # CI runner has (docker CLI + buildx, curl, openssl, jq, git, musl-tools, Railpack). Built by the
 # gate, tagged gate-rust:<toolchain> (arm64) and gate-rust:<toolchain>-amd64 (release step).

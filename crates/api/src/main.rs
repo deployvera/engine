@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! `engine-api`: the management API of the engine.
 //!
 //! Configuration (environment):
@@ -19,6 +19,9 @@
 //!   example `10.0.0.5:8081`). Unset: no admin listener. `0.0.0.0` and `::` are refused.
 //! - `ENGINE_ADMIN_ALLOWED_HOSTS`: extra `Host` values (`name:port`, comma separated) the admin
 //!   UI answers to besides its own address.
+//! - `ENGINE_SERVER_LOCATION`: where the server stands, `latitude,longitude` in decimal degrees
+//!   (for example `52.5,13.4`); the Erişim map draws a line from each country to it. Unset: no
+//!   lines. A value that is not a valid pair stops the start.
 //! - `DEPLOYVERA_OWNER_LOOKUP_URL`, `DEPLOYVERA_OWNER_LOOKUP_TOKEN` (both or neither): where the
 //!   admin Host pages ask which DeployVera customer owns a Coolify resource (`http://` internal
 //!   address). Unset: the lookup is off.
@@ -66,6 +69,11 @@ async fn serve() -> Result<(), String> {
                 _ => {
                     return Err("set DEPLOYVERA_OWNER_LOOKUP_URL and DEPLOYVERA_OWNER_LOOKUP_TOKEN together or not at all".into());
                 }
+            };
+            // Optional; a value that is not "lat,lon" stops the start, like the other settings.
+            let settings = match std::env::var("ENGINE_SERVER_LOCATION") {
+                Ok(value) if !value.trim().is_empty() => settings.with_server_location(&value)?,
+                _ => settings,
             };
             let coolify = (std::env::var("COOLIFY_API_URL"), std::env::var("COOLIFY_READ_TOKEN"));
             Some(match coolify {

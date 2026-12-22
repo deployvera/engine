@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Container output of a workload: the last lines as text, or a live stream (`follow=true`) as
 //! server-sent events.
 
@@ -60,17 +60,26 @@ pub struct LogsQuery {
     tail: Option<u32>,
     #[serde(default)]
     follow: bool,
+    /// Compose workloads: the service whose container is read.
+    service: Option<String>,
 }
 
 /// The newest running container of the workload.
-async fn running_container(docker: &bollard::Docker, id: &str) -> Result<String, ApiError> {
-    let filters = HashMap::from([(
-        "label",
-        vec![
-            format!("{}=true", contract::LABEL_MANAGED),
-            format!("{}={id}", contract::LABEL_WORKLOAD),
-        ],
-    )]);
+async fn running_container(
+    docker: &bollard::Docker,
+    id: &str,
+    service: Option<&str>,
+) -> Result<String, ApiError> {
+    let mut labels = vec![format!("{}={id}", contract::LABEL_WORKLOAD)];
+    match service {
+        // A Compose container carries `engine.compose`, not `engine.managed`.
+        Some(service) => {
+            labels.push(format!("{}=true", contract::LABEL_COMPOSE));
+            labels.push(format!("com.docker.compose.service={service}"));
+        }
+        None => labels.push(format!("{}=true", contract::LABEL_MANAGED)),
+    }
+    let filters = HashMap::from([("label", labels)]);
     let options = ListContainersOptionsBuilder::default().filters(&filters).build();
     let containers = docker.list_containers(Some(options)).await.map_err(|error| {
         // Only the controller may use Docker in the demo install; say so instead of a bare 500.
@@ -95,11 +104,23 @@ pub async fn container_logs(
     Path(id): Path<String>,
     Query(query): Query<LogsQuery>,
 ) -> Result<Response, ApiError> {
-    {
+    let workload = {
         let client = app.pool.get().await?;
-        load(&client, &id).await?;
-    }
-    let container = running_container(&app.docker, &id).await?;
+        load(&client, &id).await?
+    };
+    let service = match (workload.spec.compose.is_some(), query.service.as_deref()) {
+        (true, Some(service)) if contract::model::valid_service_name(service) => Some(service),
+        (true, _) => {
+            return Err(ApiError::bad_request(
+                "a Compose workload needs ?service=<name> (a service of its Compose file)",
+            ));
+        }
+        (false, None) => None,
+        (false, Some(_)) => {
+            return Err(ApiError::bad_request("service only applies to Compose workloads"));
+        }
+    };
+    let container = running_container(&app.docker, &id, service).await?;
     let tail = query.tail.unwrap_or(DEFAULT_TAIL).min(MAX_TAIL).to_string();
     let options = LogsOptionsBuilder::new()
         .stdout(true)

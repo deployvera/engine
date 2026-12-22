@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Request statistics per Coolify resource, asked of the DeployVera API (the `/traffic` sibling of
 //! the owner lookup, same bearer token) for the Workloads and Erişim pages.
 //!
@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 
 const FRESH: Duration = Duration::from_secs(300);
 const RETRY_AFTER: Duration = Duration::from_secs(30);
+/// Countries kept per resource and in the totals: every country there is, for the Erişim map.
+const MAX_COUNTRIES: usize = 250;
 const MAX_REPLY_BYTES: usize = 4 << 20;
 pub const RANGES: [u32; 3] = [1, 7, 30];
 
@@ -93,7 +95,10 @@ fn country_code(code: Option<String>) -> String {
 }
 
 fn countries(raw: Vec<RawCountry>) -> Vec<(String, u64)> {
-    raw.into_iter().take(10).map(|c| (country_code(c.code), c.requests.unwrap_or(0))).collect()
+    raw.into_iter()
+        .take(MAX_COUNTRIES)
+        .map(|c| (country_code(c.code), c.requests.unwrap_or(0)))
+        .collect()
 }
 
 impl RawStat {
@@ -116,7 +121,7 @@ impl RawStat {
     }
 }
 
-/// Adds the countries of `more` into `into`, keeping the busiest ten.
+/// Adds the countries of `more` into `into`, keeping the busiest `MAX_COUNTRIES`.
 fn merge_countries(into: &mut Vec<(String, u64)>, more: Vec<(String, u64)>) {
     for (code, requests) in more {
         match into.iter_mut().find(|(c, _)| *c == code) {
@@ -125,7 +130,7 @@ fn merge_countries(into: &mut Vec<(String, u64)>, more: Vec<(String, u64)>) {
         }
     }
     into.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    into.truncate(10);
+    into.truncate(MAX_COUNTRIES);
 }
 
 pub enum Fetched {

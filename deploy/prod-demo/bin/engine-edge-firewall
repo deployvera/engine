@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: FSL-1.1-ALv2
 # Lets the reverse proxy, and only the reverse proxy, reach the engine's edge on the host.
 #
 # The host's INPUT policy is DROP (ufw), so a container on the proxy's network cannot reach

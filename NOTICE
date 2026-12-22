@@ -1,11 +1,13 @@
 Engine
-Copyright (C) The Engine contributors
-Licensed under the GNU Affero General Public License, version 3 only (see LICENSE).
+Copyright 2026 Yusuf Celal Çelik
+Licensed under the Functional Source License, Version 1.1, ALv2 Future License (see LICENSE).
 
 THIRD-PARTY CODE
 ================
 
 As of 2026-12-19 no third-party source code has been copied or adapted into this repository.
+One third-party data set is included since 2026-12-22 (country shapes of the admin map, public
+domain; see the entry below).
 Ideas that shaped the design were taken from other projects and are credited in
 docs/prior-art.md (kamal-proxy for the health-gated swap, CapRover for replacing queued builds,
 Dokploy and Kamal for rollback as a new release, Railpack's documentation for the build call
@@ -39,4 +41,21 @@ Entry format (copy this block for each piece of code):
 ENTRIES
 =======
 
-(none yet)
+---
+Component:   crates/api/src/admin/world-map.txt (country outlines of the admin Erişim map),
+             built by scripts/build-world-map.py
+Source:      Natural Earth country polygons, 110m, plus 10m for a few small states (Hong Kong,
+             Singapore, Malta, Bahrain, Maldives and similar), packaged by the world-atlas
+             project and projected with d3's Natural Earth I projection into a 1000 x 500 box.
+             The data was taken from the DeployVera panel repository's app/admin/data/world-map.json
+             and docs/THIRD_PARTY_DATA.md, which state this origin; no generator script for that
+             file exists there, so the origin is documented, not reproducible from a script.
+Licence:     Public domain (as stated in the panel repository's docs/THIRD_PARTY_DATA.md);
+             world-atlas, the packaging, is ISC (checked against the npm registry entry, 2026-12-22; Natural Earth's terms page says public domain, same day). Credit is given here anyway.
+Copyright:   none claimed on the Natural Earth data
+Changes:     simplified (0.25 box units), tiny islands dropped, three entries without an ISO
+             code merged (Somaliland into SO, Northern Cyprus into CY, Kosovo kept as XK),
+             country centres computed, relative path syntax; markers for a few states that have
+             no polygon.
+Note:        Borders on the map are Natural Earth's depiction and say nothing about disputes.
+---

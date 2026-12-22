@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! A shadow release against real Postgres and Docker (`ENGINE_TEST_DATABASE_URL` and
 //! `DOCKER_TESTS` set; CI sets both): it is built and measured, its image is removed, nothing is
 //! started, and the live release of the workload is not touched.

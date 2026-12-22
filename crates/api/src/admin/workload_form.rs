@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! The create and edit forms: what the operator types becomes the JSON body the `/v1` handlers
 //! take (`workloads::create`, `workloads::update`), which stay the only place that validates it.
 //! This module only turns text fields into that JSON (and refuses what is not even a number), and
@@ -58,8 +58,8 @@ fn source_of(form: &WorkloadForm) -> Result<Option<Value>, String> {
 fn strategy_of(form: &WorkloadForm) -> Result<Option<&str>, String> {
     match form.strategy.trim() {
         "" => Ok(None),
-        s @ ("dockerfile" | "railpack") => Ok(Some(s)),
-        _ => Err("strategy must be dockerfile, railpack or empty".to_owned()),
+        s @ ("dockerfile" | "railpack" | "compose") => Ok(Some(s)),
+        _ => Err("strategy must be dockerfile, railpack, compose or empty".to_owned()),
     }
 }
 

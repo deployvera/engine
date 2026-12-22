@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: FSL-1.1-ALv2
 # The only thing the engine adds to the platform's reverse proxy: one static file in its
 # file-provider directory, placed by root as a reviewed step (docs/prod-install.md, step 16).
 # Render it with bin/render-route; do not copy this template as it is.

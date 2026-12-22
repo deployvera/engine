@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Handlers of the operator console: every button is a `POST` on the signed-in router, so the
 //! session and the CSRF layer cover it. Each handler asks `ops::check` first (shadow workloads,
 //! scope, typed confirmation), writes an audit row for the outcome, refusals included, and then
@@ -125,7 +125,13 @@ async fn run(
             };
             lifecycle::rollback(State(app), id, Some(Json(typed(release)?))).await.map(|_| ())
         }
-        Action::Delete => workloads::remove(State(app), id).await.map(|_| ()),
+        Action::Delete => workloads::remove(
+            State(app),
+            id,
+            axum::extract::Query(workloads::RemoveQuery::default()),
+        )
+        .await
+        .map(|_| ()),
     }
 }
 
