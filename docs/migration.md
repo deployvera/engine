@@ -269,6 +269,7 @@ live one.
    project: import, lower the DNS TTL in advance, deploy on the engine, check it next to the running
    Coolify copy (health, logs, a request through the edge with a host header), switch the domain,
    watch, leave the Coolify copy stopped for 30 days.
+   Volumes and databases are copied and compared by the scripts of [data-move.md](data-move.md).
 3. **3l databases.** Dump with a write freeze in an announced off-peak window, restore on the engine,
    verify row counts and checksums, switch the applications. A **reverse-dump rehearsal** must have
    succeeded first, so a rollback after writes landed on the engine copy is possible. Zero downtime
