@@ -552,6 +552,17 @@ mod tests {
     }
 
     #[test]
+    fn the_map_script_is_deterministic_and_never_animates() {
+        // same data, same picture: nothing random, nothing driven by a frame loop
+        for banned in ["Math.random", "requestAnimationFrame"] {
+            assert!(
+                !super::super::TOPOLOGY_JS.contains(banned),
+                "topology.js must not use {banned}"
+            );
+        }
+    }
+
+    #[test]
     fn a_database_is_wired_only_with_evidence_and_the_via_is_kept() {
         let via = |v: &Value| {
             v["links"]
