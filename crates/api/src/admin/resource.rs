@@ -7,7 +7,7 @@
 use super::appinfo;
 use super::coolify::{Data, Item};
 use super::coolify_view::status_pill;
-use super::host::{action_form, action_label, age_line, state_look};
+use super::host::{action_form, action_label, age_line, protected, state_look};
 use super::host_routes::{RELOAD_WHILE_LOADING, coolify_data, coolify_notes, current};
 use super::owners::Owner;
 use super::pages::{esc, pill};
@@ -91,6 +91,7 @@ pub async fn coolify_detail(
         asked: &asked,
         tab,
         csrf: me.actor.allows(Scope::Admin).then_some(me.csrf.as_str()),
+        protected: &admin.protected,
     };
     let Some((name, html)) = render(&view) else {
         return Err(not_found(&me));
@@ -142,6 +143,8 @@ struct View<'a> {
     tab: Tab,
     /// The session's token, only when it has the `admin` scope: without it no action is drawn.
     csrf: Option<&'a str>,
+    /// `ENGINE_PROTECTED_RESOURCES`.
+    protected: &'a [String],
 }
 
 /// Coolify's project and environment of a resource.
@@ -155,8 +158,8 @@ fn place<'a>(data: &'a Data, item: &Item) -> Option<(&'a str, &'a str)> {
 }
 
 /// The action bar of one container: protected ones show disabled buttons and the reason.
-fn actions(container: &Container, csrf: Option<&str>) -> String {
-    if let Some(reason) = host::protected_reason(&container.name, container.kind) {
+fn actions(container: &Container, csrf: Option<&str>, listed: &[String]) -> String {
+    if let Some(reason) = protected(container, listed) {
         return format!(
             "<div class=\"actions\"><span class=\"pill mute\">protected</span> \
              <span class=\"note\">{}</span><button disabled>Restart</button>\
@@ -230,7 +233,7 @@ fn render(view: &View) -> Option<(String, String)> {
     out.push_str("</div>");
     match containers[..] {
         [] => out.push_str("<p class=\"note\">No container carries this uuid.</p>"),
-        [one] => out.push_str(&actions(one, view.csrf)),
+        [one] => out.push_str(&actions(one, view.csrf, view.protected)),
         _ => {
             let _ = write!(
                 out,
@@ -339,7 +342,7 @@ fn container_list(out: &mut String, view: &View, containers: &[&Container]) {
         );
         // With one container the bar at the top already acts on it.
         if containers.len() > 1 {
-            out.push_str(&actions(c, view.csrf));
+            out.push_str(&actions(c, view.csrf, view.protected));
         }
     }
 }
@@ -382,6 +385,7 @@ mod tests {
             asked: &Asked::Nothing,
             tab,
             csrf,
+            protected: &[],
         };
         let (name, html) = render(&view).unwrap();
         assert_eq!(name, "shop <b>");

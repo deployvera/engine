@@ -30,6 +30,9 @@
 //! - `ENGINE_COMPOSE_POOL` (10.250.0.0/16): IPv4 block the project networks of Compose workloads are
 //!   cut from, one /27 each; `ENGINE_COMPOSE_IMAGE` (docker:29-cli): image whose `docker compose`
 //!   reads a repository's Compose file in a sandbox (pin it by digest).
+//! - `ENGINE_PROTECTED_RESOURCES`: comma-separated Coolify resource uuids whose containers the
+//!   operator's start, stop and restart must never touch (unset: none). A malformed value stops
+//!   the start. Give `engine-api` the same value.
 //! - `ENGINE_ALLOW_LOCAL_SOURCES=true`: accept `file://` repositories (local trials only).
 
 use controller::config::Config;
@@ -43,6 +46,13 @@ const RESTART_DELAY: Duration = Duration::from_secs(2);
 async fn main() {
     let config = match Config::from_env() {
         Ok(config) => config,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    };
+    let protected = match contract::host::protected_from_env() {
+        Ok(protected) => protected,
         Err(error) => {
             eprintln!("{error}");
             std::process::exit(2);
@@ -68,7 +78,7 @@ async fn main() {
                 }
             }
             // Never ends; lives and dies with the converge loop (same thread, own connection).
-            () = controller::host::run(&config.database_url) => {}
+            () = controller::host::run(&config.database_url, &protected) => {}
             _ = tokio::signal::ctrl_c() => return,
         }
         tokio::time::sleep(RESTART_DELAY).await;
