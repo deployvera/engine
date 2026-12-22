@@ -1,0 +1,14 @@
+-- SPDX-License-Identifier: FSL-1.1-ALv2
+-- Engine schema contract, version 16: every workload gets an identity that is never reused. Ids
+-- (names) can be: a new workload with a deleted one's id must not mount that one's volumes, so
+-- volumes are labelled with `uid` as well. Additive: one column with a default, so binaries of
+-- version 15 keep working and ignore it. Migrate before starting the new controller and API.
+--
+-- Set by the database at INSERT, never changed, not part of any API body.
+--
+-- Rollback (by hand; binaries of version 15 do not read the column). Volumes created meanwhile
+-- keep their `engine.uid` label, and migrating again gives every workload a new uid that does
+-- not match it: deploys of workloads with volumes are then refused until an operator acts.
+--   ALTER TABLE engine.workloads DROP COLUMN uid;
+--   DELETE FROM engine.schema_version WHERE version = 16;
+ALTER TABLE engine.workloads ADD COLUMN uid uuid NOT NULL DEFAULT gen_random_uuid();

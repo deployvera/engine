@@ -90,6 +90,11 @@ one-row table `engine.coolify_inventory` (`data`, `taken_at`). Binaries of versi
 and ignore it. Migrate before starting the new API. Rollback notes are in the header of
 `0015_coolify_inventory.sql`.
 
+Contract 16 adds `engine.workloads.uid` (uuid, set by the database, never changed): the identity of
+a workload that a later one with the same id does not share; volumes carry it as the `engine.uid`
+label. Binaries of version 15 keep working and ignore it. Migrate before starting the new
+controller and API. Rollback notes are in the header of `0016_workload_uid.sql`.
+
 One writer per table keeps reasoning simple. `instances` has no foreign key to `nodes` on
 purpose: an agent may report before its node is registered.
 

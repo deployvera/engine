@@ -405,6 +405,7 @@ mod tests {
     fn workload_with(replicas: i32, current: Option<i64>, observed: i64) -> Workload {
         Workload {
             id: "app".into(),
+            uid: String::new(),
             image: String::new(),
             replicas,
             node_id: None,

@@ -21,6 +21,7 @@ pub mod host;
 pub mod plan;
 pub mod runtime;
 pub mod sleep;
+mod stateful;
 pub mod swap;
 pub mod watch;
 pub mod work;
@@ -117,6 +118,7 @@ pub async fn run_with<R: Runtime>(
     let mut next_housekeeping = Instant::now();
     let mut next_heartbeat = Instant::now();
     let mut next_node_refresh = Instant::now();
+    let mut known: HashSet<String> = HashSet::new();
 
     // LISTEN is active before the first read, so no change can fall between the two.
     loop {
@@ -131,6 +133,16 @@ pub async fn run_with<R: Runtime>(
         let reading = alongside(&mut in_flight, &mut ended, work::snapshot(&client, runtime));
         let snapshot =
             watched("reading the desired and observed state", SLOW_CALL, reading).await?;
+        let now: HashSet<String> = snapshot.views.iter().map(|view| view.id.clone()).collect();
+        for gone in known.difference(&now) {
+            let volumes = alongside(&mut in_flight, &mut ended, runtime.volumes_of(gone)).await;
+            match volumes {
+                Ok(names) if names.is_empty() => {}
+                Ok(names) => eprintln!("{gone} was deleted; its volumes are kept: {names:?}"),
+                Err(error) => eprintln!("cannot list the volumes of {gone}: {error}"),
+            }
+        }
+        known = now;
         if Instant::now() >= next_heartbeat {
             let docker = alongside(&mut in_flight, &mut ended, runtime.ping()).await;
             if let Err(error) = &docker {

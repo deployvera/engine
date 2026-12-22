@@ -47,7 +47,8 @@ impl Error {
 }
 
 const WORKLOAD_COLUMNS: &str = "id, image, replicas, node_id, port, hosts, spec, source, \
-                                generation, observed_generation, current_release";
+                                generation, observed_generation, current_release, \
+                                uid::text AS uid";
 
 const RELEASE_COLUMNS: &str = "id, workload_id, status, source_ref, image, error, kind, \
     external, build_stats, image_digest, image_bytes, built_node_id, attempts, \
@@ -60,6 +61,7 @@ fn to_workload(row: &Row) -> Result<Workload, Error> {
     let source: Option<serde_json::Value> = row.get("source");
     Ok(Workload {
         id: row.get("id"),
+        uid: row.get("uid"),
         image: row.get("image"),
         replicas: row.get("replicas"),
         node_id: row.get("node_id"),

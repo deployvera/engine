@@ -71,4 +71,9 @@ build tools no longer inherit the controller's environment.
 
 Still open: the audit and release tables themselves are not partitioned or vacuumed beyond
 Postgres's own autovacuum; the memory numbers above have never been measured (slice 3e); idle
-apps are not paused yet; volumes (and with them a disk quota) do not exist yet.
+apps are not paused yet.
+
+Volumes for single-container workloads exist (`spec.volumes`, [management-api.md](management-api.md#volumes)):
+stop-then-start deploys, never deleted by the engine. Still open: a disk quota and disk usage per
+volume, backups, a way to delete or list them through the API, and a health check for servers that
+do not speak HTTP (needed before managed databases).

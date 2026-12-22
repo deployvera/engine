@@ -11,7 +11,7 @@ use builder::Log;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
-const STOP_GRACE: Duration = Duration::from_secs(10);
+pub(crate) const STOP_GRACE: Duration = Duration::from_secs(10);
 const LOG_TAIL_LINES: usize = 40;
 
 #[derive(Debug, Clone)]
@@ -35,6 +35,8 @@ pub async fn start_and_wait<R: Runtime>(
     log: &Log,
 ) -> Result<Instance, String> {
     let instance = runtime.start(&plan.spec).await?;
+    // A container with data gets the time to close it, also when it is being thrown away.
+    let grace = if plan.spec.volumes.is_empty() { Duration::ZERO } else { STOP_GRACE };
     let Some(port) = instance.host_port else {
         // A container that already exited has no published port either; say what happened.
         let reason = if runtime.is_running(&instance.id).await {
@@ -45,7 +47,7 @@ pub async fn start_and_wait<R: Runtime>(
         } else {
             "the container exited before it became healthy".to_owned()
         };
-        discard(runtime, &instance, log).await;
+        discard(runtime, &instance, grace, log).await;
         return Err(reason);
     };
     let _ = log.send(format!(
@@ -59,7 +61,7 @@ pub async fn start_and_wait<R: Runtime>(
     let mut failures = 0u32;
     loop {
         if !runtime.is_running(&instance.id).await {
-            discard(runtime, &instance, log).await;
+            discard(runtime, &instance, grace, log).await;
             return Err("the container exited before it became healthy".into());
         }
         if runtime.probe(port, &plan.health_path).await {
@@ -69,7 +71,7 @@ pub async fn start_and_wait<R: Runtime>(
         if Instant::now() >= grace_ends {
             failures += 1;
             if plan.retries > 0 && failures >= plan.retries {
-                discard(runtime, &instance, log).await;
+                discard(runtime, &instance, grace, log).await;
                 return Err(format!(
                     "no healthy answer from GET {} after {failures} failed probes in a row",
                     plan.health_path
@@ -77,7 +79,7 @@ pub async fn start_and_wait<R: Runtime>(
             }
         }
         if Instant::now() >= deadline {
-            discard(runtime, &instance, log).await;
+            discard(runtime, &instance, grace, log).await;
             return Err(format!(
                 "no healthy answer from GET {} within {} s",
                 plan.health_path,
@@ -89,7 +91,7 @@ pub async fn start_and_wait<R: Runtime>(
 }
 
 /// Copies the container's last output into the log, then removes it.
-async fn discard<R: Runtime>(runtime: &R, instance: &Instance, log: &Log) {
+async fn discard<R: Runtime>(runtime: &R, instance: &Instance, grace: Duration, log: &Log) {
     let tail = runtime.log_tail(&instance.id, LOG_TAIL_LINES).await;
     if !tail.trim().is_empty() {
         let _ = log.send("--- container output ---".to_owned());
@@ -98,7 +100,7 @@ async fn discard<R: Runtime>(runtime: &R, instance: &Instance, log: &Log) {
         }
         let _ = log.send("--- end of container output ---".to_owned());
     }
-    if let Err(error) = runtime.stop(&instance.id, Duration::ZERO).await {
+    if let Err(error) = runtime.stop(&instance.id, grace).await {
         let _ = log.send(format!("could not remove the failed container: {error}"));
     }
 }
@@ -178,6 +180,7 @@ mod tests {
                 name: "engine-app-r2".into(),
                 image: "app:2".into(),
                 workload: "app".into(),
+                uid: "u".into(),
                 release: 2,
                 container_port: 8080,
                 env: vec![],
@@ -185,6 +188,7 @@ mod tests {
                 nano_cpus: None,
                 read_only: false,
                 user: None,
+                volumes: vec![],
             },
             health_path: "/".into(),
             timeout: Duration::from_millis(timeout_ms),
