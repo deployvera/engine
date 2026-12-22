@@ -194,11 +194,36 @@ pub struct DetailPass {
     running: Option<tokio::task::JoinHandle<Found>>,
     known: HashMap<String, Fields>,
     known_at: Option<tokio::time::Instant>,
+    /// Last known `uses` per resource uuid: a redeployed container has a new id, and its project's
+    /// database link must not vanish until the next pass has read it.
+    uses_of: HashMap<String, Vec<String>>,
 }
 
 impl DetailPass {
     pub fn new(every: Duration) -> Self {
-        Self { every, started: None, running: None, known: HashMap::new(), known_at: None }
+        Self {
+            every,
+            started: None,
+            running: None,
+            known: HashMap::new(),
+            known_at: None,
+            uses_of: HashMap::new(),
+        }
+    }
+
+    /// Takes over the links of an earlier snapshot, so a restarted controller starts with them.
+    pub fn remember(&mut self, containers: &[Container]) {
+        let mut seen: HashMap<String, Vec<String>> = HashMap::new();
+        for container in containers {
+            if let Some(uuid) = &container.resource_uuid {
+                seen.entry(uuid.clone()).or_default().extend(container.uses.iter().cloned());
+            }
+        }
+        for uses in seen.values_mut() {
+            uses.sort();
+            uses.dedup();
+        }
+        self.uses_of.extend(seen);
     }
 
     /// Collects a finished pass and starts the next one when it is due. Never waits.
@@ -240,10 +265,14 @@ impl DetailPass {
 
     /// Fills restarts, start time, health, cpu and memory from the last finished pass; returns its
     /// age in seconds (`None` before the first pass finished).
-    pub fn merge(&self, containers: &mut [Container]) -> Option<u64> {
-        let age = self.known_at?.elapsed().as_secs();
-        for container in containers {
-            let Some(found) = self.known.get(&container.id) else { continue };
+    pub fn merge(&mut self, containers: &mut [Container]) -> Option<u64> {
+        let mut read = Vec::new();
+        for container in containers.iter_mut() {
+            let Some(found) = self.known.get(&container.id) else {
+                let last = container.resource_uuid.as_ref().and_then(|u| self.uses_of.get(u));
+                container.uses = last.cloned().unwrap_or_default();
+                continue;
+            };
             container.restarts = found.restarts;
             container.started_at.clone_from(&found.started_at);
             container.health.clone_from(&found.health);
@@ -253,8 +282,10 @@ impl DetailPass {
                 container.mem_bytes = found.mem_bytes;
                 container.mem_limit = found.mem_limit;
             }
+            read.push(container.clone());
         }
-        Some(age)
+        self.remember(&read);
+        self.known_at.map(|at| at.elapsed().as_secs())
     }
 }
 
@@ -360,6 +391,8 @@ async fn session(database_url: &str) -> Result<(), String> {
     host::fail_stale_actions(&client).await.map_err(|error| error.to_string())?;
     let mut facts: Option<(tokio::time::Instant, host::Facts)> = None;
     let mut pass = DetailPass::new(DETAIL_EVERY);
+    let (last, _) = host::snapshot_get(&client).await.map_err(|error| error.to_string())?;
+    pass.remember(&last.containers);
     loop {
         run_actions(&client, &docker).await?;
         let looked_at = host::wanted(&client).await.map_err(|error| error.to_string())?;
@@ -563,6 +596,42 @@ mod tests {
         let mut list = vec![container("aaaaaaaaaaaa", "exited")];
         pass.merge(&mut list);
         assert_eq!((list[0].restarts, list[0].cpu_percent), (3, None));
+    }
+
+    #[test]
+    fn a_link_survives_a_redeploy_and_a_controller_restart_and_goes_when_the_app_drops_it() {
+        let app = |id: &str, uses: &[&str]| Container {
+            resource_uuid: Some("u1dr0r9t6ix0hslrikzjrpvl".into()),
+            uses: uses.iter().map(|u| (*u).to_owned()).collect(),
+            ..container(id, "running")
+        };
+        let using = |uses: &[&str]| Fields {
+            uses: uses.iter().map(|u| (*u).to_owned()).collect(),
+            ..fields(0)
+        };
+        let mut pass = DetailPass::new(DETAIL_EVERY);
+
+        // Restarted controller: no pass has finished, the last snapshot still knows the link.
+        pass.remember(&[app("aaaaaaaaaaaa", &["db-one"])]);
+        let mut list = vec![app("aaaaaaaaaaaa", &[])];
+        assert_eq!(pass.merge(&mut list), None);
+        assert_eq!(list[0].uses, ["db-one"]);
+
+        // Redeployed: the new container id is unknown until the next pass has read it.
+        pass.known.insert("aaaaaaaaaaaa".into(), using(&["db-two"]));
+        pass.known_at = Some(tokio::time::Instant::now());
+        pass.merge(&mut [app("aaaaaaaaaaaa", &[])]);
+        let mut list = vec![app("bbbbbbbbbbbb", &[])];
+        pass.merge(&mut list);
+        assert_eq!(list[0].uses, ["db-two"]);
+
+        // The pass read the new container and it names no database any more: the link is gone.
+        pass.known = HashMap::from([("bbbbbbbbbbbb".to_owned(), using(&[]))]);
+        pass.merge(&mut list);
+        assert!(list[0].uses.is_empty());
+        let mut list = vec![app("cccccccccccc", &[])];
+        pass.merge(&mut list);
+        assert!(list[0].uses.is_empty(), "a dropped link does not come back");
     }
 
     #[test]
