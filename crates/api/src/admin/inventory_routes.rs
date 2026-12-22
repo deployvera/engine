@@ -6,7 +6,7 @@
 use super::host_routes::{RELOAD_WHILE_LOADING, coolify_data, coolify_notes, current};
 use super::pages::{self, esc};
 use super::traffic::{self, Fetched as Traffic};
-use super::{Admin, Signed, failed, inventory, not_found, page};
+use super::{Admin, Signed, access, failed, inventory, not_found, page};
 use axum::extract::{Extension, Path, Query, State};
 use axum::response::Response;
 use contract::host::is_resource_uuid;
@@ -160,6 +160,8 @@ pub async fn coolify_detail(
 #[derive(Deserialize)]
 pub struct AccessQuery {
     days: Option<u32>,
+    /// ISO 3166 code picked on the map: the resources list narrows to its requests.
+    country: Option<String>,
 }
 
 /// The access map: where requests come from and which resources and customers take them.
@@ -194,7 +196,12 @@ pub async fn access(
     };
     let resolved = admin.owners.resolve(&resource_uuids(&data)).await;
     let mut body = loading_body(&notes, false);
-    body.push_str(&inventory::access_page(days, &report, &data, &resolved.owners));
+    let country = query
+        .country
+        .as_deref()
+        .filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_uppercase()));
+    let server = admin.server_location;
+    body.push_str(&access::access_page(days, &report, &data, &resolved.owners, server, country));
     Ok(page(&me, "access", "Erişim", &body))
 }
 
