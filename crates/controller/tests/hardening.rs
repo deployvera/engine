@@ -40,6 +40,7 @@ fn spec(name: &str, read_only: bool, user: Option<&str>) -> ContainerSpec {
         nano_cpus: None,
         read_only,
         user: user.map(str::to_owned),
+        volumes: vec![],
     }
 }
 

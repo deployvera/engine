@@ -264,6 +264,76 @@ impl ComposeSpec {
     }
 }
 
+/// A persistent directory of a single-container workload: a Docker named volume (see
+/// [`volume_name`]) mounted at `path`. The same `name` is the same data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Volume {
+    pub name: String,
+    pub path: String,
+}
+
+pub const MAX_VOLUMES: usize = 8;
+/// Every volume the engine creates for a workload starts with this. Compose projects (`dv-*`)
+/// never produce such a name, and `_` occurs in neither a workload id nor a volume name, so two
+/// different pairs cannot give the same Docker name.
+pub const VOLUME_PREFIX: &str = "engine_";
+
+/// The Docker name of a workload's volume.
+pub fn volume_name(workload: &str, name: &str) -> String {
+    format!("{VOLUME_PREFIX}{workload}_{name}")
+}
+
+/// Container directories a volume must not cover (nor anything below them).
+const RESERVED_MOUNTS: [&str; 6] = ["/proc", "/sys", "/dev", "/etc", "/run", "/var/run"];
+
+/// Absolute and normalized: no empty, `.` or `..` segment and no trailing slash.
+fn valid_mount_path(path: &str) -> bool {
+    path.len() <= 255
+        && path
+            .strip_prefix('/')
+            .is_some_and(|rest| rest.split('/').all(|part| !matches!(part, "" | "." | "..")))
+        && !path.chars().any(|c| c.is_control() || c == ':')
+        && !RESERVED_MOUNTS.iter().any(|reserved| within(path, reserved))
+}
+
+/// `path` is `parent` or lies below it.
+pub fn within(path: &str, parent: &str) -> bool {
+    path.strip_prefix(parent).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+fn validate_volumes(volumes: &[Volume]) -> Result<(), String> {
+    if volumes.len() > MAX_VOLUMES {
+        return Err(format!("volumes: at most {MAX_VOLUMES}"));
+    }
+    for (index, Volume { name, path }) in volumes.iter().enumerate() {
+        if name.len() > 32 || !valid_workload_id(name) {
+            return Err(format!(
+                "volumes: name {name:?} must be 1-32 lowercase letters, digits and hyphens, \
+                 not starting or ending with a hyphen"
+            ));
+        }
+        if !valid_mount_path(path) {
+            return Err(format!(
+                "volumes: path {path:?} must be an absolute, normalized directory without ':', other than / \
+                 and outside /proc, /sys, /dev, /etc, /run and /var/run"
+            ));
+        }
+        for other in &volumes[..index] {
+            if other.name == *name {
+                return Err(format!("volumes: name {name} is used twice"));
+            }
+            if within(path, &other.path) || within(&other.path, path) {
+                return Err(format!(
+                    "volumes: {path} and {} are the same or nested inside each other",
+                    other.path
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The `spec` column: everything about running a workload that is not a column of its own.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -292,6 +362,10 @@ pub struct Spec {
     /// `header` (default) or `transparent`: whether the container sees the visitor's IP as the
     /// peer address of the connection (IPv4 visitors; needs the host step in docs/prod-install.md).
     pub client_ip_mode: ClientIpMode,
+    /// Persistent directories (not with `compose`, which declares its own). A workload with
+    /// volumes is deployed stop-then-start, never blue/green.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<Volume>,
 }
 
 impl Default for Spec {
@@ -307,6 +381,7 @@ impl Default for Spec {
             edge: Edge::default(),
             compose: None,
             client_ip_mode: ClientIpMode::default(),
+            volumes: Vec::new(),
         }
     }
 }
@@ -386,6 +461,10 @@ impl Spec {
             (true, Some(compose)) => compose.validate()?,
             (false, None) => {}
         }
+        if self.compose.is_some() && !self.volumes.is_empty() {
+            return Err("volumes cannot be combined with compose: declare them in the file".into());
+        }
+        validate_volumes(&self.volumes)?;
         if self.user.as_deref().is_some_and(|user| !valid_user(user)) {
             return Err("user must be a numeric uid or uid:gid".into());
         }
@@ -621,6 +700,69 @@ mod tests {
         assert!(serde_json::from_str::<Spec>(r#"{"compose":{"fle":"x"}}"#).is_err());
         let plain = serde_json::to_value(Spec::default()).unwrap();
         assert!(plain.get("compose").is_none(), "an absent compose spec is not stored");
+    }
+
+    #[test]
+    fn volumes_are_named_directories_that_do_not_overlap() {
+        let volume = |name: &str, path: &str| Volume { name: name.into(), path: path.into() };
+        let with = |volumes: Vec<Volume>| Spec { volumes, ..Spec::default() };
+        let good = with(vec![
+            volume("data", "/var/lib/postgresql"),
+            volume("data-2", "/var/lib/postgresql-backup"),
+            volume("running", "/running"),
+        ]);
+        assert_eq!(good.validate(), Ok(()));
+        for name in ["", "A", "a_b", "a.b", "-a", "a-", "a/b", &"a".repeat(33)] {
+            assert!(with(vec![volume(name, "/data")]).validate().is_err(), "{name:?}");
+        }
+        for path in [
+            "",
+            "data",
+            "/",
+            "/data/",
+            "//data",
+            "/a//b",
+            "/a/./b",
+            "/a/../etc",
+            "/data:ro",
+            "/proc",
+            "/proc/1",
+            "/sys/fs",
+            "/dev",
+            "/etc",
+            "/etc/nginx",
+            "/run",
+            "/run/x",
+            "/var/run",
+            "/var/run/docker.sock",
+            "/a\nb",
+            &format!("/{}", "a".repeat(255)),
+        ] {
+            assert!(with(vec![volume("data", path)]).validate().is_err(), "{path:?}");
+        }
+        for pair in [
+            [volume("a", "/data"), volume("a", "/other")],
+            [volume("a", "/data"), volume("b", "/data")],
+            [volume("a", "/data"), volume("b", "/data/inner")],
+            [volume("a", "/data/inner"), volume("b", "/data")],
+        ] {
+            assert!(with(pair.to_vec()).validate().is_err(), "{pair:?}");
+        }
+        let many =
+            |n: usize| with((0..n).map(|i| volume(&format!("v{i}"), &format!("/v{i}"))).collect());
+        assert!(many(MAX_VOLUMES).validate().is_ok());
+        assert!(many(MAX_VOLUMES + 1).validate().is_err());
+        let mut stack = many(1);
+        stack.strategy = Some(COMPOSE_STRATEGY.into());
+        stack.compose = Some(serde_json::from_str("{}").unwrap());
+        assert!(stack.validate().unwrap_err().contains("compose"));
+        // No host paths, drivers or options: unknown fields are refused.
+        for extra in [r#""source":"/srv""#, r#""driver":"local""#, r#""read_only":true"#] {
+            let json = format!(r#"{{"volumes":[{{"name":"a","path":"/a",{extra}}}]}}"#);
+            assert!(serde_json::from_str::<Spec>(&json).is_err(), "{json}");
+        }
+        assert!(serde_json::to_value(Spec::default()).unwrap().get("volumes").is_none());
+        assert_eq!(volume_name("my-app", "data"), "engine_my-app_data");
     }
 
     #[test]

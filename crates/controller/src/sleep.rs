@@ -300,7 +300,7 @@ async fn wake<R: Runtime>(ctx: &Ctx<'_, R>, id: &str, start: bool) -> Result<(),
     Ok(())
 }
 
-async fn start_and_check<R: Runtime>(
+pub(crate) async fn start_and_check<R: Runtime>(
     runtime: &R,
     kept: &Instance,
     path: &str,
@@ -353,6 +353,7 @@ mod tests {
             latest_release: Some("live".into()),
             compose: None,
             client_ip_mode: Default::default(),
+            stateful: false,
         }
     }
 

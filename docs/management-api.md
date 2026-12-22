@@ -159,6 +159,48 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
   address on the `engine` network instead of its loopback port (visible in `engine.routes`); health
   probes still go to the published loopback port. Changing the mode moves the routes within one
   controller pass, without a new release.
+- `spec.volumes`: persistent directories, `[{"name": "data", "path": "/var/lib/postgresql"}]`. At
+  most 8. `name` is 1 to 32 lowercase letters, digits and hyphens, unique in the workload. `path` is
+  an absolute, normalized container directory without `:`: not `/`, not `/proc`, `/sys`, `/dev`, `/etc`,
+  `/run`, `/var/run` or anything below them, and not equal to or nested in another volume's path.
+  No host paths, drivers or options. Refused (400) together with `spec.compose`. See
+  [Volumes](#volumes).
+
+### Volumes
+
+Each entry of `spec.volumes` is a Docker named volume, `engine_<workload>_<name>`, labelled
+`engine.workload=<id>`. The controller mounts no volume that lacks the workload's label.
+
+- **The name is the data.** Changing `path` keeps it. Renaming a volume mounts a new, empty one;
+  the old one stays on the node. Because `PATCH` replaces `spec`, a `spec` without `volumes`
+  detaches them at the next deploy (nothing is deleted; sending the same name brings it back).
+- **Nothing deletes a volume**: not a deploy, stop, sleep, cleanup or restart, and not deleting the
+  workload (the controller logs the kept names). There is no endpoint for it; an operator uses
+  `docker volume rm`. A new workload created with a deleted workload's id and the same volume name
+  gets the old data, so never hand an id to another customer while its volumes exist.
+- **Deploys have downtime.** Deploy, restart and rollback stop the running container (SIGTERM, then
+  `drain_seconds`, at least 10 s, before SIGKILL) and then start the new one; two containers never
+  have the volume at once. The app is unreachable until the new one passes its health check. If it
+  does not, it is removed, the old container is started again and the release is `failed`. What
+  the failed release wrote to the volume (a migration, say) stays written.
+- **Ownership.** On first use of an empty volume Docker copies the image's content and owner of
+  that directory; the engine never changes owners. An image that runs as a non-root user must
+  create the directory in the image and `chown` it to that user. A directory the image does not
+  have starts owned by root. Containers keep only the capabilities listed in
+  [security-review.md](security-review.md). `read_only` does not affect volumes.
+- **Cover every data directory.** When the image declares a `VOLUME` that no `spec.volumes` path
+  contains, the release log warns: Docker gives it a new anonymous volume on every deploy. For
+  `postgres:18` mount `/var/lib/postgresql` (not `.../data`), for `redis:8` `/data`.
+- **Official database images** (run directly with the engine's container settings, 2026-12-22):
+  `postgres:18` keeps its data with the default user or `spec.user: "999:999"`. `redis:8` needs
+  `spec.user: "999:1000"`: started as root, its entrypoint fails at `setpriv` for lack of
+  `CAP_SETPCAP`, which the engine does not grant. With `read_only`, `postgres:18` does not start (it cannot write
+  `/var/run/postgresql`). Redis keeps what it had saved to disk; after a kill,
+  writes since the last snapshot are lost unless the app turns on `appendonly`.
+- The health check is an HTTP request, so a server that does not speak HTTP (a database) cannot go
+  live through this API yet.
+- Volumes live on one node. The API cannot set or change `node_id`, so a workload cannot be moved
+  away from its data.
 
 **Scopes.** `read` (every `GET` except tokens and audit), `deploy` (deploy, restart, rollback,
 stop, start, cancel a build, queue a shadow build), `write` (create, change, delete workloads; replace environment variables), `admin`

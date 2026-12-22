@@ -132,6 +132,19 @@ tag unless `ENGINE_COMPOSE_IMAGE` pins a digest; admission counts a Compose work
 service; bind-mounted data lives in per-release checkouts (use named volumes); the Docker socket
 is still the controller's, so a Docker or Compose parsing bug is not covered by the allowlist.
 
+## Volumes (single-container workloads)
+
+Only Docker named volumes: no host paths, bind mounts, drivers or driver options, and no mount
+over `/`, `/proc`, `/sys`, `/dev`, `/etc`, `/run` or `/var/run`. The name is derived from the
+workload id (`engine_<workload>_<name>`), so a client cannot name another workload's volume, and
+the controller also checks the `engine.workload` label before mounting. Every start and resume
+refuses when another container that is not stopped mounts the volume. Container hardening is the
+same as without volumes.
+
+Open risks: no size limit (one workload can fill the disk of all); a reused workload id gets the
+kept volumes of the deleted one, so the platform must not reassign ids; kept volumes of deleted
+workloads are only removed by an operator.
+
 ## How the review closes
 
 1. Write the missing tests first (isolation, hostile builds) so each finding is reproducible.

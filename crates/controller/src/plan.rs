@@ -22,6 +22,8 @@ pub struct WorkloadView {
     pub compose: Option<Vec<ComposeRoute>>,
     /// Decides which address of a container the routes carry.
     pub client_ip_mode: ClientIpMode,
+    /// Has volumes: only the current release's container may exist, and it must run.
+    pub stateful: bool,
 }
 
 /// A route the controller wrote.
@@ -108,6 +110,11 @@ fn needs_convergence(
         return mine().next().is_some()
             || routes.iter().any(|route| route.workload_id == workload.id);
     }
+    if workload.stateful
+        && mine().any(|i| !i.running || Some(i.release) != workload.current_release)
+    {
+        return true;
+    }
     let upstreams = desired_upstreams(workload, instances);
     if upstreams.is_empty() {
         // Nothing runs although the last release went live: the container is gone.
@@ -157,6 +164,7 @@ mod tests {
             latest_release: Some("live".into()),
             compose: None,
             client_ip_mode: ClientIpMode::Header,
+            stateful: false,
         }
     }
 
@@ -297,5 +305,21 @@ mod tests {
             actions(&[transparent], &[], &running, &routed),
             [Action::Converge("app".into())]
         );
+    }
+
+    #[test]
+    fn a_workload_with_volumes_converges_until_only_the_current_container_runs() {
+        let stateful = [WorkloadView { stateful: true, ..workload("app") }];
+        let routed = [route("app", "127.0.0.1:40001")];
+        let good = [instance("app", 1, true, 40_001)];
+        assert!(actions(&stateful, &[], &good, &routed).is_empty());
+        let converge = [Action::Converge("app".into())];
+        // A crashed deploy: the new container runs, the old one is stopped and still current.
+        let crashed = [instance("app", 1, false, 40_001), instance("app", 2, true, 40_002)];
+        assert_eq!(actions(&stateful, &[], &crashed, &routed), converge);
+        assert_eq!(actions(&stateful, &[], &crashed[..1], &[]), converge);
+        // An unverified container of a workload that never went live is not routed.
+        let first = [WorkloadView { current_release: None, ..stateful[0].clone() }];
+        assert_eq!(actions(&first, &[], &crashed[1..], &[]), converge);
     }
 }
