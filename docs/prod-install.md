@@ -288,25 +288,117 @@ load, the answer times of the three customer hosts.
 
 ## Part C. After the demo works (not part of the first run)
 
-**18. Backup.** The engine dump uses `scripts/backup.sh` (daily, encrypted before it leaves the
-machine). Proposal, **not rehearsed, and the platform's own backup units are not read yet**: run the
-two scripts inside the pinned Postgres image (`docker run --rm --network host --env-file
-/etc/engine/postgres.env -v ...`) so no `pg_dump` has to be installed on the host and the client
-version equals the server's; schedule `engine-backup.timer` at 03:30 UTC, after the platform's jobs
-(they end by about 02:45 on the timers list read in R8); the off-site copy joins the platform's
-off-site job only after its unit has been read. Then the restore drill of
-[prod-demo.md](prod-demo.md) section 6.
+**18. Backup.** A daily dump of the `engine` schema plus a restore rehearsal of that dump, run by
+`bin/engine-backup-run` in a throw-away container of the **same image as `engine-postgres`** (so the
+client version equals the server's and the host needs no `pg_dump`). The container joins only the
+Postgres container's network namespace (not the host's), reads the password from
+`/etc/engine/postgres.env` (never on a command line), runs as the owner of `/var/backups/engine`
+with every capability dropped, a read-only root file system and 256 MiB. Rehearsed on a laptop
+against a throw-away Postgres 18 container (dump, rehearsal, retention, wrong password); **not run
+on the server yet**.
+
+```sh
+cd /root/engine-install
+install -d -m 0755 /usr/local/libexec/engine
+install -m 0755 backup.sh restore-rehearsal.sh /usr/local/libexec/engine/
+install -m 0755 prod-demo/bin/engine-backup-run /usr/local/sbin/
+install -m 0644 prod-demo/systemd/engine-backup.service prod-demo/systemd/engine-backup.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl start engine-backup.service       # first run by hand; the dump, then the rehearsal
+journalctl -u engine-backup.service -n 30 --no-pager
+ls -l /var/backups/engine                   # engine-<UTC time>.dump, -rw------- ; the directory is drwx------
+systemctl enable --now engine-backup.timer
+systemctl list-timers engine-backup.timer   # next run: 03:30 UTC plus up to 10 minutes
+```
+
+The journal must end with `rehearsal ok: ... restored N tables` (the rehearsal also prints the row
+count of every table next to the live one). To check an older dump by hand:
+`engine-backup-run rehearse engine-<time>.dump` (a file name from the backup directory). A failure
+in either step makes the unit fail (`systemctl is-failed engine-backup.service`; nothing alerts
+yet) and leaves no half-written dump behind. The rehearsal creates and drops its own scratch
+database, so the live data is only read.
+
+Retention: the newest 30 dumps are kept (a month of daily ones). Change it with
+`ENGINE_BACKUP_KEEP=14` in `/etc/engine/backup.env` (`0600`; the unit reads it if it exists), then
+`systemctl start engine-backup.service`. The laptop test dump of a near-empty schema was 58 KB; the real size is not known yet. The directory is
+on the same disk as the database, so **it is not an off-site copy**.
+
+**The dump holds the workloads' environment variables in clear text.** It is `0600` in a `0700`
+directory; keep it so, and anything that copies it off this machine must encrypt it first.
+
+**Off-site copy: TODO, not part of this step.** The platform's own backup units and its off-site job
+have not been read, so how the copy should join them (and with which encryption) is undecided; do
+that after reading them. Until then the only copies are on this machine. The restore drill of
+[prod-demo.md](prod-demo.md) section 6 follows.
+
+**19. Transparent client IP (optional, per workload).** Gives a workload with
+`spec.client_ip_mode = "transparent"` the visitor's address as the peer address of its connections
+(per-IP rate limits that read `getpeername`). Skip it and nothing changes: the mode is then refused
+at the edge (those hosts answer 503), the default `header` mode does not need it.
+
+*Topology.* The hop trusts the address Caddy sees as the visitor, which is right only while Caddy
+is the first hop, that is, when it listens on 80/443 itself (after cutover). Behind another proxy
+(the demo's Traefik in front of the edge) Caddy sees that proxy and the container would not see
+the visitor; do not enable the mode there, or first decide which proxy ranges Caddy may trust
+(`trusted_proxies`, not part of this change; a test asserts it is not set).
+
+*What it changes on the host* (all of it removed by `apply.sh remove` and `systemctl disable`):
+policy routing (`ip rule pref 5110 fwmark 0x10000000/0x10000000 lookup 1530`, table 1530 holds
+`local 0.0.0.0/0 dev lo` and the engine subnet), one mangle chain `ENGINE_HOP_DIVERT` with one jump
+at position 1 of `mangle/PREROUTING`, one HAProxy container `engine-hop` in the host network (listens
+on `127.0.0.1:19180` and `:19181` only), three small files under `/var/lib/engine/hop`, `/run/engine-hop/ready`.
+Check first that the mark, the table and the preference are free: `ip rule; ip route show table all;
+iptables -t mangle -S`. If the platform's own transparent web IP runs on this host, its mark
+(`0x20000000`), table (1520) and preference (5100) differ; keep them different. IPv4 only: `apply.sh`
+refuses an `engine` network with IPv6.
+
+```sh
+cd /root/engine-install/transparent-ip      # ops/transparent-ip/ of the release
+install -m 0755 apply.sh /usr/local/sbin/engine-hop-apply
+install -m 0644 engine-hop-apply.service engine-hop-apply.timer engine-hop.service \
+  engine-hop-reload.path engine-hop-reload.service /etc/systemd/system/
+install -D -m 0644 90-engine-foreign.conf /etc/systemd/networkd.conf.d/90-engine-foreign.conf
+docker pull haproxy:3.2-alpine
+HOP_IMAGE=$(docker image inspect --format '{{index .RepoDigests 0}}' haproxy:3.2-alpine)
+printf 'ENGINE_HOP_IMAGE=%s\n' "$HOP_IMAGE" > /etc/engine/hop.env && chmod 0600 /etc/engine/hop.env
+install -d -o engine -g engine -m 0750 /var/lib/engine/hop
+# the secret: written once into the edge's environment, never printed
+printf 'ENGINE_HOP=true\nENGINE_HOP_KEY=%s\n' "$(openssl rand -hex 32)" >> /etc/engine/engine.env
+systemctl daemon-reload
+systemctl start engine-hop-apply.service && cat /run/engine-hop/ready      # subnet= and gateway=
+systemctl enable --now engine-hop-apply.timer engine-hop-reload.path
+systemctl restart engine-edge       # reads ENGINE_HOP; networkd's drop-in applies at its next restart
+```
+
+The edge starts the hop by itself: when the first transparent workload exists it writes
+`/var/lib/engine/hop/haproxy.cfg` and `targets.map`, the path unit starts or reloads `engine-hop`,
+and only after the hop reports that generation does the edge point Caddy at it.
+
+*Test (a throw-away workload of yours, then from outside the host):*
+`api -X PATCH $B/<id> -d '{"spec":{"client_ip_mode":"transparent"}}'` (the controller moves the
+routes within a pass); `curl -sS https://<host>/` against an app that prints its peer address
+(`getpeername`, or `ss -tn` inside the container) shows your address; with a forged header,
+`curl -H 'X-Forwarded-For: 6.6.6.6' ...`, it still shows yours. Fail-closed check: `engine-hop-apply remove`
+(or `systemctl stop engine-hop-apply.timer; rm /run/engine-hop/ready`), wait for the next edge
+sync (at most `ENGINE_EDGE_RESYNC_SECS`, 60 s) and the host answers `503`, with `transparent
+client IP is off` in the edge's journal; back to normal after `systemctl start engine-hop-apply`.
+Back to header mode: PATCH the spec back, or `ENGINE_HOP=` off and restart the edge.
+
+Rehearsal without the server: `ops/transparent-ip/tests/e2e.sh` runs the real configuration, rules
+and a container-like namespace in a privileged throw-away container (needs a kernel with
+`xt_socket`; not part of the gate). The unit files and the reload path are **not** exercised by it.
 
 ## Expected changes on the server
 
 | Kind | What |
 |---|---|
-| Users, files | user `engine`; `/opt/engine/<version>/` and `current`; `/etc/engine/{engine.env,postgres.env}` (0600); `/var/lib/engine/{work,.docker}`; `/var/backups/engine` (empty until step 18); `/usr/local/bin/railpack`; `/usr/local/sbin/{engine-stop,engine-remove,place-route,engine-edge-firewall}`; `/etc/engine/edge-firewall.env`; `/root/engine-install` (delete after) |
-| systemd | `engine.slice`, `engine.target` (enabled), `engine-{controller,api,edge}.service` with drop-ins, `engine-edge-firewall.{service,timer}`; nothing of the platform's units is edited |
-| Docker | containers `engine-postgres`, `engine-caddy`, `buildx_buildkit_engine-build0`, and one per running demo; volumes `engine-pgdata` and the builder's state volume; images `postgres:18-trixie`, `caddy:2`, the BuildKit image, `busybox:musl`, the demos' images (`engine/*` tags and `traefik/whoami`); the builder `engine-build` (**the platform's own builder untouched**) |
+| Users, files | user `engine`; `/opt/engine/<version>/` and `current`; `/etc/engine/{engine.env,postgres.env}` (0600); `/var/lib/engine/{work,.docker}`; `/var/backups/engine` (empty until step 18, then the dumps); `/usr/local/bin/railpack`; `/usr/local/sbin/{engine-stop,engine-remove,place-route,engine-edge-firewall,engine-backup-run}`; `/usr/local/libexec/engine/{backup.sh,restore-rehearsal.sh}`; optionally `/etc/engine/backup.env`; `/etc/engine/edge-firewall.env`; `/root/engine-install` (delete after) |
+| systemd | `engine.slice`, `engine.target` (enabled), `engine-{controller,api,edge}.service` with drop-ins, `engine-edge-firewall.{service,timer}`, `engine-backup.{service,timer}` (step 18; the timer enabled); nothing of the platform's units is edited |
+| Docker | containers `engine-postgres`, `engine-caddy`, `buildx_buildkit_engine-build0`, and one per running demo; a short-lived `engine-backup-run` container each night (removed by `--rm`); volumes `engine-pgdata` and the builder's state volume; images `postgres:18-trixie`, `caddy:2`, the BuildKit image, `busybox:musl`, the demos' images (`engine/*` tags and `traefik/whoami`); the builder `engine-build` (**the platform's own builder untouched**) |
 | Listening | `127.0.0.1:5433` (Postgres), `127.0.0.1:2019` (Caddy admin), `127.0.0.1:18080` (API), `<tailnet>:8081` (admin UI), `<proxy gateway>:8088` (edge), one `127.0.0.1:<ephemeral>` per running demo container. Nothing on a public address, nothing on 80/443, nothing on `127.0.0.1:8081` |
 | Reverse proxy | one file, `engine-demo.yaml`, in the proxy's dynamic directory; two per-host certificates through the existing resolver (two ACME orders) |
 | Firewall | chain `DV_ENGINE_EDGE_IN` and one jump to it at position 1 of INPUT (iptables); nothing else in the firewall changes |
+| Transparent client IP (step 19, optional) | `/usr/local/sbin/engine-hop-apply`, `engine-hop-apply.{service,timer}`, `engine-hop.service`, `engine-hop-reload.{path,service}`, `/etc/engine/hop.env`, `/etc/systemd/networkd.conf.d/90-engine-foreign.conf`, `/var/lib/engine/hop/`, `/run/engine-hop/ready`; two lines in `engine.env`; container `engine-hop` (HAProxy, host network, loopback ports 19180/19181); ip rule 5110, table 1530, mangle chain `ENGINE_HOP_DIVERT` |
 | Not changed | the platform's database, Coolify, Traefik's own configuration, the rest of the firewall, sysctl, cron, other timers, the proxy's networks |
 
 ## Disk
@@ -333,7 +425,8 @@ might prune what the engine needs (step 4 asks).
 | step 16 | `rm "$PROXY_DIR/engine-demo.yaml"` (`place-route` does this itself); the proxy reloads the directory, no restart |
 | anything after step 12 | `engine-stop` (daemons, workload containers, Caddy, Postgres, builder stopped; data kept; the firewall chain, its jump, its timer and units removed, so a later start repeats step 14); `engine-stop --remove-route` also removes the route file |
 | steps 5 to 12 | `engine-remove` (everything above; the data volume and dumps stay), then `engine-remove --delete-data` only if the data is not wanted. Both touch only names of this document |
-| a bad Postgres minor | `scripts/backup.sh` first, then recreate `engine-postgres` from the previous digest on the same volume |
+| step 18 | `systemctl disable --now engine-backup.timer`, then `rm /etc/systemd/system/engine-backup.{service,timer} /usr/local/sbin/engine-backup-run`, `rm -r /usr/local/libexec/engine`, `systemctl daemon-reload` (`engine-remove` does all of this); the dumps in `/var/backups/engine` stay unless `engine-remove --delete-data` |
+| a bad Postgres minor | `engine-backup-run backup` first (it dumps with the running container's own image), then recreate `engine-postgres` from the previous digest on the same volume |
 
 ## Measured on the server (first run, 2026-12-21; reported by the operator, not re-measured here)
 

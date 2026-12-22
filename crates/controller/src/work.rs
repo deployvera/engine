@@ -100,6 +100,7 @@ fn view(workload: &Workload, latest_release: Option<String>) -> WorkloadView {
         current_release: workload.current_release,
         latest_release,
         compose: workload.spec.compose.as_ref().map(|compose| compose.routes.clone()),
+        client_ip_mode: workload.spec.client_ip_mode,
     }
 }
 
@@ -682,7 +683,9 @@ async fn deploy_phase<R: Runtime>(
 
     let outcome = logged(ctx.client, pending.id, |log| async move {
         let started = start_and_wait(ctx.runtime, &plan, &log).await?;
-        let upstream = started.upstream().ok_or("the container has no published port")?;
+        let upstream = started
+            .route_upstream(workload.spec.client_ip_mode)
+            .ok_or("the container has no published port")?;
         if let Err(error) = go_live(ctx.client, &workload.id, pending.id, &image, &upstream).await {
             let _ = ctx.runtime.stop(&started.id, Duration::ZERO).await;
             return Err(error);

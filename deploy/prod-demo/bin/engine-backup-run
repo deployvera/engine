@@ -1,0 +1,92 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Runs scripts/backup.sh and scripts/restore-rehearsal.sh inside a throw-away container of the SAME
+# image as the engine's Postgres container, so the host needs no pg_dump and the client version
+# equals the server's.
+#   engine-backup-run [backup | rehearse [DUMP-FILE-NAME] | all]      default: all
+# `all` is a backup followed by a rehearsal of the dump just written; the units call the two
+# steps separately. Nothing is written except the dump directory; the live database is only read
+# (the rehearsal creates and drops its own scratch database).
+#
+# Settings (environment; unset ones take the defaults below):
+#   ENGINE_BACKUP_DIR      host directory for the dumps         (default /var/backups/engine, kept 0700)
+#   ENGINE_BACKUP_KEEP     dumps to keep                         (default 30; read by backup.sh)
+#   ENGINE_PG_CONTAINER    the engine's Postgres container       (default engine-postgres)
+#   ENGINE_PG_ENV          its env file (POSTGRES_USER/DB/PASSWORD) (default /etc/engine/postgres.env)
+#   ENGINE_BACKUP_SCRIPTS  where backup.sh and restore-rehearsal.sh are installed
+#                          (default /usr/local/libexec/engine)
+#   ENGINE_BACKUP_IMAGE    image to run (default: the one ENGINE_PG_CONTAINER was created from)
+#   ENGINE_BACKUP_NAME     name of the throw-away container (default engine-backup-run). A fixed
+#                          name means a second run started meanwhile fails instead of overlapping.
+#
+# How the container is wired, and why:
+#  - --network container:<postgres>: it shares only that container's network namespace. Unlike
+#    --network host it cannot see anything else on the host's loopback (the proxy's admin port, the
+#    API), and it does not depend on the published port. It connects to the container's own bridge
+#    address, NOT 127.0.0.1: the image's pg_hba.conf trusts 127.0.0.1 without a password, so a
+#    loopback connection would succeed with a wrong password and prove nothing about the credentials.
+#  - --env-file: the password never appears on a command line or in `ps`; the inner sh maps
+#    POSTGRES_* to the PG* variables the scripts read.
+#  - runs as the owner of the dump directory, so the files belong to that owner (mode 0600) and
+#    every capability can be dropped; read-only root file system; 256 MiB; low CPU weight.
+#  - The unit's Nice= and IOSchedulingClass= only reach the docker client, not the container,
+#    hence --cpu-shares here.
+# The dump holds environment variables in clear text: anything that copies it off this machine
+# must encrypt it first.
+set -eu
+umask 077
+
+mode=${1:-all}
+file=${2:-}
+case $mode in
+    backup | all) [ -z "$file" ] || { echo "only 'rehearse' takes a file name" >&2; exit 2; } ;;
+    rehearse) ;;
+    *) echo "usage: engine-backup-run [backup | rehearse [DUMP-FILE-NAME] | all]" >&2; exit 2 ;;
+esac
+case $file in
+    */* | .*) echo "give the file name only, from the backup directory" >&2; exit 2 ;;
+esac
+
+dir=${ENGINE_BACKUP_DIR:-/var/backups/engine}
+pg=${ENGINE_PG_CONTAINER:-engine-postgres}
+envfile=${ENGINE_PG_ENV:-/etc/engine/postgres.env}
+scripts=${ENGINE_BACKUP_SCRIPTS:-/usr/local/libexec/engine}
+name=${ENGINE_BACKUP_NAME:-engine-backup-run}
+
+[ -r "$envfile" ] || { echo "cannot read $envfile" >&2; exit 1; }
+for s in backup.sh restore-rehearsal.sh; do
+    [ -f "$scripts/$s" ] || { echo "missing $scripts/$s" >&2; exit 1; }
+done
+mkdir -p "$dir"
+chmod 0700 "$dir"
+image=${ENGINE_BACKUP_IMAGE:-$(docker inspect --format '{{.Image}}' "$pg")} \
+    || { echo "cannot read the image of container $pg" >&2; exit 1; }
+[ -n "$image" ] || { echo "no image for container $pg" >&2; exit 1; }
+pgip=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$pg" | awk '{ print $1 }')
+[ -n "$pgip" ] || { echo "container $pg is not running or has no bridge address" >&2; exit 1; }
+# Owner of the dump directory as uid:gid (numbers), so the container writes as that user.
+owner=$(ls -dn "$dir" | awk '{ print $3 ":" $4 }')
+
+# $1 is the mode, $2 the optional dump name; runs inside the container.
+inner='
+set -eu
+export PGPORT=5432 PGUSER=$POSTGRES_USER PGDATABASE=$POSTGRES_DB PGPASSWORD=$POSTGRES_PASSWORD
+export ENGINE_BACKUP_DIR=/backup
+case $1 in
+    backup | all) sh /engine-scripts/backup.sh ;;
+esac
+case $1 in
+    rehearse) sh /engine-scripts/restore-rehearsal.sh ${2:+"/backup/$2"} ;;
+    all) sh /engine-scripts/restore-rehearsal.sh ;;
+esac
+'
+
+exec docker run --rm --name "$name" \
+    --network "container:$pg" \
+    --env-file "$envfile" -e PGHOST="$pgip" \
+    -e ENGINE_BACKUP_KEEP="${ENGINE_BACKUP_KEEP:-30}" \
+    --user "$owner" --cap-drop ALL --security-opt no-new-privileges \
+    --read-only --tmpfs /tmp --pids-limit 64 \
+    --memory 256m --memory-swap 256m --cpu-shares 128 \
+    -v "$dir:/backup" -v "$scripts:/engine-scripts:ro" \
+    --entrypoint sh "$image" -c "$inner" sh "$mode" "$file"

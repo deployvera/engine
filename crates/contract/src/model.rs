@@ -129,13 +129,44 @@ impl BasicAuth {
 pub struct Edge {
     /// Answer with `X-Robots-Tag: noindex, nofollow`.
     pub noindex: bool,
+    /// Send the same header only on these hosts (each one of the workload's hosts), so a default
+    /// hostname can be hidden while a customer's own domain stays indexable.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub noindex_hosts: Vec<String>,
     pub basic_auth: Option<BasicAuth>,
 }
 
+/// At most this many `edge.noindex_hosts` (a workload has at most 20 hosts; room to spare).
+pub const MAX_NOINDEX_HOSTS: usize = 50;
+
 impl Edge {
     pub fn validate(&self) -> Result<(), String> {
+        if self.noindex_hosts.len() > MAX_NOINDEX_HOSTS {
+            return Err(format!("edge.noindex_hosts has at most {MAX_NOINDEX_HOSTS} entries"));
+        }
+        if let Some(bad) = self.noindex_hosts.iter().find(|host| !valid_host(host)) {
+            return Err(format!("edge.noindex_hosts: {bad:?} is not a valid host name"));
+        }
         self.basic_auth.as_ref().map_or(Ok(()), BasicAuth::validate)
     }
+
+    /// Whether `host` answers with `X-Robots-Tag: noindex`.
+    pub fn hides(&self, host: &str) -> bool {
+        self.noindex || self.noindex_hosts.iter().any(|hidden| hidden == host)
+    }
+}
+
+/// How a workload learns the visitor's IP address.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientIpMode {
+    /// The edge connects to the container itself: the peer address is the host, the visitor's
+    /// address is in `X-Forwarded-For` (the only value, the edge overwrites what the client sent).
+    #[default]
+    Header,
+    /// The edge hands the request to a local transparent hop that connects to the container
+    /// from the visitor's address, so `getpeername` shows it (docs/management-api.md).
+    Transparent,
 }
 
 /// `nixpacks` is accepted from clients that still send it and stored as `railpack`: Nixpacks
@@ -258,6 +289,9 @@ pub struct Spec {
     /// Set exactly when `strategy` is `compose`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compose: Option<ComposeSpec>,
+    /// `header` (default) or `transparent`: whether the container sees the visitor's IP as the
+    /// peer address of the connection (IPv4 visitors; needs the host step in docs/prod-install.md).
+    pub client_ip_mode: ClientIpMode,
 }
 
 impl Default for Spec {
@@ -272,6 +306,7 @@ impl Default for Spec {
             build: BuildLimits::default(),
             edge: Edge::default(),
             compose: None,
+            client_ip_mode: ClientIpMode::default(),
         }
     }
 }
@@ -342,6 +377,12 @@ impl Spec {
         match (self.strategy.as_deref() == Some(COMPOSE_STRATEGY), &self.compose) {
             (true, None) => return Err("the compose strategy needs spec.compose".into()),
             (false, Some(_)) => return Err("spec.compose needs strategy compose".into()),
+            (true, Some(_)) if self.client_ip_mode == ClientIpMode::Transparent => {
+                // The hop routes to one container's own address; a stack has no such single one.
+                return Err(
+                    "client_ip_mode transparent is not supported for Compose workloads".into()
+                );
+            }
             (true, Some(compose)) => compose.validate()?,
             (false, None) => {}
         }
@@ -830,5 +871,33 @@ mod tests {
         assert!(serde_json::from_str::<Spec>(plain).unwrap().validate().is_err());
         assert!(serde_json::from_str::<Spec>(r#"{"edge":{"password":"x"}}"#).is_err());
         assert!(!Spec::default().edge.noindex && Spec::default().edge.basic_auth.is_none());
+    }
+
+    #[test]
+    fn compose_workloads_refuse_the_transparent_client_ip_mode() {
+        let mut spec = Spec {
+            strategy: Some(COMPOSE_STRATEGY.into()),
+            compose: Some(serde_json::from_str("{}").unwrap()),
+            ..Spec::default()
+        };
+        assert_eq!(spec.validate(), Ok(()));
+        spec.client_ip_mode = ClientIpMode::Transparent;
+        assert!(spec.validate().unwrap_err().contains("transparent"));
+    }
+
+    #[test]
+    fn client_ip_mode_defaults_to_header_and_rejects_other_values() {
+        assert_eq!(Spec::default().client_ip_mode, ClientIpMode::Header);
+        let spec: Spec = serde_json::from_str(r#"{"client_ip_mode":"transparent"}"#).unwrap();
+        assert_eq!(spec.client_ip_mode, ClientIpMode::Transparent);
+        assert!(spec.validate().is_ok());
+        assert_eq!(serde_json::to_value(&spec).unwrap()["client_ip_mode"], "transparent");
+        assert_eq!(
+            serde_json::from_str::<Spec>("{}").unwrap().client_ip_mode,
+            ClientIpMode::Header
+        );
+        for bad in [r#"{"client_ip_mode":"proxy_protocol"}"#, r#"{"client_ip_mode":"Header"}"#] {
+            assert!(serde_json::from_str::<Spec>(bad).is_err(), "{bad}");
+        }
     }
 }

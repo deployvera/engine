@@ -268,6 +268,7 @@ mod tests {
             current_release: Some(1),
             latest_release: Some("live".into()),
             compose: Some(routes()),
+            client_ip_mode: Default::default(),
         }
     }
 

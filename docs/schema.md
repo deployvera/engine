@@ -132,7 +132,9 @@ back by older binaries as unknown-field errors only if they parse a workload wri
   can end as `cancelled` through `POST .../cancel` (the status already existed); the controller
   watches it and stops the build.
 - The edge joins `engine.routes` with `engine.workloads` on `workload_id` and reads
-  `spec -> 'edge'`; hand-written routes have none.
+  `spec -> 'edge'` and `spec ->> 'client_ip_mode'`; hand-written routes have neither (header mode).
+  For a `transparent` workload the controller writes the container's `ip:port` on the `engine`
+  network as the route's upstream (header mode: `127.0.0.1:<published port>`); no schema change.
 
 ## Isolation and retention (controller behaviour, no schema change)
 

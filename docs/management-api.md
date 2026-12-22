@@ -113,7 +113,8 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
   `10.250.0.0/16`); only routed services also join the `engine` edge network. Volumes are named
   and prefixed by the project; bind mounts are allowed only inside the checkout. `DELETE
   /v1/workloads/{id}` takes the project down and **keeps its volumes**; `?purge=true` removes them
-  too. `GET .../logs?service=<name>` reads one service (required for Compose workloads).
+  too. `GET .../logs?service=<name>` reads one service (required for Compose workloads). `spec.client_ip_mode: "transparent"` is refused for Compose
+  workloads (400) for now; `header` applies. `spec.edge.noindex_hosts` may name route hosts.
 - `spec.health.retries` (0 to 100, default 0 = only the timeout ends the wait) and
   `spec.health.start_period_secs` (0 to 600, default 0). The start period is added to
   `timeout_seconds`; probes that fail during it are not counted; a probe that succeeds in it makes
@@ -127,13 +128,34 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
   `ENGINE_BUILD_CPUS` of the controller, and when those are unset too, the configured
   `ENGINE_BUILDER` (or Docker's own BuildKit) as before.
 - `spec.edge.noindex`: the edge adds `X-Robots-Tag: noindex, nofollow` to every response of the
-  workload's hosts (also the 401 of the basic authentication). `spec.edge.basic_auth`
+  workload's hosts (also the 401 of the basic authentication). `spec.edge.noindex_hosts` (list of
+  hosts, default empty, left out of the answer when empty, at most 50): the same header on these
+  hosts only, so a default `*.apps` name can be hidden while a customer's own domain stays
+  indexable. Each entry must be a valid host that is one of the workload's `hosts` (400 otherwise;
+  a `PATCH` of `hosts` or `spec` is checked against the result). `noindex: true` still covers
+  every host. `spec.edge.basic_auth`
   `{"username", "password_hash"}`: Caddy `http_basic` in front of the workload's hosts. Only a
   bcrypt hash is accepted (`$2a$`, `$2b$` or `$2y$`, cost 4 to 14, 60 characters; a plain password
   is a 400 and is never stored); the user name is 1 to 64 printable characters without space,
   colon, quote or backslash. The hash is part of `spec` and so visible to `read` tokens: it is a
   hash, but treat it as a secret. Other hosts and workloads get none of it, and a route whose edge
   options cannot be read is not served at all (it never falls back to "no password").
+- `spec.client_ip_mode`: `"header"` (default) or `"transparent"`; anything else is a 400. In header
+  mode the container's peer address is the host and the visitor is in `X-Forwarded-For`, which holds
+  the visitor's address only: the edge deletes whatever the client sent (Caddy runs with no trusted
+  proxies). In `transparent` mode the edge hands the request to a local hop (HAProxy, host network,
+  `ENGINE_HOP=true`) that connects to the container **from the visitor's address**, so
+  `getpeername`, an nginx `$remote_addr` or a per-IP rate limit see the visitor without reading a
+  header. `X-Forwarded-For` and `X-Real-IP` carry the visitor's address too. Limits: IPv4 visitors
+  only (an IPv6 or private-network visitor is served through the host's address, with the header
+  still right); web traffic only (raw TCP/UDP port slots are not covered); the host step in
+  [prod-install.md](prod-install.md) step 19 must be done, and **it fails closed**: while the host
+  rules are missing or the hop does not run the current configuration, the transparent workload's
+  hosts answer `503` (`Retry-After: 30`) and the edge logs `transparent client IP cannot be
+  served`; they are never served in header mode. A workload's routes then point at the container's
+  address on the `engine` network instead of its loopback port (visible in `engine.routes`); health
+  probes still go to the published loopback port. Changing the mode moves the routes within one
+  controller pass, without a new release.
 
 **Scopes.** `read` (every `GET` except tokens and audit), `deploy` (deploy, restart, rollback,
 stop, start, cancel a build, queue a shadow build), `write` (create, change, delete workloads; replace environment variables), `admin`
@@ -156,9 +178,16 @@ only": it covers every shadow build engine-wide (see `security-review.md`).
 
 **Private listener.** `ENGINE_API_PRIVATE_LISTEN` (optional, a loopback or private address such as
 the Docker bridge gateway `10.0.1.1:18080`) serves the same API on a second socket for callers in
-containers. Requests arriving there are accepted for `shadow`-only tokens; every other token,
-`ENGINE_API_TOKEN` included, gets 403. `ENGINE_API_LISTEN` is unchanged and keeps serving every
-token. A host firewall must limit who reaches the private address ([operations.md](operations.md),
+containers. Requests arriving there are accepted for two kinds of token. A `shadow`-only token
+works as described above. A **runtime token** (at least one of `read`, `deploy`, `write`, and no
+`admin` or `shadow`) works under the usual scope table but only on workloads whose id starts with
+`dv-` (the DeployVera API's naming, `dv-` plus 12 hex): every route that names another workload
+(`demo-*`, `shadow-*`, `cf-*`, platform ones; existing or not) answers 403, `GET /v1/workloads`
+lists `dv-*` workloads only, `POST /v1/workloads` with another id is 403, and
+`GET /v1/shadow/report` is 403. Tokens and audit stay admin-only (403). Every other token,
+`ENGINE_API_TOKEN` included, gets 403 on this listener. `ENGINE_API_LISTEN` is unchanged and keeps
+serving every token exactly as before (a runtime token there is an ordinary scoped token). Refused
+calls are audited like any other. A host firewall must limit who reaches the private address ([operations.md](operations.md),
 section 12). The token in
 `ENGINE_API_TOKEN` is the bootstrap administrator (actor `bootstrap`): use it to create the first
 scoped tokens, then keep it as a break-glass key.

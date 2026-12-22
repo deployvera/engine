@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[Unit]
+Description=Reload (or start) the engine hop
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl reload-or-restart engine-hop.service

@@ -71,7 +71,9 @@ async fn serves_routes_written_to_postgres_and_follows_notifications() {
             automatic_https: false,
             on_demand_ask: None,
             internal_ca: false,
+            hop: None,
         },
+        hop: None,
         resync: Duration::from_secs(60),
     };
     let hosts = edge::ask::Hosts::default();

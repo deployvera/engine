@@ -59,7 +59,9 @@ async fn certificates_are_issued_only_for_names_the_routing_table_knows() {
             automatic_https: true,
             on_demand_ask: Some(ask_url.clone()),
             internal_ca: true,
+            hop: None,
         },
+        hop: None,
         resync: Duration::from_secs(60),
     };
     let edge = tokio::spawn(async move { edge::run(&config, &hosts).await });

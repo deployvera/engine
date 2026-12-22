@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Runs engine-backup.service once a day at a quiet hour (UTC, after the platform's own jobs end).
+[Unit]
+Description=Daily backup of the engine database
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 UTC
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

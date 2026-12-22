@@ -95,6 +95,41 @@ async fn git_app_options_are_validated_stored_and_a_release_can_be_cancelled() {
         call(&base, "POST", "/v1/workloads", Some(create(&image, image_source, json!({})))).await;
     assert_eq!(status, StatusCode::CREATED);
 
+    // `edge.noindex_hosts`: only hosts the workload has; the list is stored and shown.
+    let (hid, mine, theirs) = (
+        format!("h{nonce:x}"),
+        format!("a{nonce:x}.example.com"),
+        format!("b{nonce:x}.example.com"),
+    );
+    let with_hosts = |noindex: Value| {
+        let mut body = create(&hid, git(json!({})), json!({"edge": {"noindex_hosts": noindex}}));
+        body["hosts"] = json!([mine, theirs]);
+        body
+    };
+    for bad in [json!(["elsewhere.example.com"]), json!(["not a host"])] {
+        let (status, text) = call(&base, "POST", "/v1/workloads", Some(with_hosts(bad))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    }
+    let too_many: Vec<String> = (0..51).map(|n| format!("h{n}.example.com")).collect();
+    let (status, _) = call(&base, "POST", "/v1/workloads", Some(with_hosts(json!(too_many)))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, text) =
+        call(&base, "POST", "/v1/workloads", Some(with_hosts(json!([mine.clone()])))).await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let shown: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(shown["spec"]["edge"]["noindex_hosts"], json!([mine]));
+    // Dropping a host that the list names is refused too.
+    let (status, _) = call(
+        &base,
+        "PATCH",
+        &format!("/v1/workloads/{hid}"),
+        Some(json!({"hosts": [theirs.clone()]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(&base, "DELETE", &format!("/v1/workloads/{hid}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
     // A token: https git sources only, one printable word.
     let deploy = |id: &str| format!("/v1/workloads/{id}/deploy");
     for (workload, token) in
