@@ -29,10 +29,13 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
         [
             "api_tokens",
             "audit_log",
+            "backup_schedules",
             "compose_purge",
             "container_actions",
             "coolify_import",
             "coolify_inventory",
+            "database_backups",
+            "database_restores",
             "heartbeats",
             "host_topology",
             "instances",
@@ -403,7 +406,8 @@ async fn version_fourteen_upgrades_to_the_coolify_inventory() {
         .map(|entry| entry.unwrap().path())
         .collect();
     files.sort();
-    for (version, file) in (1..=14_i32).zip(&files) {
+    // 12 is left out: a version below the newest one that landed later is applied as well.
+    for (version, file) in (1..=14_i32).zip(&files).filter(|(version, _)| *version != 12) {
         client.batch_execute(&std::fs::read_to_string(file).unwrap()).await.unwrap();
         client
             .execute("INSERT INTO engine.schema_version (version) VALUES ($1)", &[&version])
@@ -412,6 +416,7 @@ async fn version_fourteen_upgrades_to_the_coolify_inventory() {
     }
 
     assert_eq!(contract::migrate(&mut client).await.unwrap(), contract::SCHEMA_VERSION);
+    client.query("SELECT 1 FROM engine.coolify_import", &[]).await.unwrap();
     assert!(contract::host::coolify_get(&client).await.unwrap().is_none());
     for n in [1, 2] {
         contract::host::coolify_put(&client, &serde_json::json!({ "n": n })).await.unwrap();

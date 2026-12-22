@@ -4,6 +4,7 @@
 //! The tables are documented in `docs/schema.md`. This crate ships the numbered SQL files,
 //! applies them (`migrate`) and lets components refuse to run against an older schema (`check`).
 
+pub mod backups;
 pub mod bind;
 pub mod cron;
 pub mod host;
@@ -19,7 +20,7 @@ use tokio_postgres::{Client, Error};
 
 /// Schema version this build of the engine expects. Newer schemas are accepted: within one
 /// contract version changes are additive.
-pub const SCHEMA_VERSION: i32 = 18;
+pub const SCHEMA_VERSION: i32 = 21;
 
 /// Channel that fires on every change of `engine.routes`.
 pub const ROUTES_CHANNEL: &str = "engine_routes";
@@ -57,12 +58,15 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (16, include_str!("../schema/0016_workload_uid.sql")),
     (17, include_str!("../schema/0017_routes_of_workload.sql")),
     (18, include_str!("../schema/0018_scheduled_tasks.sql")),
+    // 19 is unused; 20 belongs to another change. A gap that is filled later is applied then.
+    (21, include_str!("../schema/0021_database_backups.sql")),
 ];
 
 /// Arbitrary constant: serializes concurrent `migrate` calls.
 const LOCK_KEY: i64 = 0x656e_6769_6e65;
 
-/// Applies every migration newer than the recorded version. Returns the version afterwards.
+/// Applies every migration that is not recorded, also one below the newest (two branches can land
+/// in either order). Returns the version afterwards.
 pub async fn migrate(client: &mut Client) -> Result<i32, Error> {
     let transaction = client.transaction().await?;
     transaction.execute("SELECT pg_advisory_xact_lock($1)", &[&LOCK_KEY]).await?;
@@ -74,17 +78,15 @@ pub async fn migrate(client: &mut Client) -> Result<i32, Error> {
                  applied_at timestamptz NOT NULL DEFAULT now());",
         )
         .await?;
-    let row = transaction
-        .query_one("SELECT COALESCE(max(version), 0) FROM engine.schema_version", &[])
-        .await?;
-    let recorded: i32 = row.get(0);
-    let mut version = recorded;
-    for (next, sql) in MIGRATIONS.iter().filter(|(next, _)| *next > recorded) {
+    let rows = transaction.query("SELECT version FROM engine.schema_version", &[]).await?;
+    let recorded: Vec<i32> = rows.iter().map(|row| row.get(0)).collect();
+    let mut version = recorded.iter().copied().max().unwrap_or(0);
+    for (next, sql) in MIGRATIONS.iter().filter(|(next, _)| !recorded.contains(next)) {
         transaction.batch_execute(sql).await?;
         transaction
             .execute("INSERT INTO engine.schema_version (version) VALUES ($1)", &[next])
             .await?;
-        version = *next;
+        version = version.max(*next);
     }
     transaction.commit().await?;
     Ok(version)
