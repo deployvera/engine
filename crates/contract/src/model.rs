@@ -372,6 +372,10 @@ pub enum DatabaseEngine {
     Redis,
     /// The fork of Redis: same protocol, variables and URL, its own image.
     Valkey,
+    Mysql,
+    Mariadb,
+    /// One standalone server, not a replica set.
+    Mongodb,
 }
 
 /// A managed database: the engine picks the image, port, user, volume, command and health check
@@ -380,7 +384,7 @@ pub enum DatabaseEngine {
 #[serde(deny_unknown_fields)]
 pub struct Database {
     pub engine: DatabaseEngine,
-    /// The image's version tag: `16`/`18` (Postgres), `7`/`7.2`/`8` (Redis), `9` (Valkey).
+    /// The image's version tag; [`Database::check_version`] has the list.
     pub version: String,
 }
 
@@ -396,6 +400,9 @@ impl Database {
             DatabaseEngine::Postgres => &["16", "18"],
             DatabaseEngine::Redis => &["7", "7.2", "8"],
             DatabaseEngine::Valkey => &["9"],
+            DatabaseEngine::Mysql => &["8.4", "9.7"],
+            DatabaseEngine::Mariadb => &["11.8", "12.3"],
+            DatabaseEngine::Mongodb => &["8.0"],
         };
         if supported.contains(&self.version.as_str()) {
             return Ok(());
@@ -403,12 +410,16 @@ impl Database {
         Err(format!("database.version must be {} for this engine", supported.join(" or ")))
     }
 
-    /// The official alpine image: the version's tag, pinned to a digest at deploy time.
+    /// The official image (alpine where there is one): the version's tag, pinned to a digest at
+    /// deploy time.
     pub fn image(&self) -> String {
         match self.engine {
             DatabaseEngine::Postgres => format!("postgres:{}-alpine", self.version),
             DatabaseEngine::Redis => format!("redis:{}-alpine", self.version),
             DatabaseEngine::Valkey => format!("valkey/valkey:{}-alpine", self.version),
+            DatabaseEngine::Mysql => format!("mysql:{}", self.version),
+            DatabaseEngine::Mariadb => format!("mariadb:{}", self.version),
+            DatabaseEngine::Mongodb => format!("mongo:{}", self.version),
         }
     }
 
@@ -416,6 +427,8 @@ impl Database {
         match self.engine {
             DatabaseEngine::Postgres => 5432,
             DatabaseEngine::Redis | DatabaseEngine::Valkey => 6379,
+            DatabaseEngine::Mysql | DatabaseEngine::Mariadb => 3306,
+            DatabaseEngine::Mongodb => 27017,
         }
     }
 
@@ -424,6 +437,17 @@ impl Database {
         match self.engine {
             DatabaseEngine::Postgres => "70:70",
             DatabaseEngine::Redis | DatabaseEngine::Valkey => "999:1000",
+            DatabaseEngine::Mysql | DatabaseEngine::Mariadb | DatabaseEngine::Mongodb => "999:999",
+        }
+    }
+
+    /// The least memory the server and its own dump and restore tools work in, measured
+    /// (docs/databases.md); also what a database without a limit gets. `None`: not looked at.
+    fn least_memory_mb(&self) -> Option<u64> {
+        match self.engine {
+            DatabaseEngine::Postgres | DatabaseEngine::Redis | DatabaseEngine::Valkey => None,
+            DatabaseEngine::Mysql | DatabaseEngine::Mariadb => Some(512),
+            DatabaseEngine::Mongodb => Some(1024),
         }
     }
 
@@ -433,11 +457,19 @@ impl Database {
             (DatabaseEngine::Postgres, "16") => "/var/lib/postgresql/data",
             (DatabaseEngine::Postgres, _) => "/var/lib/postgresql",
             (DatabaseEngine::Redis | DatabaseEngine::Valkey, _) => "/data",
+            (DatabaseEngine::Mysql | DatabaseEngine::Mariadb, _) => "/var/lib/mysql",
+            (DatabaseEngine::Mongodb, _) => "/data/db",
         }
     }
 
     fn volumes(&self) -> Vec<Volume> {
-        vec![Volume { name: "data".into(), path: self.data_path().into() }]
+        let mut volumes = vec![Volume { name: "data".into(), path: self.data_path().into() }];
+        if self.engine == DatabaseEngine::Mongodb {
+            // Stays empty. The image declares it, so every new container would otherwise leave an
+            // anonymous volume behind.
+            volumes.push(Volume { name: "configdb".into(), path: "/data/configdb".into() });
+        }
+        volumes
     }
 
     /// The variable of the workload that holds the password.
@@ -445,6 +477,22 @@ impl Database {
         match self.engine {
             DatabaseEngine::Postgres => "POSTGRES_PASSWORD",
             DatabaseEngine::Redis | DatabaseEngine::Valkey => "REDIS_PASSWORD",
+            DatabaseEngine::Mysql => "MYSQL_ROOT_PASSWORD",
+            DatabaseEngine::Mariadb => "MARIADB_ROOT_PASSWORD",
+            DatabaseEngine::Mongodb => "MONGO_INITDB_ROOT_PASSWORD",
+        }
+    }
+
+    /// The other variables the image's first initialization reads.
+    pub fn settings(&self) -> &'static [(&'static str, &'static str)] {
+        match self.engine {
+            DatabaseEngine::Postgres => {
+                &[("POSTGRES_DB", "postgres"), ("POSTGRES_USER", "postgres")]
+            }
+            DatabaseEngine::Redis | DatabaseEngine::Valkey => &[],
+            DatabaseEngine::Mysql => &[("MYSQL_DATABASE", "app")],
+            DatabaseEngine::Mariadb => &[("MARIADB_DATABASE", "app")],
+            DatabaseEngine::Mongodb => &[("MONGO_INITDB_ROOT_USERNAME", "root")],
         }
     }
 
@@ -459,7 +507,8 @@ impl Database {
     /// is on disk from before that run until it has succeeded; finding it means the server never
     /// listened, so the data directory is thrown away. The second `sync` keeps it from coming back
     /// after a power cut. The engine names the data directory itself and writes nothing in an
-    /// image that cannot initialize: a marker next to a live database would delete it.
+    /// image that cannot initialize: a marker next to a live database would delete it. The MySQL,
+    /// MariaDB and MongoDB images have the same gap and get the same marker ([`first_init`]).
     pub fn command(&self, memory_bytes: i64) -> Vec<String> {
         let data = self.data_path();
         let server = match self.engine {
@@ -495,8 +544,47 @@ impl Database {
                  EOF\n",
                 memory_bytes / 10 * 7
             ),
+            DatabaseEngine::Mysql => first_init(
+                &format!("{data}/data"),
+                "mysql",
+                &format!(
+                    // No replicas, so no binary log, which would fill the volume for 30 days.
+                    // The performance schema alone takes much of a small limit.
+                    "mysqld --datadir={data}/data --innodb-buffer-pool-size={} \
+                     --innodb-buffer-pool-chunk-size={POOL_CHUNK_BYTES} \
+                     --performance-schema=OFF --disable-log-bin --mysqlx=OFF",
+                    buffer_pool(memory_bytes)
+                ),
+            ),
+            DatabaseEngine::Mariadb => first_init(
+                &format!("{data}/data"),
+                "mysql",
+                &format!(
+                    "mariadbd --datadir={data}/data --innodb-buffer-pool-size={}",
+                    buffer_pool(memory_bytes)
+                ),
+            ),
+            // The server sizes its cache from the container's limit by itself. Its shell sends
+            // usage data to the maker unless told not to. Kernels 6.19 to 7.0.13 crash its
+            // allocator, so it refuses to start there; with this glibc setting it runs with a
+            // slower one (SERVER-121912).
+            DatabaseEngine::Mongodb => format!(
+                "export HOME=/tmp; mkdir -p /tmp/.mongodb/mongosh\n\
+                 echo '{{\"enableTelemetry\":false}}' > /tmp/.mongodb/mongosh/config\n\
+                 case $(uname -r) in 6.19.*|7.0.*) \
+                 export GLIBC_TUNABLES=glibc.pthread.rseq=1;; esac\n{}",
+                first_init(
+                    &format!("{data}/data"),
+                    "WiredTiger",
+                    &format!("mongod --dbpath {data}/data")
+                )
+            ),
         };
-        vec!["sh".into(), "-c".into(), script]
+        let shell = match self.engine {
+            DatabaseEngine::Postgres | DatabaseEngine::Redis | DatabaseEngine::Valkey => "sh",
+            _ => "bash",
+        };
+        vec![shell.into(), "-c".into(), script]
     }
 
     /// The connection URL of the database workload `host`. Passwords hold only characters that
@@ -510,11 +598,19 @@ impl Database {
             DatabaseEngine::Redis | DatabaseEngine::Valkey => {
                 format!("redis://default:{password}@{host}:{port}/0")
             }
+            DatabaseEngine::Mysql | DatabaseEngine::Mariadb => {
+                format!("mysql://root:{password}@{host}:{port}/app")
+            }
+            DatabaseEngine::Mongodb => {
+                format!("mongodb://root:{password}@{host}:{port}/app?authSource=admin")
+            }
         }
     }
 
-    /// Run inside the container; exit code 0 is healthy. Postgres over TCP: the server the image
-    /// starts for its first initialization listens on the socket only.
+    /// Run inside the container; exit code 0 is healthy. Postgres, MySQL and MariaDB over TCP: the
+    /// server the image starts for its first initialization listens on the socket only. MongoDB's
+    /// listens on 127.0.0.1, so it is asked on the container's address, and with plain HTTP, which
+    /// the server answers itself: starting its shell for every check costs too much memory.
     pub fn probe(&self) -> &'static [&'static str] {
         match self.engine {
             DatabaseEngine::Postgres => &["pg_isready", "-q", "-h", "127.0.0.1"],
@@ -528,8 +624,54 @@ impl Database {
                 "-c",
                 "REDISCLI_AUTH=\"$REDIS_PASSWORD\" valkey-cli -h 127.0.0.1 ping | grep -qx PONG",
             ],
+            DatabaseEngine::Mysql => &[
+                "sh",
+                "-c",
+                "MYSQL_PWD=\"$MYSQL_ROOT_PASSWORD\" mysqladmin -h 127.0.0.1 -uroot ping",
+            ],
+            DatabaseEngine::Mariadb => &[
+                "sh",
+                "-c",
+                "MYSQL_PWD=\"$MARIADB_ROOT_PASSWORD\" mariadb-admin -h 127.0.0.1 -uroot ping",
+            ],
+            DatabaseEngine::Mongodb => &[
+                "bash",
+                "-c",
+                "exec 3<>\"/dev/tcp/$(hostname -i | cut -d' ' -f1)/27017\" \
+                 && printf 'GET / HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q MongoDB <&3",
+            ],
         }
     }
+}
+
+/// MySQL rounds its buffer pool up to a multiple of this; its default of 128 MiB is too coarse for
+/// a small limit. At most 1000 chunks fit a pool, which this is enough for up to [`MAX_MEMORY_MB`].
+const POOL_CHUNK_BYTES: i64 = 32 << 20;
+
+/// 40% of the limit: the servers need 150 to 280 MiB besides the pool, and a dump runs in the same
+/// container.
+fn buffer_pool(memory_bytes: i64) -> i64 {
+    let share = memory_bytes.min((MAX_MEMORY_MB as i64) << 20) / 10 * 4;
+    (share / POOL_CHUNK_BYTES).max(1) * POOL_CHUNK_BYTES
+}
+
+/// Bash that runs `server` through the image's entrypoint, with the first initialization of the
+/// directory `data` marked as [`Database::command`] says. `made` is what the entrypoint takes as
+/// the sign of an initialized directory. The entrypoint initializes and then ends in `exec`; with
+/// that one word made a no-op, it comes back and the marker can go before the server listens.
+fn first_init(data: &str, made: &str, server: &str) -> String {
+    format!(
+        "set -e\ncommand -v docker-entrypoint.sh >/dev/null\n\
+         set -- {server}\nmark={data}.initialising\n\
+         if [ -e \"$mark\" ]; then rm -rf -- \"{data}\"; fi\n\
+         if [ ! -e \"{data}/{made}\" ]; then\n\
+         : > \"$mark\"; mkdir -p \"{data}\"; sync\n\
+         (\nexec() {{ :; }}\n. docker-entrypoint.sh \"$@\"\n\
+         if declare -F _main >/dev/null; then _main \"$@\"; fi\n)\n\
+         rm \"$mark\"; sync\n\
+         fi\n\
+         exec docker-entrypoint.sh \"$@\"\n"
+    )
 }
 
 /// The `spec` column: everything about running a workload that is not a column of its own.
@@ -656,6 +798,7 @@ impl Spec {
         if self.user.is_none() {
             self.user = Some(database.user().into());
         }
+        self.limits.memory_mb = self.limits.memory_mb.or(database.least_memory_mb());
         self.health.timeout_seconds = self.health.timeout_seconds.max(DATABASE_START_TIMEOUT_SECS);
         self.drain_seconds = self.drain_seconds.max(DATABASE_STOP_SECS);
     }
@@ -675,6 +818,11 @@ impl Spec {
         }
         if self.volumes != database.volumes() || self.user.as_deref() != Some(database.user()) {
             return Err("the engine sets a database's volumes and user: leave them out".into());
+        }
+        if let (Some(least), Some(given)) = (database.least_memory_mb(), self.limits.memory_mb)
+            && given < least
+        {
+            return Err(format!("limits.memory_mb must be at least {least} for this database"));
         }
         Ok(())
     }
@@ -1192,6 +1340,8 @@ mod tests {
             ("postgres", "16", "/var/lib/postgresql/data", "70:70"),
             ("postgres", "18", "/var/lib/postgresql", "70:70"),
             ("redis", "8", "/data", "999:1000"),
+            ("mysql", "8.4", "/var/lib/mysql", "999:999"),
+            ("mariadb", "11.8", "/var/lib/mysql", "999:999"),
         ] {
             let spec = database(&format!(
                 r#"{{"database":{{"engine":"{engine}","version":"{version}"}}}}"#
@@ -1217,14 +1367,20 @@ mod tests {
         ] {
             assert!(database(&format!("{{{pg},{extra}}}")).validate().is_err(), "{extra}");
         }
-        for (engine, version) in
-            [("postgres", "17"), ("postgres", "18.1"), ("redis", "6"), ("valkey", "8")]
-        {
+        for (engine, version) in [
+            ("postgres", "17"),
+            ("postgres", "18.1"),
+            ("redis", "6"),
+            ("valkey", "8"),
+            ("mysql", "8.0"),
+            ("mariadb", "11"),
+            ("mongodb", "9.0"),
+        ] {
             let json = format!(r#"{{"database":{{"engine":"{engine}","version":"{version}"}}}}"#);
             assert!(database(&json).validate().is_err(), "{engine} {version}");
         }
         assert!(
-            serde_json::from_str::<Spec>(r#"{"database":{"engine":"mysql","version":"8"}}"#)
+            serde_json::from_str::<Spec>(r#"{"database":{"engine":"keydb","version":"6"}}"#)
                 .is_err()
         );
         assert!(serde_json::to_value(Spec::default()).unwrap().get("database").is_none());
@@ -1253,6 +1409,53 @@ mod tests {
         let command = redis.command(100 << 20);
         assert!(command[2].contains("requirepass $REDIS_PASSWORD\n"), "{command:?}");
         assert!(command[2].contains("maxmemory 73400320\n"), "{command:?}");
+    }
+
+    #[test]
+    fn the_mysql_family_and_mongodb_fit_their_limit_and_mark_their_first_initialization() {
+        let pool = |mb: i64| buffer_pool(mb << 20) >> 20;
+        assert_eq!([pool(16), pool(512), pool(1024), pool(4096)], [32, 192, 384, 1632]);
+        assert_eq!(buffer_pool(i64::MAX), buffer_pool((MAX_MEMORY_MB as i64) << 20));
+        assert!(buffer_pool(i64::MAX) / POOL_CHUNK_BYTES <= 1000);
+        for (engine, version, image, server, least) in [
+            (
+                DatabaseEngine::Mysql,
+                "8.4",
+                "mysql:8.4",
+                "mysqld --datadir=/var/lib/mysql/data",
+                512,
+            ),
+            (
+                DatabaseEngine::Mysql,
+                "9.7",
+                "mysql:9.7",
+                "mysqld --datadir=/var/lib/mysql/data",
+                512,
+            ),
+            (DatabaseEngine::Mariadb, "11.8", "mariadb:11.8", "mariadbd --datadir=", 512),
+            (DatabaseEngine::Mariadb, "12.3", "mariadb:12.3", "mariadbd --datadir=", 512),
+            (DatabaseEngine::Mongodb, "8.0", "mongo:8.0", "mongod --dbpath /data/db/data", 1024),
+        ] {
+            let database = Database { engine, version: version.into() };
+            assert_eq!(database.image(), image);
+            let command = database.command(512 << 20);
+            assert_eq!(command[0], "bash");
+            assert!(command[2].contains(&format!("set -- {server}")), "{command:?}");
+            let steps = ["rm -rf -- ", ": > \"$mark\"", ". docker-entrypoint.sh", "rm \"$mark\""];
+            let found = steps.map(|step| command[2].find(step).unwrap());
+            assert!(found.is_sorted(), "{command:?}");
+            // The password is only ever named, never written.
+            assert!(!command[2].contains(database.password_key()));
+
+            let mut spec = Spec { database: Some(database), ..Spec::default() };
+            spec.apply_database();
+            assert_eq!((spec.validate(), spec.limits.memory_mb), (Ok(()), Some(least)));
+            spec.limits.memory_mb = Some(least - 1);
+            assert!(spec.validate().unwrap_err().contains("at least"));
+        }
+        let mongo = Database { engine: DatabaseEngine::Mongodb, version: "8.0".into() };
+        assert_eq!(mongo.url("db", "pw"), "mongodb://root:pw@db:27017/app?authSource=admin");
+        assert_eq!(mongo.volumes().len(), 2, "both directories the image declares");
     }
 
     #[test]

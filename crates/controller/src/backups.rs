@@ -315,6 +315,8 @@ impl Source {
         let extension = match self.database.engine {
             DatabaseEngine::Postgres => "dump",
             DatabaseEngine::Redis | DatabaseEngine::Valkey => "rdb",
+            DatabaseEngine::Mysql | DatabaseEngine::Mariadb => "sql.gz",
+            DatabaseEngine::Mongodb => "archive.gz",
         };
         Ok(self.folder(dir)?.join(format!("{backup}.{extension}")))
     }
@@ -445,16 +447,74 @@ fn cli(engine: DatabaseEngine) -> &'static str {
     if engine == DatabaseEngine::Valkey { "valkey" } else { "redis" }
 }
 
-/// Writes the dump to stdout. The socket of the Postgres image trusts the container's user;
-/// `redis-cli` takes the password from its environment. Neither puts it in an argument.
-fn dump_command(engine: DatabaseEngine) -> String {
+/// MySQL's own programs, or MariaDB's under their names: the client with its password, which it
+/// takes from its environment, and the dump.
+fn mysql(database: &Database) -> (String, &'static str) {
+    let (client, dump) = match database.engine {
+        // Without this the dump carries the server's transaction ids.
+        DatabaseEngine::Mysql => ("mysql", "mysqldump --set-gtid-purged=OFF"),
+        // Rows of system-versioned tables that were changed or deleted.
+        _ => ("mariadb", "mariadb-dump --dump-history"),
+    };
+    (format!("MYSQL_PWD=\"${}\" {client} -uroot", database.password_key()), dump)
+}
+
+/// The login of MongoDB's tools. They take a password from an argument or a file: the file is a
+/// pipe that bash's own `printf` writes, so there is no process and no file with it.
+const MONGO_LOGIN: &str = "--host 127.0.0.1 --username root --authenticationDatabase admin \
+     --config <(printf \"password: %s\\n\" \"$MONGO_INITDB_ROOT_PASSWORD\")";
+
+/// One collection after the other: four at a time, the tools' default, cost the memory of four.
+const MONGO_ONE_BY_ONE: &str = "--numParallelCollections 1";
+
+/// Collections and views outside MongoDB's own databases, without the ones it keeps itself.
+const COUNT_COLLECTIONS: &str = "db = connect(\"mongodb://127.0.0.1/admin\"); \
+     db.auth(\"root\", process.env.MONGO_INITDB_ROOT_PASSWORD); let n = 0; \
+     for (const d of db.adminCommand({listDatabases: 1, nameOnly: true}).databases) \
+     if (![\"admin\", \"config\", \"local\"].includes(d.name)) \
+     n += db.getSiblingDB(d.name).getCollectionNames() \
+     .filter(name => !name.startsWith(\"system.\")).length; print(n)";
+
+/// Reads an uncompressed SQL dump: prints its number of tables, fails without the line the dump
+/// program ends with. Text inside a routine or trigger is not looked at. Lines are cut before this,
+/// because one can be as long as the largest value.
+const SCAN_SQL: &str = r#"cut -b1-40 | awk "/^DELIMITER ;;\$/ {skip = 1} /^DELIMITER ;\$/ {skip = 0} \
+!skip && /^CREATE TABLE / {n++} {last = \$0} \
+END {if (last !~ /^-- Dump completed/) {print \"error: the dump has no last line\"; exit 3} print n + 0}""#;
+
+/// `script` (without single quotes) in bash, failing when any part of a pipe fails.
+fn bash(script: &str) -> String {
+    format!("bash -o pipefail -c '{script}'")
+}
+
+/// Writes the dump to stdout. The socket of the Postgres image trusts the container's user; the
+/// others need the password, and none puts it in an argument.
+///
+/// SQL and MongoDB dumps are packed with gzip, whose checksum is what later shows a damaged byte.
+fn dump_command(database: &Database) -> String {
     let end = String::from_utf8_lossy(END);
-    match engine {
+    match database.engine {
+        DatabaseEngine::Mysql | DatabaseEngine::Mariadb => {
+            let (_, dump) = mysql(database);
+            let dump = format!(
+                "MYSQL_PWD=\"${}\" {dump} -uroot --single-transaction --quick --routines \
+                 --triggers --events --hex-blob --no-tablespaces app | gzip",
+                database.password_key()
+            );
+            format!("{} && printf {end}", bash(&dump))
+        }
+        DatabaseEngine::Mongodb => {
+            let dump = format!("mongodump {MONGO_LOGIN} {MONGO_ONE_BY_ONE} --archive | gzip");
+            format!("{} && printf {end}", bash(&dump))
+        }
         DatabaseEngine::Postgres => {
             format!("pg_dump -Fc -U postgres -d postgres && printf {end}")
         }
         DatabaseEngine::Redis | DatabaseEngine::Valkey => {
-            format!("REDISCLI_AUTH=\"$REDIS_PASSWORD\" {}-cli --rdb - && printf {end}", cli(engine))
+            format!(
+                "REDISCLI_AUTH=\"$REDIS_PASSWORD\" {}-cli --rdb - && printf {end}",
+                cli(database.engine)
+            )
         }
     }
 }
@@ -468,14 +528,25 @@ const COUNT_TABLES: &str = "SELECT count(*) FROM pg_class c \
 const OTHER_DATABASES: &str = "SELECT coalesce(string_agg(datname, ', '), '') FROM pg_database \
      WHERE NOT datistemplate AND datname <> 'postgres'";
 
-/// The first line that names an error: the lines after it can quote statements and data.
+const COUNT_MYSQL_TABLES: &str = "SELECT count(*) FROM information_schema.tables \
+     WHERE table_schema = 'app' AND table_type IN ('BASE TABLE', 'SYSTEM VERSIONED')";
+const OTHER_MYSQL_DATABASES: &str = "SELECT coalesce(group_concat(schema_name SEPARATOR ', '), '') \
+     FROM information_schema.schemata WHERE schema_name NOT IN \
+     ('app', 'mysql', 'sys', 'information_schema', 'performance_schema')";
+
+/// The line that names the error, without data: Postgres quotes statements and rows in the lines
+/// after it, MariaDB's client the statement in the lines before, MySQL's a value after the first
+/// quote, MongoDB a document after "dup key".
 fn reason(output: &str) -> String {
     let lines = || output.lines().map(str::trim).filter(|line| !line.is_empty());
     let line = lines()
-        .find(|line| line.to_ascii_lowercase().contains("error"))
+        .rfind(|line| line.starts_with("ERROR "))
+        .map(|line| line.split('\'').next().unwrap_or(line))
+        .or_else(|| lines().rfind(|line| line.contains("Failed: ")))
+        .or_else(|| lines().find(|line| line.to_ascii_lowercase().contains("error")))
         .or_else(|| lines().next_back())
         .unwrap_or("no output");
-    line.chars().take(300).collect()
+    line.split("dup key").next().unwrap_or(line).chars().take(300).collect()
 }
 
 fn ended(what: &str, ran: Exec) -> Result<String, String> {
@@ -529,7 +600,12 @@ impl<R: Runtime> Shell<'_, R> {
     }
 
     async fn sql(&self, what: &str, query: &str) -> Result<String, String> {
-        let command = format!("psql -XAtq -U postgres -d postgres -c \"{query}\"");
+        let command = match self.database.engine {
+            DatabaseEngine::Mysql | DatabaseEngine::Mariadb => {
+                format!("{} -NBe \"{query}\"", mysql(self.database).0)
+            }
+            _ => format!("psql -XAtq -U postgres -d postgres -c \"{query}\""),
+        };
         Ok(self.ask(what, &command).await?.trim().to_owned())
     }
 
@@ -552,27 +628,58 @@ impl<R: Runtime> Shell<'_, R> {
 
     /// Has the server's tools read the whole dump.
     async fn check(&self, file: &Path, bytes: u64) -> Result<Contents, String> {
-        if self.database.engine == DatabaseEngine::Postgres {
-            // `--list` alone reads the table of contents only.
-            let what = "reading the dump back";
-            self.feed(what, file, bytes, "pg_restore -f /dev/null").await?;
-            let count = "pg_restore --list \
-                 | awk '$4 == \"TABLE\" && $5 != \"DATA\" && $5 != \"ATTACH\"' | wc -l";
-            let tables = self.feed(what, file, bytes, count).await?;
-            let items = tables.trim().parse().map_err(|_| "cannot count the tables in the dump")?;
-            return Ok(Contents { bytes, items, volatile: 0 });
-        }
-        let command = format!("{}-check-rdb /dev/stdin", cli(self.database.engine));
-        let report = self.feed("reading the dump back", file, bytes, &command).await?;
-        parse_rdb(&report).ok_or_else(|| "the dump did not pass the check".to_owned())
+        const WHAT: &str = "reading the dump back";
+        let count = match self.database.engine {
+            DatabaseEngine::Postgres => {
+                // `--list` alone reads the table of contents only.
+                self.feed(WHAT, file, bytes, "pg_restore -f /dev/null").await?;
+                let count = "pg_restore --list \
+                     | awk '$4 == \"TABLE\" && $5 != \"DATA\" && $5 != \"ATTACH\"' | wc -l";
+                self.feed(WHAT, file, bytes, count).await?
+            }
+            DatabaseEngine::Redis | DatabaseEngine::Valkey => {
+                let command = format!("{}-check-rdb /dev/stdin", cli(self.database.engine));
+                let report = self.feed(WHAT, file, bytes, &command).await?;
+                return parse_rdb(&report)
+                    .ok_or_else(|| "the dump did not pass the check".to_owned());
+            }
+            // No server has a tool that reads SQL without running it.
+            DatabaseEngine::Mysql | DatabaseEngine::Mariadb => {
+                self.feed(WHAT, file, bytes, &bash(&format!("gunzip | {SCAN_SQL}"))).await?
+            }
+            DatabaseEngine::Mongodb => {
+                // `--dryRun` alone reads the head only. With everything excluded the tool reads
+                // to the end and writes nothing.
+                let read =
+                    format!("gunzip | mongorestore {MONGO_LOGIN} --archive --nsExclude \"*\"");
+                self.feed(WHAT, file, bytes, &bash(&read)).await?;
+                let count = format!(
+                    "gunzip | mongorestore {MONGO_LOGIN} --archive --dryRun -v 2>&1 \
+                     | grep \"archive prelude\" \
+                     | grep -vcE \"prelude .((admin|config)[.]|[^.]*[.]system[.])\""
+                );
+                // No pipefail: the tool stops reading after the head, and `grep -c` fails on 0.
+                self.feed(WHAT, file, bytes, &format!("bash -c '{count} || true'")).await?
+            }
+        };
+        let items = count.trim().parse().map_err(|_| "cannot count what is in the dump")?;
+        Ok(Contents { bytes, items, volatile: 0 })
     }
 
-    /// Tables or keys in the running server.
+    /// Tables, collections or keys in the running server.
     async fn items(&self) -> Result<i64, String> {
         const WHAT: &str = "counting what is in the database";
         let count = match self.database.engine {
             DatabaseEngine::Postgres => self.sql(WHAT, COUNT_TABLES).await?.parse().ok(),
-            engine => {
+            DatabaseEngine::Mysql | DatabaseEngine::Mariadb => {
+                self.sql(WHAT, COUNT_MYSQL_TABLES).await?.parse().ok()
+            }
+            DatabaseEngine::Mongodb => {
+                let command =
+                    format!("HOME=/tmp mongosh --quiet --norc --nodb --eval '{COUNT_COLLECTIONS}'");
+                self.ask(WHAT, &command).await?.trim().parse().ok()
+            }
+            engine @ (DatabaseEngine::Redis | DatabaseEngine::Valkey) => {
                 let command =
                     format!("REDISCLI_AUTH=\"$REDIS_PASSWORD\" {}-cli INFO keyspace", cli(engine));
                 parse_keyspace(&self.ask(WHAT, &command).await?)
@@ -588,10 +695,20 @@ impl<R: Runtime> Shell<'_, R> {
             DatabaseEngine::Postgres => {
                 "pg_restore --exit-on-error --no-owner --no-acl -U postgres -d postgres".to_owned()
             }
+            // `--binary-mode`: the client runs no commands of its own that a dump may hold.
+            DatabaseEngine::Mysql | DatabaseEngine::Mariadb => {
+                bash(&format!("gunzip | {} --binary-mode app", mysql(self.database).0))
+            }
+            // Its users stay out: they would replace the new password. A document that breaks a
+            // validator added later was in the source too.
+            DatabaseEngine::Mongodb => bash(&format!(
+                "gunzip | mongorestore {MONGO_LOGIN} {MONGO_ONE_BY_ONE} --archive --stopOnError \
+                 --bypassDocumentValidation --nsExclude \"admin.*\" --nsExclude \"config.*\""
+            )),
             // With the append-only file on, the server starts from that alone: the dump becomes
             // its base file. It is switched off first, because Redis 8 writes its own manifest
             // over ours when it stops; the restart switches it on again.
-            engine => format!(
+            engine @ (DatabaseEngine::Redis | DatabaseEngine::Valkey) => format!(
                 "sh -ec 'cd /data; mkdir appendonlydir.new; \
                  cat > appendonlydir.new/appendonly.aof.1.base.rdb; \
                  echo \"file appendonly.aof.1.base.rdb seq 1 type b\" \
@@ -685,14 +802,19 @@ async fn dump<R: Runtime>(
     partial: &Path,
     file: &Path,
 ) -> Result<Good, String> {
-    let engine = shell.database.engine;
-    let note = if engine == DatabaseEngine::Postgres {
-        let others = shell.sql("listing the databases", OTHER_DATABASES).await?;
-        (!others.is_empty()).then(|| format!("only the database postgres; not in it: {others}"))
-    } else {
-        None
+    let one_of_many = match shell.database.engine {
+        DatabaseEngine::Postgres => Some(("postgres", OTHER_DATABASES)),
+        DatabaseEngine::Mysql | DatabaseEngine::Mariadb => Some(("app", OTHER_MYSQL_DATABASES)),
+        DatabaseEngine::Redis | DatabaseEngine::Valkey | DatabaseEngine::Mongodb => None,
     };
-    let command = dump_command(engine);
+    let note = match one_of_many {
+        Some((name, query)) => {
+            let others = shell.sql("listing the databases", query).await?;
+            (!others.is_empty()).then(|| format!("only the database {name}; not in it: {others}"))
+        }
+        None => None,
+    };
+    let command = dump_command(shell.database);
     let ran =
         shell.runtime.pipe(&shell.container, &command, &shell.tag, TIMEOUT, None, Some(output));
     ended("the dump", ran.await?)?;
@@ -705,7 +827,7 @@ async fn dump<R: Runtime>(
     Ok(Good { bytes, sha256, items: contents.items, note })
 }
 
-/// Fills the new database and returns how many tables or keys it holds afterwards.
+/// Fills the new database and returns how many tables, collections or keys it holds afterwards.
 async fn fill<R: Runtime>(ctx: &Ctx<'_, R>, restore: &Restore) -> Result<i64, String> {
     let dir = ctx.config.policy.backup_dir.as_deref().ok_or(NO_DIRECTORY)?;
     let file = restore.source.file(dir, restore.backup)?;
@@ -733,7 +855,7 @@ async fn fill<R: Runtime>(ctx: &Ctx<'_, R>, restore: &Restore) -> Result<i64, St
     }
     let contents = shell.check(&file, bytes).await?;
     shell.load(&file, bytes).await?;
-    if shell.database.engine != DatabaseEngine::Postgres {
+    if matches!(shell.database.engine, DatabaseEngine::Redis | DatabaseEngine::Valkey) {
         ctx.runtime.halt(&instance.id, stateful::grace(&target.spec)).await?;
         let stopped = Instance { running: false, ..instance };
         let timeout = Duration::from_secs(target.spec.health.timeout_seconds);
@@ -742,7 +864,9 @@ async fn fill<R: Runtime>(ctx: &Ctx<'_, R>, restore: &Restore) -> Result<i64, St
     let found = shell.items().await?;
     let least = contents.items.max(restore.items) - contents.volatile;
     if found < least {
-        return Err(format!("{found} tables or keys after the restore, the backup has {least}"));
+        return Err(format!(
+            "{found} tables, collections or keys after the restore, the backup has {least}"
+        ));
     }
     Ok(found)
 }
@@ -825,6 +949,41 @@ mod tests {
                       DETAIL:  Key (mail)=(person@example.test) already exists.\n";
         let reason = reason(output);
         assert!(reason.contains("duplicate key") && !reason.contains("person@"), "{reason}");
+        let shown = |output: &str| super::reason(output);
+        assert_eq!(
+            shown(
+                "--------------\nINSERT INTO t VALUES ('an error of person@example.test')\n\
+                 --------------\n\n\
+                 ERROR 1062 (23000) at line 9: Duplicate entry 'person@example.test' for key 'k'\n"
+            ),
+            "ERROR 1062 (23000) at line 9: Duplicate entry "
+        );
+        assert_eq!(
+            shown(
+                "2026\treading metadata for `app.errors` from `archive on stdin`\n\
+                 2026\tFailed: app.t: E11000 duplicate key error dup key: { a: \"person@\" }\n\
+                 2026\t0 document(s) restored successfully. 1 document(s) failed to restore.\n"
+            ),
+            "2026\tFailed: app.t: E11000 duplicate key error "
+        );
+    }
+
+    #[test]
+    fn a_password_is_only_named_in_a_command_and_quotes_do_not_nest() {
+        for (engine, version) in [
+            (DatabaseEngine::Mysql, "8.4"),
+            (DatabaseEngine::Mariadb, "11.8"),
+            (DatabaseEngine::Mongodb, "8.0"),
+        ] {
+            let database = Database { engine, version: version.into() };
+            let command = dump_command(&database);
+            assert!(command.contains(&format!("\"${}\"", database.password_key())), "{command}");
+            assert!(!command.contains("--password") && !command.contains(" -p"), "{command}");
+            assert_eq!(command.matches('\'').count(), 2, "{command}");
+            assert!(command.ends_with("| gzip' && printf engine-dump-complete"), "{command}");
+        }
+        assert!(!SCAN_SQL.contains('\'') && !COUNT_COLLECTIONS.contains('\''));
+        assert!(!MONGO_LOGIN.contains('\''));
     }
 
     #[test]

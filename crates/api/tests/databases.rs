@@ -112,6 +112,42 @@ async fn a_database_is_filled_in_guarded_and_its_password_is_never_returned() {
     assert_eq!(generated[0].0, "REDIS_PASSWORD");
     assert_eq!(generated[0].1.len(), 48);
 
+    // The other engines: their own variables, volumes and least memory.
+    for (engine, version, port, memory_mb, volumes, keys) in [
+        ("mysql", "8.4", 3306, 512, 1, vec!["MYSQL_DATABASE", "MYSQL_ROOT_PASSWORD"]),
+        ("mariadb", "11.8", 3306, 512, 1, vec!["MARIADB_DATABASE", "MARIADB_ROOT_PASSWORD"]),
+        (
+            "mongodb",
+            "8.0",
+            27017,
+            1024,
+            2,
+            vec!["MONGO_INITDB_ROOT_PASSWORD", "MONGO_INITDB_ROOT_USERNAME"],
+        ),
+    ] {
+        let id = format!("{engine}{nonce:x}");
+        let mut create = json!({"id": id, "replicas": 0,
+            "spec": {"database": {"engine": engine, "version": version},
+                     "limits": {"memory_mb": memory_mb - 1}}});
+        let (status, body) = api.call(Method::POST, "/v1/workloads", create.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        create["spec"].as_object_mut().unwrap().remove("limits");
+        let (status, body) = api.call(Method::POST, "/v1/workloads", create).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["port"], port);
+        assert_eq!(body["spec"]["user"], "999:999");
+        assert_eq!(body["spec"]["limits"]["memory_mb"], memory_mb);
+        assert_eq!(body["spec"]["volumes"].as_array().unwrap().len(), volumes);
+        let mut stored = env(id.clone()).await;
+        stored.sort();
+        assert_eq!(stored.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(), keys);
+        let password = stored.iter().find(|(key, _)| key.ends_with("_PASSWORD")).unwrap();
+        assert_eq!(password.1.len(), 48);
+        assert!(!api.seen.borrow().contains(&password.1), "{engine}: the password came back");
+        let one = format!("/v1/workloads/{id}");
+        assert_eq!(api.call(Method::DELETE, &one, Value::Null).await.0, StatusCode::NO_CONTENT);
+    }
+
     // A version or engine change, adding or dropping the database: 409.
     let one = format!("/v1/workloads/{pg}");
     for patch in [

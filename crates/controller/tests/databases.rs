@@ -64,6 +64,30 @@ async fn containers(runtime: &DockerRuntime, workload: &str) -> Vec<Instance> {
     all.into_iter().filter(|instance| instance.workload == workload).collect()
 }
 
+/// A shell command that runs `script` (without single quotes) in the client of MySQL, MariaDB or
+/// MongoDB. `password` is a shell word; all three want it on loopback too.
+fn client(database: &Database, password: &str, script: &str) -> String {
+    match database.engine {
+        DatabaseEngine::Mysql => {
+            format!("MYSQL_PWD={password} mysql -h 127.0.0.1 -uroot app -NBe '{script}'")
+        }
+        DatabaseEngine::Mariadb => {
+            format!("MYSQL_PWD={password} mariadb -h 127.0.0.1 -uroot app -NBe '{script}'")
+        }
+        DatabaseEngine::Mongodb => format!(
+            "HOME=/tmp PASSWORD={password} mongosh --quiet --norc --nodb --eval '\
+             db = connect(\"mongodb://127.0.0.1/admin\"); \
+             db.auth(\"root\", process.env.PASSWORD); db = db.getSiblingDB(\"app\"); {script}'"
+        ),
+        _ => unreachable!("they have their own"),
+    }
+}
+
+/// [`client`] with the password the container was started with.
+fn own_client(database: &Database, script: &str) -> String {
+    client(database, &format!("\"${}\"", database.password_key()), script)
+}
+
 /// Writes `value` inside the container, as the database's own client.
 fn write(database: &Database, container: &str, value: &str) {
     let answer = match database.engine {
@@ -85,8 +109,19 @@ fn write(database: &Database, container: &str, value: &str) {
             "-c",
             &format!("REDISCLI_AUTH=\"$REDIS_PASSWORD\" redis-cli rpush t {value}"),
         ]),
+        DatabaseEngine::Mysql | DatabaseEngine::Mariadb => {
+            let sql = format!(
+                "CREATE TABLE IF NOT EXISTS t (n int AUTO_INCREMENT PRIMARY KEY, v text); \
+                 INSERT INTO t (v) VALUES (\"{value}\")"
+            );
+            docker(&["exec", container, "sh", "-c", &own_client(database, &sql)])
+        }
+        DatabaseEngine::Mongodb => {
+            let js = format!("db.t.insertOne({{v: \"{value}\"}}); print(1)");
+            docker(&["exec", container, "sh", "-c", &own_client(database, &js)])
+        }
     };
-    assert!(!answer.contains("ERR"), "{answer}");
+    assert!(!answer.contains("ERR") && !answer.contains("Error"), "{answer}");
 }
 
 /// Everything written, read with the password over the container's own network address (loopback
@@ -101,6 +136,14 @@ fn read(database: &Database, container: &str, password: &str) -> Option<Vec<Stri
         DatabaseEngine::Redis | DatabaseEngine::Valkey => {
             format!("REDISCLI_AUTH='{password}' redis-cli --raw lrange t 0 -1")
         }
+        DatabaseEngine::Mysql | DatabaseEngine::Mariadb => {
+            client(database, password, "SELECT version(); SELECT v FROM t ORDER BY n")
+        }
+        DatabaseEngine::Mongodb => client(
+            database,
+            password,
+            "print(db.version()); db.t.find().sort({_id: 1}).toArray().forEach(d => print(d.v))",
+        ),
     };
     let output =
         Command::new("docker").args(["exec", container, "sh", "-c", &script]).output().unwrap();
@@ -109,7 +152,7 @@ fn read(database: &Database, container: &str, password: &str) -> Option<Vec<Stri
         return None;
     }
     let mut lines = text.lines().map(str::to_owned);
-    if database.engine == DatabaseEngine::Postgres {
+    if !matches!(database.engine, DatabaseEngine::Redis | DatabaseEngine::Valkey) {
         assert!(lines.next()?.starts_with(&database.version), "{text}");
     }
     Some(lines.collect())
@@ -158,7 +201,8 @@ async fn assert_password_hidden(client: &Client, id: &str, container: &str, pass
     }
 }
 
-/// A volume whose first initialization was killed: `PG_VERSION` is there, the rest is not.
+/// A volume whose first initialization was killed: what the image takes for a finished one is
+/// there, the rest is not.
 async fn interrupt_initdb(database: &Database, workload: &Workload) {
     let volume = volume_name(&workload.id, "data");
     let labels = [
@@ -173,21 +217,31 @@ async fn interrupt_initdb(database: &Database, workload: &Workload) {
     args.push(&volume);
     docker(&args);
     let path = &workload.spec.volumes[0].path;
-    let pgdata = match database.version.as_str() {
-        "16" => format!("{path}/pgdata"),
-        version => format!("{path}/{version}/docker"),
+    let (data, made) = match (database.engine, database.version.as_str()) {
+        (DatabaseEngine::Postgres, "16") => (format!("{path}/pgdata"), "PG_VERSION"),
+        (DatabaseEngine::Postgres, version) => (format!("{path}/{version}/docker"), "PG_VERSION"),
+        (DatabaseEngine::Mongodb, _) => (format!("{path}/data"), "WiredTiger"),
+        _ => (format!("{path}/data"), "mysql"),
     };
+    let user = workload.spec.user.as_deref().unwrap();
     let command = database.command(1 << 29);
     let name = format!("interrupted-{}", workload.id);
     let mount = format!("{volume}:{path}");
     let image = database.image();
-    let mut args = vec!["run", "-d", "--name", &name, "--user", "70:70", "-v", &mount];
-    args.extend(["-e", "POSTGRES_PASSWORD=never-the-real-one-0000", "--entrypoint", "sh", &image]);
-    args.extend(command[1..].iter().map(String::as_str));
+    let other_password = format!("{}=never-the-real-one-0000", database.password_key());
+    let settings: Vec<String> =
+        database.settings().iter().map(|(key, value)| format!("{key}={value}")).collect();
+    let mut args = vec!["run", "-d", "--name", &name, "--user", user, "-v", &mount];
+    args.extend(["-e", &other_password]);
+    for setting in &settings {
+        args.extend(["-e", setting]);
+    }
+    args.push(&image);
+    args.extend(command.iter().map(String::as_str));
     docker(&args);
-    eventually("initdb to start", 60, || async {
+    eventually("the first initialization to start", 60, || async {
         let output = Command::new("docker")
-            .args(["exec", &name, "test", "-s", &format!("{pgdata}/PG_VERSION")])
+            .args(["exec", &name, "test", "-e", &format!("{data}/{made}")])
             .status()
             .unwrap();
         output.success().then_some(())
@@ -195,9 +249,16 @@ async fn interrupt_initdb(database: &Database, workload: &Workload) {
     .await;
     docker(&["kill", "--signal=KILL", &name]);
     docker(&["rm", "-f", &name]);
-    let marker = format!("test -e {pgdata}.initialising && echo interrupted");
+    let marker = format!("test -e {data}.initialising && echo interrupted");
     let found = docker(&["run", "--rm", "-v", &mount, &image, "sh", "-c", &marker]);
     assert_eq!(found, "interrupted", "the run was not cut short in time");
+}
+
+/// Those a database can have; only MongoDB has the second.
+fn remove_volumes(id: &str) {
+    for name in ["data", "configdb"] {
+        docker(&["volume", "rm", &volume_name(id, name)]);
+    }
 }
 
 async fn create(client: &Client, id: &str, database: &Database, password: &str) -> Workload {
@@ -214,7 +275,8 @@ async fn create(client: &Client, id: &str, database: &Database, password: &str) 
         replicas: 1,
         node_id: None,
     };
-    let env = [(database.password_key().to_owned(), password.to_owned())];
+    let mut env = vec![(database.password_key().to_owned(), password.to_owned())];
+    env.extend(database.settings().iter().map(|(key, value)| ((*key).into(), (*value).into())));
     store::create_workload_with_env(client, &new, &env).await.unwrap()
 }
 
@@ -226,7 +288,7 @@ async fn exercise(client: &Client, runtime: &DockerRuntime, database: &Database,
     // The deploy below must notice the unfinished volume and initialize it again: the password of
     // the interrupted run would otherwise be the one in force, or the server would not let anyone
     // in over the network.
-    if database.engine == DatabaseEngine::Postgres {
+    if !matches!(database.engine, DatabaseEngine::Redis | DatabaseEngine::Valkey) {
         interrupt_initdb(database, &workload).await;
     }
     let events = common::Watch::start(id);
@@ -479,7 +541,7 @@ async fn links(client: &Client, runtime: &DockerRuntime, nonce: u128) {
         })
         .await;
     }
-    docker(&["volume", "rm", &volume_name(&db, "data")]);
+    remove_volumes(&db);
 }
 
 /// Fills a database with a bit of everything a dump could lose.
@@ -496,6 +558,36 @@ fn fill(database: &Database, container: &str) {
              && psql -XqU postgres -c 'CREATE DATABASE second'"
             .to_owned()
         }
+        DatabaseEngine::Mysql | DatabaseEngine::Mariadb => own_client(
+            database,
+            // The routine's body holds a line that looks like a table of the dump.
+            "SET NAMES utf8mb4; CREATE DATABASE second; \
+             CREATE TABLE orders (id int AUTO_INCREMENT PRIMARY KEY, note varchar(64)); \
+             INSERT INTO orders (note) VALUES (uuid()), (uuid()), (uuid()), (uuid()); \
+             INSERT INTO orders (note) SELECT uuid() FROM orders a, orders b, orders c, orders d, \
+             orders e, orders f; \
+             CREATE TABLE `odd name` (v text, b blob); \
+             INSERT INTO `odd name` VALUES (\"ışık \\n CREATE TABLE \\\" ;\", 0x00FF10); \
+             CREATE TABLE seen (n int); INSERT INTO seen VALUES (0); \
+             CREATE VIEW few AS SELECT * FROM orders WHERE id < 10; \
+             CREATE TRIGGER counted AFTER INSERT ON orders FOR EACH ROW UPDATE seen SET n = n + 1; \
+             CREATE FUNCTION plus_one(a int) RETURNS int DETERMINISTIC RETURN a + 1; \
+             CREATE EVENT later ON SCHEDULE EVERY 1 DAY STARTS \"2099-01-01\" DO DELETE FROM seen; \
+             \ndelimiter //\n\
+             CREATE PROCEDURE make() BEGIN\nCREATE TABLE made (i int);\nEND//\n",
+        ),
+        DatabaseEngine::Mongodb => own_client(
+            database,
+            "for (let i = 0; i < 100; i++) db.orders.insertMany([...Array(2000).keys()].map(\
+             n => ({n: i * 2000 + n, note: Math.random().toString(36)}))); \
+             db.orders.createIndex({n: 1}, {unique: true}); \
+             db.odd.insertOne({v: \"ışık\", b: BinData(0, \"AP8Q\"), l: Long(\"9007199254740993\")}); \
+             db.runCommand({collMod: \"odd\", validator: {missing: {$exists: true}}}); \
+             db.createCollection(\"cap\", {capped: true, size: 4096}); \
+             db.createView(\"few\", \"orders\", [{$match: {n: {$lt: 5}}}]); \
+             db.getSiblingDB(\"second\").t.insertOne({a: 1}); \
+             db.getSiblingDB(\"admin\").createUser({user: \"extra\", pwd: \"extra-pw\", roles: []})",
+        ),
         engine => {
             let cli = if engine == DatabaseEngine::Valkey { "valkey-cli" } else { "redis-cli" };
             let json = if database.version == "8" { "JSON.SET doc $ {\\\"a\\\":1}" } else { "PING" };
@@ -520,6 +612,24 @@ fn contents(database: &Database, container: &str) -> String {
              -c \"SELECT nextval('shop.orders_id_seq') > 200000, similarity('word', 'words') > 0\""
                 .to_owned()
         }
+        DatabaseEngine::Mysql | DatabaseEngine::Mariadb => own_client(
+            database,
+            "SET NAMES utf8mb4; SET group_concat_max_len = 100000000; \
+             SELECT count(*), sha2(group_concat(id, note ORDER BY id), 256) FROM orders; \
+             SELECT v, hex(b) FROM `odd name`; SELECT * FROM seen; SELECT count(*) FROM few; \
+             SELECT plus_one(1); SELECT event_name, status FROM information_schema.events; \
+             SELECT trigger_name, action_statement FROM information_schema.triggers \
+             WHERE trigger_schema = \"app\"; SELECT routine_name FROM \
+             information_schema.routines WHERE routine_schema = \"app\" ORDER BY 1",
+        ),
+        DatabaseEngine::Mongodb => own_client(
+            database,
+            "for (const name of [\"app\", \"second\"]) { const d = db.getSiblingDB(name); \
+             print(JSON.stringify(d.runCommand({dbHash: 1}).collections)); \
+             for (const c of d.getCollectionInfos().sort((a, b) => a.name < b.name ? -1 : 1)) \
+             print(c.name, c.type, JSON.stringify(c.options)); } \
+             print(JSON.stringify(db.orders.getIndexes()), db.few.countDocuments())",
+        ),
         engine => {
             let cli = if engine == DatabaseEngine::Valkey { "valkey-cli" } else { "redis-cli" };
             let json = if database.version == "8" { "JSON.GET doc" } else { "PING" };
@@ -562,24 +672,36 @@ async fn round_trip(
     .await;
     eprintln!("{backup:?}");
     let postgres = database.engine == DatabaseEngine::Postgres;
-    if postgres {
-        assert!(backup.note.unwrap().contains("second"), "the other database is named");
-        assert_eq!(backup.items, Some(3));
-    } else {
-        assert!(backup.items.unwrap() >= 5004, "{:?}", backup.items);
-    }
-    let extension = if postgres { "dump" } else { "rdb" };
+    let extension = match database.engine {
+        DatabaseEngine::Redis | DatabaseEngine::Valkey => {
+            assert!(backup.items.unwrap() >= 5004, "{:?}", backup.items);
+            "rdb"
+        }
+        DatabaseEngine::Mongodb => {
+            assert_eq!(backup.items, Some(5), "in both databases");
+            "archive.gz"
+        }
+        engine => {
+            assert!(backup.note.unwrap().contains("second"), "the other database is named");
+            assert_eq!(backup.items, Some(3));
+            if engine == DatabaseEngine::Postgres { "dump" } else { "sql.gz" }
+        }
+    };
     let file =
         dir.join(format!("{old}-{}", created.uid)).join(format!("{}.{extension}", backup.id));
     assert_eq!(std::fs::metadata(&file).unwrap().len(), backup.bytes.unwrap().unsigned_abs());
 
     // Written after the backup: in the old database only.
-    let late = if postgres {
-        "psql -XqU postgres -c 'DELETE FROM shop.orders'".to_owned()
-    } else {
-        let cli =
-            if database.engine == DatabaseEngine::Valkey { "valkey-cli" } else { "redis-cli" };
-        format!("REDISCLI_AUTH=\"$REDIS_PASSWORD\" {cli} SET late 1")
+    let late = match database.engine {
+        DatabaseEngine::Postgres => "psql -XqU postgres -c 'DELETE FROM shop.orders'".to_owned(),
+        DatabaseEngine::Mysql | DatabaseEngine::Mariadb => {
+            own_client(database, "DELETE FROM orders")
+        }
+        DatabaseEngine::Mongodb => own_client(database, "db.orders.deleteMany({n: {$gt: 9}})"),
+        engine => {
+            let cli = if engine == DatabaseEngine::Valkey { "valkey-cli" } else { "redis-cli" };
+            format!("REDISCLI_AUTH=\"$REDIS_PASSWORD\" {cli} SET late 1")
+        }
     };
     assert!(succeeds(&source, &late));
 
@@ -606,7 +728,7 @@ async fn round_trip(
     })
     .await;
     let back = contents(database, &filled);
-    if postgres {
+    if !matches!(database.engine, DatabaseEngine::Redis | DatabaseEngine::Valkey) {
         assert_eq!(back, before);
     } else {
         assert_eq!(back.lines().count(), before.lines().count(), "{back}");
@@ -640,7 +762,7 @@ async fn round_trip(
     }
     assert!(file.exists(), "the backup outlives its database");
     for id in [&old, &new] {
-        docker(&["volume", "rm", &volume_name(id, "data")]);
+        remove_volumes(id);
     }
 }
 
@@ -686,6 +808,11 @@ async fn databases_go_live_keep_their_data_and_keep_their_password_to_themselves
                 (DatabaseEngine::Redis, "7"),
                 (DatabaseEngine::Redis, "7.2"),
                 (DatabaseEngine::Valkey, "9"),
+                (DatabaseEngine::Mysql, "8.4"),
+                (DatabaseEngine::Mysql, "9.7"),
+                (DatabaseEngine::Mariadb, "11.8"),
+                (DatabaseEngine::Mariadb, "12.3"),
+                (DatabaseEngine::Mongodb, "8.0"),
             ]
             .into_iter()
             .enumerate()
@@ -702,6 +829,11 @@ async fn databases_go_live_keep_their_data_and_keep_their_password_to_themselves
                 (DatabaseEngine::Redis, "7.2", "r72"),
                 (DatabaseEngine::Redis, "8", "r8"),
                 (DatabaseEngine::Valkey, "9", "v9"),
+                (DatabaseEngine::Mysql, "8.4", "my84"),
+                (DatabaseEngine::Mysql, "9.7", "my97"),
+                (DatabaseEngine::Mariadb, "11.8", "ma118"),
+                (DatabaseEngine::Mariadb, "12.3", "ma123"),
+                (DatabaseEngine::Mongodb, "8.0", "mo80"),
             ] {
                 let database = Database { engine, version: version.into() };
                 let id = format!("{short}-{:x}", now.as_nanos());
@@ -714,7 +846,7 @@ async fn databases_go_live_keep_their_data_and_keep_their_password_to_themselves
                     containers(&runtime, &id).await.is_empty().then_some(())
                 })
                 .await;
-                docker(&["volume", "rm", &volume_name(&id, "data")]);
+                remove_volumes(&id);
             }
             Box::pin(links(&client, &runtime, now.as_nanos())).await;
             controller.abort();
