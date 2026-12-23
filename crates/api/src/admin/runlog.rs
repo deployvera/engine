@@ -114,7 +114,14 @@ fn render(
          görünen yerler *** ile gizlendi.</p>",
     );
     if reply.days.is_empty() && before.is_none() {
-        out.push_str(&empty("Henüz çalışma kaydı yok."));
+        // `logview.js` keeps asking, so the first line shows up by itself.
+        let none = "Uygulama henüz ekrana bir şey yazmadı. Yazınca burada kendiliğinden görünür.";
+        let _ = write!(
+            out,
+            "<div class=\"lb\" data-log data-live><div class=\"lb-box\" tabindex=\"0\" \
+             aria-label=\"Çalışma kaydı\">{}</div></div>{LOG_SCRIPT}",
+            empty(none)
+        );
         return out;
     }
     out.push_str("<div class=\"lb-nav\"><form method=\"get\">");

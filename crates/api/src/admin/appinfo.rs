@@ -102,6 +102,10 @@ fn status_of(item: &Item) -> (&'static str, String) {
     }
 }
 
+pub fn running(item: &Item) -> bool {
+    matches!(field(item, "status"), "queued" | "in_progress")
+}
+
 fn commit_of(item: &Item) -> String {
     let full = field(item, "commit");
     let short: String = full.chars().take(7).collect();

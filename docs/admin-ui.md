@@ -396,7 +396,11 @@ cut off anywhere. Five failures in a row end a run; the next one carries on.
   `ops/coolify-logs/import.sh [days]` (0 is all) reads them from `coolify-db` on the server and pipes
   them to `engine-api import-coolify-logs`, which scrubs and stores them. It only fills copied
   deployments that ended and have no log, so it can be repeated; `engine-coolify-logs.timer` runs it
-  hourly. Both go away with Coolify.
+  hourly. `engine-coolify-follow.service` (`follow.sh`) feeds the same command without end: every
+  two seconds the deployments that changed, running ones included, with the names (never the values)
+  of their application's variables. While it is alive (`run`/`deployments` in `engine.admin_copy`,
+  under a minute old) the pages read the history from the copy and do not ask Coolify's API, which
+  sends megabytes of logs along. All of it goes away with Coolify.
 - A log is stored without the entries Coolify marks as hidden, capped at 2 MiB (its first part and
   its last 256 KB), and scrubbed (`admin/scrub.rs`): private keys, passwords in URLs, the values of
   `UPPER_CASE=` assignments and of the application's own variables by name, `Bearer` values, known

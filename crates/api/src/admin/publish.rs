@@ -22,6 +22,12 @@ pub const FOLLOW_SCRIPT: &str = "<script src=\"/static/follow.js\" defer></scrip
 pub(super) fn follow_while(busy: bool) -> String {
     if busy { format!("<span data-busy></span>{FOLLOW_SCRIPT}") } else { String::new() }
 }
+
+/// The same for a page that is waiting for something, asked again every `ms`.
+pub(super) fn follow_every(ms: u32) -> String {
+    format!("<span data-busy data-every=\"{ms}\"></span>{FOLLOW_SCRIPT}")
+}
+
 /// After this long a build gets a notice with a cancel button.
 const LONG_BUILD_SECONDS: i64 = 10 * 60;
 

@@ -20,8 +20,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 /// The API takes a JSON body of at most this many bytes.
 const MAX_REQUEST: usize = 64 * 1024;
@@ -32,6 +33,9 @@ const GRANT_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const TIMEOUT: Duration = Duration::from_secs(20);
 /// The roll back list is part of drawing a page, so it may not hold it for long.
 const OPTIONS_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long a page waits for them, and how long an answer is good for.
+const OPTIONS_WAIT: Duration = Duration::from_millis(300);
+const OPTIONS_FRESH: Duration = Duration::from_secs(20);
 const MAX_OPTIONS: usize = 30;
 /// More than the Host page allows: entering an application's variables is many short requests.
 /// The API has its own limit (60 in ten minutes per admin).
@@ -83,6 +87,7 @@ impl Config {
 }
 
 /// What the platform said about one action.
+#[derive(Clone)]
 pub enum Outcome {
     Done(String, Value),
     Locked,
@@ -90,12 +95,17 @@ pub enum Outcome {
     Failed(u16, String),
 }
 
+/// When it was asked, and the answer once it is there.
+type Asking = (Instant, watch::Receiver<Option<Outcome>>);
+
 pub struct Control {
     config: Option<Config>,
     http: reqwest::Client,
     /// Resources with a request in flight: a second click is not a second change.
     busy: Mutex<HashSet<String>>,
     recent: Mutex<HashMap<String, VecDeque<Instant>>>,
+    /// Rollback options asked for, by grant and resource.
+    options: Mutex<HashMap<(String, String), Asking>>,
 }
 
 struct Busy<'a>(&'a Control, String);
@@ -122,7 +132,13 @@ impl Control {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default();
-        Self { config, http, busy: Mutex::default(), recent: Mutex::default() }
+        Self {
+            config,
+            http,
+            busy: Mutex::default(),
+            recent: Mutex::default(),
+            options: Mutex::default(),
+        }
     }
 
     pub fn enabled(&self) -> bool {
@@ -274,8 +290,34 @@ impl Control {
         Outcome::Failed(status, why)
     }
 
+    /// The same, without making a page wait for a slow platform: `None` while it is still working on
+    /// it, and the next page finds the answer. It asks Coolify and Docker, which takes seconds.
+    pub async fn rollback_soon(self: &Arc<Self>, grant: &str, uuid: &str) -> Option<Outcome> {
+        let key = (grant.to_owned(), uuid.to_owned());
+        let mut answer = {
+            let mut options = lock(&self.options);
+            options.retain(|_, (at, _)| at.elapsed() < OPTIONS_FRESH);
+            let (_, answer) = options.entry(key.clone()).or_insert_with(|| {
+                let (tell, answer) = watch::channel(None);
+                let (this, grant, uuid) = (self.clone(), grant.to_owned(), uuid.to_owned());
+                tokio::spawn(async move {
+                    let found = this.rollback_options(&grant, &uuid).await;
+                    tell.send_replace(Some(found));
+                });
+                (Instant::now(), answer)
+            });
+            answer.clone()
+        };
+        let found = tokio::time::timeout(OPTIONS_WAIT, answer.wait_for(Option::is_some)).await;
+        let found = found.ok()?.ok()?.clone();
+        if !matches!(found, Some(Outcome::Done(..))) {
+            lock(&self.options).remove(&key); // a refusal is asked again
+        }
+        found
+    }
+
     /// The releases the platform can go back to.
-    pub async fn rollback_options(&self, grant: &str, uuid: &str) -> Outcome {
+    async fn rollback_options(&self, grant: &str, uuid: &str) -> Outcome {
         self.action(grant, uuid, "rollback_options", json!({}), OPTIONS_TIMEOUT).await
     }
 }
@@ -493,6 +535,9 @@ pub fn env_row(uuid: &str, csrf: &str, index: usize, name: &str, build: bool) ->
         )
     )
 }
+
+pub const ROLLBACK_COMING: &str =
+    "<p class=\"note\">Dönülebilecek sürümler getiriliyor\u{2026}</p>";
 
 /// Deployments tab: the platform's own list of releases to go back to.
 pub fn rollback_section(uuid: &str, csrf: &str, found: &Result<Value, String>) -> String {

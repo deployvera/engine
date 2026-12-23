@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
-# Started by engine-app-logs.socket, ends by itself when idle. Root, because the log store is 0700 root.
+# Started by the first request to engine-app-logs.socket, then stays. Root, because the log store is 0700 root.
 [Unit]
 Description=Log reader for engine-api
 
