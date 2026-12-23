@@ -244,6 +244,27 @@ or a deploy by hand makes up for it. The same goes for whoever knows a workload'
 wrong signatures to it through the same address of the same forge (30 a minute), or sends them for 300
 different workloads a minute through it.
 
+### Previews of pull requests (contract 36, not reviewed)
+
+The code of a pull request is not trusted. Whoever can push a branch to the repository can have it built and
+run on the server without a review, once the operator turned previews on.
+
+| Threat | Answer | Test |
+|---|---|---|
+| A stranger opens a pull request from a fork | Built only when the head and the base repository have the same id in the signed event; a missing one counts as a fork | `forks_wrong_signatures_and_events_without_the_switch_make_nothing` |
+| A ref or title that smuggles something | Only a 40-digit hex commit id is taken, no branch name; the title is stored as text and escaped | `only_a_whole_commit_id_is_taken`, `the_title_of_a_pull_request_is_text` |
+| The preview reads the application's secrets | It is a new workload built from a list of allowed settings, without variables, databases, volumes, tasks, commands or headers. Preview variables are sealed for `preview:<workload>` and entered one by one; there is no copy button | `a_preview_takes_over_how_to_build_and_nothing_private`, `a_pull_request_gets_a_copy_that_knows_nothing_of_the_application` |
+| A closed one comes back, or never goes | Events older than the known state are dropped, only `reopened` revives; expiry after 7 days; a trigger deletes the workload with its row | `repeated_and_late_events_do_not_bring_a_preview_back`, `a_preview_ends_after_a_week_without_a_push_and_with_its_application` |
+| Previews crowd out applications | 3 per workload, 10 in all, 512 MB and 0.5 CPU each, node admission; their builds give way to deploys | `a_preview_too_many_is_refused_with_a_reason_and_comes_with_the_next_push` |
+| Somebody makes or changes a workload with such a name | The prefix is refused on create, and any changing call on it is 403, also with an escaped name | `nobody_makes_or_changes_a_preview_by_its_name` |
+
+What a malicious branch of the same repository reaches: the preview variables (build scope during the build,
+runtime scope while it runs), the internet, 512 MB and 0.5 CPU, the build limits, and the build cache it shares
+with every other build. It can name private images of a registry whose login is marked for customers, and
+gets their content, not the login. The repository credential is used for the clone and is not in the build. It
+does not reach the application's variables, databases or volumes. A preview has the same network access as any
+other single-container workload.
+
 ## Parts, volumes and registry logins (contract 32)
 
 The API still has no Docker socket. It asks the controller through rows of `engine.node_requests`, a

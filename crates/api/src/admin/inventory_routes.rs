@@ -67,7 +67,7 @@ pub async fn workloads(
     Query(query): Query<ListQuery>,
 ) -> Result<Response, Response> {
     let client = admin.app.pool.get().await.map_err(failed)?;
-    let list = store::list_workloads(&client).await.map_err(failed)?;
+    let list = store::list_applications(&client).await.map_err(failed)?;
     let shadow = store::list_shadow(&client, pages::SHADOW_ROWS, pages::SHADOW_LOG_CHARS)
         .await
         .map_err(failed)?;
@@ -304,7 +304,7 @@ pub async fn search(
 ) -> Result<Response, Response> {
     let mut j = join(&admin).await?;
     let client = admin.app.pool.get().await.map_err(failed)?;
-    let list = store::list_workloads(&client).await.map_err(failed)?;
+    let list = store::list_applications(&client).await.map_err(failed)?;
     drop(client);
     let imported: Vec<String> =
         list.iter().filter_map(|w| w.id.strip_prefix("cf-").map(str::to_owned)).collect();

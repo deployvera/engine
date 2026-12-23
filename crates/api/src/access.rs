@@ -11,7 +11,7 @@ use axum::extract::{Request, State};
 use axum::http::{Method, header::AUTHORIZATION};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use contract::model::{Source, Workload};
+use contract::model::{Source, Workload, is_preview};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
@@ -104,6 +104,21 @@ fn runtime_gate(path: &str) -> Result<(), ApiError> {
         }
         ["v1", "shadow", ..] => {
             Err(ApiError::forbidden_because("this token cannot read the shadow report"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Nobody changes a preview, whatever the token: it follows its pull request, and
+/// `/v1/workloads/{parent}/previews` ends it. An id has no `%`, so an escaped one is refused too:
+/// the handlers would read it unescaped.
+fn preview_gate(method: &Method, path: &str) -> Result<(), ApiError> {
+    let read = method == Method::GET || method == Method::HEAD;
+    match workload_of(path) {
+        Some(id) if !read && (is_preview(id) || id.contains('%')) => {
+            Err(ApiError::forbidden_because(
+                "the engine manages previews; see /v1/workloads/{parent}/previews",
+            ))
         }
         _ => Ok(()),
     }
@@ -262,6 +277,10 @@ pub async fn authorize(State(app): State<AppState>, mut request: Request, next: 
         record(&app, &actor.name, &method, &path, 403).await;
         return ApiError::forbidden_because("this listener accepts shadow and runtime tokens only")
             .into_response();
+    }
+    if let Err(error) = preview_gate(&method, &path) {
+        record(&app, &actor.name, &method, &path, 403).await;
+        return error.into_response();
     }
     if actor.is_shadow() {
         if let Err(error) = shadow_gate(&app, &method, &path).await {

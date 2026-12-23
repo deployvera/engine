@@ -685,6 +685,38 @@ Delete the route row again until it is right. Repeat this check whenever the pro
 Turn it on per application in the admin UI: the application, "Git", "Otomatik yayını aç". Undo: delete
 the route row and the two lines, restart `engine-api`. Not run on a server yet.
 
+**24. Previews of pull requests (optional).** Needs step 23 and the edge as the first hop: every preview has a
+host name of its own, and Traefik would need a route for each. Every open pull request of an application
+with the switch on gets `<number>-<application>.<ENGINE_PREVIEW_DOMAIN>`
+([management-api.md](management-api.md#previews-of-pull-requests)).
+
+Use a domain that nothing else runs on, best a separately registered one:
+
+- The code of a pull request runs on these names. A page on `7-shop.pr.example.com` can set cookies for
+  `example.com`, so the names must not be below the domain of the site, the panel or a customer.
+- There is no wildcard certificate. The edge asks for one certificate per preview when its address is first
+  opened, and only for names that have a route. Let's Encrypt issues at most 50 new certificates per
+  registered domain in 7 days (<https://letsencrypt.org/docs/rate-limits/>); below the platform's own
+  domain, previews would use up what customers' names need. The names also become public in the
+  certificate logs: put a password in front of the application if a preview must not be seen.
+
+Add one wildcard DNS record, `*.pr.example.com`, to the server's address. Then:
+
+```sh
+PREVIEW_DOMAIN=pr.example.com          # yours
+getent hosts 1-test.$PREVIEW_DOMAIN    # must be this machine
+docker exec engine-postgres psql -U engine -d engine -tAc \
+  "SELECT id FROM engine.workloads WHERE starts_with(id, 'pull-preview-')"   # must print nothing
+echo "ENGINE_PREVIEW_DOMAIN=$PREVIEW_DOMAIN" >> /etc/engine/engine.env
+systemctl restart engine-api
+```
+
+In the admin UI: the application, "Git", "Önizlemeleri aç". The webhook of the repository must also send pull
+request events: GitHub "Pull requests" besides "Pushes"; GitLab "Merge request events"; Gitea "Pull Request"
+and "Pull Request Synchronized". Open a pull request from a branch of the same repository, and check the
+address and that it answers with `X-Robots-Tag: noindex`. Undo: "Önizlemeleri kapat" on every application
+that has it, then remove the line and restart `engine-api`. Not run on a server yet.
+
 ## VPN access to databases
 
 Only needed with `ENGINE_DATABASE_VPN_ADDRESS` ([databases.md](databases.md)). **Nothing in this
@@ -733,6 +765,7 @@ database without the VPN port and writes a warning to the controller's log.
 | Transparent client IP (step 19, optional) | `/usr/local/sbin/engine-hop-apply`, `engine-hop-apply.{service,timer}`, `engine-hop.service`, `engine-hop-reload.{path,service}`, `/etc/engine/hop.env`, `/etc/systemd/networkd.conf.d/90-engine-foreign.conf`, `/var/lib/engine/hop/`, `/run/engine-hop/ready`; two lines in `engine.env`; container `engine-hop` (HAProxy, host network, loopback ports 19280/19281); ip rule 5110, table 1530, mangle chain `ENGINE_HOP_DIVERT` |
 | Moving one project (step 20, optional) | `/usr/local/sbin/engine-cutover`, `/etc/engine/cutover.env` (0600), `/var/lib/engine-cutover/<workload>.json` (0600); while a project is moved: one file `engine-cutover-<workload>.yaml` in the proxy's dynamic directory, and on the engine workload `hosts` and `replicas` set. Nothing of the old copy changes |
 | Deploy on push (step 23, optional) | two lines in `engine.env`, `127.0.0.1:19290`, one row in `engine.routes`, one host in the front proxy; package `openssh-client` |
+| Previews of pull requests (step 24, optional) | one line in `engine.env`, one wildcard DNS record |
 | Encrypted values (step 21) | `/etc/engine/secret.key` (0640, `root:engine`) and one line in `engine.env` |
 | Not changed | the platform's database, Coolify, Traefik's own configuration, the rest of the firewall, sysctl, cron, other timers, the proxy's networks |
 

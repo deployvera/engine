@@ -8,7 +8,10 @@ use crate::error::ApiError;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
-use contract::model::{Source, Spec, Workload, is_engine_image, valid_host, valid_workload_id};
+use contract::model::{
+    PREVIEW_PREFIX, Source, Spec, Workload, is_engine_image, is_preview, valid_host,
+    valid_workload_id,
+};
 use contract::store::{self, NewWorkload, WorkloadPatch};
 use serde::Deserialize;
 use tokio_postgres::Client;
@@ -366,7 +369,11 @@ fn overlap_keys(hosts: &[String]) -> (Vec<String>, Vec<String>) {
 /// A wildcard `*.p` also conflicts with another owner's exact `x.p` (one label below `p`), and an
 /// exact `x.p` with another owner's `*.p`, so a wildcard cannot take over a name that is not its
 /// own. One workload may hold both. Callers hold `admission_lock` across this and the write.
-async fn ensure_hosts_free(client: &Client, id: &str, hosts: &[String]) -> Result<(), ApiError> {
+pub(crate) async fn ensure_hosts_free(
+    client: &Client,
+    id: &str,
+    hosts: &[String],
+) -> Result<(), ApiError> {
     if hosts.is_empty() {
         return Ok(());
     }
@@ -426,7 +433,7 @@ pub async fn list(
     runtime: Option<Extension<RuntimeOnly>>,
 ) -> Result<Json<Vec<Workload>>, ApiError> {
     let client = app.pool.get().await?;
-    let mut workloads = store::list_workloads(&client).await?;
+    let mut workloads = store::list_applications(&client).await?;
     if runtime.is_some() {
         workloads.retain(|workload| workload.id.starts_with(RUNTIME_PREFIX));
     }
@@ -490,6 +497,11 @@ pub async fn create(
         return Err(ApiError::bad_request(
             "id must be 1-40 characters: lowercase letters, digits and hyphens, not starting or ending with a hyphen",
         ));
+    }
+    if is_preview(&body.id) {
+        return Err(ApiError::bad_request(format!(
+            "ids that start with {PREVIEW_PREFIX} are for the engine's previews of pull requests"
+        )));
     }
     if body.spec.vpn_port.is_some() {
         return Err(ApiError::bad_request("vpn_port is set in the admin UI: leave it out"));

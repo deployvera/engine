@@ -250,6 +250,9 @@ pub async fn happened(client: &Client, warn_free_bytes: i64) -> Result<Vec<Event
 /// same thing is ignored; another one about the same workload too soon, or while the last message
 /// about an ongoing failure has not been followed by a recovery, is recorded as suppressed.
 pub async fn enqueue(client: &Client, event: &Event) -> Result<(), Error> {
+    if crate::model::is_preview(&event.subject) {
+        return Ok(()); // code somebody is still working on: no alarm
+    }
     let minutes = EVENTS.iter().find(|e| e.0 == event.event).map_or(60, |e| e.3);
     let ongoing = ONGOING.contains(&event.event);
     client

@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+//! Previews in a real Postgres (`ENGINE_TEST_DATABASE_URL`): the ones that end without an event.
+
+use contract::previews::{self, Event, MAX_IDLE_DAYS};
+use contract::store;
+
+#[tokio::test]
+async fn a_preview_ends_after_a_week_without_a_push_and_with_its_application() {
+    let Ok(url) = std::env::var("ENGINE_TEST_DATABASE_URL") else {
+        eprintln!("ENGINE_TEST_DATABASE_URL not set, skipped");
+        return;
+    };
+    let mut client = contract::connect(&url).await.unwrap();
+    contract::migrate(&mut client).await.unwrap();
+    // Shared with nobody: another test's housekeeping would see these rows.
+    let client = client.transaction().await.unwrap();
+    let client = client.client();
+    let make = "INSERT INTO engine.workloads (id, image) VALUES ($1, 'x')";
+    client.execute(make, &[&"app-with-previews"]).await.unwrap();
+    let mut made = Vec::new();
+    for (number, days) in [(1, 0), (2, MAX_IDLE_DAYS), (3, MAX_IDLE_DAYS - 1)] {
+        let commit = "a".repeat(40);
+        let event = Event { number, title: "t", commit: &commit, at: 1 };
+        let row = previews::save(client, "app-with-previews", &event, "open", None).await.unwrap();
+        let id = format!("pull-preview-{row}");
+        client.execute(make, &[&id]).await.unwrap();
+        previews::attach(client, row, &id).await.unwrap();
+        let sql =
+            "UPDATE engine.previews SET pushed_at = now() - make_interval(days => $2, mins => 1)
+                   WHERE id = $1";
+        client.execute(sql, &[&row, &days]).await.unwrap();
+        made.push(id);
+    }
+    assert_eq!(previews::housekeeping(client).await.unwrap(), 1);
+    assert_eq!(previews::housekeeping(client).await.unwrap(), 0, "a second run finds nothing");
+    let exists = async |id: &str| store::get_workload(client, id).await.unwrap().is_some();
+    assert!(exists(&made[0]).await && !exists(&made[1]).await && exists(&made[2]).await);
+    let known = previews::find(client, "app-with-previews", 2).await.unwrap().unwrap();
+    assert_eq!(known.state, "expired");
+
+    // Deleting the application, by whatever path, takes the rest along.
+    assert!(store::delete_workload(client, "app-with-previews").await.unwrap());
+    assert!(!exists(&made[0]).await && !exists(&made[2]).await);
+}

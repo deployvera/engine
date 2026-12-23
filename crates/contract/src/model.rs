@@ -1280,9 +1280,20 @@ pub const IMPORT_PREFIX: &str = "cf-";
 /// Ids of workloads that only try to build a customer's repository.
 pub const SHADOW_PREFIX: &str = "shadow-";
 
+/// Ids of the previews of pull requests ([`crate::previews`]). Only the engine makes, changes and
+/// deletes them.
+pub const PREVIEW_PREFIX: &str = "pull-preview-";
+
+pub fn is_preview(workload: &str) -> bool {
+    workload.starts_with(PREVIEW_PREFIX)
+}
+
 /// Whether the source of this workload is a customer's, who must not reach what is the operator's.
+/// The code of a pull request counts as that: nobody has approved it.
 pub fn is_customer(workload: &str) -> bool {
-    [RUNTIME_PREFIX, IMPORT_PREFIX, SHADOW_PREFIX].iter().any(|it| workload.starts_with(it))
+    [RUNTIME_PREFIX, IMPORT_PREFIX, SHADOW_PREFIX, PREVIEW_PREFIX]
+        .iter()
+        .any(|it| workload.starts_with(it))
 }
 
 /// True for a reference to an image that only exists because this engine built it, or to a local

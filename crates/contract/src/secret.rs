@@ -191,7 +191,7 @@ fn digest_with(key: Option<&Key>, uid: &str, name: &str, value: &str) -> String 
 
 /// Every place a sealed value is stored: how to read (workload, name, stored text, row address)
 /// and how to write it back, encrypted and in clear text.
-const PLACES: [(&str, &str, &str); 11] = [
+const PLACES: [(&str, &str, &str); 12] = [
     (
         "SELECT workload_id, 'database_jobs.secret', secret, ctid::text FROM engine.database_jobs
          WHERE secret IS NOT NULL",
@@ -254,6 +254,11 @@ const PLACES: [(&str, &str, &str); 11] = [
         "UPDATE engine.registry_credentials SET password = $1 WHERE ctid = $2::text::tid",
         "UPDATE engine.registry_credentials SET password = $1 WHERE ctid = $2::text::tid",
     ),
+    (
+        "SELECT 'preview:' || workload_id, key, value, ctid::text FROM engine.preview_env",
+        "UPDATE engine.preview_env SET value = $1 WHERE ctid = $2::text::tid",
+        "UPDATE engine.preview_env SET value = $1 WHERE ctid = $2::text::tid",
+    ),
 ];
 
 /// Encrypts every clear value (`encrypt`), or brings every encrypted one back to clear text, in
@@ -269,7 +274,7 @@ pub async fn convert(client: &mut Client, encrypt: bool) -> Result<u64, String> 
             "LOCK TABLE engine.workload_env, engine.releases, engine.release_credentials,
                  engine.env_set_vars, engine.notify_channels, engine.service_files,
                  engine.git_access, engine.push_deploy, engine.registry_credentials,
-                 engine.database_jobs
+                 engine.database_jobs, engine.preview_env
              IN SHARE ROW EXCLUSIVE MODE",
         )
         .await

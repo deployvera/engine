@@ -5,7 +5,7 @@
 
 use contract::git::{self, Credential, Kind};
 use contract::model::{EnvScope, EnvVar};
-use contract::{files, notify, push, registries, secret, shared, store};
+use contract::{files, notify, previews, push, registries, secret, shared, store};
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use tokio_postgres::Client;
@@ -33,6 +33,7 @@ async fn stored(client: &Client) -> String {
                            (SELECT string_agg(content, ' ') FROM engine.service_files),
                            (SELECT string_agg(secret, ' ') FROM engine.git_access),
                            (SELECT string_agg(secret, ' ') FROM engine.push_deploy),
+                           (SELECT string_agg(value, ' ') FROM engine.preview_env),
                            (SELECT string_agg(password, ' ') FROM engine.registry_credentials))",
             &[],
         )
@@ -120,6 +121,8 @@ async fn without_a_key(client: &mut Client) {
     assert!(git::set_token(client, "app", "example.com:443", TOKEN).await.is_err());
     assert!(push::set_secret(client, "app", PASSWORD).await.is_err());
     assert!(push::settings(client, "app").await.unwrap().is_none());
+    let refused = previews::put_variable(client, "app", &var("DB")).await.unwrap_err().to_string();
+    assert!(refused.contains("ENGINE_SECRET_KEY_FILE") && !refused.contains(PASSWORD));
 }
 
 const HOST: &str = "git.example.com:443";
@@ -158,6 +161,22 @@ async fn git_access(client: &Client) {
     let shown = git::stored(client, "app").await.unwrap();
     assert_eq!(shown.public_key, Some(public));
     assert_eq!(shown.token_host.as_deref(), Some(HOST));
+
+    // A preview variable opens for the previews of its workload and nowhere else.
+    assert!(previews::put_variable(client, "app", &var("DB")).await.unwrap());
+    assert!(!stored(client).await.contains(PASSWORD));
+    previews::copy_variables(client, "app", "b").await.unwrap();
+    let pairs = store::env_pairs(client, "b").await.unwrap();
+    assert!(pairs.contains(&("DB".into(), PASSWORD.into())));
+    client
+        .batch_execute(
+            "UPDATE engine.workload_env SET value = (SELECT value FROM engine.preview_env)
+                        WHERE workload_id = 'b'",
+        )
+        .await
+        .unwrap();
+    assert!(store::env_pairs(client, "b").await.is_err());
+    client.batch_execute("DELETE FROM engine.workload_env WHERE workload_id = 'b'").await.unwrap();
 
     // Rows copied to another workload do not open.
     client
@@ -324,8 +343,8 @@ async fn secrets_are_encrypted_in_the_database_and_opened_by_the_store() {
     assert_eq!(step("encrypt-secrets", None).0, Some(1));
     assert_eq!(step("decrypt-secrets", Some(2)).0, Some(1));
     assert_eq!(step("no-such-step", Some(1)).0, Some(2));
-    assert_eq!(step("decrypt-secrets", Some(1)), (Some(0), "decrypted 10 value(s)\n".into()));
-    assert_eq!(step("encrypt-secrets", Some(1)), (Some(0), "encrypted 10 value(s)\n".into()));
+    assert_eq!(step("decrypt-secrets", Some(1)), (Some(0), "decrypted 11 value(s)\n".into()));
+    assert_eq!(step("encrypt-secrets", Some(1)), (Some(0), "encrypted 11 value(s)\n".into()));
 
     for n in [1, 2] {
         std::fs::remove_file(file(n)).unwrap();

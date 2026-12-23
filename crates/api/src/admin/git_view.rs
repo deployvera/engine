@@ -15,7 +15,7 @@ use std::fmt::Write;
 /// Copy buttons and the branch list; every page works without it.
 pub(super) const SCRIPT: &str = "<script src=\"/static/git.js\" defer></script>";
 
-const NO_SEALING: &str = "<p class=\"flash wrong\">Sunucuda şifreleme anahtarı kurulu değil. Gizli \
+pub(super) const NO_SEALING: &str = "<p class=\"flash wrong\">Sunucuda şifreleme anahtarı kurulu değil. Gizli \
     bilgiler yalnız şifreli saklandığı için burada henüz bir şey kaydedilemez. Önce kurulum \
     belgesinin 21. adımını tamamla (ENGINE_SECRET_KEY_FILE).</p>";
 
@@ -353,6 +353,12 @@ fn result_look(result: &str) -> (&'static str, &'static str) {
         "other_branch" => ("mute", "Başka dal, yayınlanmaz"),
         "skip_marker" => ("mute", "Commit mesajında [skip ci] var"),
         "watch_paths" => ("mute", "İzlenen yollarda değişiklik yok"),
+        "preview" => ("ok", "Önizleme sıraya alındı"),
+        "preview_closed" => ("mute", "PR kapandı, önizlemesi kaldırıldı"),
+        "preview_off" => ("mute", "Önizlemeler kapalı"),
+        "preview_fork" => ("mute", "Başka depodan (fork) gelen PR, yayınlanmaz"),
+        "preview_refused" => ("warn", "Önizleme açılamadı, nedeni Önizlemeler bölümünde"),
+        "preview_stale" => ("mute", "Eski veya kapanmış PR olayı, bir şey yapılmadı"),
         "no_git" => ("mute", "Uygulamanın kaynağı git deposu değil"),
         _ => ("mute", "Kod gönderimi değil, yayınlanmaz"),
     }

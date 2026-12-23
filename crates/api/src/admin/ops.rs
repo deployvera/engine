@@ -6,6 +6,7 @@
 
 use crate::access::{SHADOW_PREFIX, Scope};
 use axum::http::StatusCode;
+use contract::model::is_preview;
 
 /// A button that acts on one workload through the same internal function as its `/v1` endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,14 +79,20 @@ fn refuse(status: StatusCode, why: impl Into<String>) -> Result<(), Refusal> {
     Err(Refusal { status, why: why.into() })
 }
 
-/// Workloads of the shadow-build automation are never changed by hand.
+/// Workloads of the shadow-build automation and previews of pull requests are never changed by hand.
 pub fn is_automation(id: &str) -> bool {
-    id.starts_with(SHADOW_PREFIX)
+    id.starts_with(SHADOW_PREFIX) || is_preview(id)
 }
 
 /// The one decision: automation-owned workloads first (no scope changes that), then the scope,
 /// then the typed confirmation, which must be the workload id and nothing else.
 pub fn check(id: &str, allowed: bool, needed: Scope, confirm: Confirm) -> Result<(), Refusal> {
+    if is_preview(id) {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            format!("{id} bir PR önizlemesi; asıl uygulamanın Git sekmesinden yönetilir"),
+        );
+    }
     if is_automation(id) {
         return refuse(
             StatusCode::FORBIDDEN,
@@ -158,6 +165,11 @@ pub fn notice(code: &str) -> Option<&'static str> {
         "git_push_off" => "Otomatik yayın kapatıldı. Gönderilen kodu elle yayınlaman gerekir.",
         "git_resumed" => "Otomatik yayın devam ediyor. Bir sonraki gönderim yayınlanır.",
         "git_paths" => "İzlenen yollar kaydedildi.",
+        "git_previews_on" => "PR önizlemeleri açıldı. Açılan her PR kendi adresini alacak.",
+        "git_previews_off" => "PR önizlemeleri kapatıldı, açık olanlar silindi.",
+        "git_preview_removed" => "Önizleme silindi.",
+        "git_preview_env" => "Kaydedildi. Bir önizlemenin sonraki gönderiminde geçerli olur.",
+        "git_preview_env_removed" => "Silindi. Bir önizlemenin sonraki gönderiminde geçerli olur.",
         "part_start" => "Parça başlatıldı.",
         "part_stop" => "Parça durduruldu.",
         "part_restart" => "Parça yeniden başlatıldı.",

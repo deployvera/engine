@@ -726,6 +726,13 @@ functions behind [`/v1/workloads/{id}/git`](management-api.md#private-repositori
 - After a rollback every tab of the workload shows that deploy on push is paused, with "Devam ettir".
 - Without `ENGINE_SECRET_KEY_FILE`, or without the hook listener, the card says which step of the
   installation is missing and draws no button that would fail.
+- **"Önizlemeler".** The [previews of pull requests](management-api.md#previews-of-pull-requests): the switch, one
+  line per open or refused preview (number, title, address, last push, state, "Yayınları", "Sil"), and the
+  preview variables, by name only. When something is not set up, one sentence names the first missing
+  thing and there is no switch. Drawing and handlers are in `admin/previews_view.rs`
+  (`POST /workloads/{id}/previews/{on|off|remove|env|env-remove}`). A preview's own page says which application
+  it belongs to and has no buttons. Lists, search and "Şu an" leave previews out; the tile of an
+  application says how many are open.
 - "Dalları getir" in the deploy dialog and in the source form fills the branch field's suggestions
   (`POST /git/branches`, `static/git.js`). Without JavaScript the branch is typed.
 

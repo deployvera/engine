@@ -169,7 +169,7 @@ fn grid(cards: &[Card], q: &str) -> String {
 }
 
 /// The engine's own workloads that match the search: id, host names and tags.
-fn engine_tiles(list: &[Workload], q: &str) -> String {
+fn engine_tiles(list: &[Workload], previews: &HashMap<String, i64>, q: &str) -> String {
     let wanted = q.trim().to_lowercase();
     let mut out = String::from("<div class=\"tiles\">");
     let mut shown = 0;
@@ -181,10 +181,14 @@ fn engine_tiles(list: &[Workload], q: &str) -> String {
         shown += 1;
         let tags: String =
             w.spec.tags.iter().map(|tag| format!("<small>#{}</small>", esc(tag))).collect();
+        let previews = previews
+            .get(&w.id)
+            .map(|count| format!("<small>{count} açık önizleme</small>"))
+            .unwrap_or_default();
         let (class, word) = pages::state_look(w);
         let _ = write!(
             out,
-            "<a class=\"tile\" href=\"/workloads/{0}\"><strong>{0}</strong><small>{1}</small>{3}\
+            "<a class=\"tile\" href=\"/workloads/{0}\"><strong>{0}</strong><small>{1}</small>{3}{previews}\
              <span class=\"tf\">{2}</span></a>",
             esc(&w.id),
             esc(w.hosts.first().map_or("Alan adı yok", String::as_str)),
@@ -289,7 +293,9 @@ pub async fn projects_page(
     Query(query): Query<ProjectsQuery>,
 ) -> Result<Response, Response> {
     let client = admin.app.pool.get().await.map_err(failed)?;
-    let mut list = store::list_workloads(&client).await.map_err(failed)?;
+    let mut list = store::list_applications(&client).await.map_err(failed)?;
+    let previews = contract::previews::counts(&client).await.map_err(failed)?;
+    let previews: HashMap<String, i64> = previews.into_iter().collect();
     drop(client);
     // Trial builds of the automation are not projects.
     list.retain(|w| !super::ops::is_automation(&w.id));
@@ -335,7 +341,7 @@ pub async fn projects_page(
                 esc(&q)
             );
         }
-        body.push_str(&engine_tiles(&list, &q));
+        body.push_str(&engine_tiles(&list, &previews, &q));
     }
     Ok(page(&me, "projects", "Projeler", &body))
 }
@@ -410,8 +416,8 @@ mod tests {
         };
         w.spec.tags = vec!["Prod".into()];
         let list = [w];
-        assert!(engine_tiles(&list, "prod").contains("<small>#Prod</small>"));
-        assert!(!engine_tiles(&list, "staging").contains("/workloads/api"));
+        assert!(engine_tiles(&list, &HashMap::new(), "prod").contains("<small>#Prod</small>"));
+        assert!(!engine_tiles(&list, &HashMap::new(), "staging").contains("/workloads/api"));
     }
 
     #[test]

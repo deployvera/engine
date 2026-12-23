@@ -51,6 +51,8 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
             "notifications",
             "notify_channels",
             "notify_mutes",
+            "preview_env",
+            "previews",
             "push_deliveries",
             "push_deploy",
             "registry_credentials",
