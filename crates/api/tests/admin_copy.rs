@@ -263,12 +263,14 @@ async fn run_logs(url: &str, admin: &str, reader: &str) {
     ui.get("/workloads/coolify/zzzzzzzzzzzzzzzzzzzz9999?tab=logs").await;
     assert_eq!(asked.lock().unwrap().len(), before);
 
-    // An engine workload: the test's Docker socket answers nothing.
+    // An engine workload. Compose, so that it takes this path with and without a Docker beside
+    // the test.
     let id = "dv-0123456789ab";
     let state = api::AppState::new(url, TOKEN, true).unwrap().with_node_capacity(None, None);
     let public = serve(api::router(state)).await;
     let body = json!({"id": id, "replicas": 0,
-        "source": {"kind": "git", "url": "https://github.com/traefik/whoami"}});
+        "source": {"kind": "git", "url": "https://github.com/traefik/whoami"},
+        "spec": {"strategy": "compose", "compose": {}}});
     let request = Client::new().post(format!("{public}/v1/workloads")).bearer_auth(TOKEN);
     let made = request.json(&body).send().await.unwrap().status();
     assert!(made.is_success() || made == StatusCode::CONFLICT, "{made}");
