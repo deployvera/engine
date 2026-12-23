@@ -130,6 +130,10 @@ sha256 and error) and `engine.database_restores`. The last two have no foreign k
 they outlive it. A partial unique index allows one queued or running backup per database. `migrate`
 applies every version that is not recorded; `/v1/status` compares the highest version only.
 
+Volume backups use the same three tables without a migration: a row whose `spec` has no `database`
+is one. Binaries from before cannot read such rows; see
+[volume backups](databases.md#volume-backups) before going back.
+
 One writer per table keeps reasoning simple. `instances` has no foreign key to `nodes` on
 purpose: an agent may report before its node is registered.
 
