@@ -266,6 +266,7 @@ async fn a_real_container_runs_the_command_and_a_timeout_kills_its_processes() {
         entrypoint: None,
         shm_bytes: None,
         publish: true,
+        publish_at: None,
         networks: Vec::new(),
         cgroup_parent: None,
     };

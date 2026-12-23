@@ -756,6 +756,22 @@ async fn round_trip(
         assert!(succeeds(&app_container, count), "the app reads the restored rows");
     }
 
+    // The same file over its own database: a safety backup, then the contents as they were.
+    let own = store::get_workload(client, &old).await.unwrap().unwrap();
+    backups::request_restore_in_place(client, backup.id, &own).await.unwrap().unwrap();
+    eventually("the in-place restore", 600, || async {
+        let found = backups::restores(client, &old).await.unwrap();
+        let found = found.into_iter().find(|r| r.target == old)?;
+        assert_ne!(found.status, "failed", "{found:?}");
+        (found.status == "succeeded").then_some(())
+    })
+    .await;
+    let again = containers(runtime, &old).await[0].id.clone();
+    if !matches!(database.engine, DatabaseEngine::Redis | DatabaseEngine::Valkey) {
+        assert_eq!(contents(database, &again), before);
+    }
+    figures_and_a_new_password(client, runtime, database, &old).await;
+
     for id in [&app, &new, &old] {
         assert!(store::delete_workload(client, id).await.unwrap());
         eventually("the orphan to go", 120, || async {
@@ -767,6 +783,50 @@ async fn round_trip(
     for id in [&old, &new] {
         remove_volumes(id);
     }
+}
+
+async fn figures_and_a_new_password(
+    client: &Client,
+    runtime: &DockerRuntime,
+    database: &Database,
+    id: &str,
+) {
+    use contract::dbjobs;
+    let workload = store::get_workload(client, id).await.unwrap().unwrap();
+    let stats = dbjobs::stats(client, &workload, Duration::from_secs(60)).await.unwrap();
+    let stats = stats.expect("an answer").expect("figures");
+    assert!(stats.version.starts_with(&database.version), "{stats:?}");
+    assert!(stats.bytes.is_some() && stats.connections.is_some(), "{stats:?}");
+    assert!(stats.max_connections.is_some(), "{stats:?}");
+
+    let password = "0123456789abcdef0123456789abcdef";
+    dbjobs::request(client, &workload, dbjobs::Kind::Rotate, Some(password))
+        .await
+        .unwrap()
+        .unwrap();
+    eventually("the new password", 300, || async {
+        let (status, error) = dbjobs::last_rotation(client, &workload).await.unwrap().unwrap();
+        assert_ne!(status, "failed", "{error:?}");
+        (status == "succeeded").then_some(())
+    })
+    .await;
+    let script = match database.engine {
+        DatabaseEngine::Postgres => format!(
+            "PGPASSWORD='{password}' psql -h \"$(hostname -i | cut -d' ' -f1)\" -U postgres -Atc 'SELECT 1'"
+        ),
+        DatabaseEngine::Redis | DatabaseEngine::Valkey => {
+            format!("REDISCLI_AUTH='{password}' redis-cli ping | grep -qx PONG")
+        }
+        DatabaseEngine::Mysql | DatabaseEngine::Mariadb => {
+            self::client(database, password, "SELECT 1")
+        }
+        DatabaseEngine::Mongodb => self::client(database, password, "db.runCommand({ping: 1})"),
+    };
+    eventually("a login with the new password", 300, || async {
+        let container = containers(runtime, id).await.first()?.id.clone();
+        succeeds(&container, &script).then_some(())
+    })
+    .await;
 }
 
 /// On a stack of 8 MiB, what the controller's main thread has. A test thread has 2 MiB, too little

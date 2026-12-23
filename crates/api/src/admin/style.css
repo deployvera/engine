@@ -311,3 +311,5 @@ button,.btn{min-height:40px}
 .c0{--k:#7aa2f7}.c1{--k:#c6f35c}.c2{--k:#f5b942}.c3{--k:#bb9af7}.c4{--k:#4fd6be}.c5{--k:#ff9e64}
 .find select,.lb-nav select{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line2);border-radius:8px;padding:6px 10px}
 .ops-form.wide{max-width:900px}textarea.code{font:12px/1.5 var(--mono)}
+/* d5vt: database tools */
+.d5vt-copy{display:flex;gap:8px;margin:5px 0 12px}.d5vt-copy input{flex:1;min-width:0;margin:0;font:12px var(--mono)}

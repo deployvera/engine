@@ -128,6 +128,7 @@ async fn serve() -> Result<(), String> {
                 Ok(path) if !path.trim().is_empty() => settings.with_app_logs(path.trim()),
                 _ => settings,
             };
+            let settings = settings.with_database_tools(api::admin::DatabaseTools::from_env()?);
             // Optional; a value that is not "lat,lon" stops the start, like the other settings.
             let settings = match std::env::var("ENGINE_SERVER_LOCATION") {
                 Ok(value) if !value.trim().is_empty() => settings.with_server_location(&value)?,

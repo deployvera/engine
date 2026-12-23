@@ -7,6 +7,8 @@
 //! - `ENGINE_SECRET_KEY_FILE`: file with the key (32 random bytes, hex or base64, mode 0600 or
 //!   0640) that encrypts environment values in the database. Unset: they are stored in clear text.
 //!   An unusable file stops the start. Give `engine-api` and `engine-controller` the same file.
+//! - `ENGINE_DATABASE_VPN_ADDRESS`: private address a database with "VPN üzerinden bağlan" is
+//!   published on (unset: no database port is published). Give `engine-api` the same value.
 //! - `ENGINE_WORK_DIR`: where sources are built (default: a directory under the system temp dir).
 //! - `ENGINE_BUILD_CONCURRENCY`: builds at the same time (default 1).
 //! - `ENGINE_RESYNC_SECONDS`: safety-net re-evaluation interval (default 30).
@@ -58,6 +60,10 @@ async fn main() {
         }
     };
     if let Err(error) = contract::secret::check() {
+        eprintln!("{error}");
+        std::process::exit(2);
+    }
+    if let Err(error) = contract::bind::vpn_address_from_env() {
         eprintln!("{error}");
         std::process::exit(2);
     }

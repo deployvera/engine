@@ -329,6 +329,7 @@ mod tests {
                 entrypoint: None,
                 shm_bytes: None,
                 publish: true,
+                publish_at: None,
                 networks: Vec::new(),
                 cgroup_parent: None,
             },

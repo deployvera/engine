@@ -24,6 +24,8 @@ mod coolify_view;
 mod copy;
 mod customers;
 mod databases;
+mod dbtools;
+mod dbtools_view;
 mod domains;
 mod dotenv;
 mod geomap;
@@ -71,6 +73,7 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use contract::store;
+pub use dbtools::Config as DatabaseTools;
 use serde::Deserialize;
 use session::{SESSION_LIFETIME, Sessions};
 use std::collections::HashMap;
@@ -124,6 +127,7 @@ pub struct Settings {
     actions: Option<control::Config>,
     notices: crate::notify::Config,
     app_logs: Option<std::path::PathBuf>,
+    database: DatabaseTools,
 }
 
 impl Settings {
@@ -182,6 +186,12 @@ impl Settings {
         self
     }
 
+    /// Backup files, uploads and the VPN address of database ports (`dbtools.rs`).
+    pub fn with_database_tools(mut self, tools: DatabaseTools) -> Self {
+        self.database = tools;
+        self
+    }
+
     /// Turns the on-demand owner lookup on (`DEPLOYVERA_OWNER_LOOKUP_URL` and `_TOKEN`); without
     /// it the Host pages say "sahibi bilinmiyor" and the engine contacts nobody.
     pub fn with_owner_lookup(mut self, url: &str, token: &str) -> Result<Self, String> {
@@ -236,6 +246,7 @@ pub fn settings(listen: &str, allowed_hosts: Option<&str>) -> Result<Settings, S
         actions: None,
         notices: crate::notify::Config::default(),
         app_logs: None,
+        database: DatabaseTools::default(),
     })
 }
 
@@ -256,6 +267,7 @@ struct Admin {
     app_logs: Arc<app_logs::AppLogs>,
     now: Arc<now::Now>,
     dns: Arc<domains::Dns>,
+    database: DatabaseTools,
 }
 
 /// A std mutex, never held across an await point.
@@ -328,6 +340,7 @@ pub fn router(
         app_logs: Arc::new(app_logs::AppLogs::new(settings.app_logs.clone())),
         now: Arc::default(),
         dns: Arc::default(),
+        database: settings.database.clone(),
     };
     // Refresh now (the first click after a start is instant) and then every few minutes, so the
     // stored copy stays recent.
@@ -442,6 +455,7 @@ pub fn router(
         .route("/static/now.js", get(now_js))
         .route("/now.json", get(now::json))
         .route("/workloads/{id}/releases/{release}", get(release))
+        .merge(dbtools::routes())
         .route("/logout", post(logout))
         .route_layer(middleware::from_fn(require_csrf))
         .route_layer(middleware::from_fn_with_state(admin.clone(), require_session));
@@ -568,6 +582,14 @@ async fn require_csrf(request: Request, next: Next) -> Response {
         return refused();
     };
     let (parts, body) = request.into_parts();
+    // A dump is streamed: only the head is read for the token.
+    if parts.uri.path().starts_with("/workloads/") && parts.uri.path().ends_with("/backups/upload")
+    {
+        return match dbtools::upload_csrf(body, &csrf).await {
+            Some(body) => next.run(Request::from_parts(parts, body)).await,
+            None => refused(),
+        };
+    }
     // Only a resource's variable form may be larger than the rest.
     let path = parts.uri.path();
     let limit = if path.starts_with("/workloads/coolify/") && path.ends_with("/env") {
@@ -822,12 +844,15 @@ async fn workload(
     let volumes = contract::backups::backs_up_volumes(&found.spec);
     if tab == ops_view::Tab::Backups && (volumes || found.spec.database.is_some()) {
         let schedule = contract::backups::schedule(&client, &id).await.map_err(failed)?;
+        let problem = dbtools::problem(&client, &id).await?;
         let shown = backups_view::Shown {
             schedule: schedule.as_ref(),
             backups: &contract::backups::backups(&client, &id).await.map_err(failed)?,
             restores: &contract::backups::restores(&client, &id).await.map_err(failed)?,
             apps: &store::linked_by(&client, &id).await.map_err(failed)?,
             volumes,
+            admin: me.actor.allows(Scope::Admin),
+            problem: problem.as_ref(),
         };
         section = backups_view::section(&me.csrf, can, &id, &shown);
     }
@@ -853,10 +878,7 @@ async fn workload(
     if tab == ops_view::Tab::General {
         let (snapshot, age) = host_routes::current(&admin).await?;
         section = admin.dns.card(&found).await + &ops_view::containers(&found, &snapshot, age);
-        if let Some(database) = &found.spec.database {
-            let apps = store::linked_by(&client, &id).await.map_err(failed)?;
-            section = databases::connection(&id, database, &apps) + &section;
-        }
+        section = dbtools::general(&admin, &me, &client, &found).await.map_err(failed)? + &section;
     }
     let notice = done.done.as_deref().and_then(ops::notice);
     let mut body = notice

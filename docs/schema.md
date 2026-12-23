@@ -137,6 +137,12 @@ is one. Binaries from before cannot read such rows; see
 One writer per table keeps reasoning simple. `instances` has no foreign key to `nodes` on
 purpose: an agent may report before its node is registered.
 
+Contract 29 adds `engine.database_jobs` (the API queues `stats` and `rotate`, the controller
+answers; `secret` holds the new password encrypted and is emptied when the job ends), the backup
+trigger `upload`, `database_restores.in_place`, and a unique index on `spec ->> 'vpn_port'`.
+Migrate before starting the new controller and API. Rollback is in the header of
+`0029_database_tools.sql`.
+
 ## Notifications
 
 Every change of `engine.routes` runs `NOTIFY engine_routes` (statement-level trigger). The edge

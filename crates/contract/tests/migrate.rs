@@ -37,6 +37,7 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
             "coolify_import",
             "coolify_inventory",
             "database_backups",
+            "database_jobs",
             "database_restores",
             "env_set_vars",
             "env_sets",

@@ -262,6 +262,9 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
   `/run`, `/var/run` or anything below them, and not equal to or nested in another volume's path.
   No host paths, drivers or options. Refused (400) together with `spec.compose`. See
   [Volumes](#volumes).
+- `spec.vpn_port`: a database's port on the VPN address (20000 to 20999), set only in the admin UI
+  ([databases.md](databases.md)). `POST` with it answers 400, `PATCH` with another value 409; leaving
+  it out keeps it.
 - `spec.database`: `{"engine": "...", "version": "..."}` makes the workload a managed database:
   `postgres` `16`, `18`; `mysql` `8.4`, `9.7`; `mariadb` `11.8`, `12.3`; `mongodb` `8.0`; `redis` `7`,
   `7.2`, `8`; `valkey` `9`. `POST` also takes a write-only `password`. The engine sets image, port,

@@ -10,7 +10,8 @@ name = "engine-api"
 path = "src/main.rs"
 
 [dependencies]
-axum.workspace = true
+# `multipart`: a dump is uploaded from a plain HTML form and streamed to disk.
+axum = { workspace = true, features = ["multipart"] }
 bollard.workspace = true
 builder.workspace = true
 contract.workspace = true

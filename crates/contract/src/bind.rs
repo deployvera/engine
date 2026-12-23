@@ -58,6 +58,35 @@ pub fn checked_listen(name: &str, value: &str, reach: Reach) -> Result<SocketAdd
     }
 }
 
+/// `ENGINE_DATABASE_VPN_ADDRESS`: where a database's port may be published for the operator's
+/// VPN. A private (10/8, 172.16/12, 192.168/16, ULA) or tailnet (100.64/10) address only: never
+/// every interface, never a public one.
+pub fn vpn_address(value: &str) -> Result<IpAddr, String> {
+    let refused = || {
+        format!(
+            "ENGINE_DATABASE_VPN_ADDRESS must be the private address of the VPN interface \
+             (10.x, 172.16-31.x, 192.168.x, 100.64-127.x or fd00::/8), not {value:?}"
+        )
+    };
+    let ip: IpAddr = value.trim().parse().map_err(|_| refused())?;
+    let link_local = match ip {
+        IpAddr::V4(ip) => ip.is_link_local(),
+        IpAddr::V6(ip) => (ip.segments()[0] & 0xffc0) == 0xfe80,
+    };
+    if ip.is_unspecified() || ip.is_loopback() || link_local || !is_private(ip) {
+        return Err(refused());
+    }
+    Ok(ip)
+}
+
+/// [`vpn_address`] of the environment. `Ok(None)`: unset, so no database port is published.
+pub fn vpn_address_from_env() -> Result<Option<IpAddr>, String> {
+    match std::env::var("ENGINE_DATABASE_VPN_ADDRESS") {
+        Ok(value) if !value.trim().is_empty() => vpn_address(&value).map(Some),
+        _ => Ok(None),
+    }
+}
+
 /// The host of an `http://host[:port][/path]` URL must be loopback (`localhost`, `127.x`, `[::1]`):
 /// Caddy's admin API has no authentication.
 pub fn require_loopback_url(name: &str, url: &str) -> Result<(), String> {
@@ -113,6 +142,28 @@ mod tests {
         assert!(checked_listen("X", "[::1]:9123", Reach::Loopback).is_ok());
         assert!(checked_listen("X", "10.0.0.5:9123", Reach::Loopback).is_err());
         assert!(checked_listen("X", "172.17.0.1:9123", Reach::Loopback).is_err());
+    }
+
+    #[test]
+    fn a_database_is_published_on_a_vpn_address_only() {
+        for good in ["10.0.0.5", "172.20.0.1", "192.168.1.2", "100.101.102.103", "fd00::5"] {
+            assert!(vpn_address(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "0.0.0.0",
+            "::",
+            "127.0.0.1",
+            "::1",
+            "169.254.1.1",
+            "fe80::1",
+            "203.0.113.7",
+            "100.128.0.1",
+            "2001:db8::1",
+            "10.0.0.5:5432",
+            "vpn.local",
+        ] {
+            assert!(vpn_address(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

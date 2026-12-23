@@ -182,6 +182,21 @@ created by the same call. The files are not encrypted at rest and their number i
 `keep` and the free-space floor. "Back up now" without a schedule removes nothing, so it can fill
 the disk down to that floor.
 
+## Database tools in the admin UI (contract 29, 2026-12-23, not reviewed)
+
+- **Reveal** shows a stored database password to an `admin` session. A stolen admin session now
+  reads database passwords; before, it could not.
+- **VPN port:** published on one private address. Other containers on the host can very likely
+  connect to a port bound to a private host address (not verified), so the database password is what
+  protects it. Firewall the VPN interface to the operator's devices.
+- **Uploaded dumps** are loaded by the database's superuser inside its container: a crafted SQL dump
+  can run whatever that user can there, `COPY ... TO PROGRAM` included. Upload only trusted files.
+  The container has the usual hardening and no other customer's network.
+- **Upload parsing:** the CSRF token is checked on the first part of the body before anything is
+  stored; size and free disk are checked while streaming.
+- **Not run:** the Docker-backed test of rotation, figures and in-place restore
+  (`controller/tests/databases.rs`), and the VPN publication against Docker.
+
 ## How the review closes
 
 1. Write the missing tests first (isolation, hostile builds) so each finding is reproducible.

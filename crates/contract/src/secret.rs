@@ -85,6 +85,11 @@ fn configured() -> Result<Option<&'static Key>, String> {
     .map_err(Clone::clone)
 }
 
+/// Whether new values are stored encrypted. What would store a new credential refuses without.
+pub fn enabled() -> bool {
+    matches!(configured(), Ok(Some(_)))
+}
+
 /// Fails when `ENGINE_SECRET_KEY_FILE` is set but cannot be used. For the start of a daemon.
 pub fn check() -> Result<(), String> {
     configured().map(|_| ())
