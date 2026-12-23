@@ -118,6 +118,8 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
     build with the reason. PHP: Railpack 0.46.1 names its step `install:composer`, so
     `install_command` does **not** replace `composer install`; it runs as an extra step on an
     image without PHP. A `railpack.json` in the repository wins over all three.
+  - Node: Railpack copies `node_modules` into the image. An `install_command` that does not
+    create it (not even empty) fails the build with `"/app/node_modules": not found`.
   - *Start* is for Railpack, Dockerfile and image workloads (not databases, Compose or static
     sites). The container is started as `/bin/sh -c "<command>"` **instead of the image's
     `ENTRYPOINT` and `CMD`**, so an entrypoint script of the image does not run. Put `exec` before
