@@ -4,7 +4,7 @@
 //! in its own database because the conversion touches every row.
 
 use contract::model::{EnvScope, EnvVar};
-use contract::{files, notify, secret, shared, store};
+use contract::{files, notify, registries, secret, shared, store};
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use tokio_postgres::Client;
@@ -29,12 +29,22 @@ async fn stored(client: &Client) -> String {
                            (SELECT string_agg(value, ' ') FROM engine.env_set_vars),
                            (SELECT string_agg(target || ' ' || extra, ' ')
                             FROM engine.notify_channels),
-                           (SELECT string_agg(content, ' ') FROM engine.service_files))",
+                           (SELECT string_agg(content, ' ') FROM engine.service_files),
+                           (SELECT string_agg(password, ' ') FROM engine.registry_credentials))",
             &[],
         )
         .await
         .unwrap()
         .get(0)
+}
+
+fn login() -> registries::Login {
+    registries::Login {
+        host: "ghcr.io".into(),
+        username: "bot".into(),
+        password: PASSWORD.into(),
+        for_customers: false,
+    }
 }
 
 fn pinned() -> serde_json::Value {
@@ -94,6 +104,9 @@ async fn without_a_key(client: &mut Client) {
         extra: PASSWORD.into(),
     };
     notify::create(client, "team", &secrets, &[]).await.unwrap().unwrap();
+    let refused = registries::put(client, &login()).await.unwrap_err().to_string();
+    assert!(refused.contains("ENGINE_SECRET_KEY_FILE") && !refused.contains(PASSWORD));
+    assert!(registries::list(client).await.unwrap().is_empty(), "never in clear text");
     all_readable(client, compose, build).await;
     let text = stored(client).await;
     assert_eq!((text.matches(PASSWORD).count(), text.matches(TOKEN).count()), (6, 2));
@@ -161,6 +174,8 @@ async fn with_a_key(client: &mut Client) {
         .id;
     let shadow =
         store::enqueue_shadow_with_token(client, "app", None, None, Some(TOKEN), 9).await.unwrap();
+    assert!(registries::put(client, &login()).await.unwrap());
+    assert!(registries::logins(client).await.unwrap()[0].password == PASSWORD);
     let text = stored(client).await;
     assert!(!text.contains(PASSWORD) && !text.contains(TOKEN));
     all_readable(client, compose, build).await;
@@ -228,8 +243,8 @@ async fn secrets_are_encrypted_in_the_database_and_opened_by_the_store() {
     assert_eq!(step("encrypt-secrets", None).0, Some(1));
     assert_eq!(step("decrypt-secrets", Some(2)).0, Some(1));
     assert_eq!(step("no-such-step", Some(1)).0, Some(2));
-    assert_eq!(step("decrypt-secrets", Some(1)), (Some(0), "decrypted 6 value(s)\n".into()));
-    assert_eq!(step("encrypt-secrets", Some(1)), (Some(0), "encrypted 6 value(s)\n".into()));
+    assert_eq!(step("decrypt-secrets", Some(1)), (Some(0), "decrypted 7 value(s)\n".into()));
+    assert_eq!(step("encrypt-secrets", Some(1)), (Some(0), "encrypted 7 value(s)\n".into()));
 
     for n in [1, 2] {
         std::fs::remove_file(file(n)).unwrap();

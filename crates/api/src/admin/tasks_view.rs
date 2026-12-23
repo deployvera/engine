@@ -121,6 +121,7 @@ mod tests {
                 command: "echo <b>".into(),
                 timeout_seconds: 60,
                 enabled: true,
+                service: None,
             },
         };
         let run = Run { output: "<script>".into(), status: "failed".into(), ..Run::default() };

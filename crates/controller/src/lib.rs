@@ -23,6 +23,8 @@ pub mod host;
 pub mod link;
 pub mod plan;
 pub mod pool;
+pub mod registries;
+pub mod requests;
 pub mod runtime;
 pub mod sleep;
 mod stateful;

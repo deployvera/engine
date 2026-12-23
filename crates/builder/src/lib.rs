@@ -262,6 +262,36 @@ fn secrets_hash(key: &[u8], secrets: &[(String, String)]) -> String {
     mac.finalize().into_bytes().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// The Docker client (since 28.3) and buildx read logins from this variable, before any file.
+const REGISTRY_AUTH: &str = "DOCKER_AUTH_CONFIG";
+
+/// Signs in to a registry with the login in `auth`. A login that worked is written to `home` by the
+/// Docker client, so the caller removes that directory. The error is Docker's own sentence.
+pub async fn check_login(
+    server: &str,
+    auth: &str,
+    password: &str,
+    home: &Path,
+    tools: &Tools,
+) -> Result<(), String> {
+    let mut login = Command::new("docker");
+    login.args(["login", server]).env(REGISTRY_AUTH, auth).env("DOCKER_CONFIG", home);
+    let (log, mut lines) = tokio::sync::mpsc::unbounded_channel();
+    let tools = Tools { timeout: LOGIN_TIMEOUT, ..tools.clone() };
+    let masks = [password.to_owned()];
+    let done = run_masked(login, "docker login", &log, &tools, &masks).await;
+    let Err(error) = done else { return Ok(()) };
+    let mut said = String::new();
+    while let Ok(line) = lines.try_recv() {
+        if line.contains("did not succeed") || line.contains("invalid or expired") {
+            said = line;
+        }
+    }
+    Err(if said.is_empty() { error } else { said })
+}
+
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Process variable that carries a secret to `docker build`: prefixed so a build variable can
 /// never shadow `PATH`, `DOCKER_HOST` or the like for the Docker client itself.
 fn secret_env_name(key: &str) -> String {
@@ -607,6 +637,9 @@ pub struct BuildOptions<'a> {
     pub target: Option<&'a str>,
     /// `--no-cache`: run every step again (cache mounts keep their content).
     pub no_cache: bool,
+    /// Docker's `auths` object with the logins this build may pull its base images with. In the
+    /// environment of the Docker client only.
+    pub registry_auth: Option<&'a str>,
 }
 
 /// Builds the image and returns the strategy that was used.
@@ -706,6 +739,10 @@ async fn build_inner(request: &Build<'_>, tools: &Tools, log: &Log) -> Result<St
                 }
             }
             docker.arg(context);
+            // Last: no build variable of this name can take its place.
+            if let Some(auth) = options.registry_auth {
+                docker.env(REGISTRY_AUTH, auth);
+            }
             let masks = masks_for(request.secrets);
             run_masked(docker, "docker buildx build", log, tools, &masks).await?;
         }
@@ -935,6 +972,9 @@ async fn railpack_build(
             .arg(format!("secrets-hash={}", secrets_hash(&tools.secrets_key, request.secrets)));
     }
     buildx.arg(context);
+    if let Some(auth) = request.options.registry_auth {
+        buildx.env(REGISTRY_AUTH, auth);
+    }
     run_masked(buildx, "docker buildx build", log, tools, &masks).await
 }
 

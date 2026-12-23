@@ -149,7 +149,9 @@ const DEPLOY_ACTIONS: [&str; 6] =
 pub fn required_scope(method: &Method, path: &str) -> Scope {
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
     match segments.as_slice() {
-        ["v1", "tokens", ..] | ["v1", "audit"] => Scope::Admin,
+        ["v1", "tokens" | "registries", ..] | ["v1", "audit"] => Scope::Admin,
+        // What a file or a volume holds may be a secret or a customer's data.
+        ["v1", "workloads", _, "files" | "volumes", _, ..] => Scope::Admin,
         ["v1", ..] if method == Method::GET || method == Method::HEAD => Scope::Read,
         ["v1", "workloads", _, action]
             if method == Method::POST && DEPLOY_ACTIONS.contains(action) =>
@@ -157,6 +159,7 @@ pub fn required_scope(method: &Method, path: &str) -> Scope {
             Scope::Deploy
         }
         ["v1", "workloads", _, "releases", _, "cancel"] if method == Method::POST => Scope::Deploy,
+        ["v1", "workloads", _, "parts", _, _] if method == Method::POST => Scope::Deploy,
         ["v1", "workloads", _, "tasks", _, "run"] if method == Method::POST => Scope::Deploy,
         ["v1", "workloads", _, "files", ..] => Scope::Admin,
         ["v1", "workloads", ..] => Scope::Write,
@@ -321,6 +324,14 @@ mod tests {
         assert_eq!(required_scope(&get, "/v1/workloads/a/files"), Scope::Read);
         assert_eq!(required_scope(&Method::PUT, "/v1/workloads/a/files"), Scope::Admin);
         assert_eq!(required_scope(&Method::DELETE, "/v1/workloads/a/files"), Scope::Admin);
+        for secret in ["files/content", "volumes/data/files", "volumes/data/file"] {
+            assert_eq!(required_scope(&get, &format!("/v1/workloads/a/{secret}")), Scope::Admin);
+        }
+        assert_eq!(required_scope(&get, "/v1/workloads/a/volumes"), Scope::Read);
+        assert_eq!(required_scope(&get, "/v1/workloads/a/parts"), Scope::Read);
+        assert_eq!(required_scope(&post, "/v1/workloads/a/parts/web/stop"), Scope::Deploy);
+        assert_eq!(required_scope(&get, "/v1/registries"), Scope::Admin);
+        assert_eq!(required_scope(&post, "/v1/registries/ghcr.io/test"), Scope::Admin);
         assert_eq!(required_scope(&get, "/v1/shadow/report"), Scope::Read);
         assert_eq!(required_scope(&post, "/v1/shadow/report"), Scope::Admin);
         assert_eq!(required_scope(&post, "/v1/workloads/a/shadow-builds/1"), Scope::Write);
