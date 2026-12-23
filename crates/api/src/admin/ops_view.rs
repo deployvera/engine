@@ -613,15 +613,23 @@ fn danger(csrf: &str, can: Can, w: &Workload) -> String {
     }
     let delete = format!("{}<button class=\"danger\">Sil</button>", confirm_input(&w.id));
     let action = format!("/workloads/{}/actions/delete", esc(&w.id));
+    let after = if contract::trash::keeps(&w.id) {
+        "Uygulama durur. 7 gün içinde Çöp kutusu sayfasından geri alabilirsin; ayarlar, \
+         değişkenler, görevler ve yedek planı da geri gelir. Yayın geçmişi ve ziyaret sayıları \
+         gelmez. Diskteki veriler silinmez."
+    } else {
+        "Uygulama durur, ayarları ve değişkenleri silinir. Bu işlem geri alınamaz. Diskteki \
+         veriler silinmez."
+    };
     card(
         "Uygulamayı sil",
-        "Uygulama durur ve kaydı silinir. Bu işlem geri alınamaz.",
+        after,
         &dialog(
             "delete",
             "danger",
             "Uygulamayı sil",
             &format!("{} silinsin mi?", w.id),
-            &form(csrf, &action, &delete),
+            &format!("<p>{after}</p>{}", form(csrf, &action, &delete)),
         ),
     )
 }

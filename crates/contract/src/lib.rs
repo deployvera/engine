@@ -26,6 +26,7 @@ pub mod store;
 pub mod tasks;
 mod tls;
 pub mod traffic;
+pub mod trash;
 
 pub use tls::{TlsSettings, connect, connect_with, https_config, listen, tls_connector};
 
@@ -33,7 +34,7 @@ use tokio_postgres::{Client, Error};
 
 /// Schema version this build of the engine expects. Newer schemas are accepted: within one
 /// contract version changes are additive.
-pub const SCHEMA_VERSION: i32 = 33;
+pub const SCHEMA_VERSION: i32 = 34;
 
 /// Channel that fires on every change of `engine.routes`.
 pub const ROUTES_CHANNEL: &str = "engine_routes";
@@ -84,6 +85,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (31, include_str!("../schema/0031_events_usage.sql")),
     (32, include_str!("../schema/0032_service_console.sql")),
     (33, include_str!("../schema/0033_kolay.sql")),
+    (34, include_str!("../schema/0034_trash.sql")),
 ];
 
 /// Arbitrary constant: serializes concurrent `migrate` calls.

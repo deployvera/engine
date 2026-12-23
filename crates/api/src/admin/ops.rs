@@ -163,6 +163,8 @@ pub fn notice(code: &str) -> Option<&'static str> {
         "part_restart" => "Parça yeniden başlatıldı.",
         "registry_saved" => "Giriş kaydedildi. Dene düğmesiyle kontrol et.",
         "registry_removed" => "Giriş silindi.",
+        "undeleted" => "Geri alındı. Durum birkaç saniye içinde güncellenir.",
+        "trash_purged" => "Kayıt kalıcı olarak silindi. Diskteki veriler duruyor.",
         "registry_works" => "Giriş çalışıyor.",
         "backup_run" => "Yedek sıraya alındı. Sonuç aşağıda kendiliğinden görünür.",
         "backup_scheduled" => "Otomatik yedek kaydedildi.",

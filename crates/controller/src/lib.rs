@@ -270,6 +270,7 @@ pub async fn run_with<R: Runtime>(
                 Err(error) => eprintln!("sleep pass failed: {error}"),
             }
         }
+        skip.extend(plan::being_removed(&snapshot.instances, &busy));
         let mut actions = plan::plan(
             &snapshot.views,
             &snapshot.pending,

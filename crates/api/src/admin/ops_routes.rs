@@ -10,6 +10,7 @@ use super::ops::{self, Action, Confirm};
 use super::ops_view::{self, Can};
 use super::publish;
 use super::runlog::{self, RunQuery};
+use super::trash;
 use super::workload_form::{self, WorkloadForm};
 use super::{Admin, Signed, failed, not_found, page, pages};
 use crate::access::{Scope, record};
@@ -172,13 +173,7 @@ async fn run(
                 )
             })
         }
-        Action::Delete => workloads::remove(
-            State(app),
-            id,
-            axum::extract::Query(workloads::RemoveQuery::default()),
-        )
-        .await
-        .map(|_| ()),
+        Action::Delete => Err(ApiError::internal("a delete goes through `trash::delete`")),
     }
 }
 
@@ -198,15 +193,10 @@ pub async fn action(
     if let Err(response) = gate(&admin, &me, &id, action.scope(), confirm, &path).await {
         return response;
     }
-    let outcome = run(&admin, &me, &id, action, &form).await;
-    if action == Action::Delete && outcome.is_ok() {
-        audit(&admin, &me, &path, 200).await;
-        let body = format!(
-            "<p>{} silindi.</p><p><a href=\"/workloads\">Tüm kaynaklar</a></p>",
-            pages::esc(&id)
-        );
-        return page(&me, "workloads", "Silindi", &body);
+    if action == Action::Delete {
+        return trash::delete(&admin, &me, &id, &path).await;
     }
+    let outcome = run(&admin, &me, &id, action, &form).await;
     finish(&admin, &me, &id, &path, outcome.map(|()| notice_code(action))).await
 }
 

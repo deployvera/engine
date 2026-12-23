@@ -33,6 +33,7 @@ version are additive (new tables, new nullable or defaulted columns).
 | `engine.node_requests` | Unlogged: a question of the API that only the controller can answer (parts, one part's action, volumes, a registry login) and its answer; a row lives for seconds (contract 32) | API (asks), controller (answers) | controller, API |
 | `engine.registry_credentials` | Logins of private registries, one per host: user name, encrypted password (NULL after a delete: the host is remembered), `for_customers` (contract 32) | API | controller |
 | `engine.compose_purge` | A request to delete the named volumes of a deleted Compose workload's project (`workload_id`, `requested_at`); without a row the volumes are kept (contract 13) | API | controller |
+| `engine.trash` | Workloads deleted in the admin UI that can still be brought back: name, kind, when, by whom, `expires_at` (7 days), `reused`, and `snapshot` with the deleted rows as they were stored (contract 34) | API; the controller removes expired rows | API |
 | `engine.heartbeats` | One row per long-running component (`controller`, `edge`): when it last finished a pass and a few facts (contract 5) | controller, edge | API (`/v1/status`) |
 
 Contract 7 (scale to zero, off unless the components run with `ENGINE_SLEEP=true`, see
@@ -340,3 +341,25 @@ added. `engine.notify_mutes(workload_id)`: nothing is queued for these. `engine.
 `recovered:` is the "düzeldi" message of the row named in its `ref`. 32 belongs to another branch.
 Older binaries ignore the new tables and column, so they accept expired tokens: revoke before a
 rollback.
+
+## Version 34: the trash
+
+`engine.trash` holds what a delete in the admin UI removed. The delete and the copy are one
+transaction, and so are the restore and the removal of the entry. `snapshot` has the workload's row,
+the `uid` of each linked database, the last live commit, and the rows of `workload_env`, `env_locks`,
+`workload_env_sets`, `service_files`, `git_access`, `push_deploy`, `scheduled_tasks`,
+`backup_schedules` and `notify_mutes`. Values are copied as stored: sealed ones stay sealed, and
+`encrypt-secrets` and `decrypt-secrets` convert them there too. They open only under the same
+workload id, which is why a restore keeps the id. It also keeps the `uid`, so the volumes and
+backups belong to the workload again.
+
+Not copied: releases and logs, routes, task runs, traffic, crash events, push deliveries, one-off
+clone tokens and node requests. Backups, restores, database jobs and usage samples do not reference
+the workload's row and stay where they are. `contract/tests/trash.rs` fails when a new table
+references `engine.workloads` and is on neither list.
+
+`reused` is set when a later workload with the same id is deleted. The volumes of a Compose project
+carry the id but no `uid`, so such an entry is not brought back. Image cleanup keeps the last image
+of every entry. The controller removes expired entries in its hourly cleanup and never a volume.
+Migrate before starting the new API and controller. With an older controller nothing breaks, but
+entries stay after their seven days (they are no longer shown) and the image may be gone.
