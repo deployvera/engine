@@ -3,7 +3,7 @@
 //! server checks again in `ops::check`, so a hand-made POST gets the same 403), and an
 //! environment value is never an input of anything here: the forms only ever send values out.
 
-use super::pages::{self, csrf_field, esc};
+use super::pages::{self, csrf_field, esc, log_box};
 use super::ui::{card, crumbs, dialog, dot, empty, facts, icon, links};
 use super::{appinfo, customers, inventory, ops};
 use contract::model::{EnvScope, Release, Source, Workload, WwwRedirect};
@@ -498,10 +498,8 @@ pub fn logs_page(csrf: &str, can: Can, w: &Workload, tail: &str, note: Option<&s
     let note = note.map(|text| format!("<p class=\"bad\">{}</p>", esc(text))).unwrap_or_default();
     let content = format!(
         "{note}<p class=\"hint\" id=\"logstate\">Son satırlar. Yenisi için sayfayı yenile.</p>\
-         <pre id=\"log\" data-stream=\"/workloads/{}/logs/stream\">{}</pre>\
-         <script src=\"/static/logs.js\"></script>",
-        esc(&w.id),
-        esc(tail)
+         {}",
+        log_box(&format!("data-stream=\"/workloads/{}/logs/stream\"", esc(&w.id)), tail)
     );
     shell(csrf, can, w, Tab::Logs, &content)
 }

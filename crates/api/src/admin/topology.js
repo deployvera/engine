@@ -400,7 +400,7 @@
     clearTimeout(apply.t); apply.t = setTimeout(save, 300);
   }
   function save() { if (!touched) return; try { localStorage.setItem(storeKey, JSON.stringify(cam)); } catch (e) { /* private mode */ } }
-  function clamp(z) { return Math.min(MAX_Z, Math.max(MIN_Z, z)); }
+  function clamp(z) { return Math.min(MAX_Z, Math.max(floorZoom(), z)); }
   function zoomAt(px, py, z) {
     touched = true; z = clamp(z);
     cam.x = px - (px - cam.x) * (z / cam.z); cam.y = py - (py - cam.y) * (z / cam.z); cam.z = z; apply();
@@ -419,6 +419,8 @@
   // Opening view: all of it when that is readable, otherwise a readable zoom round the hub (the rest is a pan away;
   // the fit button shows everything).
   function fitZoom() { return Math.min(1.1, Math.max(MIN_Z, Math.min((view.clientWidth - 96) / Math.max(1, bounds.w), (view.clientHeight - 136) / Math.max(1, bounds.h)))); }
+  // Zooming out ends a little past "everything fits": below that the board is a dot nobody can find.
+  function floorZoom() { return Math.max(MIN_Z, fitZoom() * 0.8); }
   function home() {
     var hub = geo && geo.cards.edge;
     if (mode !== 'edge' || !hub || fitZoom() >= READ_Z) return fit(mode === 'edge' ? MIN_Z : 0.35);
@@ -445,7 +447,7 @@
   function loadCam() {
     try {
       var v = JSON.parse(localStorage.getItem(storeKey));
-      if (v && isFinite(v.x) && isFinite(v.y) && v.z >= MIN_Z && v.z <= MAX_Z) { cam = v; return true; }
+      if (v && isFinite(v.x) && isFinite(v.y) && v.z >= floorZoom() && v.z <= MAX_Z) { cam = v; return true; }
     } catch (e) { /* none saved */ }
     return false;
   }

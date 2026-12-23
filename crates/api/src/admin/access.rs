@@ -16,6 +16,16 @@ fn rate(part: u64, whole: u64) -> String {
     if whole == 0 { "-".to_owned() } else { format!("%{:.1}", part as f64 * 100.0 / whole as f64) }
 }
 
+/// The owner by email, linked to the customer's page.
+fn owner_link(owner: Option<&Owner>) -> String {
+    let Some(o) = owner else { return "-".to_owned() };
+    let shown = esc(if o.email.is_empty() { &o.customer } else { &o.email });
+    if !super::customers::code_ok(&o.customer) {
+        return shown;
+    }
+    format!("<a class=\"line\" href=\"/customers/{0}\" title=\"{0}\">{shown}</a>", esc(&o.customer))
+}
+
 /// The access map: totals, the world map and countries, the busiest resources (of one country when
 /// `country` is set) and a per-customer roll-up.
 pub fn access_page(
@@ -77,14 +87,13 @@ pub fn access_page(
     busiest.push_str("<table><tr><th>Kaynak</th><th>Sahibi</th><th>İstek</th><th></th><th>4xx</th><th>5xx</th><th>Ortalama</th><th>Son istek</th></tr>");
     for (uuid, s, n) in ranked.iter().take(20) {
         let (name, kind) = names.get(uuid.as_str()).copied().unwrap_or((uuid.as_str(), "?"));
-        let owner = owners.get(*uuid).map_or("-".to_owned(), |o| o.customer.clone());
         let _ = write!(
             busiest,
-            "<tr><td><a class=\"mono\" href=\"/workloads/coolify/{}\">{}</a> <span class=\"meta\">{}</span></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.0} ms</td><td class=\"meta\">{}</td></tr>",
+            "<tr><td><a class=\"mono line\" href=\"/workloads/coolify/{}\">{}</a> <span class=\"meta\">{}</span></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.0} ms</td><td class=\"meta\">{}</td></tr>",
             esc(uuid),
             esc(name),
             super::inventory::kind_label(kind),
-            esc(&owner),
+            owner_link(owners.get(*uuid)),
             n,
             bar(*n, top),
             rate(s.s4xx, s.requests),
@@ -96,9 +105,13 @@ pub fn access_page(
     busiest.push_str("</table>");
     out.push_str(&card(&title, "", &busiest));
     let mut by_customer: HashMap<String, (u64, u64, u64)> = HashMap::new();
+    let mut links: HashMap<&str, &Owner> = HashMap::new();
     for (uuid, s) in &report.traffic {
         let customer =
             owners.get(uuid).map_or_else(|| "sahibi bilinmiyor".to_owned(), |o| o.customer.clone());
+        if let Some(owner) = owners.get(uuid) {
+            links.insert(&owner.customer, owner);
+        }
         let e = by_customer.entry(customer).or_default();
         e.0 += s.requests;
         e.1 += s.s4xx;
@@ -114,7 +127,7 @@ pub fn access_page(
         let _ = write!(
             rollup,
             "<tr><td>{}</td><td>{requests}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            esc(customer),
+            links.get(customer.as_str()).map_or_else(|| esc(customer), |o| owner_link(Some(o))),
             bar(*requests, cmax),
             rate(*s4, *requests),
             rate(*s5, *requests)
@@ -147,6 +160,7 @@ mod tests {
         );
         assert!(html.contains("%5.0") && html.contains("%1.0"), "4xx and 5xx rates");
         assert!(html.contains("Müşteriye göre") && html.contains("DV-1"));
+        assert!(html.matches("title=\"DV-1\">a@example.com</a>").count() >= 2, "{html}");
         assert_eq!(flag("TR"), "\u{1f1f9}\u{1f1f7}");
         assert_eq!(flag("<b>"), "\u{1f310}");
     }

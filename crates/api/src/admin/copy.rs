@@ -13,7 +13,7 @@ use super::appinfo::{self, History, Variable};
 use super::coolify::{self, Coolify, Data, Item, db_message, kept};
 use super::inventory::span;
 use super::inventory_routes::{now, web_uuids};
-use super::pages::{csrf_field, esc};
+use super::pages::{csrf_field, esc, log_box};
 use super::ui::{card, facts};
 use super::verify::utc_text;
 use super::{Admin, Signed, failed, not_found, page, scrub, traffic};
@@ -556,9 +556,9 @@ pub async fn log_page(
     let body = format!(
         "<p><a href=\"/workloads/coolify/{}?tab=deployments\">&larr; Yayınlar</a></p>\
          <p class=\"note\">Coolify'dan kopyalanan kayıt. Parola ve anahtar gibi görünen yerler *** ile gizlendi.</p>\
-         <pre>{}</pre>",
+         {}",
         esc(&uuid),
-        esc(&log)
+        log_box("", &log)
     );
     Ok(page(&me, "projects", "Derleme kaydı", &body))
 }

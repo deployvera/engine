@@ -9,7 +9,8 @@ again, over every mount of the Docker host.) The installed collector (app_logs.p
 Log text is never written to stderr (the journal): a failure is a short code.
 
   {"action": "days", "app": KEY, "before"?: DAY}
-  {"action": "tail", "app": KEY, "day"?: DAY, "container"?: NAME, "before"?: DAY}
+  {"action": "tail", "app": KEY, "day"?: DAY, "container"?: NAME, "before"?: DAY, "count"?: 1..1000,
+   "until"?: TIME}   (until: the newest lines older than TIME, of its day or the newest day before it)
   {"action": "read", "app": KEY, "day": DAY, "container"?: NAME, "cursor"?: TEXT, "before"?: DAY}
 """
 import collections, datetime, gzip, importlib.util, json, os, signal, socket, subprocess, sys
@@ -57,13 +58,15 @@ def newest_first(stream):
         yield carry
 
 
-def newest_of_gzip(stream):
+def newest_of_gzip(stream, until):
     """A sealed part cannot be read from its end: streamed once, only the newest lines are held."""
     held, size, dropped = collections.deque(), 0, False
     while True:
         raw = stream.readline(LINE_BYTES)
         if not raw:
             break
+        if until and not older(raw, until):
+            continue
         held.append(raw)
         size += len(raw)
         while len(held) > TAIL_LINES + 1 or size > TAIL_BYTES + LINE_BYTES:
@@ -85,12 +88,21 @@ def parsed(container, raw):
         return None
 
 
-def when(line):
-    stamp = line['time']
+def moment(stamp):
     return stamp[:19], stamp[20:-1].ljust(9, '0')
 
 
-def tail(logs, app, day, only):
+def when(line):
+    return moment(line['time'])
+
+
+def older(raw, until):
+    """Whether a raw line is from before `until`; a broken one is left to `parsed`."""
+    line = parsed('', raw)
+    return line is None or when(line) < until
+
+
+def tail(logs, app, day, only, most=TAIL_LINES, until=None):
     """The newest lines of the day over all containers, oldest of them first."""
     kept, cut = [], False  # (line, raw size)
     for container, parts in sorted(logs.parts_of(os.path.join(logs.ROOT, day, app)).items()):
@@ -100,9 +112,11 @@ def tail(logs, app, day, only):
         full = False
         for stamp in reversed(parts):
             with logs.open_part(day, app, container, stamp) as stream:
-                lines = newest_of_gzip(stream) if isinstance(stream, gzip.GzipFile) else newest_first(stream)
+                lines = newest_of_gzip(stream, until) if isinstance(stream, gzip.GzipFile) else newest_first(stream)
                 for raw in lines:
-                    if raw is None or count >= TAIL_LINES or size + len(raw) > TAIL_BYTES:
+                    if raw is not None and until and not older(raw, until):
+                        continue
+                    if raw is None or count >= most or size + len(raw) > TAIL_BYTES:
                         full = cut = True
                         break
                     line = parsed(container, raw)
@@ -114,7 +128,7 @@ def tail(logs, app, day, only):
                 break
         kept.sort(key=lambda item: when(item[0]))
         total, first = 0, len(kept)
-        while first > 0 and len(kept) - first < TAIL_LINES and total + kept[first - 1][1] <= TAIL_BYTES:
+        while first > 0 and len(kept) - first < most and total + kept[first - 1][1] <= TAIL_BYTES:
             first -= 1
             total += kept[first][1]
         cut = cut or first > 0
@@ -141,6 +155,12 @@ def answer(logs, body):
         raise Refused('bad_request')
     app = text('app', logs.APP, True)
     before = text('before', logs.DAY)
+    until = text('until', logs.re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?Z'))
+    count = body.get('count', TAIL_LINES)
+    if type(count) is not int or not 1 <= count <= TAIL_LINES:
+        raise Refused('bad_request')
+    if until:  # `before` leaves the day it names out
+        before = (datetime.date.fromisoformat(until[:10]) + datetime.timedelta(days=1)).isoformat()
     out = logs.handle({'action': 'days', 'app': app, 'since': EPOCH, 'before': before})
     if action == 'days':
         return out
@@ -148,7 +168,7 @@ def answer(logs, body):
     only = text('container', logs.NAME)
     if action == 'tail':
         for candidate in [day] if day else [entry['day'] for entry in out['days']]:
-            lines, cut = tail(logs, app, candidate, only)
+            lines, cut = tail(logs, app, candidate, only, count, until and moment(until))
             if lines:
                 return {**out, 'day': candidate, 'lines': lines, 'cut': cut}
         return {**out, 'day': day or None, 'lines': [], 'cut': False}

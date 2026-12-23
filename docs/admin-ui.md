@@ -140,7 +140,7 @@ the JSON those functions take and refuse what is not even a number.
 | Scheduled tasks (workload page) | List with cron, command, timeout and state; a form that creates or replaces a task by name (a replaced one stays enabled or disabled); enable, disable, remove (**type the workload id**); the last 10 runs with exit code and output. Not shown for Compose workloads. The post-deploy command is shown with the workload's details and set through the API. | `write` |
 | Run now | Queues one run of a task. | `deploy` |
 | Backups (page of a managed database, or of a single-container workload with volumes) | The schedule, "back up now", the list with state, size, duration and error, and the restores. Restoring into a new database, or into a stopped workload's empty volumes, and moving an application's link **need the source's id typed**. For volumes the tab says that a copy of a running application is not one moment in time. Problems also show on `/status` and `/verify`. | `write` |
-| `/workloads/{id}/logs` (tab "Çalışma kaydı") | With Docker access: the last 200 lines as text; `/static/logs.js` replaces them with the server-sent event stream `/workloads/{id}/logs/stream` (the `/v1` follow path, same origin). Without a script the page still shows the tail. Without Docker (production) a `dv-` workload shows the collected log instead ([below](#çalışma-kaydı-runtime-logs)). | `read` (collected log: `admin`) |
+| `/workloads/{id}/logs` (tab "Çalışma kaydı") | With Docker access: the last 200 lines as text; `/static/logview.js` replaces them with the server-sent event stream `/workloads/{id}/logs/stream` (the `/v1` follow path, same origin). Without a script the page still shows the tail. Without Docker (production) a `dv-` workload shows the collected log instead ([below](#çalışma-kaydı-runtime-logs)). | `read` (collected log: `admin`) |
 
 **Rules, enforced by the server (`admin/ops.rs::check`), not by what a page shows:**
 
@@ -498,16 +498,27 @@ held. The API takes at most 2 MB per answer, 2 at a time, and gives up after 30 
   the engine knows. Keys are the Coolify uuid or the engine id `dv-<12 hex>`; other engine ids are
   not collected.
 - **Shown:** newest lines at the bottom with UTC time, short container name (one colour per
-  container, so the old and the new one of a redeploy differ) and a mark on stderr. Day selector,
-  container filter, "Günün başından" with forward pages of 500 lines (by container, then time), and
-  "Canlı": `/static/runlog.js` asks for the same page again about every 4 s and waits while the
-  reader has scrolled up or the tab is hidden.
+  container, so the old and the new one of a redeploy differ) and a mark on stderr. The page opens
+  at the last 200 lines of the newest day; `/static/logview.js` asks for it again about every 4 s,
+  adds the new lines, and waits while the reader has scrolled up or the tab is hidden. Scrolling up
+  fetches 500 older lines at a time (`until=<time>`), on into earlier days. Day selector, container
+  filter, "Günün başı" with forward pages of 500 lines (by container, then time).
+- **Every log box** (this one, build logs, the live stream): search, colours by level and by token,
+  copy, download, full screen. An application's own ANSI colours are not shown: the scrubber drops
+  escape codes, they can split a secret's name from its value. Without a script the text is there.
 - **Scrubbing** is the build log's (`admin/scrub.rs`), with the application's variable names. It is
   applied to what one page shows: a private key block whose first line is on an earlier page is not
   recognised as a block.
 
 Reader test: `APP_LOG_MODULE=/path/to/app_logs.py python3 ops/app-logs/test_engine_app_logs.py`; the
 same variable makes `cargo test -p api --lib` drive the real reader from the Rust client.
+
+## The corner of every page
+
+`/now.json` (`admin/now.rs`, drawn by `/static/now.js` every 5 s while the tab is visible): load,
+memory and disks of the host `engine-api` runs on, and the queued or running builds of the engine
+and of Coolify (`GET /deployments`, 3 s at most; no answer is said, not hidden). All tabs share one
+answer of at most 4 s. No log text and no owner.
 
 ## Canvas, Customers and search
 

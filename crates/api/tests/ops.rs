@@ -621,12 +621,21 @@ async fn the_log_page_works_without_a_script_and_the_stream_is_served_same_origi
     assert!(csp.contains("script-src 'self'") && csp.contains("connect-src 'self'"));
     let html = page.text().await.unwrap();
     assert!(
-        html.contains("<script src=\"/static/logs.js\"></script>")
-            && html.matches("<script").count() == 1
+        html.contains("<script src=\"/static/logview.js\" defer></script>")
+            && html.matches("<script").count() == html.matches("<script src=\"/static/").count()
     );
     assert!(html.contains(&format!("data-stream=\"/workloads/{id}/logs/stream\"")));
-    let script = env.ui.get("/static/logs.js", &cookie).await;
+    let script = env.ui.get("/static/logview.js", &cookie).await;
     assert!(script.headers()["content-type"].to_str().unwrap().starts_with("text/javascript"));
+    // The corner of every page: this host's load, and the builds that wait or run.
+    assert!(html.contains("<script src=\"/static/now.js\" defer></script>"));
+    let sql =
+        "INSERT INTO engine.releases (workload_id, status) VALUES ($1, 'queued') RETURNING id";
+    let release: i64 = env.db.query_one(sql, &[&id]).await.unwrap().get(0);
+    let now: Value = env.ui.get("/now.json", &cookie).await.json().await.unwrap();
+    let href = format!("/workloads/{id}/releases/{release}");
+    assert!(now["builds"].as_array().unwrap().iter().any(|b| b["href"] == href), "{now}");
+    assert!(now["load"]["percent"].is_number() && now["coolify_down"] == false, "{now}");
     // No running container here (and possibly no Docker): an error status, never a hang or a 500.
     let stream = env.ui.get(&format!("/workloads/{id}/logs/stream"), &cookie).await;
     assert!(matches!(stream.status(), StatusCode::NOT_FOUND | StatusCode::SERVICE_UNAVAILABLE));

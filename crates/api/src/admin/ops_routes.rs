@@ -454,7 +454,7 @@ fn logs_query(follow: bool) -> Result<Query<logs::LogsQuery>, ApiError> {
     typed(json!({ "tail": LOG_TAIL_LINES, "follow": follow })).map(Query)
 }
 
-/// `GET /workloads/{id}/logs`: the last lines as text; `/static/logs.js` follows the stream.
+/// `GET /workloads/{id}/logs`: the last lines as text; `/static/logview.js` follows the stream.
 pub async fn logs_page(
     State(admin): State<Admin>,
     Extension(me): Extension<Signed>,

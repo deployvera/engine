@@ -30,6 +30,7 @@ pub mod import_logs;
 mod import_routes;
 mod inventory;
 mod inventory_routes;
+mod now;
 mod ops;
 mod ops_routes;
 mod ops_view;
@@ -98,8 +99,8 @@ const COOLIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 const CANVAS_JS: &str = include_str!("canvas.js");
 const TOPOLOGY_JS: &str = include_str!("topology.js");
 const TOPOLOGY_LAYOUT_JS: &str = include_str!("topology-layout.js");
-const LOGS_JS: &str = include_str!("logs.js");
-const RUNLOG_JS: &str = include_str!("runlog.js");
+const LOGVIEW_JS: &str = include_str!("logview.js");
+const NOW_JS: &str = include_str!("now.js");
 /// The DeployVera mark, the same file the panel serves; reachable without a session.
 const FAVICON: &str = include_str!("favicon.svg");
 
@@ -245,6 +246,7 @@ struct Admin {
     server_location: Option<geomap::Location>,
     notices: crate::notify::Config,
     app_logs: Arc<app_logs::AppLogs>,
+    now: Arc<now::Now>,
 }
 
 /// A std mutex, never held across an await point.
@@ -315,6 +317,7 @@ pub fn router(
         server_location: settings.server_location,
         notices: settings.notices.clone(),
         app_logs: Arc::new(app_logs::AppLogs::new(settings.app_logs.clone())),
+        now: Arc::default(),
     };
     // Refresh now (the first click after a start is instant) and then every few minutes, so the
     // stored copy stays recent.
@@ -415,8 +418,9 @@ pub fn router(
         .route("/settings/shared/{set}/{verb}", post(settings_routes::set_verb))
         .route("/workloads/{id}/logs", get(ops_routes::logs_page))
         .route("/workloads/{id}/logs/stream", get(ops_routes::logs_stream))
-        .route("/static/logs.js", get(logs_js))
-        .route("/static/runlog.js", get(runlog_js))
+        .route("/static/logview.js", get(logview_js))
+        .route("/static/now.js", get(now_js))
+        .route("/now.json", get(now::json))
         .route("/workloads/{id}/releases/{release}", get(release))
         .route("/logout", post(logout))
         .route_layer(middleware::from_fn(require_csrf))
@@ -755,12 +759,12 @@ async fn topology_layout_js() -> Response {
     ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], TOPOLOGY_LAYOUT_JS).into_response()
 }
 
-async fn logs_js() -> Response {
-    ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], LOGS_JS).into_response()
+async fn logview_js() -> Response {
+    ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], LOGVIEW_JS).into_response()
 }
 
-async fn runlog_js() -> Response {
-    ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], RUNLOG_JS).into_response()
+async fn now_js() -> Response {
+    ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], NOW_JS).into_response()
 }
 
 #[derive(Deserialize)]

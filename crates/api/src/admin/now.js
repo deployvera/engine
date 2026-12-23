@@ -1,0 +1,69 @@
+// The corner of every page: the host's load and the running builds, from /now.json. The last
+// answer is kept for the tab, so moving between pages does not blink. Text only, never HTML.
+(function () {
+  var box = document.getElementById('now');
+  if (!box) return;
+  var KEY = 'now', last = null;
+  function el(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text != null) node.textContent = text;
+    return node;
+  }
+  function gb(bytes) { return (bytes / 1073741824).toFixed(bytes > 1e11 ? 0 : 1) + ' GB'; }
+  function meter(label, percent, title) {
+    var row = el('a', 'nm' + (percent >= 90 ? ' bad' : percent >= 75 ? ' warn' : ''));
+    row.href = '/server'; row.title = title;
+    row.append(el('span', '', label), el('b', '', '%' + percent));
+    var bar = el('i'); bar.style.setProperty('--p', Math.min(100, percent) + '%');
+    row.append(bar);
+    return row;
+  }
+  function age(since) {
+    var start = typeof since === 'number' ? since * 1000 : Date.parse(since);
+    if (!start) return '';
+    var s = Math.max(0, Math.round((Date.now() - start) / 1000));
+    return s < 3600 ? Math.floor(s / 60) + ':' + ('0' + s % 60).slice(-2) : Math.floor(s / 3600) + ' sa ' + Math.floor(s % 3600 / 60) + ' dk';
+  }
+  function draw() {
+    if (!last) return;
+    var parts = [], builds = last.builds || [];
+    var head = el('p', 'nh', builds.length ? 'Derlemeler (' + builds.length + ')' : last.coolify_down ? 'Derlemeler' : 'Süren derleme yok');
+    parts.push(head);
+    if (last.coolify_down) parts.push(el('p', 'nh warn', 'Coolify yanıt vermiyor'));
+    if (builds.length) {
+      var list = el('div', 'nb');
+      builds.forEach(function (b) {
+        var row = el(b.href ? 'a' : 'span', b.waiting ? 'wait' : 'run');
+        if (b.href) row.href = b.href;
+        row.title = b.name;
+        row.append(el('span', 'nn', b.name), el('small', '', (b.waiting ? 'sırada ' : '') + age(b.since)));
+        list.append(row);
+      });
+      parts.push(list);
+    }
+    if (last.load) parts.push(meter('İşlemci', last.load.percent, 'Son 1 dakikanın yükü ' + last.load.one + ', ' + last.load.cpus + ' çekirdek'));
+    if (last.memory) parts.push(meter('Bellek', last.memory.percent, gb(last.memory.used) + ' / ' + gb(last.memory.total)));
+    (last.disks || []).forEach(function (d) {
+      parts.push(meter(d.mount === '/' ? 'Disk' : 'Docker diski', d.percent, d.mount + ': ' + gb(d.used) + ' / ' + gb(d.total)));
+    });
+    box.replaceChildren.apply(box, parts);
+    box.hidden = false;
+  }
+  function ask() {
+    if (document.hidden) return setTimeout(ask, 2000);
+    fetch('/now.json', { credentials: 'same-origin', redirect: 'error' })
+      .then(function (answer) { return answer.ok ? answer.json() : Promise.reject(); })
+      .then(function (json) {
+        last = json;
+        box.classList.remove('old');
+        try { sessionStorage.setItem(KEY, JSON.stringify(json)); } catch (e) { /* private mode */ }
+      })
+      .catch(function () { box.classList.add('old'); })
+      .then(function () { draw(); setTimeout(ask, 5000); });
+  }
+  try { last = JSON.parse(sessionStorage.getItem(KEY)); } catch (e) { /* the first answer draws it */ }
+  draw();
+  ask();
+  setInterval(function () { if (!document.hidden && last && last.builds.length) draw(); }, 1000);
+})();
