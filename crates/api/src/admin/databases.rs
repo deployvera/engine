@@ -6,7 +6,7 @@
 use super::ops::{self, Confirm};
 use super::ops_routes::{audit, finish, gate, typed};
 use super::ops_view::{confirm_input, form};
-use super::pages::esc;
+use super::pages::{csrf_field, esc};
 use super::ui::{card, dialog, empty, facts};
 use super::{Admin, Signed, not_found, page};
 use crate::access::Scope;
@@ -89,13 +89,13 @@ fn create_view(csrf: &str, filled: &CreateForm, wrong: Option<&str>) -> String {
         }
     }
     let inner = format!(
-        "<label>Kimlik (küçük harf, rakam, tire)<input name=\"id\" value=\"{}\" required \
-         maxlength=\"40\" autocomplete=\"off\"></label>\
-         <label>Tür ve sürüm<select name=\"engine\">{options}</select></label>\
-         <label>Bellek sınırı (MB, boş olabilir)<input name=\"memory_mb\" value=\"{}\" \
-         inputmode=\"numeric\"></label>\
-         <label>İşlemci sınırı (çekirdek, boş olabilir)<input name=\"cpus\" value=\"{}\" \
-         inputmode=\"decimal\"></label>\
+        "<p><label>Kimlik (küçük harf, rakam, tire)<br><input name=\"id\" value=\"{}\" required \
+         maxlength=\"40\" autocomplete=\"off\"></label></p>\
+         <p><label>Tür ve sürüm<br><select name=\"engine\">{options}</select></label></p>\
+         <p><label>Bellek sınırı (MB, boş olabilir)<br><input name=\"memory_mb\" value=\"{}\" \
+         inputmode=\"numeric\"></label></p>\
+         <p><label>İşlemci sınırı (çekirdek, boş olabilir)<br><input name=\"cpus\" value=\"{}\" \
+         inputmode=\"decimal\"></label></p>\
          <p class=\"hint\">Parolayı sunucu üretir ve hiçbir sayfada gösterilmez. Otomatik yedek, \
          oluşturduktan sonra veritabanının Yedekler sekmesinden açılır.</p>\
          <button class=\"primary\">Veritabanı oluştur</button>",
@@ -103,7 +103,11 @@ fn create_view(csrf: &str, filled: &CreateForm, wrong: Option<&str>) -> String {
         esc(&filled.memory_mb),
         esc(&filled.cpus),
     );
-    out.push_str(&form(csrf, "/workloads/new/database", &inner));
+    let _ = write!(
+        out,
+        "<form method=\"post\" action=\"/workloads/new/database\" class=\"ops-form\">{}{inner}</form>",
+        csrf_field(csrf)
+    );
     out
 }
 
@@ -115,7 +119,8 @@ pub async fn create_page(Extension(me): Extension<Signed>) -> Response {
         *response.status_mut() = StatusCode::FORBIDDEN;
         return response;
     }
-    let body = create_view(&me.csrf, &CreateForm::default(), None);
+    let blank = CreateForm { engine: "postgres:18".into(), ..CreateForm::default() };
+    let body = create_view(&me.csrf, &blank, None);
     page(&me, "workloads", "Yeni veritabanı", &body)
 }
 
