@@ -360,3 +360,7 @@ input[data-filter]{margin:0 0 8px;width:100%;max-width:320px}
 .sec .fileedit form.act{flex-direction:column;align-items:stretch}.sec .fileedit form.act label{flex:none}.fileedit button{align-self:flex-start}
 .pager a.on{color:var(--text);font-weight:600;text-decoration:underline;text-underline-offset:4px}
 @media (max-width:860px){.parts .grow{flex-basis:100%}}
+
+/* d7proje */
+.acts.bulk{flex-wrap:wrap;align-items:center;margin-bottom:4px}
+td input[type=checkbox],.rows input[type=checkbox]{width:18px;height:18px;margin:0;flex:none}

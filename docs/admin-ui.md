@@ -839,3 +839,39 @@ exists, never what it is; commands are read from the application's own page and 
 the inventory copy. Coolify returns commands only to tokens that may read sensitive values (seen in
 `ApplicationsController::removeSensitiveData` of its `v4.x` branch), so with a `read` token they
 are missing: the page says so and the engine's fields are left as they are.
+
+## Projects, tags, bulk actions and copies (contract 35)
+
+`admin/organize.rs`, `admin/bulk.rs`, `admin/clone.rs`. Engine workloads only; Coolify projects
+are shown as before.
+
+**Projects.** `/projects` has "Projelerim"; `/projects/own/{id}` groups a project's workloads by
+environment ("Canlı" first). Creating, renaming, deleting and moving need `write`. A workload is
+moved from its general tab; an empty environment means "Canlı", any name up to 30 characters works,
+and an environment exists while something is in it. Only an empty project can be deleted. A
+`dv-*` workload cannot be moved: its project belongs to the DeployVera platform, which the engine
+has no name for, so the card only says so.
+
+**Tags.** `?tag=` on `/workloads` and on a project's page, with one chip per tag; no script needed.
+The general tab edits the tags of any workload, including a stored Compose service (which needs
+`admin`, like every change of one). The platform replaces the whole spec when it updates a `dv-*`
+workload, so tags set here can be lost there.
+
+**Bulk actions** (`deploy` scope): "Yeniden yayınla", "Yeniden başlat", "Durdur", "Başlat" on
+ticked rows. "Hepsini seç" (`?pick=all`) leaves customers' workloads, databases and protected ones
+(`cf-<uuid>` of `ENGINE_PROTECTED_RESOURCES`, and names like `engine-*`) unticked. `/bulk/review`
+lists what will be affected and changes nothing; `/bulk/run` does it, one result line each. At most
+20. Databases are never stopped in bulk, and a stop needs "durdur" typed. Each item has its own
+audit row, the same as its single button. A deploy only queues a release, so the build slots limit
+what builds at once; a resent confirmation reuses the releases of the first (`client_request_id`).
+
+**Kopyala** (`/workloads/{id}/clone`, `write`; "Hemen yayınla" also needs `deploy`): a new workload
+with the source and settings. Not taken: domains (new ones can be typed; a Compose route without
+one is dropped), disk and database data, git access and push deploy, backup schedules, notification
+mute, maintenance mode, www redirect, `cgroup_parent`, VPN port, a user name or password inside the
+source address. Variables, locks, shared sets (`admin`), Compose files and database links come only
+when ticked. Scheduled tasks come switched off. A database gets a new password. Without
+`ENGINE_SECRET_KEY_FILE` nothing secret is copied, so a database cannot be copied either. The copy
+is made with 0 replicas; if filling it fails it is removed. `dv-*` workloads cannot be copied, and a
+new id cannot start with `dv-` or `shadow-`. A crash in the middle leaves a stopped copy: delete it
+and copy again.
