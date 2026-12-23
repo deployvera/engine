@@ -4,7 +4,7 @@
 //! only place that validates. A file's content is only ever sent in, never drawn.
 
 use super::ops::{self, Confirm};
-use super::ops_routes::{finish, gate, typed};
+use super::ops_routes::{audit, finish, gate, typed};
 use super::ops_view::{confirm_input, form};
 use super::pages::{csrf_field, esc};
 use super::ui::{card, dialog, empty, icon};
@@ -35,6 +35,18 @@ struct Template {
     text: &'static str,
     route: &'static str,
     env: &'static str,
+}
+
+impl Template {
+    fn form(&self) -> ServiceForm {
+        ServiceForm {
+            id: self.key.into(),
+            text: self.text.into(),
+            routes: self.route.into(),
+            env: self.env.into(),
+            confirm: String::new(),
+        }
+    }
 }
 
 const TEMPLATES: [Template; 2] = [
@@ -131,8 +143,14 @@ fn text_fields(text: &str, routes: &str) -> String {
     out
 }
 
-fn create_view(csrf: &str, template: Option<&Template>) -> String {
-    let mut out = String::from("<h1>Yeni servis</h1><p>Hazır metin:");
+/// The form with what it is filled with, and what was wrong with the last attempt.
+fn create_view(csrf: &str, filled: &ServiceForm, wrong: Option<&str>) -> String {
+    let mut out = String::from("<h1>Yeni servis</h1>");
+    if let Some(why) = wrong {
+        let _ =
+            write!(out, "<p class=\"bad\" role=\"alert\">Servis oluşturulmadı: {}</p>", esc(why));
+    }
+    out.push_str("<p>Hazır metin:");
     for ready in &TEMPLATES {
         let _ = write!(
             out,
@@ -140,20 +158,42 @@ fn create_view(csrf: &str, template: Option<&Template>) -> String {
             ready.key, ready.name
         );
     }
-    let (id, text, route, env) =
-        template.map_or(("", "", "", ""), |t| (t.key, t.text, t.route, t.env));
     let _ = write!(
         out,
         "</p><form method=\"post\" action=\"/workloads/new/service\" class=\"ops-form wide\">{}\
-         <p><label>Kimlik (küçük harf, rakam, tire)<input name=\"id\" value=\"{id}\" required \
+         <p><label>Kimlik (küçük harf, rakam, tire)<input name=\"id\" value=\"{}\" required \
          maxlength=\"40\" autocomplete=\"off\"></label></p>{}{}\
          <p class=\"hint\">Değerler kaydedildikten sonra bir daha gösterilmez.</p>\
          <p><button class=\"primary\">Servis oluştur</button></p></form>",
         csrf_field(csrf),
-        text_fields(text, route),
-        area("Ortam değişkenleri (her satıra bir tane: AD=değer)", "env", 5, env, "class=\"code\""),
+        esc(&filled.id),
+        text_fields(&filled.text, &filled.routes),
+        area(
+            "Ortam değişkenleri (her satıra bir tane: AD=değer)",
+            "env",
+            5,
+            &filled.env,
+            "class=\"code\""
+        ),
     );
     out
+}
+
+/// The form again after a refusal, so that nothing typed is lost except the variables' values: no
+/// page ever shows one.
+fn again(me: &Signed, form: ServiceForm, status: StatusCode, why: &str) -> Response {
+    let named = |line: &str| line.split_once('=').map(|(name, _)| format!("{}=", name.trim()));
+    let env = form.env.lines().filter_map(named).collect::<Vec<_>>().join("\n");
+    let why = if env.is_empty() {
+        why.to_owned()
+    } else {
+        format!("{why}. Değişkenlerin değerlerini yeniden yaz.")
+    };
+    let filled = ServiceForm { text: unix(&form.text), env, ..form };
+    let body = create_view(&me.csrf, &filled, Some(&why));
+    let mut response = page(me, "workloads", "Yeni servis", &body);
+    *response.status_mut() = status;
+    response
 }
 
 #[derive(Deserialize)]
@@ -173,7 +213,8 @@ pub async fn create_page(
         return response;
     }
     let template = TEMPLATES.iter().find(|t| Some(t.key) == chosen.template.as_deref());
-    page(&me, "workloads", "Yeni servis", &create_view(&me.csrf, template))
+    let filled = template.map_or_else(ServiceForm::default, Template::form);
+    page(&me, "workloads", "Yeni servis", &create_view(&me.csrf, &filled, None))
 }
 
 /// `POST /workloads/new/service`.
@@ -186,7 +227,11 @@ pub async fn create(
     let path =
         format!("/workloads/{}/create", if valid_workload_id(&id) { id.as_str() } else { "-" });
     if let Err(response) = gate(&admin, &me, &id, Scope::Admin, Confirm::NotNeeded, &path).await {
-        return response;
+        if !me.actor.allows(Scope::Admin) {
+            return response;
+        }
+        let why = "kimlik yalnız küçük harf, rakam ve tire içerebilir";
+        return again(&me, form, response.status(), why);
     }
     let outcome = async {
         // Judged before the workload exists, so a bad line leaves nothing half made.
@@ -217,6 +262,10 @@ pub async fn create(
         Ok::<_, ApiError>("service_created")
     }
     .await;
+    if let Err(error) = &outcome {
+        audit(&admin, &me, &path, error.status().as_u16()).await;
+        return again(&me, form, error.status(), error.detail());
+    }
     finish(&admin, &me, &id, &path, outcome).await
 }
 
@@ -465,7 +514,7 @@ mod tests {
             for (name, _) in env_of(t.env).unwrap() {
                 assert!(t.text.contains(&format!("${{{name}:?}}")), "{name}");
             }
-            assert!(create_view("tok", Some(t)).contains(t.route));
+            assert!(create_view("tok", &t.form(), None).contains(t.route));
         }
     }
 }

@@ -43,7 +43,7 @@ fn refusal(me: &Signed, status: StatusCode, why: &str, id: &str) -> Response {
         .into_response()
 }
 
-async fn audit(admin: &Admin, me: &Signed, path: &str, status: u16) {
+pub(super) async fn audit(admin: &Admin, me: &Signed, path: &str, status: u16) {
     record(&admin.app, &me.actor.name, &Method::POST, path, status).await;
 }
 

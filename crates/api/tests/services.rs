@@ -159,6 +159,13 @@ async fn a_stored_compose_text_and_its_files_belong_to_the_admin() {
     let (status, page) = post(create.clone(), cookie.clone(), service("hunter2")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(!page.contains("hunter2"));
+    let mut wrong = service("KEY=hunter2");
+    wrong[3].1 = "web:80".to_owned();
+    let (status, page) = post(create.clone(), cookie.clone(), wrong).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let kept = [format!("value=\"{ui}\""), "services:".into(), "\nKEY=</textarea>".into()];
+    assert!(kept.iter().all(|part| page.contains(part)), "the form is filled in again: {page}");
+    assert!(!page.contains("hunter2"), "but never with a value");
     assert!(contract::store::get_workload(&db, &ui).await.unwrap().is_none());
     let (status, page) = post(create, cookie.clone(), service("KEY=a=b")).await;
     assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
