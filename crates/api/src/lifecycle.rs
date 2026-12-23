@@ -30,6 +30,9 @@ pub struct DeployBody {
     /// The caller's idempotency key: a repeated deploy with the same key returns the release the
     /// first one created instead of queueing another.
     client_request_id: Option<String>,
+    /// Build from scratch, without the builder's layer cache (builds only).
+    #[serde(default)]
+    no_cache: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -102,7 +105,8 @@ pub async fn deploy(
                     "ref, git_token and image do not apply to a stored Compose text",
                 ));
             }
-            let queued = store::enqueue_build_with_token(&client, &id, None, None, key).await;
+            let queued =
+                store::enqueue_build_with_token(&client, &id, None, None, key, body.no_cache).await;
             or_existing(&client, &id, key, queued).await?
         }
         None => return Err(ApiError::conflict("the workload has no source to deploy")),
@@ -120,15 +124,26 @@ pub async fn deploy(
                 }
             }
             let token = body.git_token.as_ref().map(Token::as_str);
-            let queued =
-                store::enqueue_build_with_token(&client, &id, body.git_ref.as_deref(), token, key)
-                    .await;
+            let queued = store::enqueue_build_with_token(
+                &client,
+                &id,
+                body.git_ref.as_deref(),
+                token,
+                key,
+                body.no_cache,
+            )
+            .await;
             or_existing(&client, &id, key, queued).await?
         }
         Some(Source::Image { image }) => {
             if body.git_ref.is_some() || body.git_token.is_some() {
                 return Err(ApiError::bad_request(
                     "ref and git_token can only be set for git sources",
+                ));
+            }
+            if body.no_cache {
+                return Err(ApiError::bad_request(
+                    "no_cache applies to builds: an image is pulled",
                 ));
             }
             if body.image.is_some() && workload.spec.database.is_some() {

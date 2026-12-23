@@ -406,6 +406,7 @@ mod tests {
             generation: 1,
             observed_generation: 1,
             current_release: None,
+            last_deploy_failed: false,
         };
         w.spec.tags = vec!["Prod".into()];
         let list = [w];

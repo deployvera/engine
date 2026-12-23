@@ -273,6 +273,12 @@ async fn process<R: Runtime>(
         let what = format!("{of} in state building (shadow build)");
         return watched(what, stuck, shadow_phase(ctx, &workload, &pending)).await;
     }
+    // What the release is made with, for "what changed since"; a failure to note it never
+    // holds a deploy back.
+    let image = pending.image.as_deref();
+    if let Err(error) = contract::snapshot::record(ctx.client, &workload, pending.id, image).await {
+        eprintln!("cannot record the settings of release {}: {error}", pending.id);
+    }
     if pending.status == "queued" {
         // This includes the wait for a free build slot.
         let what = format!("{of} in state queued/building (waiting for a build slot or building)");
@@ -542,6 +548,7 @@ async fn build<R: Runtime>(
         let _ = log.send(format!("build variables: {}", names.join(", ")));
     }
     let build_limits = &workload.spec.build;
+    let no_cache = store::no_cache(ctx.client, pending.id).await.map_err(text)?;
     let request = Build {
         context: &source,
         tag: &tag,
@@ -559,6 +566,7 @@ async fn build<R: Runtime>(
             target: workload.spec.dockerfile_target.as_deref(),
             memory_mb: build_limits.memory_mb,
             cpus: build_limits.cpus,
+            no_cache,
             ..BuildOptions::default()
         },
     };

@@ -8,6 +8,7 @@
 use super::dotenv;
 use super::ops::{self, Action, Confirm};
 use super::ops_view::{self, Can};
+use super::publish;
 use super::runlog::{self, RunQuery};
 use super::workload_form::{self, WorkloadForm};
 use super::{Admin, Signed, failed, not_found, page, pages};
@@ -95,6 +96,29 @@ pub struct ActionForm {
     confirm: String,
     git_ref: String,
     release: String,
+    /// Deploy the commit of this release again: its number, or `live`.
+    same_as: String,
+    /// Not empty: build without the cache.
+    no_cache: String,
+}
+
+/// The commit of the release `which` (a number, or `live`) of a git workload; `None` where
+/// there is none to pin (an image or a stored Compose text).
+async fn same_commit(admin: &Admin, id: &str, which: &str) -> Result<Option<String>, ApiError> {
+    let client = admin.app.pool.get().await?;
+    let workload = workloads::load(&client, id).await?;
+    if !matches!(workload.source, Some(contract::model::Source::Git { .. })) {
+        return Ok(None);
+    }
+    let release = match which {
+        "live" => workload.current_release,
+        number => number.parse().ok(),
+    };
+    let release = release.ok_or_else(|| ApiError::bad_request("yayında bir sürüm yok"))?;
+    // Never "the newest code" in its place: that is not what the button says.
+    publish::commit_of_release(&client, id, release).await?.map(Some).ok_or_else(|| {
+        ApiError::conflict("bu sürümün commit'i bilinmiyor; Yayınla ile dalı seçerek yayınla")
+    })
 }
 
 async fn run(
@@ -109,8 +133,14 @@ async fn run(
     let id = Path(id.to_owned());
     match action {
         Action::Deploy => {
-            let git_ref = form.git_ref.trim();
-            let body = if git_ref.is_empty() { json!({}) } else { json!({ "ref": git_ref }) };
+            let mut git_ref = form.git_ref.trim().to_owned();
+            if !form.same_as.is_empty() {
+                git_ref = same_commit(admin, &id.0, &form.same_as).await?.unwrap_or_default();
+            }
+            let mut body = json!({ "no_cache": !form.no_cache.is_empty() });
+            if !git_ref.is_empty() {
+                body["ref"] = git_ref.into();
+            }
             let body = Some(Json(typed(body)?));
             lifecycle::deploy(State(app), Extension(actor), id, body).await.map(|_| ())
         }

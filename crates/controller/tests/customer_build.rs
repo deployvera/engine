@@ -133,7 +133,7 @@ async fn a_token_leaves_with_the_clone_and_a_cancelled_build_frees_its_slot() {
 
             // 1. The token is read for the clone, and gone with it.
             let release =
-                store::enqueue_build_with_token(&client, &private, None, Some(TOKEN), None)
+                store::enqueue_build_with_token(&client, &private, None, Some(TOKEN), None, false)
                     .await
                     .unwrap();
             assert_eq!(

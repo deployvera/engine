@@ -1283,3 +1283,62 @@ async fn a_workload_shows_its_hosts_and_the_commit_of_its_releases() {
     }
     env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
 }
+
+#[tokio::test]
+async fn a_failed_deploy_is_explained_and_unpublished_changes_are_named_but_never_their_values() {
+    let Some(env) = setup("127.0.0.77").await else { return };
+    let id = format!("pub{:x}", nonce());
+    let source = json!({"kind": "git", "url": "https://example.com/a.git"});
+    env.make(&id, json!({"source": source, "port": 3000, "replicas": 0})).await;
+    let deploy = format!("/v1/workloads/{id}/deploy");
+    let (status, release) = env.call("POST", &deploy, Some(json!({"no_cache": true}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{release}");
+    let first = release["id"].as_i64().unwrap();
+    assert!(contract::store::no_cache(&env.db, first).await.unwrap());
+
+    // What the controller does: note the settings, then the release goes live.
+    let workload = contract::store::get_workload(&env.db, &id).await.unwrap().unwrap();
+    contract::snapshot::record(&env.db, &workload, first, None).await.unwrap();
+    let live = "UPDATE engine.releases SET status = 'live', image = 'engine/p:1' WHERE id = $1";
+    env.db.execute(live, &[&first]).await.unwrap();
+    let current = "UPDATE engine.workloads SET current_release = $2 WHERE id = $1";
+    env.db.execute(current, &[&id, &first]).await.unwrap();
+
+    let (cookie, _) = env.ui.session(TOKEN).await;
+    let page = format!("/workloads/{id}");
+    let (_, html) = seen(env.ui.get(&page, &cookie).await).await;
+    assert!(!html.contains("Yayınlanmamış") && !html.contains("Son yayın başarısız"), "{html}");
+
+    let body = json!({"set": {"API_KEY": "never-shown-value"}});
+    env.call("PATCH", &format!("/v1/workloads/{id}/env"), Some(body)).await;
+    let (_, html) = seen(env.ui.get(&page, &cookie).await).await;
+    assert!(html.contains("Yayınlanmamış değişiklik var") && html.contains(">API_KEY<"), "{html}");
+    assert!(!html.contains("never-shown-value"));
+
+    let (_, release) = env.call("POST", &deploy, None).await;
+    let second = release["id"].as_i64().unwrap();
+    assert!(!contract::store::no_cache(&env.db, second).await.unwrap());
+    let (_, html) = seen(env.ui.get(&page, &cookie).await).await;
+    assert!(html.contains("data-busy") && !html.contains("Yayınlanmamış"), "{html}");
+    let failed = "UPDATE engine.releases SET status = 'failed', error = 'git fetch failed',
+                      log = 'remote: Repository not found.' WHERE id = $1";
+    env.db.execute(failed, &[&second]).await.unwrap();
+    let (_, shown) = env.call("GET", &format!("/v1/workloads/{id}"), None).await;
+    assert_eq!(shown["last_deploy_failed"], true);
+    for path in [page.clone(), format!("{page}/releases/{second}")] {
+        let (_, html) = seen(env.ui.get(&path, &cookie).await).await;
+        assert!(
+            html.contains("Kod indirilemedi") && html.contains("Repository not found"),
+            "{html}"
+        );
+    }
+    let (_, html) = seen(env.ui.get(&page, &cookie).await).await;
+    assert!(html.contains("Son yayın başarısız \u{b7} Site eski sürümle çalışıyor"), "{html}");
+
+    let image = format!("img{:x}", nonce());
+    let source = json!({"kind": "image", "image": "busybox:1"});
+    env.make(&image, json!({"source": source, "replicas": 0})).await;
+    let path = format!("/v1/workloads/{image}/deploy");
+    let (status, _) = env.call("POST", &path, Some(json!({"no_cache": true}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

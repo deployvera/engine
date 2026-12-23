@@ -10,7 +10,8 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
-use ring::digest::{SHA256, digest};
+use ring::digest::{SHA256, digest as hash_of};
+use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -30,14 +31,17 @@ pub(crate) struct Key {
     /// Derived from the key and stored with every value, so a value names the key it needs.
     id: String,
     aead: LessSafeKey,
+    mac: hmac::Key,
 }
 
 impl Key {
     fn new(bytes: &[u8; KEY_LEN]) -> Result<Self, String> {
-        let hash = digest(&SHA256, &[b"engine-secret-key-id:", bytes.as_slice()].concat());
+        let hash = hash_of(&SHA256, &[b"engine-secret-key-id:", bytes.as_slice()].concat());
         let id = hash.as_ref()[..4].iter().map(|byte| format!("{byte:02x}")).collect();
         let key = UnboundKey::new(&AES_256_GCM, bytes).map_err(|_| "unusable key".to_owned())?;
-        Ok(Self { id, aead: LessSafeKey::new(key) })
+        let mac =
+            hmac::Key::new(hmac::HMAC_SHA256, &[b"engine-digest:", bytes.as_slice()].concat());
+        Ok(Self { id, aead: LessSafeKey::new(key), mac })
     }
 
     fn read(path: &Path) -> Result<Self, String> {
@@ -157,6 +161,22 @@ pub(crate) fn open(workload: &str, name: &str, stored: &str) -> Result<String, S
     open_with(configured()?, workload, name, stored)
 }
 
+/// A short fingerprint of a value, only to tell whether it changed: keyed with the secret key
+/// (`k:`), else salted with the workload's uid (`s:`; the value is stored in clear then anyway).
+pub(crate) fn digest(uid: &str, name: &str, value: &str) -> Result<String, String> {
+    Ok(digest_with(configured()?, uid, name, value))
+}
+
+fn digest_with(key: Option<&Key>, uid: &str, name: &str, value: &str) -> String {
+    let text = format!("{uid}\0{name}\0{value}");
+    let (kind, bytes) = match key {
+        Some(key) => ("k", hmac::sign(&key.mac, text.as_bytes()).as_ref().to_vec()),
+        None => ("s", hash_of(&SHA256, text.as_bytes()).as_ref().to_vec()),
+    };
+    let hex: String = bytes[..16].iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{kind}:{hex}")
+}
+
 /// Every place a sealed value is stored: how to read (workload, name, stored text, row address)
 /// and how to write it back, encrypted and in clear text.
 const PLACES: [(&str, &str, &str); 7] = [
@@ -261,6 +281,16 @@ mod tests {
             assert_eq!(open_with(Some(&key), "w", "DB", &stored).unwrap(), value);
             assert_ne!(seal_with(Some(&key), "w", "DB", value).unwrap(), stored);
         }
+    }
+
+    #[test]
+    fn a_digest_tells_change_and_holds_no_value() {
+        let keyed = digest_with(Some(&key(1)), "u", "DB", VALUE);
+        assert_eq!(keyed, digest_with(Some(&key(1)), "u", "DB", VALUE));
+        assert_ne!(keyed, digest_with(Some(&key(2)), "u", "DB", VALUE));
+        assert_ne!(keyed, digest_with(Some(&key(1)), "other", "DB", VALUE));
+        assert!(keyed.starts_with("k:") && digest_with(None, "u", "DB", VALUE).starts_with("s:"));
+        assert!(!keyed.contains("assword") && keyed.len() == 34);
     }
 
     #[test]

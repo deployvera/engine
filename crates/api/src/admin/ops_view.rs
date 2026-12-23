@@ -5,7 +5,7 @@
 
 use super::pages::{self, csrf_field, esc, log_box};
 use super::ui::{card, crumbs, dialog, dot, empty, facts, icon, links};
-use super::{appinfo, customers, host, inventory, ops};
+use super::{appinfo, customers, host, inventory, ops, publish};
 use contract::host::Snapshot;
 use contract::model::{EnvScope, Release, Source, Workload, WwwRedirect};
 use std::collections::HashMap;
@@ -77,40 +77,8 @@ pub(super) fn form(csrf: &str, action: &str, inner: &str) -> String {
     )
 }
 
-/// Deploy, restart, stop and start.
-fn actions(csrf: &str, w: &Workload) -> String {
-    let base = format!("/workloads/{}/actions", esc(&w.id));
-    let post = |action: &str, inner: &str| form(csrf, &format!("{base}/{action}"), inner);
-    let mut out = String::from("<div class=\"acts\">");
-    if w.replicas == 0 {
-        out.push_str(&post("start", &format!("<button>{} Başlat</button>", icon("play"))));
-    } else {
-        let restart = format!("<button>{} Yeniden başlat</button>", icon("restart"));
-        out.push_str(&post("restart", &restart));
-        let stop = format!("{}<button class=\"danger\">Durdur</button>", confirm_input(&w.id));
-        out.push_str(&dialog(
-            "stop",
-            "danger",
-            &format!("{} Durdur", icon("stop")),
-            "Uygulamayı durdur",
-            &format!("<p>Site, yeniden başlatılana kadar açılmaz.</p>{}", post("stop", &stop)),
-        ));
-    }
-    let face = format!("{} Yayınla", icon("deploy"));
-    if matches!(w.source, Some(Source::Git { .. })) {
-        let inner = "<label>Dal, etiket veya commit (boş bırakılırsa ayarlardaki dal)\
-             <input name=\"git_ref\" maxlength=\"200\" autocomplete=\"off\"></label>\
-             <button class=\"primary\">Yayınla</button>";
-        out.push_str(&dialog("deploy", "primary", &face, "Yayınla", &post("deploy", inner)));
-    } else {
-        out.push_str(&post("deploy", &format!("<button class=\"primary\">{face}</button>")));
-    }
-    out.push_str("</div>");
-    out
-}
-
 /// Everything above the content of a tab: where it is, its state, the buttons, the tabs.
-fn shell(csrf: &str, can: Can, w: &Workload, tab: Tab, content: &str) -> String {
+fn shell(csrf: &str, can: Can, w: &Workload, tab: Tab, notes: &str, content: &str) -> String {
     let id = esc(&w.id);
     let mut out =
         crumbs(&[(Some("/projects".to_owned()), "Projeler".to_owned()), (None, w.id.clone())]);
@@ -122,11 +90,14 @@ fn shell(csrf: &str, can: Can, w: &Workload, tab: Tab, content: &str) -> String 
         .chain(&routed)
         .map(|h| customers::domain_link(&format!("https://{h}")))
         .collect();
-    let buttons =
-        if can.deploy && !ops::is_automation(&w.id) { actions(csrf, w) } else { String::new() };
+    let buttons = if can.deploy && !ops::is_automation(&w.id) {
+        publish::actions(csrf, w)
+    } else {
+        String::new()
+    };
     let _ = write!(
         out,
-        "<header class=\"head\"><div><h1>{id}</h1><p class=\"under\">{}{hosts}</p></div>{buttons}</header>",
+        "<div data-follow=\"head\"><header class=\"head\"><div><h1>{id}</h1><p class=\"under\">{}{hosts}</p></div>{buttons}</header>{notes}</div>",
         dot(class, &word)
     );
     if ops::is_automation(&w.id) {
@@ -418,7 +389,7 @@ pub(super) fn release_look(status: &str) -> (&'static str, String) {
 }
 
 /// Whether a rollback may pick this release: it ran before and its image is still on the node.
-fn can_go_back(release: &Release, current: Option<i64>) -> bool {
+pub(super) fn can_go_back(release: &Release, current: Option<i64>) -> bool {
     release.kind == "normal"
         && matches!(release.status.as_str(), "live" | "superseded")
         && release.image.as_deref().is_some_and(|image| !image.is_empty())
@@ -474,6 +445,26 @@ fn origin(r: &Release, commits: &HashMap<String, String>) -> String {
     }
 }
 
+/// "Bu sürüme dön", with the typed confirmation.
+pub(super) fn rollback_dialog(csrf: &str, w: &Workload, r: &Release) -> String {
+    let inner = format!(
+        "<input type=\"hidden\" name=\"release\" value=\"{}\">{}\
+         <button class=\"danger\">Bu sürüme dön</button>",
+        r.id,
+        confirm_input(&w.id)
+    );
+    dialog(
+        &format!("back-{}", r.id),
+        "quiet",
+        "Bu sürüme dön",
+        &format!("{} numaralı sürüme dönülsün mü?", r.id),
+        &format!(
+            "<p>Çalışan sürümün yerine bu sürüm geçer. Veritabanı eski haline dönmez.</p>{}",
+            form(csrf, &format!("/workloads/{}/actions/rollback", esc(&w.id)), &inner)
+        ),
+    )
+}
+
 fn deployments(
     csrf: &str,
     can: Can,
@@ -502,40 +493,34 @@ fn deployments(
             .map_or_else(String::new, |e| format!("<p class=\"bad\">{}</p>", esc(e)));
         let back = if can.deploy && !ops::is_automation(&w.id) && can_go_back(r, w.current_release)
         {
-            let inner = format!(
-                "<input type=\"hidden\" name=\"release\" value=\"{}\">{}\
-                 <button class=\"danger\">Bu sürüme dön</button>",
-                r.id,
-                confirm_input(&w.id)
-            );
-            dialog(
-                &format!("back-{}", r.id),
-                "quiet",
-                "Bu sürüme dön",
-                &format!("{} numaralı sürüme dönülsün mü?", r.id),
-                &format!(
-                    "<p>Çalışan sürümün yerine bu sürüm geçer. Veritabanı eski haline dönmez.</p>{}",
-                    form(csrf, &format!("/workloads/{id}/actions/rollback"), &inner)
-                ),
-            )
+            rollback_dialog(csrf, w, r)
         } else {
             String::new()
         };
         let cancel = cancel_button(csrf, can, r);
+        let live = if w.current_release == Some(r.id) {
+            "<span class=\"tag\">Şu an yayında</span>"
+        } else {
+            ""
+        };
+        let size = r
+            .image_bytes
+            .map_or_else(String::new, |bytes| format!(" \u{b7} imaj {} MB", bytes / (1 << 20)));
+        let date = appinfo::when(&r.created_at);
         let _ = write!(
             out,
-            "<li class=\"{class}\"><div>{}<span class=\"grow mono\">{}</span>{cancel}{back}\
-             <a class=\"line\" href=\"/workloads/{id}/releases/{n}\">Derleme logu</a></div>\
-             <small title=\"{} UTC\">#{n} \u{b7} {} önce{took}</small>{error}</li>",
+            "<li class=\"{class}\"><div>{}<span class=\"grow mono\">{}</span>{live}{cancel}{back}\
+             <a class=\"line\" href=\"/workloads/{id}/releases/{n}\">Ayrıntı ve kayıt</a></div>\
+             <small>#{n} \u{b7} {date} \u{b7} {} önce{took}{size}</small>{error}</li>",
             dot(class, &word),
             origin(r, commits),
-            appinfo::when(&r.created_at),
             esc(&inventory::age(&r.created_at, now)),
             n = r.id,
         );
     }
     out.push_str("</ul>");
-    out
+    // Only the list is swapped while a release runs: the other tabs hold forms.
+    format!("<div data-follow=\"list\">{out}</div>")
 }
 
 fn danger(csrf: &str, can: Can, w: &Workload) -> String {
@@ -569,6 +554,7 @@ pub fn workload_page(
     commits: &HashMap<String, String>,
     section: &str,
     tab: Tab,
+    notes: &publish::Notes,
     now: i64,
 ) -> String {
     let content = match tab {
@@ -578,7 +564,8 @@ pub fn workload_page(
         Tab::Tasks | Tab::Backups | Tab::Service => section.to_owned(),
         Tab::General | Tab::Logs => general(can, w) + section,
     };
-    shell(csrf, can, w, tab, &content)
+    let banner = publish::banner(csrf, can, w, releases, notes, now);
+    shell(csrf, can, w, tab, &banner, &content)
 }
 
 /// The log tab drawn by `runlog` (the collected log), for when the API cannot reach Docker.
@@ -587,7 +574,7 @@ pub fn run_log_page(csrf: &str, can: Can, w: &Workload, run_log: &str) -> String
         "<p><a href=\"/workloads/{}?tab=deployments\">Derleme kayıtları &rarr;</a></p>{run_log}",
         esc(&w.id)
     );
-    shell(csrf, can, w, Tab::Logs, &builds)
+    shell(csrf, can, w, Tab::Logs, "", &builds)
 }
 
 /// The log page: the server-rendered tail, and the live stream when the script is allowed to run.
@@ -598,7 +585,7 @@ pub fn logs_page(csrf: &str, can: Can, w: &Workload, tail: &str, note: Option<&s
          {}",
         log_box(&format!("data-stream=\"/workloads/{}/logs/stream\"", esc(&w.id)), tail)
     );
-    shell(csrf, can, w, Tab::Logs, &content)
+    shell(csrf, can, w, Tab::Logs, "", &content)
 }
 
 #[cfg(test)]
@@ -620,11 +607,14 @@ mod tests {
             generation: 1,
             observed_generation: 1,
             current_release: Some(3),
+            last_deploy_failed: false,
         }
     }
 
     fn draw(can: Can, id: &str, env: &[(String, EnvScope)], tab: Tab) -> String {
-        workload_page("tok", can, &workload(id), env, &[], &HashMap::new(), "", tab, 0)
+        let w = workload(id);
+        let notes = publish::Notes::default();
+        workload_page("tok", can, &w, env, &[], &HashMap::new(), "", tab, &notes, 0)
     }
 
     const ALL: Can = Can { deploy: true, write: true };
@@ -654,7 +644,8 @@ mod tests {
         let mut app = workload("app");
         let slice = "deployvera-dv0123456789abcdef0123456789abcdef.slice";
         let page = |app: &Workload| {
-            workload_page("tok", ALL, app, &[], &[], &HashMap::new(), "", Tab::General, 0)
+            let notes = publish::Notes::default();
+            workload_page("tok", ALL, app, &[], &[], &HashMap::new(), "", Tab::General, &notes, 0)
         };
         assert!(!page(&app).contains("Ortak kaynak havuzu"));
         app.spec.cgroup_parent = Some(slice.into());

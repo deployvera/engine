@@ -75,8 +75,10 @@ async fn without_a_key(client: &mut Client) {
         .unwrap()
         .get(0);
     store::set_release_compose(client, "app", compose, &pinned()).await.unwrap();
-    let build =
-        store::enqueue_build_with_token(client, "app", None, Some(TOKEN), None).await.unwrap().id;
+    let build = store::enqueue_build_with_token(client, "app", None, Some(TOKEN), None, false)
+        .await
+        .unwrap()
+        .id;
     assert!(shared::create(client, "set").await.unwrap());
     assert!(shared::set_var(client, "set", &var("SHARED")).await.unwrap());
     shared::attach(client, "b", "set", true).await.unwrap();
@@ -153,8 +155,10 @@ async fn with_a_key(client: &mut Client) {
     store::set_env_var(client, "app", &var("URL")).await.unwrap();
     store::set_release_compose(client, "app", compose, &pinned()).await.unwrap();
     client.execute("DELETE FROM engine.release_credentials", &[]).await.unwrap();
-    let build =
-        store::enqueue_build_with_token(client, "app", None, Some(TOKEN), None).await.unwrap().id;
+    let build = store::enqueue_build_with_token(client, "app", None, Some(TOKEN), None, false)
+        .await
+        .unwrap()
+        .id;
     let shadow =
         store::enqueue_shadow_with_token(client, "app", None, None, Some(TOKEN), 9).await.unwrap();
     let text = stored(client).await;

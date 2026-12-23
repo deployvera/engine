@@ -274,8 +274,9 @@ async fn the_node_record_and_release_ledger_exist_and_round_trip() {
         node_id: None,
     };
     store::create_workload(&client, &new).await.unwrap();
-    let first =
-        store::enqueue_build_with_token(&client, &id, None, None, Some("req-1")).await.unwrap();
+    let first = store::enqueue_build_with_token(&client, &id, None, None, Some("req-1"), false)
+        .await
+        .unwrap();
     assert_eq!((first.attempts, first.image_digest.as_deref()), (0, None));
     client
         .execute(
@@ -291,7 +292,8 @@ async fn the_node_record_and_release_ledger_exist_and_round_trip() {
     assert!(read.image_purged_at.is_some());
 
     // The key is unique per workload; releases without one are not limited.
-    let again = store::enqueue_build_with_token(&client, &id, None, None, Some("req-1")).await;
+    let again =
+        store::enqueue_build_with_token(&client, &id, None, None, Some("req-1"), false).await;
     assert!(again.unwrap_err().is_unique_violation());
     let found = store::release_by_request_id(&client, &id, "req-1").await.unwrap();
     assert_eq!(found.map(|release| release.id), Some(first.id));

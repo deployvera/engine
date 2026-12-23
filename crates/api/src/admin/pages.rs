@@ -214,6 +214,13 @@ pub fn state(workload: &Workload) -> String {
 pub fn state_look(workload: &Workload) -> (&'static str, String) {
     if workload.replicas == 0 {
         ("mute", "Durmuş".into())
+    } else if workload.last_deploy_failed {
+        let still = if workload.current_release.is_some() {
+            " \u{b7} Site eski sürümle çalışıyor"
+        } else {
+            ""
+        };
+        ("bad", format!("Son yayın başarısız{still}"))
     } else if workload.current_release.is_none() {
         ("warn", "Henüz yayınlanmadı".into())
     } else if workload.observed_generation < workload.generation {
@@ -325,7 +332,7 @@ pub fn shadow_section(rows: &[Release]) -> String {
     card(TITLE, "", &out)
 }
 
-pub fn release(release: &Release, commit: Option<&str>, actions: &str) -> String {
+pub fn release(release: &Release, commit: Option<&str>, top: &str) -> String {
     let (log, cut) = log_tail(release.log.as_deref().unwrap_or(""));
     let note = if cut { "Kaydın yalnız son 200 KB'ı gösteriliyor." } else { "" };
     let running = matches!(release.status.as_str(), "queued" | "building" | "deploying");
@@ -342,11 +349,18 @@ pub fn release(release: &Release, commit: Option<&str>, actions: &str) -> String
     if let Some(commit) = commit {
         rows.push(("Commit", short_commit(commit)));
     }
+    if let Some(bytes) = release.image_bytes {
+        rows.push(("İmaj boyutu", format!("{} MB", bytes / (1 << 20))));
+    }
+    if let Some(digest) = release.image_digest.as_deref() {
+        let short = digest.get(..19).unwrap_or(digest);
+        rows.push(("İmaj özeti", format!("<span class=\"mono\">{}</span>", esc(short))));
+    }
     if let Some(error) = release.error.as_deref() {
         rows.push(("Hata", esc(error)));
     }
     format!(
-        "{}<h1>{}</h1>{actions}{}{}",
+        "{}<h1>{}</h1><div data-follow=\"release\">{top}{}</div>{}",
         crumbs(&[
             (Some("/projects".to_owned()), "Projeler".to_owned()),
             (Some(format!("/workloads/{id}?tab=deployments")), id.clone()),
@@ -377,6 +391,7 @@ mod tests {
             generation: 3,
             observed_generation: observed,
             current_release: current,
+            last_deploy_failed: false,
         }
     }
 

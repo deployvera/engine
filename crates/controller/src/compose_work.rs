@@ -215,6 +215,7 @@ async fn build_in<R: Runtime>(
     }
 
     let build_limits = &workload.spec.build;
+    let no_cache = store::no_cache(ctx.client, release).await.map_err(text)?;
     for service in &sanitized.builds {
         let context = match &service.context {
             Some(relative) => checkout.join(relative),
@@ -238,6 +239,7 @@ async fn build_in<R: Runtime>(
                 install_command: None,
                 build_command: None,
                 start_command: None,
+                no_cache,
             },
         };
         let _ = log.send(format!("building service {}", service.service));

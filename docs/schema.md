@@ -269,3 +269,16 @@ or the components refuse to start, unless `ENGINE_DATABASE_ALLOW_PLAINTEXT=true`
 private. Loopback and Unix sockets may stay plaintext. The check includes the host name, so the
 certificate must name the host you connect to. The same settings apply to the agent, controller,
 edge, API and `engine-migrate`.
+
+## Version 27: release snapshot and build without cache
+
+`engine.releases` gains `no_cache boolean NOT NULL DEFAULT false` (set by the deploy request, read
+by the controller at build time) and `snapshot jsonb` (written by the controller when it starts on
+a release). `snapshot` maps a name to a digest, never to a value: `r:<spec field>`, `r:env:<KEY>`,
+`r:file:<service>:<path>` for what a restart applies, `b:...` for what only a build applies. A
+digest is HMAC-SHA256 with the secret key (`k:`), or without a key SHA-256 salted with the
+workload's uid (`s:`), cut to 16 bytes. A restart, rollback or recovery keeps the `b:` entries of
+the release that built the image (a Compose release keeps all of them). Settings the edge applies
+at once (hosts, `edge`, `www_redirect`, `tags`, `client_ip_mode`) are left out. Releases made
+before this version have no snapshot and are not compared. Migrate before starting the new
+controller and API; older binaries ignore both columns.

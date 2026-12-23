@@ -1166,6 +1166,9 @@ pub struct Workload {
     pub generation: i64,
     pub observed_generation: i64,
     pub current_release: Option<i64>,
+    /// The newest release that was not cancelled failed. Filled when workloads are read.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub last_deploy_failed: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]

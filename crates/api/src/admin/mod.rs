@@ -26,6 +26,7 @@ mod customers;
 mod databases;
 mod domains;
 mod dotenv;
+mod explain;
 mod geomap;
 mod host;
 mod host_routes;
@@ -41,6 +42,7 @@ mod ops_view;
 mod owners;
 mod pages;
 mod projects;
+mod publish;
 mod resource;
 mod runlog;
 mod scrub;
@@ -440,6 +442,7 @@ pub fn router(
         .route("/workloads/{id}/logs/stream", get(ops_routes::logs_stream))
         .route("/static/logview.js", get(logview_js))
         .route("/static/now.js", get(now_js))
+        .route("/static/follow.js", get(follow_js))
         .route("/now.json", get(now::json))
         .route("/workloads/{id}/releases/{release}", get(release))
         .route("/logout", post(logout))
@@ -785,6 +788,10 @@ async fn logview_js() -> Response {
     ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], LOGVIEW_JS).into_response()
 }
 
+async fn follow_js() -> Response {
+    ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], publish::FOLLOW_JS).into_response()
+}
+
 async fn now_js() -> Response {
     ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], NOW_JS).into_response()
 }
@@ -864,8 +871,9 @@ async fn workload(
         .unwrap_or_default();
     let commits = commits(&client, &id).await.map_err(failed)?;
     let now = inventory_routes::now();
+    let notes = publish::notes(&client, &found, &releases).await.map_err(failed)?;
     body.push_str(&ops_view::workload_page(
-        &me.csrf, can, &found, &env, &releases, &commits, &section, tab, now,
+        &me.csrf, can, &found, &env, &releases, &commits, &section, tab, &notes, now,
     ));
     Ok(page(&me, "projects", &found.id, &body))
 }
@@ -879,9 +887,13 @@ async fn release(
     let Some(found) = store::get_release(&client, &id, number).await.map_err(failed)? else {
         return Ok(not_found(&me));
     };
-    let cancel = ops_view::cancel_button(&me.csrf, ops_routes::can(&me), &found);
+    let Some(workload) = store::get_workload(&client, &id).await.map_err(failed)? else {
+        return Ok(not_found(&me));
+    };
+    let changes = publish::changes_of(&client, &found).await.map_err(failed)?;
+    let top = publish::release_top(&me.csrf, ops_routes::can(&me), &workload, &found, &changes);
     let commits = commits(&client, &id).await.map_err(failed)?;
-    let body = pages::release(&found, ops_view::commit_of(&found, &commits), &cancel);
+    let body = pages::release(&found, ops_view::commit_of(&found, &commits), &top);
     Ok(page(&me, "projects", &format!("Sürüm {number}"), &body))
 }
 

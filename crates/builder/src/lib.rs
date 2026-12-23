@@ -605,6 +605,8 @@ pub struct BuildOptions<'a> {
     pub args: &'a [(String, String)],
     /// `--target` stage of the Dockerfile strategy.
     pub target: Option<&'a str>,
+    /// `--no-cache`: run every step again (cache mounts keep their content).
+    pub no_cache: bool,
 }
 
 /// Builds the image and returns the strategy that was used.
@@ -676,6 +678,9 @@ async fn build_inner(request: &Build<'_>, tools: &Tools, log: &Log) -> Result<St
             docker.args(["buildx", "build", "--progress=plain", "--load", "-t", request.tag]);
             if let Some(builder) = builder {
                 docker.args(["--builder", builder]);
+            }
+            if options.no_cache {
+                docker.arg("--no-cache");
             }
             let (rewritten, declared) =
                 add_variables(request, &base_dir, dockerfile.as_deref(), tools, log).await?;
@@ -919,6 +924,10 @@ async fn railpack_build(
                 buildx.arg("--secret").arg(format!("id={id},src={secret_src}"));
             }
         }
+    }
+    // Railpack 0.46.1's frontend reads the `no-cache` option itself (buildkit/frontend.go).
+    if request.options.no_cache {
+        buildx.arg("--no-cache");
     }
     if !request.secrets.is_empty() {
         buildx
