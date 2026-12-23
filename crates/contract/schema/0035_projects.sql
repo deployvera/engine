@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: FSL-1.1-ALv2
 -- Engine schema contract, version 35: the operator's projects and environments for the engine's
--- own workloads. Additive; 34, 36 and 37 belong to other branches. Kept out of `spec` so that an
+-- own workloads. Additive. Kept out of `spec` so that an
 -- older binary, which refuses unknown spec fields, still reads every workload. Older binaries
 -- ignore both tables.
 --

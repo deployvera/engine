@@ -71,6 +71,7 @@ mod tasks_view;
 mod throttle;
 mod tokens_view;
 mod traffic;
+mod trash;
 mod ui;
 mod verify;
 mod workload_form;
@@ -501,6 +502,8 @@ pub fn router(
                 .layer(DefaultBodyLimit::max(TASK_FORM_LIMIT)),
         )
         .route("/settings/registries/{host}/{verb}", post(registries_view::verb))
+        .route("/settings/trash", get(trash::list))
+        .route("/workloads/{id}/trash/{entry}/{verb}", post(trash::verb))
         .route("/workloads/{id}/parts/{service}/{verb}", post(parts_view::act))
         .route("/workloads/{id}/files/open", get(services::open_file))
         .route("/workloads/{id}/volumes/{volume}", get(disks_view::browse))

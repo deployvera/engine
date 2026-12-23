@@ -787,6 +787,16 @@ more) is blanked, then the log masker runs. A Compose application's run log is n
   (`/workloads/{id}/volumes/{volume}`, `admin`) lists directories and downloads one file at a time.
 - **İmaj depoları** (`/settings/registries`, `admin`): add, test and delete registry logins. Without
   `ENGINE_SECRET_KEY_FILE` there is no form, only the reason.
+- **Çöp kutusu** (`/settings/trash`): applications, services and databases deleted here in the last 7
+  days. "Geri al" (`POST /workloads/{id}/trash/{entry}/restore`, `write`, and `admin` for a service with
+  a stored Compose text) brings back settings, variables, files, tasks, the backup schedule, links
+  and git access under the same name, and deploys what was live: the last image, or for a Compose
+  workload the last live commit. A workload that was stopped stays stopped. The page after a delete
+  has the same button. A domain, link, shared variable set or VPN port that is no longer free is left
+  out and named on the answer page. A name in use, or a node without room, refuses the restore and
+  the entry stays. "Kalıcı sil" (`.../purge`) needs the name typed. No volume is deleted, here or
+  after the 7 days. `cf-*` workloads do not go to the trash, and their delete dialog says so. While
+  a database's password is being changed, it cannot be deleted.
 
 There is no terminal. [security-review.md](security-review.md) says what one would need.
 

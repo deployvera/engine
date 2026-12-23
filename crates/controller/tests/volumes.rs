@@ -9,6 +9,7 @@ mod common;
 use builder::Tools;
 use contract::model::{Health, Source, Spec, Volume, volume_name};
 use contract::store::{self, NewWorkload, WorkloadPatch};
+use contract::trash;
 use controller::config::Config;
 use controller::runtime::{ContainerSpec, DockerRuntime, Instance, Runtime};
 use controller::sleep::Settings as SleepSettings;
@@ -388,6 +389,18 @@ async fn data_outlives_releases_restarts_crashes_and_the_workload() {
             assert_eq!(docker(&["volume", "inspect", "-f", label, &volume]), uid);
             let data = on_volume(&volume);
             assert!(data.starts_with("v1\nv2"), "{data}");
+
+            // Deleted in the admin UI and brought back at once: the same volume, the same data.
+            let mut other = contract::connect(&url).await.unwrap();
+            let entry = trash::delete_workload(&mut other, &id, "test").await.unwrap().unwrap();
+            let spec = trash::get(&other, entry).await.unwrap().unwrap().spec;
+            let undone = trash::restore(&mut other, entry, &new.hosts, &spec).await.unwrap();
+            assert!(undone.unwrap().deploying);
+            assert_eq!(store::get_workload(&client, &id).await.unwrap().unwrap().uid, uid);
+            let back = store::list_releases(&client, &id, 1).await.unwrap()[0].id;
+            wait_for_status(&client, &id, back, "live").await;
+            let page = served(&client, &runtime, &id, back).await;
+            assert!(page.join("\n").starts_with(data.trim_end()), "{page:?}");
 
             // Deleting the workload removes the container and keeps the volume.
             assert!(store::delete_workload(&client, &id).await.unwrap());

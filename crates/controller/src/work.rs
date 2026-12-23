@@ -983,6 +983,11 @@ pub async fn housekeeping<R: Runtime>(ctx: &Ctx<'_, R>) {
             Err(error) => eprintln!("audit cleanup failed: {error}"),
         }
     }
+    match contract::trash::purge_expired(ctx.client).await {
+        Ok(0) => {}
+        Ok(count) => eprintln!("{count} deleted workload(s) can no longer be brought back"),
+        Err(error) => eprintln!("trash cleanup failed: {error}"),
+    }
     if let Err(error) = builder::prune_cache(policy.build_cache_mb, &ctx.config.tools).await {
         eprintln!("build cache cleanup failed: {error}");
     }
