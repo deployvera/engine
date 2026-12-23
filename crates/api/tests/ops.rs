@@ -1112,3 +1112,76 @@ async fn the_form_sets_the_rest_of_the_spec_and_comes_back_filled_when_refused()
     assert!(body.contains("Kaydedilmedi") && body.contains("value=\"9999\""));
     env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
 }
+
+#[tokio::test]
+async fn tokens_are_listed_and_revoked_by_an_admin_but_never_the_sessions_own() {
+    let Some(env) = setup("127.0.0.61").await else { return };
+    let (admin, cookie, csrf) = env.session("tka", json!(["admin"])).await;
+    let victim = format!("tkv{:x}", nonce());
+    let (_, made) =
+        env.call("POST", "/v1/tokens", Some(json!({"name": victim, "scopes": ["read"]}))).await;
+    let token = made["token"].as_str().unwrap().to_owned();
+    let id_of = async |name: &str| -> i64 {
+        let sql = "SELECT id FROM engine.api_tokens WHERE name = $1";
+        env.db.query_one(sql, &[&name]).await.unwrap().get(0)
+    };
+    let path = format!("/tokens/{}/revoke", id_of(&victim).await);
+    let own = format!("/tokens/{}/revoke", id_of(&admin).await);
+    let revoked = async || -> i64 {
+        let sql = "SELECT count(*) FROM engine.api_tokens
+                   WHERE name = ANY($1) AND revoked_at IS NOT NULL";
+        env.db.query_one(sql, &[&vec![&victim, &admin]]).await.unwrap().get(0)
+    };
+
+    let (status, page) = seen(env.ui.get("/tokens", &cookie).await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains(&victim) && page.contains(&path) && !page.contains(&own));
+    let hashes = env.db.query("SELECT token_hash FROM engine.api_tokens", &[]).await.unwrap();
+    assert!(hashes.iter().all(|row| !page.contains(row.get::<_, &str>(0))));
+    assert!(!page.contains("enk_"));
+
+    let fields = [("confirm", victim.as_str())];
+    let (_, writer, writer_csrf) = env.session("tkw", json!(["read", "write"])).await;
+    assert_eq!(env.ui.get("/tokens", &writer).await.status(), StatusCode::FORBIDDEN);
+    let refused = env.ui.post(&path, &writer, Some(&writer_csrf), &fields).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let refused = env.ui.post(&path, &cookie, None, &fields).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let wrong = env.ui.post(&path, &cookie, Some(&csrf), &[("confirm", "x")]).await;
+    assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+    let mine = env.ui.post(&own, &cookie, Some(&csrf), &[("confirm", admin.as_str())]).await;
+    assert_eq!(mine.status(), StatusCode::CONFLICT);
+    assert_eq!(env.audit(&admin, &own, 409).await, 1);
+    assert_eq!(revoked().await, 0);
+
+    let done = env.ui.post(&path, &cookie, Some(&csrf), &fields).await;
+    assert_eq!(location(&done), "/tokens?done=token_revoked");
+    assert_eq!(revoked().await, 1);
+    assert_eq!(env.audit(&admin, &path, 303).await, 1);
+    let gone = env.api.get(format!("{}/v1/workloads", env.public)).bearer_auth(&token);
+    assert_eq!(gone.send().await.unwrap().status(), reqwest::StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_workload_shows_its_hosts_and_the_commit_of_its_releases() {
+    let Some(env) = setup("127.0.0.62").await else { return };
+    let id = format!("d{:x}", nonce());
+    let host = format!("{id}.invalid");
+    env.make(&id, json!({"hosts": [host]})).await;
+    let (_, cookie, _) = env.session("dns", json!(["read"])).await;
+    let page = env.ui.get(&format!("/workloads/{id}"), &cookie).await.text().await.unwrap();
+    assert!(page.contains("<h2>Alan adları</h2>") && page.contains("bilinmiyor"));
+
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let sql = "INSERT INTO engine.releases (workload_id, status, source_ref, image)
+               VALUES ($1, 'superseded', $2, 'engine/c:1'),
+                      ($1, 'superseded', 'restart', 'engine/c:1') RETURNING id";
+    let rows = env.db.query(sql, &[&id, &sha]).await.unwrap();
+    let history = format!("/workloads/{id}?tab=deployments");
+    let restarted = format!("/workloads/{id}/releases/{}", rows[1].get::<_, i64>(0));
+    for path in [history, restarted] {
+        let page = env.ui.get(&path, &cookie).await.text().await.unwrap();
+        assert!(page.contains(&format!("title=\"{sha}\">0123456</span>")), "{path}");
+    }
+    env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
+}

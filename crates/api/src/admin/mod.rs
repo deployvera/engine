@@ -23,6 +23,7 @@ mod coolify;
 mod coolify_view;
 mod copy;
 mod customers;
+mod domains;
 mod dotenv;
 mod geomap;
 mod host;
@@ -48,6 +49,7 @@ mod session;
 mod settings_routes;
 mod tasks_view;
 mod throttle;
+mod tokens_view;
 mod traffic;
 mod ui;
 mod verify;
@@ -70,6 +72,7 @@ use axum::{Extension, Router};
 use contract::store;
 use serde::Deserialize;
 use session::{SESSION_LIFETIME, Sessions};
+use std::collections::HashMap;
 use std::fmt::Display;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -251,6 +254,7 @@ struct Admin {
     notices: crate::notify::Config,
     app_logs: Arc<app_logs::AppLogs>,
     now: Arc<now::Now>,
+    dns: Arc<domains::Dns>,
 }
 
 /// A std mutex, never held across an await point.
@@ -322,6 +326,7 @@ pub fn router(
         notices: settings.notices.clone(),
         app_logs: Arc::new(app_logs::AppLogs::new(settings.app_logs.clone())),
         now: Arc::default(),
+        dns: Arc::default(),
     };
     // Refresh now (the first click after a start is instant) and then every few minutes, so the
     // stored copy stays recent.
@@ -348,6 +353,8 @@ pub fn router(
         .route("/", get(canvas_page))
         .route("/status", get(index))
         .route("/audit", get(audit_view::page))
+        .route("/tokens", get(tokens_view::page))
+        .route("/tokens/{id}/revoke", post(tokens_view::revoke))
         .route("/static/canvas.js", get(canvas_js))
         .route("/static/topology.js", get(topology_js))
         .route("/static/topology-layout.js", get(topology_layout_js))
@@ -836,15 +843,16 @@ async fn workload(
     }
     if tab == ops_view::Tab::General {
         let (snapshot, age) = host_routes::current(&admin).await?;
-        section = ops_view::containers(&found, &snapshot, age);
+        section = admin.dns.card(&found).await + &ops_view::containers(&found, &snapshot, age);
     }
     let notice = done.done.as_deref().and_then(ops::notice);
     let mut body = notice
         .map(|text| format!("<p class=\"flash good\" role=\"status\">{text}</p>"))
         .unwrap_or_default();
+    let commits = commits(&client, &id).await.map_err(failed)?;
     let now = inventory_routes::now();
     body.push_str(&ops_view::workload_page(
-        &me.csrf, can, &found, &env, &releases, &section, tab, now,
+        &me.csrf, can, &found, &env, &releases, &commits, &section, tab, now,
     ));
     Ok(page(&me, "projects", &found.id, &body))
 }
@@ -859,7 +867,21 @@ async fn release(
         return Ok(not_found(&me));
     };
     let cancel = ops_view::cancel_button(&me.csrf, ops_routes::can(&me), &found);
-    Ok(page(&me, "projects", &format!("Sürüm {number}"), &pages::release(&found, &cancel)))
+    let commits = commits(&client, &id).await.map_err(failed)?;
+    let body = pages::release(&found, ops_view::commit_of(&found, &commits), &cancel);
+    Ok(page(&me, "projects", &format!("Sürüm {number}"), &body))
+}
+
+/// Image to the commit it was built from, as `store::commit_of_image`, for a whole history.
+async fn commits(
+    client: &tokio_postgres::Client,
+    id: &str,
+) -> Result<HashMap<String, String>, tokio_postgres::Error> {
+    let sql = "SELECT DISTINCT ON (image) image, source_ref FROM engine.releases
+               WHERE workload_id = $1 AND image IS NOT NULL AND source_ref ~ '^[0-9a-f]{40,64}$'
+               ORDER BY image, id";
+    let rows = client.query(sql, &[&id]).await?;
+    Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
 }
 
 #[cfg(test)]
