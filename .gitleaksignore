@@ -6,3 +6,6 @@
 88872058c3e7673f5fe1915eb2178cf75c067964:crates/api/src/notify.rs:generic-api-key:377
 # Kayıt ekranı testindeki uydurma anahtar bloğu (içeriği "secret"), gerçek sır değil.
 2ca9066a3a5ac969df13e3968af95bdf08f84ba5:crates/api/src/admin/runlog.rs:private-key:264
+# Veritabanı araçları testlerindeki uydurma parola ve belirteç ("0123456789abcdef"), gerçek sır değil.
+f6f9862c0791374d4f8b24b18a53e93830582f43:crates/controller/tests/databases.rs:generic-api-key:802
+f6f9862c0791374d4f8b24b18a53e93830582f43:crates/api/src/admin/dbtools.rs:generic-api-key:726
