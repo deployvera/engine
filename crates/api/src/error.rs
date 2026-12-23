@@ -42,6 +42,11 @@ impl ApiError {
         &self.detail
     }
 
+    /// The same error in other words.
+    pub fn with_detail(self, detail: impl Into<String>) -> Self {
+        Self { detail: detail.into(), ..self }
+    }
+
     pub fn not_found(what: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, "Not found", what)
     }

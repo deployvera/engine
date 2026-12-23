@@ -68,6 +68,7 @@ const NAV: [(&str, &[Entry]); 3] = [
             ("tokens", "/tokens", "lock", "API anahtarları"),
             ("notifications", "/settings/notifications", "bell", "Bildirimler"),
             ("shared", "/settings/shared", "lock", "Ortak değişkenler"),
+            ("registries", "/settings/registries", "box", "İmaj depoları"),
         ],
     ),
     (

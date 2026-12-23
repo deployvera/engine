@@ -30,6 +30,14 @@ const READ_WAIT: Duration = Duration::from_secs(15);
 const ACT_WAIT: Duration = Duration::from_secs(30);
 const LOOK_EVERY: Duration = Duration::from_millis(150);
 
+/// The admin UI has its own words for these.
+pub(crate) const TOO_MANY: &str =
+    "too many requests are waiting for the controller: try again soon";
+pub(crate) const NO_ANSWER: &str =
+    "the controller did not answer: nothing was done, try again soon";
+pub(crate) const TOO_SLOW: &str =
+    "this took too long: look again soon, it may still have been done";
+
 /// Sends `ask` to the controller and waits for the answer, at most `wait`.
 async fn ask(
     app: &AppState,
@@ -38,9 +46,7 @@ async fn ask(
     wait: Duration,
 ) -> Result<Answer, ApiError> {
     let sent = requests::send(&*app.pool.get().await?, workload, ask).await?;
-    let id = sent.ok_or_else(|| {
-        ApiError::unavailable("too many requests are waiting for the controller: try again soon")
-    })?;
+    let id = sent.ok_or_else(|| ApiError::unavailable(TOO_MANY))?;
     let until = Instant::now() + wait;
     loop {
         tokio::time::sleep(LOOK_EVERY).await;
@@ -54,11 +60,7 @@ async fn ask(
         }
         if Instant::now() >= until {
             let never_began = requests::give_up(&client, id).await?;
-            return Err(ApiError::unavailable(if never_began {
-                "the controller did not answer: nothing was done, try again soon"
-            } else {
-                "this took too long: look again soon, it may still have been done"
-            }));
+            return Err(ApiError::unavailable(if never_began { NO_ANSWER } else { TOO_SLOW }));
         }
     }
 }
@@ -84,7 +86,8 @@ pub(crate) async fn services(
     workload: &Workload,
 ) -> Result<Vec<String>, ApiError> {
     let file = live_file(client, workload).await?.unwrap_or_default();
-    Ok(file["services"].as_object().into_iter().flat_map(|all| all.keys().cloned()).collect())
+    let names = file["services"].as_object().into_iter().flat_map(|all| all.keys());
+    Ok(names.filter(|name| valid_service_name(name)).cloned().collect())
 }
 
 fn needs_compose(workload: &Workload) -> Result<(), ApiError> {

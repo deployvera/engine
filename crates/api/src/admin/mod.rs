@@ -24,6 +24,7 @@ mod coolify_view;
 mod copy;
 mod customers;
 mod databases;
+mod disks_view;
 mod domains;
 mod dotenv;
 mod explain;
@@ -41,8 +42,10 @@ mod ops_routes;
 mod ops_view;
 mod owners;
 mod pages;
+mod parts_view;
 mod projects;
 mod publish;
+mod registries_view;
 mod resource;
 mod rules_view;
 mod runlog;
@@ -444,6 +447,17 @@ pub fn router(
         .route("/settings/notifications/{id}/{verb}", post(settings_routes::channel_verb))
         .route("/settings/shared", get(settings_routes::shared_page).post(settings_routes::add_set))
         .route("/settings/shared/{set}/{verb}", post(settings_routes::set_verb))
+        .route(
+            "/settings/registries",
+            get(registries_view::list)
+                .post(registries_view::add)
+                .layer(DefaultBodyLimit::max(TASK_FORM_LIMIT)),
+        )
+        .route("/settings/registries/{host}/{verb}", post(registries_view::verb))
+        .route("/workloads/{id}/parts/{service}/{verb}", post(parts_view::act))
+        .route("/workloads/{id}/files/open", get(services::open_file))
+        .route("/workloads/{id}/volumes/{volume}", get(disks_view::browse))
+        .route("/workloads/{id}/volumes/{volume}/file", get(disks_view::download))
         .route("/workloads/{id}/logs", get(ops_routes::logs_page))
         .route("/workloads/{id}/logs/stream", get(ops_routes::logs_stream))
         .route("/static/logview.js", get(logview_js))
@@ -590,8 +604,9 @@ async fn require_csrf(request: Request, next: Next) -> Response {
             && (path.ends_with("/compose") || path.ends_with("/files/save")))
     {
         services::SERVICE_FORM_LIMIT
-    } else if path.starts_with("/workloads/")
-        && (path.ends_with("/tasks") || path.contains("/rules/"))
+    } else if path == "/settings/registries"
+        || (path.starts_with("/workloads/")
+            && (path.ends_with("/tasks") || path.contains("/rules/")))
     {
         TASK_FORM_LIMIT
     } else if path.starts_with("/workloads/") && path.ends_with("/env/bulk") {
@@ -828,11 +843,24 @@ async fn workload(
     let can = ops_routes::can(&me);
     let tab = ops_view::Tab::parse(done.tab.as_deref(), done.done.as_deref());
     let mut section = String::new();
-    if tab == ops_view::Tab::Tasks && found.spec.compose.is_none() {
+    if tab == ops_view::Tab::Tasks {
         let list = contract::tasks::list(&client, &id).await.map_err(failed)?;
         let runs =
             contract::tasks::runs(&client, &id, None, TASK_RUN_ROWS).await.map_err(failed)?;
-        section = tasks_view::section(&me.csrf, can, &id, &list, &runs);
+        let services =
+            crate::node::services(&client, &found).await.map_err(|e| failed(e.detail()))?;
+        let services = found.spec.compose.as_ref().map(|_| services.as_slice());
+        section = tasks_view::section(&me.csrf, can, &id, &list, &runs, services);
+    }
+    if tab == ops_view::Tab::Parts && found.spec.compose.is_some() {
+        let parts = crate::node::parts(State(admin.app.clone()), Path(id.clone())).await;
+        let now = inventory_routes::now();
+        section = parts_view::section(&me.csrf, can, &found, parts.map(|list| list.0), now);
+    }
+    if tab == ops_view::Tab::Volumes {
+        let list = crate::node::volumes(State(admin.app.clone()), Path(id.clone())).await;
+        let list = list.map_err(|error| failed(error.detail()))?;
+        section = disks_view::section(me.actor.allows(Scope::Admin), &found, &list.0);
     }
     let volumes = contract::backups::backs_up_volumes(&found.spec);
     if tab == ops_view::Tab::Backups && (volumes || found.spec.database.is_some()) {

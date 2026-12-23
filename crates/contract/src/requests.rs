@@ -30,6 +30,9 @@ pub const NOT_A_FILE: &str = "only ordinary files can be downloaded";
 pub const TOO_LARGE: &str = "the file is larger than 5 MiB";
 pub const NO_CONTAINER: &str = "this part has no container yet: deploy the workload";
 
+pub const STOPPED: &str = "the workload is stopped: start it first";
+pub const DEPLOYING: &str = "a release is being deployed: try again when it has ended";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PartAction {

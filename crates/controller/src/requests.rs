@@ -7,8 +7,8 @@
 use crate::runtime::{ComposeContainer, Exec, Helper, Runtime};
 use builder::Tools;
 use contract::requests::{
-    self, Answer, Ask, Claimed, Disk, Entry, LINK, Listing, MAX_ENTRIES, MAX_FILE_BYTES,
-    MAX_LOG_BYTES, NO_CONTAINER, NOT_A_FILE, NOT_FOUND, PartAction, TOO_LARGE,
+    self, Answer, Ask, Claimed, DEPLOYING, Disk, Entry, LINK, Listing, MAX_ENTRIES, MAX_FILE_BYTES,
+    MAX_LOG_BYTES, NO_CONTAINER, NOT_A_FILE, NOT_FOUND, PartAction, STOPPED, TOO_LARGE,
 };
 use contract::{WORK_CHANNEL, registries, store};
 use futures_util::StreamExt;
@@ -149,13 +149,13 @@ async fn act<R: Runtime>(
         return Err("only a Compose workload has parts".into());
     }
     if found.replicas <= 0 && action != PartAction::Stop {
-        return Err("the workload is stopped: start it first".into());
+        return Err(STOPPED.into());
     }
     let sql =
         "SELECT count(*) FROM engine.releases WHERE workload_id = $1 AND status = 'deploying'";
     let deploying: i64 = desk.client.query_one(sql, &[&workload]).await.map_err(text)?.get(0);
     if deploying > 0 {
-        return Err("a release is being deployed: try again when it has ended".into());
+        return Err(DEPLOYING.into());
     }
     let mine = containers(desk, workload).await?;
     let mine: Vec<_> = mine.into_iter().filter(|c| c.service == service).collect();
