@@ -241,9 +241,11 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
   `/run`, `/var/run` or anything below them, and not equal to or nested in another volume's path.
   No host paths, drivers or options. Refused (400) together with `spec.compose`. See
   [Volumes](#volumes).
-- `spec.database`: `{"engine": "postgres", "version": "16"|"18"}` `{"engine": "redis",
-  "version": "7"|"7.2"|"8"}` or `{"engine": "valkey", "version": "9"}` makes the workload a managed database. `POST` also takes a write-only
-  `password`. The engine sets image, port, user, volume and health check; rules and refusals are in
+- `spec.database`: `{"engine": "...", "version": "..."}` makes the workload a managed database:
+  `postgres` `16`, `18`; `mysql` `8.4`, `9.7`; `mariadb` `11.8`, `12.3`; `mongodb` `8.0`; `redis` `7`,
+  `7.2`, `8`; `valkey` `9`. `POST` also takes a write-only `password`. The engine sets image, port,
+  user, volumes and health check; `limits.memory_mb` is at least 512 for MySQL and MariaDB and 1024
+  for MongoDB, which is also what they get without one. Rules and refusals are in
   [databases.md](databases.md).
 - `spec.databases`: `[{"id": "<database workload>", "env": "POSTGRES_URL"}]` gives a workload a
   private path to managed databases; `env` (optional) receives the connection URL at deploy.

@@ -8,9 +8,7 @@ use crate::error::ApiError;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
-use contract::model::{
-    DatabaseEngine, Source, Spec, Workload, is_engine_image, valid_host, valid_workload_id,
-};
+use contract::model::{Source, Spec, Workload, is_engine_image, valid_host, valid_workload_id};
 use contract::store::{self, NewWorkload, WorkloadPatch};
 use serde::Deserialize;
 use tokio_postgres::Client;
@@ -145,10 +143,7 @@ fn database_env(spec: &Spec, password: Option<String>) -> Result<Vec<(String, St
         }
     };
     let mut env = vec![(database.password_key().to_owned(), password)];
-    if database.engine == DatabaseEngine::Postgres {
-        env.push(("POSTGRES_DB".into(), "postgres".into()));
-        env.push(("POSTGRES_USER".into(), "postgres".into()));
-    }
+    env.extend(database.settings().iter().map(|(key, value)| ((*key).into(), (*value).into())));
     Ok(env)
 }
 

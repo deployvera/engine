@@ -20,7 +20,12 @@ fn size(bytes: i64) -> String {
 }
 
 fn count(engine: &str, items: i64) -> String {
-    format!("{items} {}", if engine == "postgres" { "tablo" } else { "anahtar" })
+    let word = match engine {
+        "postgres" | "mysql" | "mariadb" => "tablo",
+        "mongodb" => "koleksiyon",
+        _ => "anahtar",
+    };
+    format!("{items} {word}")
 }
 
 /// Time, trigger, size and duration, as far as they are known.
@@ -264,6 +269,15 @@ mod tests {
         assert!(!html.contains("<script>") && !html.contains("<b><"));
         let read = section("tok", Can { deploy: true, write: false }, "db", &shown);
         assert!(!read.contains("<form"));
+    }
+
+    #[test]
+    fn every_engine_counts_its_own_things() {
+        let shown = ["postgres", "mysql", "mariadb", "mongodb", "redis", "valkey"];
+        assert_eq!(
+            shown.map(|engine| count(engine, 2)),
+            ["2 tablo", "2 tablo", "2 tablo", "2 koleksiyon", "2 anahtar", "2 anahtar"]
+        );
     }
 
     #[test]
