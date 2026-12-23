@@ -191,7 +191,12 @@ fn bearer(request: &Request) -> Option<String> {
 }
 
 pub(crate) async fn identify(app: &AppState, given: &str) -> Result<Option<Actor>, ApiError> {
-    if bool::from(given.as_bytes().ct_eq(app.token.as_bytes())) {
+    identify_hash(app, &hash_token(given)).await
+}
+
+/// Who the token with this [`hash_token`] is; an admin session keeps only the hash.
+pub(crate) async fn identify_hash(app: &AppState, hash: &str) -> Result<Option<Actor>, ApiError> {
+    if bool::from(hash.as_bytes().ct_eq(hash_token(&app.token).as_bytes())) {
         return Ok(Some(Actor { name: "bootstrap".to_owned(), scopes: vec![Scope::Admin] }));
     }
     let client = app.pool.get().await?;
@@ -199,7 +204,7 @@ pub(crate) async fn identify(app: &AppState, given: &str) -> Result<Option<Actor
         .query_opt(
             "SELECT id, name, scopes FROM engine.api_tokens
              WHERE token_hash = $1 AND revoked_at IS NULL",
-            &[&hash_token(given)],
+            &[&hash],
         )
         .await?;
     let Some(row) = found else { return Ok(None) };

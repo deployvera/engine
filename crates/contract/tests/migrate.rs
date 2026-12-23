@@ -28,6 +28,7 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
         names,
         [
             "admin_copy",
+            "admin_sessions",
             "api_tokens",
             "audit_log",
             "backup_schedules",
