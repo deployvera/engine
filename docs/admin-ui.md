@@ -131,8 +131,9 @@ the JSON those functions take and refuse what is not even a number.
 
 | Where | What it does | Scope |
 |---|---|---|
-| `/workloads/new` | Create form: id, git URL + branch/tag/commit or image, build strategy, static site (publish directory, SPA), port, hosts, replicas (0 or 1). `POST /v1/workloads`. | `write` |
-| `/workloads/{id}/edit` | Edit form, prefilled: source, strategy, static site, port, hosts. Sends only the fields that differ (`PATCH`); the rest of the spec is kept. Replicas are the start/stop buttons. A source URL shown without credentials is not re-sent unless changed. | `write` |
+| `/workloads/new` | Create form: id, git URL + branch/tag/commit or image, build strategy, static site (publish directory, SPA), port, hosts, replicas (0 or 1). Closed sections hold health check and drain time, memory/CPU limits, `read_only` and user, base directory, Dockerfile path and stage, build limits, volumes (one `name:/path` per line; removing a line keeps the Docker volume), basic auth (user name and a bcrypt hash, never rendered back) and noindex. A refused form comes back filled, without secrets. `POST /v1/workloads`. | `write` |
+| `/workloads/{id}/edit` | Edit form, prefilled with the same fields. Sends only the fields that differ (`PATCH`); the rest of the spec is kept. Replicas are the start/stop buttons. A source URL shown without credentials is not re-sent unless changed. | `write` |
+| Cancel (release page and deployments tab, on a queued or building release; not shadow builds) | `releases::cancel`; nothing typed. A finished or already deploying release answers 409. | `deploy` |
 | Deploy (optional ref) / Restart / Start | `lifecycle::deploy`, `restart`, `start`. | `deploy` |
 | Stop / Roll back (pick a release) | `lifecycle::stop`, `rollback`; **type the workload id**. | `deploy` |
 | Delete | `workloads::remove`; **type the workload id**. | `write` |

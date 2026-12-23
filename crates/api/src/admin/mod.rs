@@ -839,7 +839,8 @@ async fn release(
     let Some(found) = store::get_release(&client, &id, number).await.map_err(failed)? else {
         return Ok(not_found(&me));
     };
-    Ok(page(&me, "projects", &format!("Sürüm {number}"), &pages::release(&found)))
+    let cancel = ops_view::cancel_button(&me.csrf, ops_routes::can(&me), &found);
+    Ok(page(&me, "projects", &format!("Sürüm {number}"), &pages::release(&found, &cancel)))
 }
 
 #[cfg(test)]
