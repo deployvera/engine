@@ -29,9 +29,18 @@ pub struct Maintenance {
 pub struct Redirect {
     /// A path (`/old`) or a prefix (`/old/*`).
     pub from: String,
-    /// A path or an `https://` URL; used as it is (the rest of a prefix is not carried over).
+    /// A path or an `https://` URL, used as it is. Ending in `/*` (only with a `from` that does
+    /// too), the rest of the requested path is put in its place.
     pub to: String,
     pub status: u16,
+}
+
+impl Redirect {
+    /// What the rest of the path is appended to, ending in `/`; `None` when `to` is used as it is.
+    pub fn carried_base(&self) -> Option<&str> {
+        (self.from.ends_with("/*") && self.to.ends_with("/*"))
+            .then(|| &self.to[..self.to.len() - 1])
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,21 +132,39 @@ fn matches(from: &str, path: &str) -> bool {
     }
 }
 
-/// The `from` of a rule that leads back to itself (the first matching rule wins, as at the edge).
+/// Longer than any address a redirect should grow to.
+const MAX_WALKED_BYTES: usize = 2000;
+
+/// The `from` of a rule in a chain that never ends (the first matching rule wins, as at the edge).
+/// Walks the rules from every `from`, with `~` standing for the rest of a prefix.
 pub fn redirect_loop<'a>(rules: &'a [Redirect], own_hosts: &[String]) -> Option<&'a str> {
-    let next = |rule: &Redirect| {
-        let path = local_path(&rule.to, own_hosts)?;
-        rules.iter().position(|r| matches(&r.from, path))
-    };
-    (0..rules.len()).find_map(|start| {
-        let mut at = start;
-        for _ in 0..rules.len() {
-            at = next(&rules[at])?;
-            if at == start {
-                return Some(rules[start].from.as_str());
+    let first = |path: &str| rules.iter().position(|r| matches(&r.from, path));
+    rules.iter().find_map(|start| {
+        let mut path = start.from.to_lowercase().replace('*', "~");
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let at = first(&path)?;
+            // Every step of a chain that ends uses another rule or shortens the path by a
+            // segment; a `from` has at most 100 of them.
+            if !seen.insert(path.clone())
+                || seen.len() > rules.len() + 100
+                || path.len() > MAX_WALKED_BYTES
+            {
+                return Some(rules[at].from.as_str());
             }
+            let rule = &rules[at];
+            let to = rule.to.to_lowercase();
+            let next = local_path(&to, own_hosts)?;
+            path = match rule.carried_base() {
+                Some(_) => {
+                    // `rule.from` ends in `/*`; the path matched it.
+                    let rest = &path[rule.from.to_lowercase().len() - 1..];
+                    let base = &next[..next.len() - 1];
+                    format!("{base}{}", rest.trim_start_matches(['/', '\\']))
+                }
+                None => next.to_owned(),
+            };
         }
-        None
     })
 }
 
@@ -151,6 +178,12 @@ pub fn validate_redirects(rules: &[Redirect]) -> Result<(), String> {
         }
         if !valid_to(&rule.to) {
             return Err(format!("edge.redirects: {:?} is not a path or an https URL", rule.to));
+        }
+        if rule.to.ends_with("/*") && (!rule.from.ends_with("/*") || rule.to.contains(['?', '#'])) {
+            return Err(format!(
+                "edge.redirects: {:?} may end in /* only when from does, without ? or #",
+                rule.to
+            ));
         }
         if ![301, 302, 307, 308].contains(&rule.status) {
             return Err("edge.redirects: status must be 301, 302, 307 or 308".into());
@@ -250,7 +283,35 @@ mod tests {
     }
 
     #[test]
+    fn loops_are_found_when_the_rest_of_the_path_is_carried() {
+        let own = ["a.example.com".to_owned()];
+        let looping = |rules: &[Redirect]| redirect_loop(rules, &own).is_some();
+        assert!(looping(&[rule("/a/*", "/a/b/*")]));
+        assert!(looping(&[rule("/a/*", "/a/*")]));
+        assert!(looping(&[rule("/*", "/yeni/*")]));
+        assert!(looping(&[rule("/a/*", "https://a.example.com/a/x/*")]));
+        assert!(looping(&[rule("/a/*", "/b/*"), rule("/b/c/*", "/a/c/*")]));
+        assert!(looping(&[rule("/a/*", "/b/*"), rule("/b/x", "/a/x")]));
+        // Each step drops a segment, so it ends.
+        assert!(!looping(&[rule("/a/b/*", "/a/*")]));
+        assert!(!looping(&[rule("/eski/*", "/yeni/*"), rule("/yeni", "/")]));
+        assert!(!looping(&[rule("/eski/*", "/*")]));
+        assert!(!looping(&[rule("/a/*", "https://b.example.com/a/*")]));
+    }
+
+    #[test]
     fn redirect_rules_are_checked() {
+        for good in [rule("/eski/*", "/*"), rule("/eski/*", "https://b.example.com/*")] {
+            assert_eq!(validate_redirects(&[good]), Ok(()));
+        }
+        for bad in [
+            rule("/a", "/b/*"),
+            rule("/a/*", "//*"),
+            rule("/a/*", "https://*"),
+            rule("/a/*", "https://b.example.com/?u=/*"),
+        ] {
+            assert!(validate_redirects(std::slice::from_ref(&bad)).is_err(), "{bad:?}");
+        }
         for good in [rule("/eski", "/yeni"), rule("/hakkımızda/*", "https://b.example.com/x?y=1")]
         {
             assert_eq!(validate_redirects(&[good]), Ok(()));

@@ -231,8 +231,11 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
   (`client_ip`, so also behind `ENGINE_TRUSTED_PROXIES`). Webhooks and API clients are refused too.
 - `spec.edge.redirects` `[{"from", "to", "status"}]`, at most 50, first match wins: `from` is a path
   or a prefix ending in `/*` (letters, digits and `-_.~!$&'()+,;=:@/`; matched without regard to
-  case), `to` a path or an `https://` URL used as it is (the rest of a prefix is not carried over;
-  the request's query is, unless `to` has its own), `status` 301, 302, 307 or 308. A set of rules
+  case), `to` a path or an `https://` URL used as it is. When `from` and `to` both end in `/*`, the
+  rest of the requested path is carried over, as sent (`/eski/*` to `/yeni/*`: `/eski/a/b` goes to
+  `/yeni/a/b`); leading slashes and backslashes of the rest, encoded or not, are dropped, so it
+  cannot lead to another site. `to` may end in `/*` only then, and without `?` or `#`. The
+  request's query is carried unless `to` has its own. `status` 301, 302, 307 or 308. A set of rules
   in which one leads back to itself (also through `https://<own host>/...`) is a 400.
 - `spec.edge.headers` `[{"name", "value"}]`, at most 20: set on every response, over the
   application's own. Names are letters, digits and `-`; refused are `Set-Cookie`, `Server`,

@@ -15,20 +15,40 @@ pub fn headers(edge: &Edge) -> Option<Value> {
         .then(|| json!({ "handler": "headers", "response": { "deferred": true, "set": set } }))
 }
 
+/// Captures what follows the prefix, from the request as it was sent (still percent-encoded).
+/// Segments are skipped by number so that the encoding of the prefix does not matter, and every
+/// leading slash or backslash, encoded or not, is left out: after a base ending in `/` the result
+/// can never start with `//` and lead to another site. The pattern matches any request.
+fn rest_pattern(from: &str) -> String {
+    let segments = from.split('/').filter(|s| !s.is_empty() && *s != "*").count();
+    format!("^(?:/+[^/?]+){{0,{segments}}}(?:/|\\\\|%2[Ff]|%5[Cc])*([^?]*)")
+}
+
 /// The first matching rule wins; a request that matches none goes on to the application.
 pub fn redirects(edge: &Edge) -> Option<Value> {
     let routes: Vec<Value> = edge
         .redirects
         .iter()
-        .map(|rule| {
+        .enumerate()
+        .map(|(index, rule)| {
+            let mut matcher = json!({ "path": [rule.from] });
+            let mut to = rule.to.clone();
+            if let Some(base) = rule.carried_base() {
+                let name = format!("rest{index}");
+                to = format!("{base}{{http.regexp.{name}.1}}");
+                matcher["vars_regexp"] = json!({ "{http.request.uri}": {
+                    "name": name,
+                    "pattern": rest_pattern(&rule.from)
+                } });
+            }
             let query =
                 if rule.to.contains(['?', '#']) { "" } else { "{http.request.uri.prefixed_query}" };
             json!({
-                "match": [{ "path": [rule.from] }],
+                "match": [matcher],
                 "handle": [{
                     "handler": "static_response",
                     "status_code": rule.status,
-                    "headers": { "Location": [format!("{}{query}", rule.to)] }
+                    "headers": { "Location": [format!("{to}{query}")] }
                 }],
                 "terminal": true
             })
@@ -149,6 +169,27 @@ mod tests {
 
     fn kinds(handle: &Value) -> Vec<&str> {
         handle.as_array().unwrap().iter().map(|h| h["handler"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn a_prefix_to_a_prefix_carries_the_rest_from_the_raw_uri() {
+        let rule = |from: &str, to: &str| contract::edge::Redirect {
+            from: from.into(),
+            to: to.into(),
+            status: 302,
+        };
+        let edge = Edge {
+            redirects: vec![rule("/eski/x/*", "/*"), rule("/eski/*", "/yeni")],
+            ..Edge::default()
+        };
+        let routes = redirects(&edge).unwrap()["routes"].clone();
+        let carried = &routes[0]["match"][0]["vars_regexp"]["{http.request.uri}"];
+        assert_eq!(carried["pattern"], r"^(?:/+[^/?]+){0,2}(?:/|\\|%2[Ff]|%5[Cc])*([^?]*)");
+        assert_eq!(
+            routes[0]["handle"][0]["headers"]["Location"][0],
+            "/{http.regexp.rest0.1}{http.request.uri.prefixed_query}"
+        );
+        assert!(routes[1]["match"][0].get("vars_regexp").is_none());
     }
 
     #[test]

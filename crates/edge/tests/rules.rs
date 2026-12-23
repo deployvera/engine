@@ -24,7 +24,10 @@ async fn caddy_answers_the_traffic_rules_itself() {
         route(
             "open.rules.example",
             Edge {
-                redirects: vec![Redirect { from: "/old/*".into(), to: "/new".into(), status: 301 }],
+                redirects: vec![
+                    Redirect { from: "/old/*".into(), to: "/new".into(), status: 301 },
+                    Redirect { from: "/move/*".into(), to: "/*".into(), status: 301 },
+                ],
                 headers: vec![ResponseHeader { name: "X-Test".into(), value: "1".into() }],
                 ..Edge::default()
             },
@@ -55,6 +58,9 @@ async fn caddy_answers_the_traffic_rules_itself() {
     assert_eq!(moved.status(), 301);
     assert_eq!(moved.headers()["location"], "/new?x=1");
     assert_eq!(moved.headers()["x-test"], "1");
+    // The rest is carried, and never turns into another host.
+    let carried = get("open.rules.example", "/move//evil.example/a?x=1", "*/*").await.unwrap();
+    assert_eq!(carried.headers()["location"], "/evil.example/a?x=1");
     let down = get("open.rules.example", "/", "text/html").await.unwrap();
     assert_eq!(down.status(), 502);
     assert!(down.text().await.unwrap().contains("yanıt vermiyor"));

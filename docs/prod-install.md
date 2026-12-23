@@ -164,6 +164,14 @@ Backups of managed databases ([databases.md](databases.md#backups)) need a direc
 the directory added to the server's off-site job. Do not put it inside `/var/backups/engine`, which
 `engine-remove --delete-data` deletes. Not done on the server yet.
 
+For the domain card of the admin UI to judge DNS and show certificates, add
+`ENGINE_PUBLIC_ADDRESSES=<public IPv4>[,<IPv6>]`, the addresses customers' DNS must point to (unset:
+addresses are only listed). The certificate is read from the first IPv4 of that list on port 443,
+that is from the front proxy when there is one; `ENGINE_EDGE_PROBE=<ip:port>` names another place.
+`engine-edge` counts traffic from a UDP log that Caddy sends to `127.0.0.1:9125`;
+`ENGINE_EDGE_TRAFFIC_LISTEN=<loopback ip:port>` moves it, `off` turns the figures off. Restart
+`engine-api` or `engine-edge` after a change.
+
 While the admin UI is reachable over the VPN alone, the 2FA step can be left out:
 `DEPLOYVERA_ADMIN_NO_UNLOCK=true` here and `ENGINE_ADMIN_NO_UNLOCK_USER_ID=<admin user id>` at the API.
 Anyone with an admin token of the engine can then change customer applications; the API still
