@@ -146,6 +146,9 @@ impl<R: Runtime> Runtime for Watched<R> {
         let what = format!("docker creation of network {name}");
         watched(what, SLOW_CALL, self.0.ensure_link_network(name, subnet)).await
     }
+    async fn sick(&self) -> Result<Vec<(String, i64)>, String> {
+        watched("docker list of unhealthy containers", SLOW_CALL, self.0.sick()).await
+    }
     async fn link_networks(&self) -> Result<Vec<String>, String> {
         watched("docker list of link networks", SLOW_CALL, self.0.link_networks()).await
     }

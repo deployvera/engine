@@ -39,6 +39,7 @@ mod resource;
 mod scrub;
 mod server;
 mod session;
+mod settings_routes;
 mod tasks_view;
 mod throttle;
 mod traffic;
@@ -108,11 +109,24 @@ pub struct Settings {
     server_location: Option<geomap::Location>,
     protected: Vec<String>,
     actions: Option<control::Config>,
+    notices: crate::notify::Config,
 }
 
 impl Settings {
     pub fn listen(&self) -> SocketAddr {
         self.listen
+    }
+
+    /// The address a link in a notification uses: the last allowed host (a name, when one is
+    /// configured), else the listen address.
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.hosts.last().cloned().unwrap_or_else(|| self.listen.to_string()))
+    }
+
+    /// What the "Test gönder" button needs to know.
+    pub fn with_notices(mut self, notices: crate::notify::Config) -> Self {
+        self.notices = notices;
+        self
     }
 
     /// Turns the read-only Coolify explorer on (`COOLIFY_API_URL`, `COOLIFY_READ_TOKEN`).
@@ -199,6 +213,7 @@ pub fn settings(listen: &str, allowed_hosts: Option<&str>) -> Result<Settings, S
         server_location: None,
         protected: Vec::new(),
         actions: None,
+        notices: crate::notify::Config::default(),
     })
 }
 
@@ -215,6 +230,7 @@ struct Admin {
     traffic: Arc<traffic::Traffic>,
     copier: Arc<copy::Copier>,
     server_location: Option<geomap::Location>,
+    notices: crate::notify::Config,
 }
 
 /// A std mutex, never held across an await point.
@@ -283,6 +299,7 @@ pub fn router(
         traffic,
         copier,
         server_location: settings.server_location,
+        notices: settings.notices.clone(),
     };
     // Refresh now (the first click after a start is instant) and then every few minutes, so the
     // stored copy stays recent.
@@ -359,6 +376,14 @@ pub fn router(
         .route("/workloads/{id}/backups/{backup}/restore", post(backups_routes::restore))
         .route("/workloads/{id}/env/set", post(ops_routes::env_set))
         .route("/workloads/{id}/env/remove", post(ops_routes::env_remove))
+        .route("/workloads/{id}/env/shared/{verb}", post(settings_routes::attach))
+        .route(
+            "/settings/notifications",
+            get(settings_routes::notifications_page).post(settings_routes::add_channel),
+        )
+        .route("/settings/notifications/{id}/{verb}", post(settings_routes::channel_verb))
+        .route("/settings/shared", get(settings_routes::shared_page).post(settings_routes::add_set))
+        .route("/settings/shared/{set}/{verb}", post(settings_routes::set_verb))
         .route("/workloads/{id}/logs", get(ops_routes::logs_page))
         .route("/workloads/{id}/logs/stream", get(ops_routes::logs_stream))
         .route("/static/logs.js", get(logs_js))
@@ -714,6 +739,11 @@ async fn workload(
             apps: &store::linked_by(&client, &id).await.map_err(failed)?,
         };
         section = backups_view::section(&me.csrf, can, &id, &shown);
+    }
+    if tab == ops_view::Tab::Environment && found.spec.database.is_none() {
+        let sets = contract::shared::list(&client).await.map_err(failed)?;
+        let admin_scope = me.actor.allows(Scope::Admin) && !ops::is_automation(&found.id);
+        section = settings_routes::inherited(&me.csrf, admin_scope, &id, &env, &sets);
     }
     let notice = done.done.as_deref().and_then(ops::notice);
     let mut body = notice

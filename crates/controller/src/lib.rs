@@ -173,6 +173,10 @@ pub async fn run_with<R: Runtime>(
             if let Err(error) = alongside(&mut in_flight, &mut ended, pools).await {
                 eprintln!("cannot check the resource pools: {error}");
             }
+            let sick = work::report_sick(&client, runtime, &snapshot.views);
+            if let Err(error) = alongside(&mut in_flight, &mut ended, sick).await {
+                eprintln!("cannot report unhealthy containers: {error}");
+            }
             next_node_refresh = Instant::now() + NODE_REFRESH_EVERY;
         }
         cooling.retain(|_, until| *until > Instant::now());

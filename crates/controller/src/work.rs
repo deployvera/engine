@@ -14,10 +14,11 @@ use crate::swap::{Plan, Probe, pre_deploy, retire, start_and_wait};
 use crate::watch::watched;
 use builder::{Build, BuildOptions, Log, Strategy};
 use contract::model::{Source, Workload, volume_name};
+use contract::notify;
 use contract::store;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::time::sleep;
@@ -115,6 +116,30 @@ fn view(workload: &Workload, latest_release: Option<String>) -> WorkloadView {
         database: workload.spec.database.is_some(),
         links: workload.spec.databases.iter().map(|link| link.id.clone()).collect(),
     }
+}
+
+/// Queues the "unhealthy" notification for live releases whose container is sick. A container that
+/// is simply gone is redeployed instead (`converge`), which is reported from that release.
+/// shortcut: Compose containers carry no release label and are only covered by that.
+pub async fn report_sick<R: Runtime>(
+    client: &Client,
+    runtime: &R,
+    views: &[WorkloadView],
+) -> Result<(), String> {
+    if !notify::any_enabled(client).await.map_err(text)? {
+        return Ok(());
+    }
+    let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64());
+    for (subject, release) in runtime.sick().await? {
+        if !views.iter().any(|v| v.id == subject && v.current_release == Some(release)) {
+            continue; // not live yet, or not any more
+        }
+        let reference = format!("unhealthy:{release}:{}", (at / 3600.0).floor());
+        let event =
+            notify::Event { event: "unhealthy", subject, reference, release: Some(release), at };
+        notify::enqueue(client, &event).await.map_err(text)?;
+    }
+    Ok(())
 }
 
 /// Releases that were being worked on when the controller stopped cannot be resumed safely.

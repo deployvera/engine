@@ -143,6 +143,18 @@ bursts into one reload.
 `engine.releases` row, a saved or enabled task and every "run now". Releases do not fire on update, so the controller's own progress
 bookkeeping never wakes it. `NOTIFY` is lossy by nature, so the controller also resyncs on a timer.
 
+## Operator notifications and shared variables (contract 24)
+
+| Table | Written by | What |
+|---|---|---|
+| `notify_channels` | API | Discord, Slack, Telegram or generic webhook, its events; `target` and `extra` sealed |
+| `notifications` | API, controller (`unhealthy` only) | queue: `queued`, `sent`, `failed`, `suppressed`; kept 7 days, at most 5000 rows |
+| `env_sets`, `env_set_vars` | API | shared variable sets; values sealed |
+| `workload_env_sets` | API | which workload uses which set (deleting a set in use is refused) |
+
+`env_pairs` and `build_pairs` merge a workload's own variables with those of its sets: an own name
+wins, then the set that comes first by name.
+
 ## Deploying (contract 2)
 
 A workload has a `source` (a git repository, or an image) and a `spec` (health check, limits,

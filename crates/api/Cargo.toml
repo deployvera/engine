@@ -17,12 +17,15 @@ contract.workspace = true
 deadpool-postgres.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
+hmac.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 tokio.workspace = true
+# Already in the tree (tokio-postgres-rustls): the notification webhooks are HTTPS.
+tokio-rustls.workspace = true
 tokio-postgres.workspace = true
 
 [dev-dependencies]

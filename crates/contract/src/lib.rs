@@ -10,18 +10,20 @@ pub mod copy;
 pub mod cron;
 pub mod host;
 pub mod model;
+pub mod notify;
 pub mod secret;
+pub mod shared;
 pub mod store;
 pub mod tasks;
 mod tls;
 
-pub use tls::{TlsSettings, connect, connect_with, listen, tls_connector};
+pub use tls::{TlsSettings, connect, connect_with, https_config, listen, tls_connector};
 
 use tokio_postgres::{Client, Error};
 
 /// Schema version this build of the engine expects. Newer schemas are accepted: within one
 /// contract version changes are additive.
-pub const SCHEMA_VERSION: i32 = 21;
+pub const SCHEMA_VERSION: i32 = 24;
 
 /// Channel that fires on every change of `engine.routes`.
 pub const ROUTES_CHANNEL: &str = "engine_routes";
@@ -62,6 +64,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     // 19 is unused.
     (20, include_str!("../schema/0020_admin_copy.sql")),
     (21, include_str!("../schema/0021_database_backups.sql")),
+    (24, include_str!("../schema/0024_notifications_shared_env.sql")),
 ];
 
 /// Arbitrary constant: serializes concurrent `migrate` calls.

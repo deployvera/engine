@@ -34,6 +34,7 @@ pub fn icon(name: &str) -> String {
         "link" => "M14 4h6v6M20 4l-9 9M18 14v6H4V6h6",
         "out" => "M9 4H4v16h5M15 8l4 4-4 4M19 12H9",
         "plus" => "M12 5v14M5 12h14",
+        "bell" => "M6 16v-5a6 6 0 0 1 12 0v5l2 2H4zM10 21h4",
         _ => "M12 12h.01",
     };
     format!(
@@ -63,6 +64,8 @@ const NAV: [(&str, &[Entry]); 3] = [
             ("host", "/host", "box", "Konteynerler"),
             ("access", "/access", "globe", "Erişim"),
             ("status", "/status", "pulse", "Motor durumu"),
+            ("notifications", "/settings/notifications", "bell", "Bildirimler"),
+            ("shared", "/settings/shared", "lock", "Ortak değişkenler"),
         ],
     ),
     (

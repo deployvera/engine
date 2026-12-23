@@ -13,6 +13,7 @@ mod backups;
 mod error;
 mod lifecycle;
 mod logs;
+pub mod notify;
 mod releases;
 mod shadow;
 mod status;
