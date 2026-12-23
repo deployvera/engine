@@ -27,6 +27,7 @@ version are additive (new tables, new nullable or defaulted columns).
 | `engine.coolify_import` | Which Coolify resource the operator copied into which workload: `coolify_uuid`, `kind`, `workload_id` (deleted with the workload), `spec_hash` of the mapped fields, variable *names* only, `imported_at`, `imported_by` (contract 12) | API (admin UI import) | API |
 | `engine.coolify_inventory` | One row: the last successful Coolify answer, allow-listed fields only (jsonb), and `taken_at` (contract 15) | API | API |
 | `engine.admin_copy` | The admin UI's copy of Coolify's resources, deployment history (with scrubbed build logs), backup runs, and the last traffic reports; allow-listed fields only, rows are never deleted (contract 20) | API | API |
+| `engine.traffic` | One row per workload and hour: request counts by status class, bytes, a latency histogram and at most 50 failing paths without queries (jsonb); no visitor address; rows older than 8 days are deleted; deleted with the workload (contract 30) | edge | API |
 | `engine.compose_purge` | A request to delete the named volumes of a deleted Compose workload's project (`workload_id`, `requested_at`); without a row the volumes are kept (contract 13) | API | controller |
 | `engine.heartbeats` | One row per long-running component (`controller`, `edge`): when it last finished a pass and a few facts (contract 5) | controller, edge | API (`/v1/status`) |
 
@@ -247,6 +248,11 @@ audit entries older than a year are deleted. Defaults and the variables that cha
 Insert or update the desired tables in your own transaction; bump `workloads.generation` when
 you change a workload's spec. For a static setup, write `engine.routes` directly:
 [examples/routes.example.sql](../examples/routes.example.sql).
+
+Contract 30 adds `engine.traffic` and a trigger on `engine.workloads` that fires `engine_routes`
+when `spec -> 'edge'` changes. Migrate first. A binary from before this contract cannot read a
+`spec.edge` that holds `maintenance`, `redirects` or `headers` (unknown fields are refused), and an
+older edge then does not serve those hosts at all: remove the rules before going back.
 
 ## Compatibility rules
 

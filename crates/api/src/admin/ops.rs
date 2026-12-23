@@ -152,6 +152,13 @@ pub fn notice(code: &str) -> Option<&'static str> {
         "backup_unscheduled" => "Otomatik yedek kaldırıldı. Alınmış yedekler duruyor.",
         "backup_restored" => "Geri yükleme sıraya alındı. Sonuç bu sayfada görünür.",
         "backup_moved" => "Bağlantı taşındı. Uygulamayı yeniden başlatınca geçerli olur.",
+        "maintenance_on" => {
+            "Bakım modu açıldı. Ziyaretçiler birkaç saniye içinde bakım sayfasını görür."
+        }
+        "maintenance_off" => "Bakım modu kapatıldı. Site birkaç saniye içinde yeniden açılır.",
+        "rule_saved" => "Kural kaydedildi. Birkaç saniye içinde geçerli olur.",
+        "rule_removed" => "Kural silindi.",
+        "rechecked" => "Alan adları yeniden kontrol edildi.",
         "channel_added" => "Kanal eklendi. Test gönder ile dene.",
         "channel_saved" => "Kanal kaydedildi.",
         "channel_removed" => "Kanal silindi.",

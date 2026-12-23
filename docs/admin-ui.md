@@ -131,7 +131,7 @@ the JSON those functions take and refuse what is not even a number.
 
 | Where | What it does | Scope |
 |---|---|---|
-| `/workloads/new` | Create form: id, git URL + branch/tag/commit or image, build strategy, static site (publish directory, SPA), port, hosts, replicas (0 or 1). Closed sections hold health check and drain time, memory/CPU limits, `read_only` and user, base directory, Dockerfile path and stage, build limits, volumes (one `name:/path` per line; removing a line keeps the Docker volume), basic auth (user name and a bcrypt hash, never rendered back) and noindex. A refused form comes back filled, without secrets. `POST /v1/workloads`. | `write` |
+| `/workloads/new` | Create form: id, git URL + branch/tag/commit or image, build strategy, static site (publish directory, SPA), port, hosts, replicas (0 or 1). Closed sections hold health check and drain time, memory/CPU limits, `read_only` and user, base directory, Dockerfile path and stage, build limits, volumes (one `name:/path` per line; removing a line keeps the Docker volume), basic auth (user name and a password of 8 to 72 bytes, hashed with bcrypt cost 10 on the server, never rendered back) and noindex. A refused form comes back filled, without secrets. `POST /v1/workloads`. | `write` |
 | `/workloads/{id}` (tab "Genel") | Besides the settings, a "Konteynerler" card: the workload's containers in the host snapshot (state, health, restarts, cpu, memory and limit, Docker's status text, link to `/host/c/{id}`) with the snapshot's age. Matched on whole names: `engine-<id>-r<release>`, or for Compose the project network `dv-<id>_default`; a Compose service with its own `network_mode` is not listed. | `read` |
 | `/workloads/{id}/edit` | Edit form, prefilled with the same fields. Sends only the fields that differ (`PATCH`); the rest of the spec is kept. Replicas are the start/stop buttons. A source URL shown without credentials is not re-sent unless changed. | `write` |
 | Yayınla (header): Yayınla, Önbelleksiz yayınla, Yeniden yayınla (aynı commit); Yeniden başlat (header) | `lifecycle::deploy` (`ref` of the live commit, `no_cache`), `restart`; each with a line saying what it does. | `deploy` |
@@ -145,7 +145,8 @@ the JSON those functions take and refuse what is not even a number.
 | `/audit` ("Kayıt defteri") | `engine.audit_log` newest first (the query behind `GET /v1/audit`): time (UTC), who, method, path, result; 100 per page with a link to older rows; a text filter. Read only. | `admin` |
 | `/tokens` ("API anahtarları") | The tokens of `GET /v1/tokens`: name, scopes, created, last used, revoked. "İptal et" (`POST /tokens/{id}/revoke`, **type the token's name**) calls the `/v1` revoke; the token of the current session is refused. No creation here, and neither a token nor its hash is rendered. Refusals and successes are audit rows. | `admin` |
 | Release history and release page | The git commit (7 characters, the whole one on hover): the release's own `source_ref`, or for a restart or rollback that of the build its image came from. | `read` |
-| "Alan adları" (tab "Genel") | Per stored host (own and Compose-routed; at most 10, together, 2 s each, cached 60 s) the addresses this server's resolver returns, or "bilinmiyor"; wildcard names are not looked up. Nothing is sent to the host. The engine records neither its public address nor certificate state (Caddy keeps the certificates), so neither is shown. | `read` |
+| "Alan adları" (tab "Genel") | Per stored host (own and Compose-routed; at most 10, together) whether DNS leads to this server: ours, Cloudflare's proxy (explained, not an error), partly, elsewhere, or no record. Wrong ones show the A/AAAA record to create, with copy buttons (`/static/clip.js`; without it the values are selectable). For a name that leads here (or through Cloudflare) the certificate our edge serves: issuer, end date, and what a browser would refuse it for. Lookup 2 s, handshake 4 s, cached 60 s; "Yeniden kontrol et" (`POST .../rules/recheck`) drops the cache. | `read` |
+| `/workloads/{id}?tab=traffic` ("Trafik", not for databases) | Maintenance mode (on behind a dialog that says what happens; note and allowed addresses; off with one button; every state pill says "Bakım modunda"), requests/2xx/3xx/4xx/5xx, p50/p95 and bytes for the last hour (this clock hour and the previous one), 24 h and 7 d, two SVG charts, the 10 top failing paths without queries, redirect rules and, folded, extra response headers. Each change is a `PATCH` of the spec (`admin/rules_view.rs`). | `read`; changes `write` |
 | Scheduled tasks (workload page) | List with cron, command, timeout and state; a form that creates or replaces a task by name (a replaced one stays enabled or disabled); enable, disable, remove (**type the workload id**); the last 10 runs with exit code and output. Not shown for Compose workloads. The post-deploy command is shown with the workload's details and set through the API. | `write` |
 | Run now | Queues one run of a task. | `deploy` |
 | Backups (page of a managed database, or of a single-container workload with volumes) | The schedule, "back up now", the list with state, size, duration and error, and the restores. Restoring into a new database, or into a stopped workload's empty volumes, and moving an application's link **need the source's id typed**. For volumes the tab says that a copy of a running application is not one moment in time. Problems also show on `/status` and `/verify`. | `write` |
@@ -179,6 +180,16 @@ with one operator that is fine. The log stream is checked at connect time only: 
 when the session expires, only when the browser closes it or the slow-client cut-off of the `/v1`
 path applies. The CSP gained `connect-src 'self'` for the log stream (and nothing else: still no
 inline script, no external host).
+
+### Domain checks: what the operator configures
+
+- `ENGINE_PUBLIC_ADDRESSES`: comma-separated addresses visitors' DNS must lead to (IPv4, and IPv6
+  if the edge listens on it). Unset: addresses are listed but not judged, and no record is shown.
+- `ENGINE_EDGE_PROBE`: `address:port` where TLS for those names is answered (default: the first
+  IPv4 of the list, port 443). It is the only address the certificate check ever connects to;
+  what a customer's DNS says is compared, never dialled. A name that leads elsewhere is not
+  probed, so that no certificate order is started that cannot succeed. Behind a front proxy that
+  terminates TLS this shows the proxy's certificate, which is what visitors get.
 
 ## Host: live topology and container actions (contract 9)
 

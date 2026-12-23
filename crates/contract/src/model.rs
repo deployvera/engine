@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 //! Typed views of the desired tables and of the JSON documents stored in them.
 
+use crate::edge::{Maintenance, Redirect, ResponseHeader};
 use serde::{Deserialize, Serialize};
 
 /// Where a workload's code comes from.
@@ -134,6 +135,13 @@ pub struct Edge {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub noindex_hosts: Vec<String>,
     pub basic_auth: Option<BasicAuth>,
+    /// See [`crate::edge`] for these three.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maintenance: Option<Maintenance>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub redirects: Vec<Redirect>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<ResponseHeader>,
 }
 
 /// At most this many `edge.noindex_hosts` (a workload has at most 20 hosts; room to spare).
@@ -147,6 +155,9 @@ impl Edge {
         if let Some(bad) = self.noindex_hosts.iter().find(|host| !valid_host(host)) {
             return Err(format!("edge.noindex_hosts: {bad:?} is not a valid host name"));
         }
+        self.maintenance.as_ref().map_or(Ok(()), Maintenance::validate)?;
+        crate::edge::validate_redirects(&self.redirects)?;
+        crate::edge::validate_headers(&self.headers)?;
         self.basic_auth.as_ref().map_or(Ok(()), BasicAuth::validate)
     }
 
