@@ -170,6 +170,15 @@ fn general(can: Can, w: &Workload) -> String {
         let spa = if spec.spa { " (tek sayfa uygulaması)" } else { "" };
         rows.push(("Statik site klasörü", format!("{}{spa}", mono(dir))));
     }
+    for (label, command) in [
+        ("Kurulum komutu", &spec.install_command),
+        ("Derleme komutu", &spec.build_command),
+        ("Başlatma komutu", &spec.start_command),
+    ] {
+        if let Some(command) = command {
+            rows.push((label, mono(command)));
+        }
+    }
     if let Some(port) = w.port {
         rows.push(("Port", port.to_string()));
     }

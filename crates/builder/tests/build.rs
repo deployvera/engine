@@ -208,6 +208,45 @@ async fn a_static_site_serves_its_publish_directory_and_hides_dotfiles() {
     assert!(hidden.contains("404") && !hidden.contains("SECRET"), "{hidden}");
 }
 
+/// The custom commands through the real Railpack and BuildKit: quotes, `$()`, `;` and commas
+/// arrive unchanged, and the image's start command is the given one.
+#[tokio::test]
+async fn custom_commands_run_as_written_in_a_railpack_build() {
+    if !enabled("RAILPACK_TESTS") {
+        return;
+    }
+    let package = "{\"name\":\"cmd\",\"version\":\"1.0.0\"}\n";
+    let repo = repository(&[("package.json", package)]);
+    let source = tempfile::tempdir().unwrap();
+    fetch(repo.path(), None, source.path()).await.unwrap();
+
+    let scratch = tempfile::tempdir().unwrap();
+    let tag = "engine-test/custom-commands:1";
+    let (log, _lines) = unbounded_channel();
+    let start = "cat install.txt build.txt; echo 'start  ok'";
+    let request = Build {
+        context: source.path(),
+        tag,
+        strategy: None,
+        scratch: scratch.path(),
+        secrets: &[],
+        options: BuildOptions {
+            install_command: Some("echo 'in  stall' \"$(echo a,b)\" > install.txt; true"),
+            build_command: Some("printf '%s\\n' \"it's built\" > build.txt"),
+            start_command: Some(start),
+            ..BuildOptions::default()
+        },
+    };
+    build(&request, &Tools::default(), &log).await.unwrap();
+
+    let docker = |args: &[&str]| Command::new("docker").args(args).output().unwrap();
+    let cmd = docker(&["image", "inspect", "-f", "{{index .Config.Cmd 0}}", tag]);
+    let ran = docker(&["run", "--rm", tag]);
+    remove_image(tag);
+    assert_eq!(String::from_utf8_lossy(&cmd.stdout).trim(), start);
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "in  stall a,b\nit's built\nstart  ok\n");
+}
+
 #[tokio::test]
 async fn a_dockerfile_build_receives_secrets_and_the_log_never_shows_them() {
     if !enabled("DOCKER_TESTS") {

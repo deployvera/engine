@@ -155,6 +155,9 @@ async fn build_in<R: Runtime>(
                 target: service.target.as_deref(),
                 publish_directory: None,
                 spa: false,
+                install_command: None,
+                build_command: None,
+                start_command: None,
             },
         };
         let _ = log.send(format!("building service {}", service.service));

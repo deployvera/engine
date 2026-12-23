@@ -6,7 +6,7 @@
 
 use super::pages::{csrf_field, esc, source_line, without_userinfo};
 use super::ui::crumbs;
-use contract::model::{Source, Workload};
+use contract::model::{MAX_COMMAND_BYTES, Source, Workload};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -25,6 +25,10 @@ pub struct WorkloadForm {
     pub publish_directory: String,
     /// `on` or empty.
     pub spa: String,
+    /// Custom commands; empty means Railpack's own, or the image's.
+    pub install_command: String,
+    pub build_command: String,
+    pub start_command: String,
     pub port: String,
     /// Space, comma or line separated.
     pub hosts: String,
@@ -74,6 +78,20 @@ fn site_of(form: &WorkloadForm) -> (Option<&str>, bool) {
     ((!publish.is_empty()).then_some(publish), form.spa == "on")
 }
 
+/// The command fields as `spec` has them.
+fn commands_of(form: &WorkloadForm) -> [(&'static str, Option<&str>); 3] {
+    [
+        ("install_command", &form.install_command),
+        ("build_command", &form.build_command),
+        ("start_command", &form.start_command),
+    ]
+    .map(|(name, text)| (name, Some(text.trim()).filter(|text| !text.is_empty())))
+}
+
+fn current_commands(spec: &contract::model::Spec) -> [Option<&str>; 3] {
+    [&spec.install_command, &spec.build_command, &spec.start_command].map(|c| c.as_deref())
+}
+
 /// The `POST /v1/workloads` body. Replicas default to 1 as in the API; the id is passed through
 /// untouched for the API to check.
 pub fn create_body(form: &WorkloadForm) -> Result<Value, String> {
@@ -96,6 +114,11 @@ pub fn create_body(form: &WorkloadForm) -> Result<Value, String> {
     }
     if spa {
         spec.insert("spa".into(), json!(true));
+    }
+    for (name, command) in commands_of(form) {
+        if let Some(command) = command {
+            spec.insert(name.into(), json!(command));
+        }
     }
     if !spec.is_empty() {
         body.insert("spec".into(), Value::Object(spec));
@@ -137,13 +160,20 @@ pub fn edit_body(form: &WorkloadForm, current: &Workload) -> Result<Edit, String
         }
     }
     let site = (current.spec.publish_directory.as_deref(), current.spec.spa);
-    if strategy_of(form)? != current.spec.strategy.as_deref() || site_of(form) != site {
+    let commands = commands_of(form);
+    if strategy_of(form)? != current.spec.strategy.as_deref()
+        || site_of(form) != site
+        || commands.map(|(_, command)| command) != current_commands(&current.spec)
+    {
         // PATCH replaces the whole spec, so start from the current one.
         let mut spec = serde_json::to_value(&current.spec).map_err(|error| error.to_string())?;
         spec["strategy"] = strategy_of(form)?.map_or(Value::Null, |s| json!(s));
         let (publish, spa) = site_of(form);
         spec["publish_directory"] = publish.map_or(Value::Null, |p| json!(p));
         spec["spa"] = json!(spa);
+        for (name, command) in commands {
+            spec[name] = json!(command);
+        }
         patch.insert("spec".into(), spec);
     }
     Ok(Edit { patch: Value::Object(patch), changes_hosts })
@@ -221,6 +251,30 @@ fn site_fields(publish: &str, spa: bool) -> String {
     out
 }
 
+/// Like [`field`], as long as a command may be.
+fn command_fields(values: [Option<&str>; 3]) -> String {
+    let fields = [
+        ("Kurulum komutu (yalnız Railpack; boş: otomatik)", "install_command", "npm ci"),
+        ("Derleme komutu (yalnız Railpack; boş: otomatik)", "build_command", "npm run build"),
+        (
+            "Başlatma komutu (/bin/sh -c ile çalışır; boş: imajın komutu)",
+            "start_command",
+            "node server.js",
+        ),
+    ];
+    fields
+        .iter()
+        .zip(values)
+        .map(|((label, name, hint), value)| {
+            format!(
+                "<p><label>{label}<br><input name=\"{name}\" value=\"{}\" placeholder=\"{hint}\" \
+                 autocomplete=\"off\" maxlength=\"{MAX_COMMAND_BYTES}\"></label></p>",
+                esc(value.unwrap_or(""))
+            )
+        })
+        .collect()
+}
+
 fn source_fields(kind: &str, url: &str, git_ref: &str, image: &str) -> String {
     let kinds = [("", "henüz yok"), ("git", "git deposu"), ("image", "hazır imaj")];
     let mut out = choice("kind", "Kaynak", kind, &kinds);
@@ -239,6 +293,7 @@ pub fn create_form(csrf: &str) -> String {
     out.push_str(&source_fields("git", "", "", ""));
     out.push_str(&choice("strategy", "Derleme yöntemi", "", &STRATEGIES));
     out.push_str(&site_fields("", false));
+    out.push_str(&command_fields([None; 3]));
     out.push_str(&field("Uygulamanın dinlediği port", "port", "", "3000"));
     out.push_str(&field("Alan adları (boşluk veya virgülle ayır)", "hosts", "", "app.example.com"));
     out.push_str(&choice(
@@ -281,6 +336,7 @@ pub fn edit_form(csrf: &str, workload: &Workload) -> String {
     ));
     let publish = workload.spec.publish_directory.as_deref().unwrap_or("");
     out.push_str(&site_fields(publish, workload.spec.spa));
+    out.push_str(&command_fields(current_commands(&workload.spec)));
     out.push_str(&field(
         "Port",
         "port",
@@ -430,6 +486,30 @@ mod tests {
         let cleared = edit_body(&same_as_current(), &current).unwrap().patch;
         assert_eq!(cleared["spec"]["publish_directory"], Value::Null);
         assert_eq!(cleared["spec"]["spa"], json!(false));
+    }
+
+    #[test]
+    fn command_fields_are_sent_trimmed_kept_and_cleared() {
+        let odd = r#"sh -c 'a' "$(b)"; c"#;
+        let form = WorkloadForm {
+            id: "x".into(),
+            install_command: format!("  {odd} "),
+            start_command: "node x.js".into(),
+            ..WorkloadForm::default()
+        };
+        assert_eq!(
+            create_body(&form).unwrap()["spec"],
+            json!({"install_command": odd, "start_command": "node x.js"})
+        );
+        let mut current = workload();
+        current.spec.build_command = Some(odd.into());
+        let mut same = same_as_current();
+        same.build_command = odd.into();
+        assert_eq!(edit_body(&same, &current).unwrap().patch, json!({}));
+        let cleared = edit_body(&same_as_current(), &current).unwrap().patch;
+        assert_eq!(cleared["spec"]["build_command"], Value::Null);
+        let html = edit_form("c0ffee", &current);
+        assert!(html.contains("name=\"build_command\"") && html.contains("&quot;$(b)&quot;"));
     }
 
     #[test]

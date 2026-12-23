@@ -292,6 +292,7 @@ mod tests {
                 user: None,
                 volumes: vec![],
                 command: None,
+                entrypoint: None,
                 shm_bytes: None,
                 publish: true,
                 networks: Vec::new(),

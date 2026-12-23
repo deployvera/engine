@@ -109,6 +109,11 @@ workload. `spec.post_deploy` needs no column, but binaries before 18 cannot read
 has it (`spec` refuses unknown fields), so set it only after every component is updated. Rollback
 notes are in the header of `0018_scheduled_tasks.sql`.
 
+`spec.install_command`, `spec.build_command` and `spec.start_command` need no column either, but
+older binaries cannot read a workload that uses any of them (`spec` refuses unknown fields; unset
+fields are not written). Set them only after every component is updated, and remove them before
+going back to an older version.
+
 **Contract 20** (the admin UI's copy of Coolify, see [admin-ui.md](admin-ui.md)) is additive: the
 table `engine.admin_copy`. Older binaries ignore it. Migrate before starting the new API. Rollback
 notes are in the header of `0020_admin_copy.sql`. Version 19 is unused.

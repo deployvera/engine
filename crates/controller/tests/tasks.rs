@@ -236,6 +236,7 @@ async fn a_real_container_runs_the_command_and_a_timeout_kills_its_processes() {
         user: None,
         volumes: vec![],
         command: None,
+        entrypoint: None,
         shm_bytes: None,
         publish: true,
         networks: Vec::new(),
