@@ -231,6 +231,26 @@ anything that ends TLS in front of the engine sees it. Whoever may push to the b
 that is the purpose. A deploy key made for one workload can be added to several GitLab projects by its
 owner; the engine cannot see that.
 
+## Kolay kullanım in the admin UI (contract 33, not reviewed)
+
+- **Values readable again.** An `admin` session can now open a workload's own variable values
+  (CSRF, audited, `no-store`). Before, a stolen admin session could only replace them. Locked names
+  are never rendered. A lock is a UI rule: whoever may deploy can still print the value from the
+  application, and the engine can read it.
+- **Preview** compares values only for `admin`; for others a written name always counts as changed,
+  so it cannot be used to test guesses.
+- **Tokens from a session.** An `admin` session can create a token, which outlives the session.
+  Both acts are audit rows.
+- **E-mail.** The SMTP server and password come from the environment, not from a page. The
+  recipient is one checked address, so no header or command can be injected.
+- **Report** is made to be pasted elsewhere: values the workload is given are blanked and the log
+  masker runs, but a secret printed by an application that is not one of its variables and matches
+  no pattern stays. Values shorter than 4 characters are not blanked.
+- **Palette index** lists names, hosts and customer e-mails to any signed-in session, as `/search`
+  does.
+- **Script.** `kolay.js` is same-origin under the unchanged CSP; it inserts server text with
+  `textContent` or by importing nodes of a parsed same-origin answer.
+
 ## How the review closes
 
 1. Write the missing tests first (isolation, hostile builds) so each finding is reproducible.

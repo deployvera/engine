@@ -319,3 +319,12 @@ last one raises `count` instead of adding a row. Numbers 28 to 30 belong to bran
 separately: `migrate` applies every version that is not recorded, in any order, so merging needs
 only the union of the `MIGRATIONS` entries (sorted) and `SCHEMA_VERSION` = the highest of them.
 The new controller also heartbeats as `sampler`. Older binaries ignore both tables.
+
+## Version 33: locks, mutes, e-mail channels, token expiry
+
+`engine.env_locks(workload_id, key)`: variables whose value the admin UI never shows; rows are only
+added. `engine.notify_mutes(workload_id)`: nothing is queued for these. `engine.api_tokens.expires_at`
+(null: never). `notify_channels.kind` also takes `email`. A notification whose `event` starts with
+`recovered:` is the "düzeldi" message of the row named in its `ref`. 32 belongs to another branch.
+Older binaries ignore the new tables and column, so they accept expired tokens: revoke before a
+rollback.

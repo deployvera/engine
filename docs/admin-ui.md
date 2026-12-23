@@ -142,8 +142,8 @@ the JSON those functions take and refuse what is not even a number.
 | Stop / Roll back (pick a release) | `lifecycle::stop`, `rollback`; **type the workload id**. | `deploy` |
 | Delete | `workloads::remove`; **type the workload id**. | `write` |
 | Environment | Names and scopes are listed, **values are never rendered**. "Save variable" adds or replaces one (write-only password input), "Remove variable" drops one (**type the id**). Both read the stored variables inside the handler, change one, and call `env_replace`, so the others are kept; values live only in that request's memory. "Toplu yapıştır" (`/workloads/{id}/env/bulk`, at most 64 KB) takes `.env` text and adds or replaces those variables with one `env_change`: a replaced one keeps its scope, a new one is `runtime`, an empty value is refused, and an error names only the line and the variable. | `write` |
-| `/audit` ("Kayıt defteri") | `engine.audit_log` newest first (the query behind `GET /v1/audit`): time (UTC), who, method, path, result; 100 per page with a link to older rows; a text filter. Read only. | `admin` |
-| `/tokens` ("API anahtarları") | The tokens of `GET /v1/tokens`: name, scopes, created, last used, revoked. "İptal et" (`POST /tokens/{id}/revoke`, **type the token's name**) calls the `/v1` revoke; the token of the current session is refused. No creation here, and neither a token nor its hash is rendered. Refusals and successes are audit rows. | `admin` |
+| `/audit` ("İşlem geçmişi") | `engine.audit_log` newest first (the query behind `GET /v1/audit`): time (UTC), who, method, path, result; 100 per page with a link to older rows; a text filter. Read only. | `admin` |
+| `/tokens` ("API anahtarları") | The tokens of `GET /v1/tokens`: name, scopes, created, last used, expiry, revoked. "Anahtar oluştur" (`POST /tokens`: name, one scope, days, 90 filled in, empty for no expiry) calls the `/v1` create; the token is on that answer only. "İptal et" (`POST /tokens/{id}/revoke`, **type the token's name**) calls the `/v1` revoke; the token of the current session is refused. Every attempt is an audit row. | `admin` |
 | Release history and release page | The git commit (7 characters, the whole one on hover): the release's own `source_ref`, or for a restart or rollback that of the build its image came from. | `read` |
 | "Alan adları" (tab "Genel") | Per stored host (own and Compose-routed; at most 10, together) whether DNS leads to this server: ours, Cloudflare's proxy (explained, not an error), partly, elsewhere, or no record. Wrong ones show the A/AAAA record to create, with copy buttons (`/static/clip.js`; without it the values are selectable). For a name that leads here (or through Cloudflare) the certificate our edge serves: issuer, end date, and what a browser would refuse it for. Lookup 2 s, handshake 4 s, cached 60 s; "Yeniden kontrol et" (`POST .../rules/recheck`) drops the cache. | `read` |
 | `/workloads/{id}?tab=traffic` ("Trafik", not for databases) | Maintenance mode (on behind a dialog that says what happens; note and allowed addresses; off with one button; every state pill says "Bakım modunda"), requests/2xx/3xx/4xx/5xx, p50/p95 and bytes for the last hour (this clock hour and the previous one), 24 h and 7 d, two SVG charts, the 10 top failing paths without queries, redirect rules and, folded, extra response headers. Each change is a `PATCH` of the spec (`admin/rules_view.rs`). | `read`; changes `write` |
@@ -286,13 +286,13 @@ HTTP client has no TLS, so the URL must be `http://` to an internal address; thi
 outbound destination of `engine-api`, so if the unit restricts outbound traffic
 (`IPAddressAllow=`), allow exactly that address and port.
 
-## Coolify explorer, Doğrulama and Sunucu (contract 10)
+## Coolify explorer, Taşıma kontrolü and Sunucu (contract 10)
 
 **Coolify** (`/coolify`) is a read-only view of Coolify's REST API v1, to check Coolify's own data
 from here. `COOLIFY_API_URL` (for example `http://10.0.1.1:8000/api/v1`; plain `http://` on a
 private address, the engine's HTTP client has no TLS) and `COOLIFY_READ_TOKEN` (create it in
 Coolify with the **`read`** permission only) are set together or not at
-all; unset, the page and Doğrulama say Coolify is not configured. It is fetched when a page is
+all; unset, the page and Taşıma kontrolü say Coolify is not configured. It is fetched when a page is
 opened (or `?refresh=1`, honoured at most every 5 s), and every 5 minutes by engine-api on its own
 (the first time at start), one fetch at a time, 20 s timeout (Coolify's `/databases` alone takes
 ~5 s), fresh in memory for 60 s. An older answer is shown at once with a "refreshing" note and its
@@ -302,7 +302,7 @@ after a failure nothing is retried for 10 s and an older answer is shown with a 
 Each successful answer is also stored in `engine.coolify_inventory` (contract 15), with the same
 allow-listed fields and nothing else. After a restart the pages show that copy with its age while
 Coolify is asked, and keep showing it if Coolify does not answer. A stored copy is never treated as
-current: Doğrulama does not compare it with the host and Import refuses to write from it. If the
+current: Taşıma kontrolü does not compare it with the host and Import refuses to write from it. If the
 database read or write fails, it is logged and the pages work from memory. An answer with no
 project, application or database at all does not replace the copy, and with the two settings removed
 the pages keep showing it. Endpoints (all `GET`):
@@ -406,7 +406,7 @@ cut off anywhere. Five failures in a row end a run; the next one carries on.
   `admin` scope.
 - History is read up to 10,000 deployments per application. Owner names and e-mails are not copied.
 
-**Doğrulama** (`/verify`) compares Coolify with the host, on demand, and only reports (no fixing).
+**Taşıma kontrolü** (`/verify`) compares Coolify with the host, on demand, and only reports (no fixing).
 Rules, each with a severity, the resource, a link and one line: Coolify says running but no
 container carries the uuid (high); Coolify says running but its containers are not (high); Coolify
 says exited but a container runs (medium); no container exists for a stopped resource (low);
@@ -458,7 +458,7 @@ a short note in the tab). Checked against Coolify's v4.7.13 source, not against 
 
 - Deployments: `GET /deployments/applications/{uuid}?skip=&take=20` returns `{count, deployments}`,
   newest first (`?tab=deployments&skip=20` pages). `logs` is never picked. (`GET /deployments`, which
-  the table's "Last deployment" and Doğrulama still use, lists running deployments only.)
+  the table's "Last deployment" and Taşıma kontrolü still use, lists running deployments only.)
 - Git section on General: repository, branch, base directory and build pack from the cached list,
   auto-deploy from `settings.is_auto_deploy_enabled` of `GET /applications/{uuid}`, and the commit of
   the last finished deployment (and of the last attempt when that differs; previews excluded) among
@@ -727,6 +727,50 @@ functions behind [`/v1/workloads/{id}/git`](management-api.md#private-repositori
   installation is missing and draws no button that would fail.
 - "Dalları getir" in the deploy dialog and in the source form fills the branch field's suggestions
   (`POST /git/branches`, `static/git.js`). Without JavaScript the branch is typed.
+
+## Kolay kullanım
+
+**Menu.** Daily pages first, then settings, server, and "Coolify'dan taşıma" last.
+
+**Command palette.** "Ara" in the top bar or Ctrl+K / Cmd+K (`/static/kolay.js`). `GET /palette.json`
+is fetched once per page load, on first open: pages, workloads with their tabs and hosts, Coolify
+resources, customer codes and e-mails. No value of anything is in it, and it holds only what the
+session may open (no tokens, audit or create pages below their scope). Matching ignores case and
+Turkish letters. "Yayınla: x" and "Yeniden başlat: x" are links to `/workloads/x#deploy|#restart`,
+which only open the page's own dialog. A `<dialog>` with a combobox and a listbox.
+
+**Forms.** With the script, a refused POST leaves the page as it is: the message appears next to the
+input named by the answer's `data-field`, which gets focus. What was typed never leaves the browser
+a second time, so secrets are kept without being echoed. Without the script a refusal is its own
+page, as before. Long forms warn before unsaved changes are lost.
+
+**Environment.** "Değerleri göster ve düzenle" (`POST /workloads/{id}/env/reveal`, `admin`,
+audited, `no-store`; not for databases) shows the workload's own variables as a table and as `.env`
+text. `POST .../env/edit` (`admin`) writes what differs; a name taken out of the text is removed and
+needs the workload id typed. The text view is left out above 20 KB; variables with an empty value
+are not in it and are not touched. `POST .../env/preview` answers with names only (added, changed,
+removed). "Kilitle" (`POST .../env/lock`, `write`) makes a name write-only for good: no page shows
+its value and there is no unlock, also after the variable is removed and added again. A lock hides a
+value from the admin UI only: who may deploy can still print it from the application.
+
+**Confirmations** (with the consequence written): deleting a notification channel and a shared
+variable (type the name), detaching a shared set, removing a backup schedule, a redirect or a header
+rule, and turning deploy on push off.
+
+**Refresh.** Task runs, backups and restores under way refresh in place (`follow.js`).
+
+**Notifications.** E-mail needs `ENGINE_SMTP_HOST`, `ENGINE_SMTP_USER`, `ENGINE_SMTP_PASSWORD`,
+`ENGINE_SMTP_FROM` and optionally `ENGINE_SMTP_PORT` (465: TLS; other: STARTTLS); without them the
+channel is refused. "Deneme gönder" sends at once. A workload can be muted on its Ayarlar tab
+(`POST /workloads/{id}/mute`, `admin`). A sent failure is followed by one "Düzeldi" message: a failed
+deploy by a later successful one, a backup or task by a later success, low disk by free space, an
+unhealthy application after 10 quiet minutes with a live release. While an unhealthy, backup, task
+or disk problem has not recovered, repeats are held back for 24 hours. Three or more crashes of a
+container count as unhealthy.
+
+**Rapor indir.** `GET /workloads/{id}/report.txt`: state, hosts, variable names, last release, error
+explanation, last 60 build and 100 run log lines. Every value the workload is given (4 characters or
+more) is blanked, then the log masker runs. A Compose application's run log is not included.
 
 ## Licence note
 
