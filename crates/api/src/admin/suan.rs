@@ -481,7 +481,8 @@ pub async fn page(
             if let Some(owner) = p.resource.as_ref().and_then(|uuid| owners.get(uuid))
                 && !owner.customer.is_empty()
             {
-                let _ = write!(p.text, " Müşteri: {}.", owner.customer);
+                let who = if owner.email.is_empty() { &owner.customer } else { &owner.email };
+                let _ = write!(p.text, " Müşteri: {who}, proje: {}.", owner.project);
             }
         }
     }

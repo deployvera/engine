@@ -587,7 +587,8 @@ pub fn workload_page(
         Tab::Tasks | Tab::Backups | Tab::Service | Tab::Git | Tab::Traffic => section.to_owned(),
         Tab::General | Tab::Logs | Tab::History => general(can, w) + section,
     };
-    let banner = publish::banner(csrf, can, w, releases, notes, now);
+    let explained = matches!(tab, Tab::General | Tab::Deployments);
+    let banner = publish::banner(csrf, can, w, releases, notes, explained, now);
     shell(csrf, can, w, tab, &banner, &content)
 }
 

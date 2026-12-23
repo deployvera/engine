@@ -186,11 +186,14 @@ pub fn banner(
     w: &Workload,
     releases: &[Release],
     notes: &Notes,
+    explained: bool,
     now: i64,
 ) -> String {
     let id = esc(&w.id);
     let mut out = String::new();
-    if let Some((release, found)) = &notes.failed {
+    // Every tab has the state in its header; the explanation is only where it does not push the
+    // content of another tab away.
+    if let Some((release, found)) = notes.failed.as_ref().filter(|_| explained) {
         let more = format!(
             "<p><a href=\"/workloads/{id}/releases/{release}\">Ayrıntı ve derleme kaydı &rarr;</a></p>"
         );
@@ -417,15 +420,15 @@ mod tests {
         let w = app(git());
         assert!(w.source.is_some());
         let notes = Notes { failed: None, changed: vec!["env:<A>".into(), "port".into()] };
-        let html = banner("t", ALL, &w, &[release(3, "live")], &notes, 0);
+        let html = banner("t", ALL, &w, &[release(3, "live")], &notes, true, 0);
         assert!(
             html.contains("Yayınlanmamış") && html.contains("&lt;A&gt;") && html.contains("port")
         );
         assert!(html.contains("name=\"same_as\" value=\"live\"") && !html.contains("data-busy"));
         let notes = Notes { failed: None, changed: vec!["source".into()] };
-        assert!(!banner("t", ALL, &w, &[], &notes, 0).contains("same_as"));
+        assert!(!banner("t", ALL, &w, &[], &notes, true, 0).contains("same_as"));
         let read = Can { deploy: false, write: false };
-        assert!(!banner("t", read, &w, &[], &notes, 0).contains("<form"));
+        assert!(!banner("t", read, &w, &[], &notes, true, 0).contains("<form"));
     }
 
     #[test]
@@ -433,9 +436,9 @@ mod tests {
         let w = app(git());
         let running = [release(4, "building")];
         let start = super::super::verify::parse_utc(&running[0].created_at).unwrap();
-        let soon = banner("t", ALL, &w, &running, &Notes::default(), start + 60);
+        let soon = banner("t", ALL, &w, &running, &Notes::default(), true, start + 60);
         assert!(soon.contains("data-busy") && !soon.contains("/actions/cancel"));
-        let late = banner("t", ALL, &w, &running, &Notes::default(), start + 700);
+        let late = banner("t", ALL, &w, &running, &Notes::default(), true, start + 700);
         assert!(late.contains("11 dakikadır") && late.contains("/actions/cancel"));
     }
 

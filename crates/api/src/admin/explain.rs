@@ -121,7 +121,7 @@ const RULES: &[Rule] = &[
     (
         &["exited before it became healthy", "the container stopped during"],
         "Uygulama açılır açılmaz kapandı.",
-        "Aşağıdaki satıra ve derleme kaydındaki uygulama çıktısına bak; çoğu zaman eksik bir ortam değişkeni ya da yanlış başlatma komutudur.",
+        "Yukarıdaki satıra ve derleme kaydındaki uygulama çıktısına bak; çoğu zaman eksik bir ortam değişkeni ya da yanlış başlatma komutudur.",
     ),
     (
         &["no healthy answer from"],
@@ -144,7 +144,7 @@ const RULES: &[Rule] = &[
             "did not complete successfully",
         ],
         "Derleme sırasında bir komut hata verdi (paket kurulumu ya da derleme betiği).",
-        "Aşağıdaki satırdaki hatayı kodda düzeltip gönder. Kodda sorun yoksa önbelleksiz yayınlamayı dene.",
+        "Yukarıdaki hatayı kodda düzeltip gönder. Kodda sorun yoksa önbelleksiz yayınlamayı dene.",
     ),
 ];
 
@@ -213,7 +213,7 @@ pub fn explain(error: Option<&str>, log: &str) -> Explanation {
     Explanation {
         what: "Nedenini otomatik çıkaramadım.",
         line: (!shown.is_empty()).then_some(shown),
-        todo: "Aşağıdaki son satırlara bak; yetmezse derleme kaydının tamamını oku.",
+        todo: "Yukarıdaki son satırlara bak; yetmezse derleme kaydının tamamını oku.",
     }
 }
 

@@ -31,7 +31,7 @@
     return s < 3600 ? Math.floor(s / 60) + ':' + ('0' + s % 60).slice(-2) : Math.floor(s / 3600) + ' sa ' + Math.floor(s % 3600 / 60) + ' dk';
   }
   function badge(count) {
-    var link = document.querySelector('.side a[href="/suan"]');
+    var link = document.querySelector('.side nav a[href="/suan"]');
     if (!link) return;
     var mark = link.querySelector('.badge');
     if (!count) { if (mark) mark.remove(); return; }
