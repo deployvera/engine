@@ -2,3 +2,5 @@
 8c3e1b422ce15954a02e9272872e8d7af69763b9:crates/api/tests/protected_resources.rs:generic-api-key:9
 # Maskeleme testindeki uydurma anahtar metni ("MIIabc"), gerçek sır değil.
 8ba7859204060964105f86ad396d6ea9ef1834bf:crates/api/src/admin/scrub.rs:private-key:269
+# Bildirim testindeki uydurma imza anahtarı ("0123456789abcdef"), gerçek sır değil.
+88872058c3e7673f5fe1915eb2178cf75c067964:crates/api/src/notify.rs:generic-api-key:377
