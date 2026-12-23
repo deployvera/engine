@@ -161,6 +161,10 @@ impl<R: Runtime> Runtime for Watched<R> {
     async fn link_networks(&self) -> Result<Vec<String>, String> {
         watched("docker list of link networks", SLOW_CALL, self.0.link_networks()).await
     }
+    async fn cut_off(&self, container: &str) -> Result<(), String> {
+        let what = format!("docker disconnect of {container}");
+        watched(what, SLOW_CALL, self.0.cut_off(container)).await
+    }
     async fn join(&self, container: &str, network: &str, alias: &str) -> Result<(), String> {
         let what = format!("docker connect of {container} to {network}");
         watched(what, SLOW_CALL, self.0.join(container, network, alias)).await

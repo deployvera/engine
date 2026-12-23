@@ -135,7 +135,10 @@ and every action is audited.
   Postgres. The new value reaches the container on stdin and is in no process argument. Postgres runs
   `ALTER ROLE` with `log_statement = 'none'`; MySQL and MariaDB change `root@localhost` and
   `root@%`; MongoDB calls `changeUserPassword`; Redis and Valkey only need the restart. A job cut by
-  a controller restart runs again. Linked applications keep the old password until they are
+  a controller restart runs again. When a command that changes the password was started and the job
+  did not succeed, the server may already have the new one: it stays encrypted on the failed job, and
+  the next rotation also tries it to log in (MySQL, MariaDB, MongoDB). It is emptied when a rotation
+  succeeds. Linked applications keep the old password until they are
   restarted, and the page lists them with a "Yeniden başlat" button. A database the platform manages
   (`dv-*`) gets a warning: the panel keeps its own copy of the password.
 - **Figures** are asked for when the page is loaded and waited for at most 6 s: size, open and
@@ -146,7 +149,11 @@ and every action is audited.
   link-local and public addresses stop the controller and the API at start. The database gets the
   lowest free port from 20000 to 20999 (`spec.vpn_port`, kept while it is on), published on that
   address only, and its container is recreated, which takes a few seconds. `/v1` clients cannot set
-  `vpn_port`.
+  `vpn_port`. The page shows what the running container publishes (`engine.vpn_releases`), so after
+  switching off it says "still open" until the new container is live, and the port is not given to
+  another database before that. The controller publishes nothing, and says why in its log, when the
+  node does not have the address at that moment or the address is inside a Docker network. See
+  [prod-install.md](prod-install.md#vpn-access-to-databases) for the firewall rule and reboots.
 
 ## Backups
 
@@ -221,15 +228,30 @@ does not make `healthy` false. A schedule rarer than about once a month is not c
    missing). Row counts are not compared.
 
 In the admin UI a backup can also be downloaded, deleted, or loaded **into the same database**
-(`POST /workloads/{id}/backups/{backup}/inplace`, id typed). The controller first makes a backup of
-what is there now; if that fails nothing is touched. Then it empties the server (Postgres: the
-database `postgres` is dropped and made again; MySQL and MariaDB: `app`; MongoDB: every database
-but `admin`, `config` and `local`; Redis: replaced by the load) and loads the file. If loading fails,
-it loads the safety backup and says so. Only a backup of this very database, same engine and
-version, can go in.
+(`POST /workloads/{id}/backups/{backup}/inplace`, id typed). Only a backup of this very database,
+same engine and version, can go in.
 
-Deleting a backup removes its file and keeps the row. The only good backup the database made itself
-needs a ticked box; a backup a restore is using cannot be deleted.
+1. The database is taken off every Docker network. Applications cannot connect, and its ports
+   (the VPN one too) are closed, until the job is over. The engine's commands still run inside it.
+2. A backup of what is there now is made, with trigger `safety`. If that fails nothing is touched.
+3. **Postgres** loads into a second database, `engine_restore`, in the same server, with owners and
+   grants (an uploaded file without them). Only when the load ended and the tables are counted are the
+   two renamed, in one transaction, and the old one is dropped. The live database is not touched
+   before that, so there is nothing to put back. The server needs room for both.
+4. **The others** are emptied (MySQL and MariaDB: `app`; MongoDB: every database but `admin`,
+   `config` and `local`; Redis: replaced by the load) and loaded. If that fails, the safety backup is
+   loaded, and the message names it.
+5. The database is stopped, joined to its networks and started again. Redis and Valkey restart once
+   more in between, on the engine's own network only; their VPN port is open from that moment. A
+   restart of the controller in the middle also reconnects it, and the message names the safety
+   backup.
+
+A load is stopped when the Docker root falls under `ENGINE_MIN_FREE_GB`. A plain SQL dump with a
+`\connect` line is refused.
+
+Retention never removes a safety backup; delete them by hand. Deleting a backup removes its file and
+keeps the row. A safety backup, and the only good backup the database made itself, need a ticked
+box; a backup a restore is using cannot be deleted.
 
 ## Uploading a dump
 

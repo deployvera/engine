@@ -13,11 +13,15 @@ use std::time::Duration;
 const TIMEOUT: Duration = Duration::from_secs(20);
 
 pub async fn run<R: Runtime>(ctx: &Ctx<'_, R>, job: Claimed) {
+    // Set once a command that changes the password was started: from then on the new one may be
+    // the server's, so it is kept unless the job succeeds.
+    let mut sent = false;
     let outcome = match job.kind {
         Kind::Stats => figures(ctx, &job).await.map(Some),
-        Kind::Rotate => rotate(ctx, &job).await.map(|()| None),
+        Kind::Rotate => rotate(ctx, &job, &mut sent).await.map(|()| None),
     };
-    if let Err(error) = contract::dbjobs::finish(ctx.client, job.id, outcome).await {
+    let keep = sent && outcome.is_err();
+    if let Err(error) = contract::dbjobs::finish(ctx.client, job.id, outcome, keep).await {
         eprintln!("cannot record database job {}: {error}", job.id);
     }
 }
@@ -125,14 +129,15 @@ async fn figures<R: Runtime>(ctx: &Ctx<'_, R>, job: &Claimed) -> Result<Stats, S
     Ok(parse_stats(&ended(ran)?))
 }
 
-/// Reads the new password from the first line of stdin and makes it the server's. Each can run
-/// again after it succeeded: the old password is tried first, then the new one. `None`: the server
-/// reads it from its environment at the start, so a restart is the whole change.
+/// Reads `<new password> <earlier attempts>...` from the first line of stdin and makes the new one
+/// the server's. To log in it tries the stored password, then the earlier attempts, then the new
+/// one: a rotation can run again, and after one whose end is unknown. `None`: the server reads it
+/// from its environment at the start, so a restart is the whole change.
 fn rotate_command(engine: DatabaseEngine) -> Option<String> {
     let mysql = |client: &str, password: &str| {
         format!(
-            "read -r NEW && {{ OLD=\"$NEW\"; MYSQL_PWD=\"${password}\" {client} -uroot -e \"SELECT 1\" \
-             >/dev/null 2>&1 && OLD=\"${password}\"; \
+            "read -r NEW EARLIER && {{ OLD=\"$NEW\"; for P in $EARLIER \"${password}\"; do \
+             MYSQL_PWD=\"$P\" {client} -uroot -e \"SELECT 1\" >/dev/null 2>&1 && OLD=\"$P\"; done; \
              printf \"ALTER USER IF EXISTS %s@%s IDENTIFIED BY %s, %s@%s IDENTIFIED BY %s;\\n\" \
              \"'root'\" \"'localhost'\" \"'$NEW'\" \"'root'\" \"'%'\" \"'$NEW'\" \
              | MYSQL_PWD=\"$OLD\" {client} -uroot; }}"
@@ -141,7 +146,7 @@ fn rotate_command(engine: DatabaseEngine) -> Option<String> {
     match engine {
         // The socket of the image trusts the container's user. The statement is kept out of the log.
         DatabaseEngine::Postgres => Some(
-            "read -r NEW && printf \"SET log_statement = %s; SET log_min_error_statement = %s; \
+            "read -r NEW EARLIER && printf \"SET log_statement = %s; SET log_min_error_statement = %s; \
              ALTER ROLE postgres PASSWORD %s;\\n\" \"'none'\" \"'panic'\" \"'$NEW'\" \
              | psql -XAtq -v ON_ERROR_STOP=1 -U postgres -d postgres"
                 .to_owned(),
@@ -149,10 +154,13 @@ fn rotate_command(engine: DatabaseEngine) -> Option<String> {
         DatabaseEngine::Mysql => Some(mysql("mysql", "MYSQL_ROOT_PASSWORD")),
         DatabaseEngine::Mariadb => Some(mysql("mariadb", "MARIADB_ROOT_PASSWORD")),
         DatabaseEngine::Mongodb => Some(
-            "read -r ENGINE_NEW && export ENGINE_NEW && HOME=/tmp mongosh --quiet --norc --nodb --eval '\
+            "read -r ENGINE_NEW ENGINE_EARLIER && export ENGINE_NEW ENGINE_EARLIER && \
+             HOME=/tmp mongosh --quiet --norc --nodb --eval '\
              db = connect(\"mongodb://127.0.0.1/admin\"); \
-             try { db.auth(\"root\", process.env.MONGO_INITDB_ROOT_PASSWORD) } \
-             catch (e) { db.auth(\"root\", process.env.ENGINE_NEW) } \
+             const tries = [process.env.MONGO_INITDB_ROOT_PASSWORD, \
+             ...process.env.ENGINE_EARLIER.split(\" \").filter(Boolean), process.env.ENGINE_NEW]; \
+             if (!tries.some(p => { try { return db.auth(\"root\", p) } catch (e) { return false } })) \
+             quit(1); \
              db.changeUserPassword(\"root\", process.env.ENGINE_NEW)'"
                 .to_owned(),
         ),
@@ -160,18 +168,29 @@ fn rotate_command(engine: DatabaseEngine) -> Option<String> {
     }
 }
 
-async fn rotate<R: Runtime>(ctx: &Ctx<'_, R>, job: &Claimed) -> Result<(), String> {
+async fn rotate<R: Runtime>(
+    ctx: &Ctx<'_, R>,
+    job: &Claimed,
+    sent: &mut bool,
+) -> Result<(), String> {
     let new = job.secret.as_deref().ok_or("no password")?;
-    // It goes into SQL between quotes.
-    if !new.bytes().all(|b| b.is_ascii_alphanumeric()) {
+    // They go into SQL between quotes and are split at spaces.
+    let plain = |p: &str| p.bytes().all(|b| b.is_ascii_alphanumeric());
+    if !plain(new) {
         return Err("the new password has characters that need quoting".into());
     }
     let (workload, database, container) = open(ctx, job).await?;
     if let Some(command) = rotate_command(database.engine) {
+        let mut line = new.to_owned();
+        for earlier in job.earlier.iter().filter(|p| plain(p)) {
+            line.push(' ');
+            line.push_str(earlier);
+        }
         let mut input = tempfile::tempfile().map_err(text)?;
-        writeln!(input, "{new}").and_then(|()| input.rewind()).map_err(text)?;
+        writeln!(input, "{line}").and_then(|()| input.rewind()).map_err(text)?;
         let input = Some(tokio::fs::File::from_std(input));
         let tag = format!("dbjob-{}", job.id);
+        *sent = true;
         let ran = ctx.runtime.pipe(&container, &command, &tag, TIMEOUT, input, None).await?;
         ended(ran).map_err(|error| format!("the password was not changed: {error}"))?;
     }

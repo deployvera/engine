@@ -164,7 +164,13 @@ pub(crate) fn open(workload: &str, name: &str, stored: &str) -> Result<String, S
 
 /// Every place a sealed value is stored: how to read (workload, name, stored text, row address)
 /// and how to write it back, encrypted and in clear text.
-const PLACES: [(&str, &str, &str); 7] = [
+const PLACES: [(&str, &str, &str); 8] = [
+    (
+        "SELECT workload_id, 'database_jobs.secret', secret, ctid::text FROM engine.database_jobs
+         WHERE secret IS NOT NULL",
+        "UPDATE engine.database_jobs SET secret = $1 WHERE ctid = $2::text::tid",
+        "UPDATE engine.database_jobs SET secret = $1 WHERE ctid = $2::text::tid",
+    ),
     (
         "SELECT workload_id, key, value, ctid::text FROM engine.workload_env",
         "UPDATE engine.workload_env SET value = $1 WHERE ctid = $2::text::tid",
@@ -218,7 +224,7 @@ pub async fn convert(client: &mut Client, encrypt: bool) -> Result<u64, String> 
     transaction
         .batch_execute(
             "LOCK TABLE engine.workload_env, engine.releases, engine.release_credentials,
-                 engine.env_set_vars, engine.notify_channels, engine.service_files
+                 engine.env_set_vars, engine.notify_channels, engine.service_files, engine.database_jobs
              IN SHARE ROW EXCLUSIVE MODE",
         )
         .await

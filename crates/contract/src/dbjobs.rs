@@ -12,6 +12,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use tokio_postgres::Client;
 
+/// Also in `secret::PLACES`.
 const SECRET: &str = "database_jobs.secret";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,10 +48,12 @@ pub struct Claimed {
     pub workload: String,
     pub uid: String,
     pub secret: Option<String>,
+    /// Rotate: passwords of earlier attempts that may be the server's one now.
+    pub earlier: Vec<String>,
 }
 
 /// Queues a job. `None`: one of this kind is queued or running for this database already.
-/// Finished rows of the same kind are removed.
+/// Finished rows of the same kind are removed, unless they keep a password.
 pub async fn request(
     client: &Client,
     workload: &Workload,
@@ -64,7 +67,7 @@ pub async fn request(
     client
         .execute(
             "DELETE FROM engine.database_jobs WHERE workload_uid = $1::text::uuid AND kind = $2
-                 AND status IN ('succeeded', 'failed')",
+                 AND status IN ('succeeded', 'failed') AND secret IS NULL",
             &[&workload.uid, &kind.name()],
         )
         .await?;
@@ -152,8 +155,9 @@ pub async fn stale_apps(client: &Client, database: &Workload) -> Result<Vec<Stri
     Ok(rows.iter().map(|row| row.get(0)).collect())
 }
 
-/// Marks every queued job `running` and returns it with its password opened. A new password
-/// waits while its database is in `busy` (being deployed, backed up or restored).
+/// Marks every queued job `running` and returns it with its passwords opened. A new password
+/// waits while its database is in `busy` (being deployed, backed up or restored). A job whose
+/// password cannot be opened fails on its own.
 pub async fn claim(client: &Client, busy: &HashSet<String>) -> Result<Vec<Claimed>, Error> {
     let busy: Vec<&String> = busy.iter().collect();
     let rows = client
@@ -164,34 +168,57 @@ pub async fn claim(client: &Client, busy: &HashSet<String>) -> Result<Vec<Claime
             &[&busy],
         )
         .await?;
-    rows.iter()
-        .map(|row| {
-            let workload: String = row.get(2);
-            let stored: Option<String> = row.get(4);
-            let secret = stored
-                .map(|stored| secret::open(&workload, SECRET, &stored))
-                .transpose()
-                .map_err(Error::Data)?;
-            let kind = if row.get::<_, &str>(1) == "rotate" { Kind::Rotate } else { Kind::Stats };
-            Ok(Claimed { id: row.get(0), kind, workload, uid: row.get(3), secret })
-        })
-        .collect()
+    let mut claimed = Vec::new();
+    for row in &rows {
+        let (id, workload): (i64, String) = (row.get(0), row.get(2));
+        let uid: String = row.get(3);
+        let stored: Option<String> = row.get(4);
+        let kind = if row.get::<_, &str>(1) == "rotate" { Kind::Rotate } else { Kind::Stats };
+        let secret = match stored.map(|s| secret::open(&workload, SECRET, &s)).transpose() {
+            Ok(secret) => secret,
+            Err(error) => {
+                finish(client, id, Err(error), true).await?;
+                continue;
+            }
+        };
+        let mut earlier = Vec::new();
+        if kind == Kind::Rotate {
+            let sql = "SELECT secret FROM engine.database_jobs
+                 WHERE workload_uid = $1::text::uuid AND kind = 'rotate' AND status = 'failed'
+                   AND secret IS NOT NULL ORDER BY id";
+            for row in client.query(sql, &[&uid]).await? {
+                // One that does not open is of no use as a candidate.
+                earlier.extend(secret::open(&workload, SECRET, row.get(0)).ok());
+            }
+        }
+        claimed.push(Claimed { id, kind, workload, uid, secret, earlier });
+    }
+    Ok(claimed)
 }
 
+/// `keep_secret`: the server may have taken the new password, so this may be its only copy. It is
+/// kept until a rotation of the database succeeds.
 pub async fn finish(
     client: &Client,
     id: i64,
     outcome: Result<Option<Stats>, String>,
+    keep_secret: bool,
 ) -> Result<(), Error> {
     let (status, result, error) = match outcome {
         Ok(stats) => ("succeeded", stats.and_then(|s| serde_json::to_value(s).ok()), None),
         Err(error) => ("failed", None, Some(error)),
     };
+    let done = status == "succeeded";
     client
         .execute(
-            "UPDATE engine.database_jobs SET status = $2, result = $3, error = $4, secret = NULL,
-                 finished_at = now() WHERE id = $1",
-            &[&id, &status, &result, &error],
+            "WITH job AS (
+                 UPDATE engine.database_jobs SET status = $2, result = $3, error = $4,
+                     secret = CASE WHEN $5 THEN secret END, finished_at = now()
+                 WHERE id = $1 RETURNING workload_uid, kind)
+             UPDATE engine.database_jobs o SET secret = NULL FROM job
+             WHERE $6 AND job.kind = 'rotate' AND o.kind = 'rotate'
+               AND o.workload_uid = job.workload_uid AND o.id <> $1",
+            &[&id, &status, &result, &error, &keep_secret, &done],
         )
         .await?;
     Ok(())
@@ -211,7 +238,32 @@ pub async fn recover(client: &Client) -> Result<(), Error> {
     Ok(())
 }
 
-/// Gives a database the lowest free VPN port (or keeps the one it has). `None`: no free port.
+/// The VPN port the running container of a database publishes (that of its live release).
+pub async fn published_vpn(client: &Client, workload_id: &str) -> Result<Option<u16>, Error> {
+    let sql = "SELECT v.port FROM engine.vpn_releases v
+         JOIN engine.workloads w ON w.current_release = v.release_id WHERE w.id = $1";
+    let row = client.query_opt(sql, &[&workload_id]).await?;
+    Ok(row.and_then(|row| u16::try_from(row.get::<_, i32>(0)).ok()))
+}
+
+/// Records what the container of a release publishes on the VPN address.
+pub async fn record_vpn(client: &Client, release: i64, port: Option<u16>) -> Result<(), Error> {
+    match port {
+        Some(port) => {
+            let sql = "INSERT INTO engine.vpn_releases (release_id, port) VALUES ($1, $2)
+                 ON CONFLICT (release_id) DO UPDATE SET port = excluded.port";
+            client.execute(sql, &[&release, &i32::from(port)]).await?;
+        }
+        None => {
+            let sql = "DELETE FROM engine.vpn_releases WHERE release_id = $1";
+            client.execute(sql, &[&release]).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Gives a database the lowest free VPN port (or keeps the one it has). A port is free when no
+/// workload asks for it and no live container publishes it. `None`: no free port.
 pub async fn open_vpn(client: &Client, workload_id: &str) -> Result<Option<u16>, Error> {
     let sql = "UPDATE engine.workloads w
          SET spec = jsonb_set(w.spec, '{vpn_port}', to_jsonb(chosen.port)),
@@ -220,7 +272,10 @@ pub async fn open_vpn(client: &Client, workload_id: &str) -> Result<Option<u16>,
                    (SELECT (spec ->> 'vpn_port')::int FROM engine.workloads WHERE id = $1),
                    (SELECT min(free) FROM generate_series($2::int, $3::int) free
                     WHERE NOT EXISTS (SELECT 1 FROM engine.workloads
-                                      WHERE spec ->> 'vpn_port' = free::text))) AS port) chosen
+                                      WHERE spec ->> 'vpn_port' = free::text)
+                      AND NOT EXISTS (SELECT 1 FROM engine.vpn_releases v
+                                      JOIN engine.workloads live ON live.current_release = v.release_id
+                                      WHERE v.port = free AND live.id <> $1))) AS port) chosen
          WHERE w.id = $1 AND chosen.port IS NOT NULL AND jsonb_typeof(w.spec -> 'database') = 'object'
          RETURNING chosen.port";
     let range = (i32::from(*VPN_PORTS.start()), i32::from(*VPN_PORTS.end()));

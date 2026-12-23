@@ -9,11 +9,11 @@
 
 mod volumes;
 
-use crate::runtime::{Exec, Instance, Runtime};
+use crate::runtime::{Exec, Instance, NETWORK, Runtime};
 use crate::sleep::start_and_check;
 use crate::swap::Probe;
 use crate::work::{Ctx, text};
-use crate::{disk, facts, stateful};
+use crate::{disk, facts, link, stateful};
 use contract::backups;
 use contract::cron::Cron;
 use contract::model::{Database, DatabaseEngine, Spec, Volume, Workload};
@@ -67,6 +67,8 @@ pub struct Restore {
     items: i64,
     /// Into the database the backup is of: a safety backup first, then its contents are replaced.
     in_place: bool,
+    /// The backup is an uploaded file, which may name roles this server never had.
+    uploaded: bool,
 }
 
 /// The workload a backup belongs to: a database, or else its volumes.
@@ -168,7 +170,8 @@ pub async fn start_queued(client: &Client, busy: &HashSet<String>) -> Result<Vec
                     OR (w.current_release IS NOT NULL AND w.replicas > 0))
              ORDER BY q.id LIMIT {ROOM} FOR UPDATE OF q SKIP LOCKED)
          RETURNING r.id, r.target_id, r.target_uid::text AS target_uid, b.id AS backup, b.workload_id, b.workload_uid::text AS uid,
-                   b.spec, b.bytes, b.sha256, b.items, r.in_place"
+                   b.spec, b.bytes, b.sha256, b.items, r.in_place,
+                   b.trigger"
     );
     let mut jobs = Vec::new();
     for row in client.query(&sql, &[&MAX_RUNNING, &busy]).await.map_err(text)? {
@@ -182,6 +185,7 @@ pub async fn start_queued(client: &Client, busy: &HashSet<String>) -> Result<Vec
             sha256: row.get("sha256"),
             items: row.get("items"),
             in_place: row.get("in_place"),
+            uploaded: row.get::<_, &str>("trigger") == "upload",
         }));
     }
     let sql = format!(
@@ -415,7 +419,7 @@ async fn retain<R: Runtime>(ctx: &Ctx<'_, R>, source: &Source) -> Result<(), Str
              JOIN engine.workloads w ON w.uid = b.workload_uid
              JOIN engine.backup_schedules s ON s.workload_id = w.id
              WHERE b.workload_uid = $1::text::uuid AND b.status = 'succeeded'
-               AND b.removed_at IS NULL AND b.trigger <> 'upload'
+               AND b.removed_at IS NULL AND b.trigger IN ('schedule', 'manual')
                AND NOT EXISTS (SELECT 1 FROM engine.database_restores r
                                WHERE r.backup_id = b.id AND r.status IN ('queued', 'running'))
              ORDER BY b.id DESC",
@@ -478,6 +482,10 @@ const COUNT_COLLECTIONS: &str = "db = connect(\"mongodb://127.0.0.1/admin\"); \
      if (![\"admin\", \"config\", \"local\"].includes(d.name)) \
      n += db.getSiblingDB(d.name).getCollectionNames() \
      .filter(name => !name.startsWith(\"system.\")).length; print(n)";
+
+/// Fails on a psql script with a `\connect` (or `\c`) line.
+const NO_CONNECT: &str =
+    r#"gzip -cdf | awk "/^\\\\(c|connect)[ \t]/ {found = 1} END {exit found}""#;
 
 /// Every MongoDB database but its own.
 const DROP_DATABASES: &str = "db = connect(\"mongodb://127.0.0.1/admin\"); \
@@ -582,6 +590,10 @@ struct Shell<'a, R> {
     container: String,
     tag: String,
     database: &'a Database,
+    /// PostgreSQL: the database of the server that is counted and loaded.
+    pg: &'a str,
+    /// PostgreSQL: owners and grants of the dump are loaded too.
+    owners: bool,
 }
 
 /// What the server's own tools found in a dump they read to the end.
@@ -623,7 +635,7 @@ impl<R: Runtime> Shell<'_, R> {
             DatabaseEngine::Mysql | DatabaseEngine::Mariadb => {
                 format!("{} -NBe \"{query}\"", mysql(self.database).0)
             }
-            _ => format!("psql -XAtq -U postgres -d postgres -c \"{query}\""),
+            _ => format!("psql -XAtq -U postgres -d {} -c \"{query}\"", self.pg),
         };
         Ok(self.ask(what, &command).await?.trim().to_owned())
     }
@@ -656,6 +668,12 @@ impl<R: Runtime> Shell<'_, R> {
                     "gzip -cdf | tail -n 20 | grep -c \"^-- PostgreSQL database dump complete\"";
                 self.feed(WHAT, file, bytes, &bash(read)).await.map_err(|_| {
                     "this is not a complete pg_dump file: it lacks the last line".to_owned()
+                })?;
+                // `\connect` would load past the database that was chosen for it.
+                self.feed(WHAT, file, bytes, &bash(NO_CONNECT)).await.map_err(|_| {
+                    "the file switches to another database (\\connect): make it with pg_dump of one \
+                     database, without -C"
+                        .to_owned()
                 })?;
                 "0".to_owned()
             }
@@ -719,14 +737,16 @@ impl<R: Runtime> Shell<'_, R> {
 
     /// Loads a checked dump into this (empty) server.
     async fn load(&self, file: &Path, bytes: u64) -> Result<(), String> {
+        let pg = self.pg;
         let command = match self.database.engine {
             // Stops at the first error: a dump that names roles this server lacks fails.
-            DatabaseEngine::Postgres if !is_custom_dump(file).await? => {
-                bash("gzip -cdf | psql -X -q -v ON_ERROR_STOP=1 -U postgres -d postgres >/dev/null")
-            }
-            // Owners and grants name roles the new server does not have.
+            DatabaseEngine::Postgres if !is_custom_dump(file).await? => bash(&format!(
+                "gzip -cdf | psql -X -q -v ON_ERROR_STOP=1 -U postgres -d {pg} >/dev/null"
+            )),
+            // Owners and grants name roles a new server does not have.
             DatabaseEngine::Postgres => {
-                "pg_restore --exit-on-error --no-owner --no-acl -U postgres -d postgres".to_owned()
+                let keep = if self.owners { "" } else { " --no-owner --no-acl" };
+                format!("pg_restore --exit-on-error{keep} -U postgres -d {pg}")
             }
             // `--binary-mode`: the client runs no commands of its own that a dump may hold.
             DatabaseEngine::Mysql | DatabaseEngine::Mariadb => {
@@ -754,14 +774,11 @@ impl<R: Runtime> Shell<'_, R> {
         self.feed("loading the dump", file, bytes, &command).await.map(|_| ())
     }
 
-    /// Empties the server before an in-place restore. Redis and Valkey need none: loading
-    /// replaces everything.
+    /// Empties the server before an in-place restore. PostgreSQL is not emptied: it loads beside
+    /// the live database ([`postgres_in_place`]). Redis and Valkey need none: loading replaces
+    /// everything.
     async fn wipe(&self) -> Result<(), String> {
-        const WHAT: &str = "emptying the database";
         let command = match self.database.engine {
-            DatabaseEngine::Postgres => "psql -XAtq -v ON_ERROR_STOP=1 -U postgres -d template1 \
-                 -c \"DROP DATABASE postgres WITH (FORCE)\" -c \"CREATE DATABASE postgres\""
-                .to_owned(),
             DatabaseEngine::Mysql | DatabaseEngine::Mariadb => format!(
                 "{} -e \"DROP DATABASE IF EXISTS app; CREATE DATABASE app\"",
                 mysql(self.database).0
@@ -769,10 +786,39 @@ impl<R: Runtime> Shell<'_, R> {
             DatabaseEngine::Mongodb => {
                 format!("HOME=/tmp mongosh --quiet --norc --nodb --eval '{DROP_DATABASES}'")
             }
-            DatabaseEngine::Redis | DatabaseEngine::Valkey => return Ok(()),
+            _ => return Ok(()),
         };
-        self.ask(WHAT, &command).await.map(|_| ())
+        self.run_long("emptying the database", &command).await
     }
+
+    /// [`Shell::ask`] for what takes long on a large database.
+    async fn run_long(&self, what: &str, command: &str) -> Result<(), String> {
+        let ran = self.runtime.exec(&self.container, command, &self.tag, TIMEOUT).await?;
+        ended(what, ran).map(|_| ())
+    }
+}
+
+/// The database an in-place restore of PostgreSQL loads into, and the name the live one gets for
+/// the moment between the swap and its removal.
+const PG_SCRATCH: &str = "engine_restore";
+const PG_PREVIOUS: &str = "engine_previous";
+
+/// Statements on the server itself, each `-c` in a transaction of its own.
+fn on_server(statements: &[String]) -> String {
+    let mut command = "psql -XAtq -v ON_ERROR_STOP=1 -U postgres -d template1".to_owned();
+    for statement in statements {
+        command.push_str(&format!(" -c \"{statement}\""));
+    }
+    command
+}
+
+fn drop_database(name: &str) -> String {
+    format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+}
+
+/// Both renames in one transaction: there is never a moment without the live database.
+pub fn swap_databases(live: &str, scratch: &str, previous: &str) -> String {
+    format!("ALTER DATABASE {live} RENAME TO {previous}; ALTER DATABASE {scratch} RENAME TO {live}")
 }
 
 // --- the two jobs -------------------------------------------------------------------------------
@@ -834,6 +880,8 @@ async fn back_up<R: Runtime>(ctx: &Ctx<'_, R>, backup: &Backup) -> Result<Good, 
         container: instance.id,
         tag: backup_tag(backup.id),
         database,
+        pg: "postgres",
+        owners: false,
     };
     let done = async {
         if let Some(reason) = too_full(dir, policy.min_free_bytes).await {
@@ -908,6 +956,8 @@ async fn fill<R: Runtime>(ctx: &Ctx<'_, R>, restore: &Restore) -> Result<i64, St
         container: instance.id.clone(),
         tag: restore_tag(restore.id),
         database,
+        pg: "postgres",
+        owners: false,
     };
     if !restore.in_place && shell.items().await? != 0 {
         return Err("the new database is not empty: nothing was restored".into());
@@ -915,41 +965,180 @@ async fn fill<R: Runtime>(ctx: &Ctx<'_, R>, restore: &Restore) -> Result<i64, St
     let contents = shell.check(&file, bytes).await?;
     let expected = contents.items.max(restore.items) - contents.volatile;
     if !restore.in_place {
-        return load(ctx, &shell, &target, instance, &file, bytes, expected).await;
+        let loaded = load(ctx, &shell, &target, instance, &file, bytes, expected);
+        return while_the_node_has_room(min, &shell, loaded).await;
     }
-    // Nothing is touched before what is there now is in a good backup of its own.
-    let safety = safety_backup(ctx, &restore.source).await?;
-    let loaded = async {
-        shell.wipe().await?;
-        load(ctx, &shell, &target, instance, &file, bytes, expected).await
+    // Nobody is connected, and nobody writes, from before the safety backup until the end.
+    let cut = async {
+        let _joining = link::JOINING.acquire().await.map_err(text)?;
+        ctx.runtime.cut_off(&instance.id).await
     }
     .await;
-    let Err(reason) = loaded else { return loaded };
+    let outcome = match cut {
+        Ok(()) => in_place(ctx, restore, &shell, &target, instance, &file, bytes, expected).await,
+        Err(error) => Err(format!("cannot take the database off its networks: {error}")),
+    };
+    match (outcome, reconnect(ctx, &restore.target, true).await) {
+        (outcome, Ok(())) => outcome,
+        (outcome, Err(error)) => {
+            let done = match outcome {
+                Ok(_) => "the restore is complete".to_owned(),
+                Err(reason) => reason,
+            };
+            Err(format!(
+                "{done}. The database could not be put back on its networks ({error}): restart it"
+            ))
+        }
+    }
+}
+
+/// Puts a database that was cut off back on its networks. It is stopped meanwhile and started
+/// again, which also publishes its ports again, and checked for health. Without `linked` only on
+/// the engine's own network, where no other container reaches it.
+async fn reconnect<R: Runtime>(ctx: &Ctx<'_, R>, id: &str, linked: bool) -> Result<(), String> {
+    let (target, instance) = attach(ctx, id, linked).await?;
+    let stopped = Instance { running: false, ..instance };
+    let timeout = Duration::from_secs(target.spec.health.timeout_seconds);
+    start_and_check(ctx.runtime, &stopped, &Probe::of(&target.spec), timeout).await.map(|_| ())
+}
+
+/// Stops the database and joins it to its networks.
+async fn attach<R: Runtime>(
+    ctx: &Ctx<'_, R>,
+    id: &str,
+    linked: bool,
+) -> Result<(Workload, Instance), String> {
+    let target =
+        store::get_workload(ctx.client, id).await.map_err(text)?.ok_or("it was deleted")?;
+    let instances = ctx.runtime.list().await?;
+    let instance = instances
+        .into_iter()
+        .find(|i| i.workload == id && Some(i.release) == target.current_release)
+        .ok_or("it has no container")?;
+    ctx.runtime.halt(&instance.id, stateful::grace(&target.spec)).await?;
+    let links = match linked {
+        true => link::attach(ctx, &target, &mut Vec::new(), &mut Vec::new()).await?,
+        false => Vec::new(),
+    };
+    for network in std::iter::once(NETWORK.to_owned()).chain(links) {
+        ctx.runtime.join(&instance.id, &network, id).await?;
+    }
+    Ok((target, instance))
+}
+
+/// Replaces the contents of a database that is off its networks, after a backup of them.
+#[allow(clippy::too_many_arguments)]
+async fn in_place<R: Runtime>(
+    ctx: &Ctx<'_, R>,
+    restore: &Restore,
+    shell: &Shell<'_, R>,
+    target: &Workload,
+    instance: Instance,
+    file: &Path,
+    bytes: u64,
+    expected: i64,
+) -> Result<i64, String> {
+    let dir = ctx.config.policy.backup_dir.as_deref().ok_or(NO_DIRECTORY)?;
+    let min = ctx.config.policy.min_free_bytes;
+    // Nothing is touched before what is there now is in a good backup of its own.
+    let safety = safety_backup(ctx, restore).await?;
+    if shell.database.engine == DatabaseEngine::Postgres {
+        let loaded = postgres_in_place(ctx, restore, shell, file, bytes, expected);
+        return loaded.await.map_err(|reason| {
+            format!(
+                "{reason}. The database was not touched (a backup taken just before is number \
+                 {safety})"
+            )
+        });
+    }
+    let loaded = async {
+        shell.wipe().await?;
+        let into = instance.clone();
+        load(ctx, shell, target, into, file, bytes, expected).await
+    };
+    let Err(reason) = while_the_node_has_room(min, shell, loaded).await else {
+        return shell.items().await;
+    };
     let back = async {
-        let (target, instance) = running(ctx, &restore.target, None).await?;
-        let shell = Shell {
-            runtime: ctx.runtime,
-            container: instance.id.clone(),
-            tag: restore_tag(restore.id),
-            database,
-        };
+        // Redis was started on its networks to load: off again, so nobody sees it half done.
+        {
+            let _joining = link::JOINING.acquire().await.map_err(text)?;
+            ctx.runtime.cut_off(&instance.id).await?;
+        }
         let file = restore.source.file(dir, safety)?;
         let (bytes, _) = blocking({
             let file = file.clone();
             move || hash(&file)
         })
         .await?;
+        let sql = "SELECT items FROM engine.database_backups WHERE id = $1";
+        let had: i64 = ctx.client.query_one(sql, &[&safety]).await.map_err(text)?.get(0);
+        // Keys may have expired since.
+        let redis = matches!(shell.database.engine, DatabaseEngine::Redis | DatabaseEngine::Valkey);
         shell.wipe().await?;
-        load(ctx, &shell, &target, instance, &file, bytes, 0).await
+        load(ctx, shell, target, instance.clone(), &file, bytes, if redis { 0 } else { had }).await
     }
     .await;
     Err(match back {
         Ok(_) => format!("{reason}. The database was put back as before (backup {safety})"),
         Err(second) => format!(
-            "{reason}. Putting it back failed too: {second}. What was there is in backup \
-             {safety}: restore it into a new database"
+            "{reason}. Putting it back failed too: {second}. The database may be half loaded; \
+             what was there is in backup {safety}"
         ),
     })
+}
+
+/// Loads into a second database of the same server and, once that is complete, renames it over the
+/// live one. The live database is only touched by the rename.
+async fn postgres_in_place<R: Runtime>(
+    ctx: &Ctx<'_, R>,
+    restore: &Restore,
+    shell: &Shell<'_, R>,
+    file: &Path,
+    bytes: u64,
+    expected: i64,
+) -> Result<i64, String> {
+    const WHAT: &str = "preparing the second database";
+    let scratch = Shell {
+        runtime: ctx.runtime,
+        container: shell.container.clone(),
+        tag: shell.tag.clone(),
+        database: shell.database,
+        pg: PG_SCRATCH,
+        owners: !restore.uploaded,
+    };
+    let fresh = [
+        drop_database(PG_SCRATCH),
+        drop_database(PG_PREVIOUS),
+        format!("CREATE DATABASE {PG_SCRATCH} TEMPLATE template0"),
+    ];
+    shell.run_long(WHAT, &on_server(&fresh)).await?;
+    let loaded = async {
+        let filled = async {
+            scratch.load(file, bytes).await?;
+            let found = scratch.items().await?;
+            if found < expected {
+                return Err(format!("{found} tables after the restore, the backup has {expected}"));
+            }
+            Ok(found)
+        };
+        let min = ctx.config.policy.min_free_bytes;
+        let found = while_the_node_has_room(min, &scratch, filled).await?;
+        let end = format!(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname IN \
+             ('postgres', '{PG_SCRATCH}') AND pid <> pg_backend_pid()"
+        );
+        let swap = swap_databases("postgres", PG_SCRATCH, PG_PREVIOUS);
+        shell.run_long("swapping the databases", &on_server(&[end, swap])).await?;
+        Ok(found)
+    }
+    .await;
+    // Whichever is not live now.
+    let left = [drop_database(PG_SCRATCH), drop_database(PG_PREVIOUS)];
+    if let Err(error) = shell.run_long("removing the other database", &on_server(&left)).await {
+        eprintln!("restore {}: {error}", restore.id);
+    }
+    loaded
 }
 
 /// Loads a checked file into the (empty) server and counts what arrived.
@@ -964,10 +1153,16 @@ async fn load<R: Runtime>(
 ) -> Result<i64, String> {
     shell.load(file, bytes).await?;
     if matches!(shell.database.engine, DatabaseEngine::Redis | DatabaseEngine::Valkey) {
+        // The server starts again from the new file. A database that was cut off gets the engine's
+        // network back while it is stopped (no start without a network), and its links at the end.
         ctx.runtime.halt(&instance.id, stateful::grace(&target.spec)).await?;
         let stopped = Instance { running: false, ..instance };
-        let timeout = Duration::from_secs(target.spec.health.timeout_seconds);
-        start_and_check(ctx.runtime, &stopped, &Probe::of(&target.spec), timeout).await?;
+        if ctx.client.query_opt(IN_PLACE_OF, &[&target.id]).await.map_err(text)?.is_some() {
+            reconnect(ctx, &target.id, false).await?;
+        } else {
+            let timeout = Duration::from_secs(target.spec.health.timeout_seconds);
+            start_and_check(ctx.runtime, &stopped, &Probe::of(&target.spec), timeout).await?;
+        }
     }
     let found = shell.items().await?;
     if found < least {
@@ -978,18 +1173,51 @@ async fn load<R: Runtime>(
     Ok(found)
 }
 
-/// An ordinary backup of `source`, made now, inside the restore that needs it.
-async fn safety_backup<R: Runtime>(ctx: &Ctx<'_, R>, source: &Source) -> Result<i64, String> {
+const IN_PLACE_OF: &str = "SELECT 1 FROM engine.database_restores
+     WHERE target_id = $1 AND in_place AND status = 'running'";
+
+/// `work` (a load into a volume on the Docker root), stopped when the disk falls below the floor.
+async fn while_the_node_has_room<R: Runtime, T>(
+    min: u64,
+    shell: &Shell<'_, R>,
+    work: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let full = async {
+        loop {
+            tokio::time::sleep(DISK_CHECK).await;
+            if min > 0 && disk::measure().await.is_some_and(|space| space.free < min) {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        done = work => done,
+        () = full => {
+            shell.runtime.kill_tagged(&shell.container, &shell.tag).await;
+            Err("stopped: the Docker root fell below ENGINE_MIN_FREE_GB".into())
+        }
+    }
+}
+
+/// A backup of the database being restored over, made now. Retention never removes it.
+async fn safety_backup<R: Runtime>(ctx: &Ctx<'_, R>, restore: &Restore) -> Result<i64, String> {
+    let source = &restore.source;
+    // The restore row names it from the start, so a restart in the middle can name it too.
     let row = ctx
         .client
         .query_opt(
-            "INSERT INTO engine.database_backups
-                 (workload_id, workload_uid, spec, trigger, status, started_at, note)
-             SELECT id, uid, spec, 'manual', 'running', now(), 'geri yükleme öncesi otomatik'
-             FROM engine.workloads WHERE uid = $1::text::uuid
-             ON CONFLICT (workload_uid) WHERE status IN ('queued', 'running') DO NOTHING
-             RETURNING id",
-            &[&source.uid],
+            "WITH made AS (
+                 INSERT INTO engine.database_backups
+                     (workload_id, workload_uid, spec, trigger, status, started_at)
+                 SELECT id, uid, spec, 'safety', 'running', now()
+                 FROM engine.workloads WHERE uid = $1::text::uuid
+                 ON CONFLICT (workload_uid) WHERE status IN ('queued', 'running') DO NOTHING
+                 RETURNING id),
+             named AS (
+                 UPDATE engine.database_restores r SET safety_backup = made.id FROM made
+                 WHERE r.id = $2)
+             SELECT id FROM made",
+            &[&source.uid, &restore.id],
         )
         .await
         .map_err(text)?
@@ -1005,14 +1233,6 @@ async fn safety_backup<R: Runtime>(ctx: &Ctx<'_, R>, source: &Source) -> Result<
     };
     let outcome = back_up(ctx, &backup).await;
     let failure = outcome.as_ref().err().cloned();
-    // `finish_backup` replaces the note; this one says why the row is there.
-    let outcome = outcome.map(|good| Good {
-        note: Some(match good.note {
-            Some(note) => format!("geri yükleme öncesi otomatik; {note}"),
-            None => "geri yükleme öncesi otomatik".to_owned(),
-        }),
-        ..good
-    });
     finish_backup(ctx, &backup, outcome).await?;
     match failure {
         None => Ok(backup.id),
@@ -1054,10 +1274,40 @@ pub async fn recover<R: Runtime>(ctx: &Ctx<'_, R>) -> Result<(), String> {
         ctx.runtime.remove_helper(&format!("engine-{}", backup_tag(id))).await;
         left.push((source.workload, backup_tag(id)));
     }
-    let sql = "UPDATE engine.database_restores SET status = 'failed', finished_at = now(),
-                   error = CASE WHEN in_place THEN $1 || ': the database may be half loaded; what \
-                       was there is in its newest backup' ELSE $1 END
-               WHERE status = 'running' RETURNING target_id, id";
+    // Back on their networks before the row says the restore is over: if that fails, the start
+    // fails and it is tried again. A deleted database or a lost container has nothing to join.
+    for row in ctx
+        .client
+        .query(
+            "SELECT target_id FROM engine.database_restores WHERE in_place AND status = 'running'",
+            &[],
+        )
+        .await
+        .map_err(text)?
+    {
+        let id: &str = row.get(0);
+        match attach(ctx, id, true).await {
+            Ok((_, instance)) => {
+                ctx.runtime.resume(&Instance { running: false, ..instance }).await?;
+            }
+            Err(error) if error == "it was deleted" || error == "it has no container" => {}
+            Err(error) => return Err(format!("cannot put {id} back on its networks: {error}")),
+        }
+    }
+    let sql = "UPDATE engine.database_restores r SET status = 'failed', finished_at = now(),
+                   error = CASE
+                       WHEN NOT r.in_place THEN $1
+                       WHEN b.status IS DISTINCT FROM 'succeeded'
+                           THEN $1 || ': nothing was changed'
+                       WHEN b.spec -> 'database' ->> 'engine' = 'postgres'
+                           THEN $1 || ': the database holds either what it had or the whole \
+                                restored backup; what it had is also in backup ' || b.id
+                       ELSE $1 || ': the database may be half loaded; what was there is in \
+                           backup ' || b.id
+                   END
+               FROM engine.database_restores q
+               LEFT JOIN engine.database_backups b ON b.id = q.safety_backup
+               WHERE q.id = r.id AND r.status = 'running' RETURNING r.target_id, r.id";
     for row in ctx.client.query(sql, &[&REASON]).await.map_err(text)? {
         ctx.runtime.remove_helper(&format!("engine-{}", restore_tag(row.get(1)))).await;
         left.push((row.get(0), restore_tag(row.get(1))));

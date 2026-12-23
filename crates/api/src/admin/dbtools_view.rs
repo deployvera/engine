@@ -20,7 +20,10 @@ pub struct General<'a> {
     pub stale: &'a [String],
     pub rotation: Option<(&'a str, Option<&'a str>)>,
     pub vpn: Option<IpAddr>,
+    /// Asked for (the spec).
     pub vpn_port: Option<u16>,
+    /// Published by the running container.
+    pub published: Option<u16>,
     /// `None`: not running. `Some(None)`: no answer in time.
     pub figures: Option<&'a Option<Result<Stats, String>>>,
     pub admin: bool,
@@ -60,7 +63,7 @@ fn connection(csrf: &str, shown: &General) -> String {
         ("Kullanıcı", mono(user)),
         ("Bağlantı adresi", mono(&database.url(id, HIDDEN))),
     ];
-    if let Some(vpn) = shown.vpn.zip(shown.vpn_port) {
+    if let Some(vpn) = shown.vpn.zip(shown.published) {
         rows.push(("VPN adresi", mono(&vpn_url(database, vpn, HIDDEN))));
     }
     rows.push(("Bağlı uygulamalar", if linked.is_empty() { "Yok".to_owned() } else { linked }));
@@ -158,7 +161,9 @@ fn database_restarts(database: &Database) -> bool {
 
 fn vpn(csrf: &str, shown: &General) -> String {
     let id = shown.id;
-    if !shown.admin || (shown.vpn.is_none() && shown.vpn_port.is_none()) {
+    if !shown.admin
+        || (shown.vpn.is_none() && shown.vpn_port.is_none() && shown.published.is_none())
+    {
         return String::new();
     }
     let on = shown.vpn_port.is_some();
@@ -182,12 +187,25 @@ fn vpn(csrf: &str, shown: &General) -> String {
             form(csrf, &format!("/workloads/{}/database/vpn", esc(id)), &inner)
         ),
     );
-    let state = match shown.vpn.zip(shown.vpn_port) {
-        Some((address, port)) => {
-            format!("{} {}", dot("ok", "Açık"), mono(&SocketAddr::new(address, port).to_string()))
+    // What the running container does, not only what was asked for.
+    let at = shown.published.map(|port| match shown.vpn {
+        Some(address) => mono(&SocketAddr::new(address, port).to_string()),
+        None => port.to_string(),
+    });
+    let state = match (at, shown.vpn_port) {
+        (Some(at), Some(port)) if shown.published == Some(port) => {
+            format!("{} {at}", dot("ok", "Açık"))
         }
-        None if on => dot("warn", "Açık görünüyor ama VPN adresi ayarlı değil"),
-        None => dot("mute", "Kapalı"),
+        (Some(at), Some(_)) => format!("{} {at}", dot("warn", "Yeni porta geçiyor, eskisi açık")),
+        (Some(at), None) => {
+            format!("{} {at}", dot("warn", "Kapatılıyor: şu an hâlâ açık. Sayfayı yenile"))
+        }
+        (None, Some(_)) => dot(
+            "warn",
+            "İstendi ama henüz açık değil. Birkaç saniye sonra yenile; öyle kalırsa VPN adresi \
+             sunucuda yok demektir",
+        ),
+        (None, None) => dot("mute", "Kapalı"),
     };
     card(
         "Bilgisayarından bağlan",
@@ -282,6 +300,7 @@ mod tests {
                 rotation: None,
                 vpn: Some(vpn),
                 vpn_port: None,
+                published: None,
                 figures: None,
                 admin: false,
                 deploy: false,
@@ -315,6 +334,7 @@ mod tests {
             rotation: None,
             vpn: None,
             vpn_port: None,
+            published: None,
             figures: Some(&figures_of),
             admin: false,
             deploy: false,

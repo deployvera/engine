@@ -54,6 +54,7 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
             "schema_version",
             "service_files",
             "task_runs",
+            "vpn_releases",
             "workload_env",
             "workload_env_sets",
             "workloads"
