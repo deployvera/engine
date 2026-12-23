@@ -113,6 +113,10 @@ pub fn check(id: &str, allowed: bool, needed: Scope, confirm: Confirm) -> Result
 /// Text of the green line after a successful redirect; unknown codes show nothing.
 pub fn notice(code: &str) -> Option<&'static str> {
     Some(match code {
+        "moved" => "Projesi kaydedildi.",
+        "tags" => "Etiketler kaydedildi.",
+        "cloned" => "Kopya oluşturuldu. Durmuş halde; hazır olunca yayınla.",
+        "cloned_deploy" => "Kopya oluşturuldu ve yayın sıraya alındı.",
         "created" => "Uygulama oluşturuldu. Çalışması için yayınla.",
         "database_created" => "Veritabanı oluşturuldu. Çalışması için yayınla.",
         "database_linked" => {

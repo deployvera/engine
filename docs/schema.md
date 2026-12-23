@@ -20,6 +20,7 @@ version are additive (new tables, new nullable or defaulted columns).
 | `engine.usage_samples` | CPU and memory in 5-minute buckets per workload, and for the server (`subject` empty); 7 days (contract 31) | controller | API |
 | `engine.routes` | Routing: host to ready upstreams (`address:port`); `workload_id` is set on routes the controller wrote | controller, or a client for static setups | edge |
 | `engine.releases` | One row per deploy attempt: status, image, log, error (contract 2); `kind`, `external`, `build_stats` for shadow builds (contract 6); claim, image and idempotency columns (contract 14) | client (queues), controller (progress) | client |
+| `engine.projects`, `engine.workload_projects` | The operator's projects and which workload is in which environment (contract 35) | API | API |
 | `engine.api_tokens` | Management API tokens: SHA-256 of the token, scopes, usage, revocation (contract 3) | API | API |
 | `engine.audit_log` | One row per state-changing or refused API call; no request bodies (contract 3) | API | API |
 | `engine.workload_env` | Environment variables of a workload; `scope` says runtime, build or both (contract 2, scope in 4) | client | controller |
@@ -340,3 +341,11 @@ added. `engine.notify_mutes(workload_id)`: nothing is queued for these. `engine.
 `recovered:` is the "düzeldi" message of the row named in its `ref`. 32 belongs to another branch.
 Older binaries ignore the new tables and column, so they accept expired tokens: revoke before a
 rollback.
+
+## Version 35: projects and environments
+
+`engine.projects(id, name)` and `engine.workload_projects(workload_id, project_id, environment)`:
+the operator's grouping in the admin UI, written and read by the API only. A project with a
+workload in it cannot be deleted; a deleted workload takes its row with it. They are tables and not
+`spec` fields so that an older binary still reads every workload. Older binaries ignore them. 34
+belongs to another branch.

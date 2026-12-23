@@ -4,8 +4,10 @@
 //! over data the handlers already fetched; every text goes through `esc`, and Coolify data only
 //! arrives allow-listed (see `coolify::pick`), so no secret can be drawn here.
 
+use super::bulk::Picks;
 use super::coolify::{Data, Item};
 use super::coolify_view::status_pill;
+use super::organize::query_value;
 use super::owners::Owner;
 use super::pages::{esc, source_line, state, state_look};
 use super::traffic::Report;
@@ -176,6 +178,8 @@ pub struct Filter {
     pub q: String,
     pub sort: String,
     pub desc: bool,
+    /// Exact tag (engine workloads).
+    pub tag: String,
 }
 
 fn haystack(row: &Row) -> String {
@@ -192,6 +196,7 @@ pub fn apply(mut rows: Vec<Row>, filter: &Filter) -> Vec<Row> {
             && (filter.customer.is_empty() || r.customer == filter.customer)
             && (filter.status.is_empty() || r.state == filter.status)
             && (q.is_empty() || haystack(r).contains(&q))
+            && (filter.tag.is_empty() || r.tags.contains(&filter.tag))
     });
     let key = |r: &Row| -> (String, u64) {
         match filter.sort.as_str() {
@@ -277,6 +282,7 @@ pub fn workloads_page(
     filter: &Filter,
     now: i64,
     traffic_on: bool,
+    bulk_form: Option<(&str, &Picks)>,
 ) -> String {
     let link = |col: &str, label: &str| {
         let desc = filter.sort == col && !filter.desc;
@@ -286,11 +292,12 @@ pub fn workloads_page(
             ""
         };
         format!(
-            "<th><a href=\"/workloads?customer={}&amp;kind={}&amp;status={}&amp;q={}&amp;sort={col}&amp;dir={}\">{label}{arrow}</a></th>",
+            "<th><a href=\"/workloads?customer={}&amp;kind={}&amp;status={}&amp;q={}&amp;tag={}&amp;sort={col}&amp;dir={}\">{label}{arrow}</a></th>",
             esc(&filter.customer),
             esc(&filter.kind),
             esc(&filter.status),
             esc(&filter.q),
+            query_value(&filter.tag),
             if desc { "desc" } else { "asc" }
         )
     };
@@ -310,7 +317,7 @@ pub fn workloads_page(
          <select name=\"customer\">{owners}</select>\
          <select name=\"kind\">{}{}{}{}{}</select><select name=\"status\">{}{}{}{}</select>\
          <input name=\"q\" value=\"{}\" maxlength=\"80\" placeholder=\"ad, alan adı, etiket, müşteri veya e-posta ara\">\
-         <input type=\"hidden\" name=\"sort\" value=\"{}\"><input type=\"hidden\" name=\"dir\" value=\"{}\">\
+         <input type=\"hidden\" name=\"tag\" value=\"{}\"><input type=\"hidden\" name=\"sort\" value=\"{}\"><input type=\"hidden\" name=\"dir\" value=\"{}\">\
          <button>Süz</button> <a class=\"btn\" href=\"/access\">Ziyaretçiler</a></form>",
         option("", "tüm türler", &filter.kind),
         option("engine", "motor", &filter.kind),
@@ -322,6 +329,7 @@ pub fn workloads_page(
         option("stopped", "durmuş", &filter.status),
         option("other", "diğer", &filter.status),
         esc(&filter.q),
+        esc(&filter.tag),
         esc(&filter.sort),
         if filter.desc { "desc" } else { "asc" },
     );
@@ -329,9 +337,11 @@ pub fn workloads_page(
         out.push_str(&empty("Eşleşen kayıt yok."));
         return out;
     }
+    let mut table = String::new();
     let _ = write!(
-        out,
-        "<table><tr>{}{}{}{}<th>Alan adları</th>{}{}</tr>",
+        table,
+        "<table><tr>{}{}{}{}{}<th>Alan adları</th>{}{}</tr>",
+        if bulk_form.is_some() { "<th></th>" } else { "" },
         link("name", "Ad"),
         link("kind", "Tür"),
         link("owner", "Sahibi"),
@@ -360,9 +370,13 @@ pub fn workloads_page(
         } else {
             String::new()
         };
+        let tick = bulk_form.map_or_else(String::new, |(_, picks)| {
+            let ours = if r.kind == "engine" { picks.checkbox(&r.name) } else { String::new() };
+            format!("<td>{ours}</td>")
+        });
         let _ = write!(
-            out,
-            "<tr><td><a class=\"mono nowrap\" href=\"{}\">{}</a>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"mono\">{domains}</td>\
+            table,
+            "<tr>{tick}<td><a class=\"mono nowrap\" href=\"{}\">{}</a>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"mono\">{domains}</td>\
              <td>{}</td>{traffic}</tr>",
             esc(&r.href),
             esc(&r.name),
@@ -373,7 +387,21 @@ pub fn workloads_page(
             deploy_cell(r.deploy.as_ref(), now),
         );
     }
-    out.push_str("</table>");
+    table.push_str("</table>");
+    match bulk_form {
+        Some((csrf, _)) => {
+            let all = format!(
+                "/workloads?customer={}&kind={}&status={}&q={}&tag={}&pick=all",
+                query_value(&filter.customer),
+                query_value(&filter.kind),
+                query_value(&filter.status),
+                query_value(&filter.q),
+                query_value(&filter.tag),
+            );
+            out.push_str(&super::bulk::wrap(csrf, &all, &table));
+        }
+        None => out.push_str(&table),
+    }
     out
 }
 
@@ -519,6 +547,7 @@ pub(super) mod tests {
                     q: q.into(),
                     sort: sort.into(),
                     desc,
+                    tag: String::new(),
                 },
             )
             .iter()
@@ -542,6 +571,7 @@ pub(super) mod tests {
             &Filter::default(),
             parse_utc("2026-12-21 12:00:00").unwrap(),
             true,
+            None,
         );
         assert!(
             html.contains("shop &lt;b&gt;")
@@ -560,7 +590,7 @@ pub(super) mod tests {
         };
         assert_eq!((only("DV-1"), only("DV-")), (1, 0));
         assert!(
-            !workloads_page(&all(), &BTreeSet::new(), &Filter::default(), 0, false)
+            !workloads_page(&all(), &BTreeSet::new(), &Filter::default(), 0, false, None)
                 .contains("İstek (24 saat)"),
             "blank when traffic is off"
         );

@@ -93,6 +93,9 @@ pub(super) fn typed<T: DeserializeOwned>(value: Value) -> Result<T, ApiError> {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct ActionForm {
+    /// The deploy's idempotency key; only the bulk actions set it.
+    #[serde(skip)]
+    client_request_id: Option<String>,
     confirm: String,
     git_ref: String,
     release: String,
@@ -100,6 +103,12 @@ pub struct ActionForm {
     same_as: String,
     /// Not empty: build without the cache.
     no_cache: String,
+}
+
+impl ActionForm {
+    pub(super) fn keyed(client_request_id: Option<String>) -> Self {
+        Self { client_request_id, ..Self::default() }
+    }
 }
 
 /// The commit of the release `which` (a number, or `live`) of a git workload; `None` where
@@ -121,7 +130,7 @@ async fn same_commit(admin: &Admin, id: &str, which: &str) -> Result<Option<Stri
     })
 }
 
-async fn run(
+pub(super) async fn run(
     admin: &Admin,
     me: &Signed,
     id: &str,
@@ -140,6 +149,9 @@ async fn run(
             let mut body = json!({ "no_cache": !form.no_cache.is_empty() });
             if !git_ref.is_empty() {
                 body["ref"] = git_ref.into();
+            }
+            if let Some(key) = &form.client_request_id {
+                body["client_request_id"] = key.as_str().into();
             }
             let body = Some(Json(typed(body)?));
             lifecycle::deploy(State(app), Extension(actor), id, body).await.map(|_| ())
