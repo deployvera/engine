@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
-//! Backups of managed databases and restores into new ones (docs/databases.md).
+//! Backups of managed databases and restores into new ones (docs/databases.md); the volumes of
+//! ordinary workloads are in [`volumes`], under the same records.
 //!
 //! A backup is dumped by the database's own client inside its container, streamed to a `.partial`
 //! file, read back in full by the server's own tools, then synced, renamed and recorded. A restore
 //! only ever writes into the database that was created for it. File names are made from the ids in
 //! the record, so nothing a client sends becomes a path.
+
+mod volumes;
 
 use crate::runtime::{Exec, Instance, Runtime};
 use crate::sleep::start_and_check;
@@ -12,7 +15,7 @@ use crate::swap::Probe;
 use crate::work::{Ctx, text};
 use crate::{disk, facts, stateful};
 use contract::cron::Cron;
-use contract::model::{Database, DatabaseEngine, Spec, Workload, valid_workload_id};
+use contract::model::{Database, DatabaseEngine, Spec, Volume, Workload, valid_workload_id};
 use contract::store;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -55,6 +58,7 @@ pub struct Backup {
 pub struct Restore {
     id: i64,
     target: String,
+    target_uid: String,
     backup: i64,
     source: Source,
     bytes: i64,
@@ -62,12 +66,13 @@ pub struct Restore {
     items: i64,
 }
 
-/// The database a backup belongs to.
+/// The workload a backup belongs to: a database, or else its volumes.
 #[derive(Debug)]
 struct Source {
     workload: String,
     uid: String,
-    database: Database,
+    database: Option<Database>,
+    volumes: Vec<Volume>,
 }
 
 impl Job {
@@ -116,7 +121,8 @@ fn source(row: &tokio_postgres::Row) -> Result<Source, String> {
     Ok(Source {
         workload: row.get("workload_id"),
         uid: row.get("uid"),
-        database: spec.database.ok_or("not a managed database")?,
+        database: spec.database,
+        volumes: spec.volumes,
     })
 }
 
@@ -126,7 +132,8 @@ const ROOM: &str = "(SELECT greatest($1
          - (SELECT count(*) FROM engine.database_restores WHERE status = 'running'), 0))";
 
 /// Marks as many queued backups and restores `running` as the node has room for. A restore waits
-/// until its new database is live and nothing else (`busy`) works on it.
+/// until its new database is live (volumes are filled into a stopped workload) and nothing else
+/// (`busy`) works on the target.
 pub async fn start_queued(client: &Client, busy: &HashSet<String>) -> Result<Vec<Job>, String> {
     client
         .execute(
@@ -140,7 +147,8 @@ pub async fn start_queued(client: &Client, busy: &HashSet<String>) -> Result<Vec
                                 WHERE workload_id = w.id ORDER BY id DESC LIMIT 1) last ON true
              WHERE q.id = r.id AND r.status = 'queued'
                AND (w.id IS NULL
-                    OR (w.current_release IS NULL AND last.status IN ('failed', 'cancelled')))",
+                    OR (jsonb_typeof(w.spec->'database') = 'object'
+                        AND w.current_release IS NULL AND last.status IN ('failed', 'cancelled')))",
             &[],
         )
         .await
@@ -152,10 +160,11 @@ pub async fn start_queued(client: &Client, busy: &HashSet<String>) -> Result<Vec
          WHERE b.id = r.backup_id AND r.id IN (
              SELECT q.id FROM engine.database_restores q
              JOIN engine.workloads w ON w.uid = q.target_uid
-             WHERE q.status = 'queued' AND w.current_release IS NOT NULL AND w.replicas > 0
-               AND w.id <> ALL ($2)
+             WHERE q.status = 'queued' AND w.id <> ALL ($2)
+               AND (NOT coalesce(jsonb_typeof(w.spec->'database') = 'object', false)
+                    OR (w.current_release IS NOT NULL AND w.replicas > 0))
              ORDER BY q.id LIMIT {ROOM} FOR UPDATE OF q SKIP LOCKED)
-         RETURNING r.id, r.target_id, b.id AS backup, b.workload_id, b.workload_uid::text AS uid,
+         RETURNING r.id, r.target_id, r.target_uid::text AS target_uid, b.id AS backup, b.workload_id, b.workload_uid::text AS uid,
                    b.spec, b.bytes, b.sha256, b.items"
     );
     let mut jobs = Vec::new();
@@ -163,6 +172,7 @@ pub async fn start_queued(client: &Client, busy: &HashSet<String>) -> Result<Vec
         jobs.push(Job::Restore(Restore {
             id: row.get("id"),
             target: row.get("target_id"),
+            target_uid: row.get("target_uid"),
             backup: row.get("backup"),
             source: source(&row)?,
             bytes: row.get("bytes"),
@@ -312,11 +322,12 @@ impl Source {
     }
 
     fn file(&self, dir: &Path, backup: i64) -> Result<PathBuf, String> {
-        let extension = match self.database.engine {
-            DatabaseEngine::Postgres => "dump",
-            DatabaseEngine::Redis | DatabaseEngine::Valkey => "rdb",
-            DatabaseEngine::Mysql | DatabaseEngine::Mariadb => "sql.gz",
-            DatabaseEngine::Mongodb => "archive.gz",
+        let extension = match self.database.as_ref().map(|database| database.engine) {
+            None => "tar.gz",
+            Some(DatabaseEngine::Postgres) => "dump",
+            Some(DatabaseEngine::Redis | DatabaseEngine::Valkey) => "rdb",
+            Some(DatabaseEngine::Mysql | DatabaseEngine::Mariadb) => "sql.gz",
+            Some(DatabaseEngine::Mongodb) => "archive.gz",
         };
         Ok(self.folder(dir)?.join(format!("{backup}.{extension}")))
     }
@@ -766,6 +777,9 @@ async fn back_up<R: Runtime>(ctx: &Ctx<'_, R>, backup: &Backup) -> Result<Good, 
     let policy = &ctx.config.policy;
     let dir = policy.backup_dir.as_deref().ok_or(NO_DIRECTORY)?;
     let source = &backup.source;
+    let Some(database) = &source.database else {
+        return volumes::back_up(ctx, backup.id, source).await;
+    };
     let (_, instance) = running(ctx, &source.workload, Some(&source.uid)).await?;
     let file = source.file(dir, backup.id)?;
     let partial = partial(&file);
@@ -777,7 +791,7 @@ async fn back_up<R: Runtime>(ctx: &Ctx<'_, R>, backup: &Backup) -> Result<Good, 
         runtime: ctx.runtime,
         container: instance.id,
         tag: backup_tag(backup.id),
-        database: &source.database,
+        database,
     };
     let done = async {
         if let Some(reason) = too_full(dir, policy.min_free_bytes).await {
@@ -829,6 +843,9 @@ async fn dump<R: Runtime>(
 
 /// Fills the new database and returns how many tables, collections or keys it holds afterwards.
 async fn fill<R: Runtime>(ctx: &Ctx<'_, R>, restore: &Restore) -> Result<i64, String> {
+    let Some(database) = &restore.source.database else {
+        return volumes::fill(ctx, restore).await;
+    };
     let dir = ctx.config.policy.backup_dir.as_deref().ok_or(NO_DIRECTORY)?;
     let file = restore.source.file(dir, restore.backup)?;
     let path = file.clone();
@@ -841,14 +858,14 @@ async fn fill<R: Runtime>(ctx: &Ctx<'_, R>, restore: &Restore) -> Result<i64, St
         return Err("too little free space on the Docker root (ENGINE_MIN_FREE_GB)".into());
     }
     let (target, instance) = running(ctx, &restore.target, None).await?;
-    if target.spec.database.as_ref() != Some(&restore.source.database) {
+    if target.spec.database.as_ref() != Some(database) {
         return Err("the new database has another engine or version".into());
     }
     let shell = Shell {
         runtime: ctx.runtime,
         container: instance.id.clone(),
         tag: restore_tag(restore.id),
-        database: &restore.source.database,
+        database,
     };
     if shell.items().await? != 0 {
         return Err("the new database is not empty: nothing was restored".into());
@@ -902,11 +919,13 @@ pub async fn recover<R: Runtime>(ctx: &Ctx<'_, R>) -> Result<(), String> {
                 }
             }
         }
+        ctx.runtime.remove_helper(&format!("engine-{}", backup_tag(id))).await;
         left.push((source.workload, backup_tag(id)));
     }
     let sql = "UPDATE engine.database_restores SET status = 'failed', finished_at = now(),
                    error = $1 WHERE status = 'running' RETURNING target_id, id";
     for row in ctx.client.query(sql, &[&REASON]).await.map_err(text)? {
+        ctx.runtime.remove_helper(&format!("engine-{}", restore_tag(row.get(1)))).await;
         left.push((row.get(0), restore_tag(row.get(1))));
     }
     if left.is_empty() {

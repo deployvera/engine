@@ -11,7 +11,7 @@ use tokio_postgres::Client;
 pub const EVENTS: [(&str, &str, bool, i32); 6] = [
     ("deploy_failed", "Yayın başarısız", true, 10),
     ("deploy_succeeded", "Yayın başarılı", false, 1),
-    ("backup", "Veritabanı yedeği başarısız veya gecikti", true, 60),
+    ("backup", "Yedek başarısız veya gecikti", true, 60),
     ("task_failed", "Zamanlanmış görev başarısız", true, 60),
     ("disk_low", "Diskte yer azaldı", true, 360),
     ("unhealthy", "Yayındaki uygulama çöktü veya sağlıksız", true, 60),

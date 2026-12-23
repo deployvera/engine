@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
-//! Backups of managed databases and restores into new ones, as a client sees them (contract 21).
+//! Backups of managed databases and of workload volumes, and their restores, as a client sees them
+//! (contract 21). The same tables hold both; a row's `spec` says which it is.
 //! The controller does the work; its queries are in the controller crate.
 
 use crate::WORK_CHANNEL;
@@ -19,6 +20,11 @@ fn enabled() -> bool {
 
 fn default_keep() -> i32 {
     7
+}
+
+/// A workload whose volumes are backed up: one container, no database (a database is dumped).
+pub fn backs_up_volumes(spec: &Spec) -> bool {
+    spec.database.is_none() && spec.compose.is_none() && !spec.volumes.is_empty()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,7 +55,7 @@ pub struct Backup {
     pub trigger: String,
     /// `queued`, `running`, `succeeded` or `failed`.
     pub status: String,
-    /// `spec.database.engine`.
+    /// `spec.database.engine`, or `volumes`.
     pub engine: String,
     pub version: String,
     pub requested_at: String,
@@ -59,7 +65,7 @@ pub struct Backup {
     pub bytes: Option<i64>,
     pub sha256: Option<String>,
     /// Tables (Postgres, MySQL, MariaDB), collections and views (MongoDB) or keys (Redis, Valkey)
-    /// in the file.
+    /// in the file; files (and hard links) of a volume backup.
     pub items: Option<i64>,
     /// What the backup does not hold, if anything.
     pub note: Option<String>,
@@ -74,9 +80,9 @@ pub struct Backup {
 pub struct Restore {
     pub id: i64,
     pub backup: i64,
-    /// The database the backup was taken from.
+    /// The workload the backup was taken from.
     pub source: String,
-    /// The new database.
+    /// The new database, or the workload whose empty volumes were filled.
     pub target: String,
     pub status: String,
     pub requested_at: String,
@@ -115,8 +121,9 @@ fn times() -> String {
 
 fn backup_columns() -> String {
     format!(
-        "t.id, t.trigger, t.status, t.spec->'database'->>'engine' AS engine,
-         t.spec->'database'->>'version' AS version, {}, t.bytes, t.sha256, t.items, t.note,
+        "t.id, t.trigger, t.status,
+         coalesce(t.spec->'database'->>'engine', 'volumes') AS engine,
+         coalesce(t.spec->'database'->>'version', '') AS version, {}, t.bytes, t.sha256, t.items, t.note,
          t.error, {} AS removed_at,
          NOT EXISTS (SELECT 1 FROM engine.workloads w WHERE w.uid = t.workload_uid)
              AND EXISTS (SELECT 1 FROM engine.workloads w WHERE w.id = t.workload_id)
@@ -240,13 +247,14 @@ pub async fn backup(
     Ok(Some((to_backup(&row), spec)))
 }
 
-/// Queues a backup now. `None`: no such database. A unique violation: one is queued or running.
+/// Queues a backup now. `None`: no such workload with a database or volumes. A unique violation: one is queued or running.
 pub async fn request_backup(client: &Client, workload_id: &str) -> Result<Option<Backup>, Error> {
     let sql = format!(
         "WITH t AS (
              INSERT INTO engine.database_backups (workload_id, workload_uid, spec, trigger, status)
              SELECT id, uid, spec, 'manual', 'queued' FROM engine.workloads
-             WHERE id = $1 AND jsonb_typeof(spec->'database') = 'object'
+             WHERE id = $1 AND (jsonb_typeof(spec->'database') = 'object'
+                 OR (spec->'volumes'->0 IS NOT NULL AND spec->'compose' IS NULL))
              RETURNING *)
          SELECT {}, pg_notify('{WORK_CHANNEL}', '') FROM t",
         backup_columns()
@@ -254,7 +262,8 @@ pub async fn request_backup(client: &Client, workload_id: &str) -> Result<Option
     Ok(client.query_opt(&sql, &[&workload_id]).await?.as_ref().map(to_backup))
 }
 
-/// Queues the restore of a good backup into `target`, a database made for it. `None`: the backup
+/// Queues the restore of a good backup into `target`: a database made for it, or a stopped
+/// workload with empty volumes. A unique violation: `target` was filled (or tried) before. `None`: the backup
 /// is not good (any more).
 pub async fn request_restore(
     client: &Client,
@@ -286,7 +295,7 @@ pub async fn restore_into(client: &Client, target: &Workload) -> Result<Option<R
     Ok(client.query_opt(&sql, &[&target.uid]).await?.as_ref().map(to_restore))
 }
 
-/// Enabled schedules of running databases whose last backup failed, or whose last good one is
+/// Enabled schedules of running workloads whose last backup failed, or whose last good one is
 /// older than two intervals.
 pub async fn problems(client: &Client) -> Result<Vec<Problem>, Error> {
     let sql = format!(

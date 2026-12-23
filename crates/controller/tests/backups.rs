@@ -4,11 +4,11 @@
 //! retention and the restart. The round trip through real databases is in `databases.rs`.
 
 use contract::backups::{self, Schedule};
-use contract::model::{Database, DatabaseEngine, Source, Spec, Workload};
+use contract::model::{Database, DatabaseEngine, Source, Spec, Volume, Workload};
 use contract::store::{self, NewWorkload};
 use controller::backups as jobs;
 use controller::config::{Config, Policy};
-use controller::runtime::{ContainerSpec, Exec, Instance, Runtime};
+use controller::runtime::{ContainerSpec, Exec, Helper, Instance, Runtime};
 use controller::work::Ctx;
 use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
@@ -38,6 +38,11 @@ struct Fake {
     /// Everything that was run in a container.
     commands: Mutex<Vec<String>>,
     killed: Mutex<Vec<(String, String)>>,
+    /// Helpers started for volumes, and the names removed.
+    helpers: Mutex<Vec<Helper>>,
+    removed: Mutex<Vec<String>>,
+    /// The target volumes of a restore hold something.
+    occupied: Mutex<bool>,
 }
 
 fn exec(exit: i64, output: &str) -> Result<Exec, String> {
@@ -63,6 +68,13 @@ impl Runtime for Fake {
     async fn log_tail(&self, _id: &str, _lines: usize) -> String {
         String::new()
     }
+    async fn start_helper(&self, helper: &Helper) -> Result<String, String> {
+        self.helpers.lock().unwrap().push(helper.clone());
+        Ok(helper.name.clone())
+    }
+    async fn remove_helper(&self, name: &str) {
+        self.removed.lock().unwrap().push(name.to_owned());
+    }
     async fn exec(
         &self,
         id: &str,
@@ -71,6 +83,13 @@ impl Runtime for Fake {
         _timeout: Duration,
     ) -> Result<Exec, String> {
         self.commands.lock().unwrap().push(command.to_owned());
+        if command.starts_with("find /v") {
+            let found = if *self.occupied.lock().unwrap() { "/v/data/x\n" } else { "" };
+            return exec(0, found);
+        }
+        if command.contains("find /v") {
+            return exec(0, "2\n");
+        }
         if command.contains("pg_database") || command.contains("information_schema.schemata") {
             return exec(0, "\n");
         }
@@ -89,7 +108,8 @@ impl Runtime for Fake {
     ) -> Result<Exec, String> {
         self.commands.lock().unwrap().push(command.to_owned());
         if let Some(mut output) = output {
-            let dumps = ["pg_dump -Fc", "mysqldump --", "mariadb-dump --", "mongodump --"];
+            let dumps =
+                ["pg_dump -Fc", "mysqldump --", "mariadb-dump --", "mongodump --", "tar -C /v -cf"];
             assert!(dumps.iter().any(|dump| command.contains(dump)), "{command}");
             let text = self.dump.lock().unwrap().clone();
             output.write_all(text.as_bytes()).await.unwrap();
@@ -99,6 +119,16 @@ impl Runtime for Fake {
         let mut text = String::new();
         input.unwrap().read_to_string(&mut text).await.unwrap();
         let unreadable = i64::from(*self.unreadable.lock().unwrap());
+        if command.contains("tar -tf -") {
+            return exec(unreadable, "tar: Unexpected EOF in archive");
+        }
+        if command.contains("tar -tvf -") {
+            return exec(0, "2 12");
+        }
+        if command.contains("tar -C /v -xpf") {
+            self.loaded.lock().unwrap().push((id.to_owned(), text));
+            return exec(0, "");
+        }
         // SQL is read and counted in one go.
         if command.contains("awk \"") {
             return exec(unreadable, "3\n");
@@ -550,4 +580,70 @@ async fn mysql_mariadb_and_mongodb_are_dumped_read_back_and_loaded_with_their_ow
         *bench.fake.unreadable.lock().unwrap() = false;
         assert_eq!(files(&bench.folder(&source)).len(), 1);
     }
+}
+
+impl Bench {
+    /// An ordinary workload with one volume, `replicas` copies of it wanted.
+    async fn with_volume(&self, id: &str, replicas: i32) -> Workload {
+        let volume = Volume { name: "data".into(), path: "/data".into() };
+        let new = NewWorkload {
+            id: id.into(),
+            source: Some(Source::Image { image: "nginx".into() }),
+            port: Some(80),
+            hosts: vec![],
+            spec: Spec { volumes: vec![volume], ..Spec::default() },
+            replicas,
+            node_id: None,
+        };
+        store::create_workload(&self.client, &new).await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn volumes_are_archived_by_a_reading_helper_and_restored_only_into_a_stopped_empty_one() {
+    let Some(bench) = bench("volumes").await else { return };
+    let app = bench.with_volume("shop", 1).await;
+    backups::put_schedule(&bench.client, "shop", &every_minute(1)).await.unwrap();
+
+    // The schedule and "now" take the same path; no container of the app is needed.
+    assert!(jobs::claim_tick(&bench.client, "shop", 100).await.unwrap());
+    assert_eq!(bench.work().await, 1);
+    let first = backups::backups(&bench.client, "shop").await.unwrap().remove(0);
+    assert_eq!((first.status.as_str(), first.engine.as_str()), ("succeeded", "volumes"));
+    assert_eq!((first.items, first.bytes), (Some(2), Some(DUMP.len() as i64)), "{first:?}");
+    let folder = bench.folder(&app);
+    assert_eq!(files(&folder), [format!("{}.tar.gz", first.id)]);
+    let helper = bench.fake.helpers.lock().unwrap().last().unwrap().clone();
+    assert_eq!((helper.write, helper.uid.as_str()), (false, app.uid.as_str()));
+    assert_eq!(helper.volumes, [("engine_shop_data".to_owned(), "data".to_owned())]);
+    assert_eq!(*bench.fake.removed.lock().unwrap(), [helper.name]);
+
+    // Retention, and nothing is left of one that cannot be read back.
+    let good = bench.back_up("shop").await;
+    assert_eq!(files(&folder), [format!("{}.tar.gz", good.id)]);
+    *bench.fake.unreadable.lock().unwrap() = true;
+    assert_eq!(bench.back_up("shop").await.status, "failed");
+    *bench.fake.unreadable.lock().unwrap() = false;
+    assert_eq!(files(&folder), [format!("{}.tar.gz", good.id)]);
+
+    let restore = async |target: &Workload| {
+        backups::request_restore(&bench.client, good.id, target).await.unwrap().unwrap();
+        assert_eq!(bench.work().await, 1);
+        backups::restore_into(&bench.client, target).await.unwrap().unwrap()
+    };
+    let running = bench.with_volume("up", 1).await;
+    assert!(restore(&running).await.error.unwrap().contains("stopped"));
+    let full = bench.with_volume("full", 0).await;
+    *bench.fake.occupied.lock().unwrap() = true;
+    assert!(restore(&full).await.error.unwrap().contains("not empty"));
+    *bench.fake.occupied.lock().unwrap() = false;
+    assert!(bench.fake.loaded.lock().unwrap().is_empty());
+
+    let new = bench.with_volume("new", 0).await;
+    let done = restore(&new).await;
+    assert_eq!((done.status.as_str(), done.items), ("succeeded", Some(2)), "{done:?}");
+    let helper = bench.fake.helpers.lock().unwrap().last().unwrap().clone();
+    assert!(helper.write);
+    assert_eq!(helper.volumes, [("engine_new_data".to_owned(), "data".to_owned())]);
+    assert_eq!(bench.fake.loaded.lock().unwrap().last().unwrap().1, DUMP);
 }
