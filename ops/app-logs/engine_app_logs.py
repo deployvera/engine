@@ -2,20 +2,23 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 """Read access to the collected container logs for engine-api (docs/admin-ui.md, "Çalışma kaydı").
 
-systemd starts one process per connection of /run/engine-app-logs.sock: one JSON line in, one JSON
-document out. The installed collector (app_logs.py) owns the files; this only reads through it.
+Listens on /run/engine-app-logs.sock, which systemd opens and hands over with the first connection:
+one JSON line in, one JSON document out, each connection in a process of its own. Ends after
+IDLE_SECS without one. (A unit per connection cost 1.8 s of CPU each: systemd sets the sandbox up
+again, over every mount of the Docker host.) The installed collector (app_logs.py) owns the files; this only reads through it.
 Log text is never written to stderr (the journal): a failure is a short code.
 
   {"action": "days", "app": KEY, "before"?: DAY}
   {"action": "tail", "app": KEY, "day"?: DAY, "container"?: NAME, "before"?: DAY}
   {"action": "read", "app": KEY, "day": DAY, "container"?: NAME, "cursor"?: TEXT, "before"?: DAY}
 """
-import collections, datetime, gzip, importlib.util, json, os, signal, subprocess, sys
+import collections, datetime, gzip, importlib.util, json, os, signal, socket, subprocess, sys
 
 MODULE = os.environ.get('APP_LOG_MODULE', '/usr/local/lib/deployvera/app_logs.py')
 EPOCH = '1970-01-01T00:00:00Z'
 REQUEST_BYTES = 4096
 REQUEST_SECS, WORK_SECS = 5, 60
+AT_ONCE, IDLE_SECS = 4, 300
 TAIL_LINES, TAIL_BYTES = 1000, 512 * 1024
 BLOCK = 64 * 1024
 LINE_BYTES = 256 * 1024  # Docker cuts lines at 16 KiB; anything longer than this is skipped
@@ -207,5 +210,37 @@ def main():
     sys.stdout.buffer.flush()
 
 
+def serve(listener):
+    listener.settimeout(IDLE_SECS)
+    children = set()
+    while True:
+        try:
+            connection, _ = listener.accept()
+        except TimeoutError:
+            break
+        while children:  # collect the finished ones; wait for one only when all places are taken
+            done, _ = os.waitpid(-1, 0 if len(children) >= AT_ONCE else os.WNOHANG)
+            if not done:
+                break
+            children.discard(done)
+        child = os.fork()
+        if not child:
+            try:
+                listener.close()
+                os.dup2(connection.fileno(), 0)
+                os.dup2(connection.fileno(), 1)
+                connection.close()
+                main()
+            finally:
+                os._exit(0)
+        connection.close()
+        children.add(child)
+    for child in children:
+        os.waitpid(child, 0)
+
+
 if __name__ == '__main__':
-    main()
+    if os.environ.get('LISTEN_PID') == str(os.getpid()):
+        serve(socket.socket(fileno=3))
+    else:
+        main()

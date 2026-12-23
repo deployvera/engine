@@ -92,6 +92,30 @@ class Reader(unittest.TestCase):
                         {'action': 'read', 'app': APP}, {'action': 'tail', 'app': APP, 'container': 'a/b'}):
             self.assertEqual(self.ask(request), {'error': 'bad_request'}, request)
 
+    def test_one_process_serves_connection_after_connection(self):
+        path = os.path.join(self.dir.name, 's')
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(path)
+            listener.listen()
+            start = 'exec 3<&0 0</dev/null; LISTEN_PID=$$ exec "$0" -I "$1"'
+            process = subprocess.Popen(['bash', '-c', start, sys.executable, os.path.join(HERE, 'engine_app_logs.py')],
+                                       stdin=listener, env={**os.environ, 'APP_LOG_DIR': self.root, 'APP_LOG_MODULE': MODULE})
+        silent = socket.socket(socket.AF_UNIX)  # holds a place without asking
+        silent.connect(path)
+        try:
+            for request in [{'action': 'days', 'app': APP}, {'action': 'rm', 'app': APP}] * 4:
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(20)
+                    client.connect(path)
+                    client.sendall(json.dumps(request).encode() + b'\n')
+                    answer = json.loads(b''.join(iter(lambda: client.recv(65536), b'')))
+                self.assertEqual('days' in answer, request['action'] == 'days')
+            self.assertIsNone(process.poll())
+        finally:
+            silent.close()
+            process.kill()
+            process.wait()
+
 
 if __name__ == '__main__':
     unittest.main()

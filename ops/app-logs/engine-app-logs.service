@@ -1,15 +1,10 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
-# One per connection of engine-app-logs.socket. Root, because the log store is 0700 root.
+# Started by engine-app-logs.socket, ends by itself when idle. Root, because the log store is 0700 root.
 [Unit]
-Description=Log reader for engine-api (one request)
-CollectMode=inactive-or-failed
+Description=Log reader for engine-api
 
 [Service]
 ExecStart=/usr/bin/python3 -I /usr/local/lib/deployvera/engine_app_logs.py
-StandardInput=socket
-StandardOutput=socket
-StandardError=journal
-RuntimeMaxSec=90
 # Sealed days older than two weeks are fetched with root's rclone settings into the collector's
 # bounded cache, the only writable path.
 Environment=RCLONE_CONFIG=/root/.config/rclone/rclone.conf
