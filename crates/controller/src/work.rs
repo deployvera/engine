@@ -846,6 +846,11 @@ async fn deploy_phase<R: Runtime>(
             entrypoint: workload.spec.start_command.as_deref().map(start_entrypoint),
             shm_bytes: database.map(|_| DATABASE_SHM_BYTES),
             publish: database.is_none(),
+            publish_at: workload.spec.vpn_port.and_then(|port| {
+                // Checked at the start of the daemon; unset publishes nothing.
+                let address = contract::bind::vpn_address_from_env().ok().flatten()?;
+                Some((address, port))
+            }),
             networks,
             cgroup_parent: workload.spec.cgroup_parent.clone(),
         },

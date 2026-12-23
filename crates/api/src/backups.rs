@@ -137,6 +137,8 @@ pub async fn restore(
         let limited = runtime.is_some();
         return restore_volumes(&client, limited, backup, &spec, &body.id).await;
     };
+    // A port belongs to one database.
+    spec.vpn_port = None;
     // The pool is where the source runs today, not where it ran when the backup was made.
     if let Some(source) = store::get_workload(&client, &id).await? {
         spec.cgroup_parent = source.spec.cgroup_parent;

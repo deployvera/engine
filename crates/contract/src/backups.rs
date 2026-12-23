@@ -5,14 +5,36 @@
 
 use crate::WORK_CHANNEL;
 use crate::cron::Cron;
-use crate::model::{Spec, Workload};
+use crate::model::{DatabaseEngine, Spec, Workload, valid_workload_id};
 use crate::store::Error;
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use tokio_postgres::{Client, Row};
 
 pub const MAX_KEEP: i32 = 365;
 /// Rows a listing returns, newest first.
 pub const LISTED: i64 = 100;
+
+/// The file of a backup: `<dir>/<workload id>-<uid>/<backup id>.<extension>`, so a later
+/// database with the same id has its own directory. `None`: the id cannot be a directory name.
+pub fn file(
+    dir: &Path,
+    workload: &str,
+    uid: &str,
+    engine: Option<DatabaseEngine>,
+    backup: i64,
+) -> Option<PathBuf> {
+    let extension = match engine {
+        None => "tar.gz",
+        Some(DatabaseEngine::Postgres) => "dump",
+        Some(DatabaseEngine::Redis | DatabaseEngine::Valkey) => "rdb",
+        Some(DatabaseEngine::Mysql | DatabaseEngine::Mariadb) => "sql.gz",
+        Some(DatabaseEngine::Mongodb) => "archive.gz",
+    };
+    let hex = uid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+    (valid_workload_id(workload) && hex)
+        .then(|| dir.join(format!("{workload}-{uid}/{backup}.{extension}")))
+}
 
 fn enabled() -> bool {
     true
@@ -51,7 +73,7 @@ impl Schedule {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Backup {
     pub id: i64,
-    /// `schedule` or `manual`.
+    /// `schedule`, `manual` or `upload` (a dump an operator brought).
     pub trigger: String,
     /// `queued`, `running`, `succeeded` or `failed`.
     pub status: String,
@@ -289,10 +311,100 @@ pub async fn restore_into(client: &Client, target: &Workload) -> Result<Option<R
     let sql = format!(
         "SELECT {} FROM engine.database_restores t
          JOIN engine.database_backups b ON b.id = t.backup_id
-         WHERE t.target_uid = $1::text::uuid",
+         WHERE t.target_uid = $1::text::uuid AND NOT t.in_place",
         restore_columns()
     );
     Ok(client.query_opt(&sql, &[&target.uid]).await?.as_ref().map(to_restore))
+}
+
+/// Queues the restore of a good backup of this database into itself. A unique violation: one is
+/// queued or running. `None`: the backup is not good, or is not of this very database.
+pub async fn request_restore_in_place(
+    client: &Client,
+    backup: i64,
+    target: &Workload,
+) -> Result<Option<Restore>, Error> {
+    let sql = format!(
+        "WITH t AS (
+             INSERT INTO engine.database_restores (backup_id, target_id, target_uid, status, in_place)
+             SELECT id, $2, $3::text::uuid, 'queued', true FROM engine.database_backups
+             WHERE id = $1 AND workload_uid = $3::text::uuid AND status = 'succeeded'
+               AND removed_at IS NULL
+             RETURNING *)
+         SELECT {}, pg_notify('{WORK_CHANNEL}', '')
+         FROM t JOIN engine.database_backups b ON b.id = t.backup_id",
+        restore_columns()
+    );
+    let row = client.query_opt(&sql, &[&backup, &target.id, &target.uid]).await?;
+    Ok(row.as_ref().map(to_restore))
+}
+
+/// The id of the next backup row, for a file that is named before its row is written.
+pub async fn next_id(client: &Client) -> Result<i64, Error> {
+    let sql = "SELECT nextval(pg_get_serial_sequence('engine.database_backups', 'id'))";
+    Ok(client.query_one(sql, &[]).await?.get(0))
+}
+
+/// Records an uploaded dump as a backup of `workload`. It is never counted as one of the
+/// database's own backups: retention keeps it until it is deleted by hand.
+pub async fn record_upload(
+    client: &Client,
+    id: i64,
+    workload: &Workload,
+    bytes: i64,
+    sha256: &str,
+) -> Result<(), Error> {
+    client
+        .execute(
+            "INSERT INTO engine.database_backups (id, workload_id, workload_uid, spec, trigger,
+                 status, started_at, finished_at, bytes, sha256, items)
+             SELECT $1, id, uid, spec, 'upload', 'succeeded', now(), now(), $3, $4, 0
+             FROM engine.workloads WHERE id = $2",
+            &[&id, &workload.id, &bytes, &sha256],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Where the file of a backup is, from its record.
+pub async fn file_of(
+    client: &Client,
+    dir: &Path,
+    workload_id: &str,
+    id: i64,
+) -> Result<Option<(Backup, PathBuf)>, Error> {
+    let Some((found, spec)) = backup(client, workload_id, id).await? else { return Ok(None) };
+    let sql = "SELECT workload_uid::text FROM engine.database_backups WHERE id = $1";
+    let uid: String = client.query_one(sql, &[&id]).await?.get(0);
+    let engine = spec.database.map(|database| database.engine);
+    Ok(file(dir, workload_id, &uid, engine, id).map(|path| (found, path)))
+}
+
+/// Marks a good backup's file as removed, unless a restore is using it or it is the only good one
+/// and `even_the_last` is not set. `false`: refused (or there is no such backup). The caller then
+/// removes the file.
+pub async fn mark_removed(
+    client: &Client,
+    workload_id: &str,
+    id: i64,
+    even_the_last: bool,
+) -> Result<bool, Error> {
+    let sql = "UPDATE engine.database_backups b SET removed_at = now()
+         WHERE b.workload_id = $1 AND b.id = $2 AND b.status = 'succeeded' AND b.removed_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM engine.database_restores r
+                           WHERE r.backup_id = b.id AND r.status IN ('queued', 'running'))
+           AND ($3 OR b.trigger = 'upload' OR EXISTS (
+               SELECT 1 FROM engine.database_backups o
+               WHERE o.workload_uid = b.workload_uid AND o.id <> b.id AND o.status = 'succeeded'
+                 AND o.removed_at IS NULL AND o.trigger <> 'upload'))";
+    Ok(client.execute(sql, &[&workload_id, &id, &even_the_last]).await? > 0)
+}
+
+/// Takes [`mark_removed`] back when the file could not be removed.
+pub async fn unmark_removed(client: &Client, id: i64) -> Result<(), Error> {
+    let sql = "UPDATE engine.database_backups SET removed_at = NULL WHERE id = $1";
+    client.execute(sql, &[&id]).await?;
+    Ok(())
 }
 
 /// Enabled schedules of running workloads whose last backup failed, or whose last good one is
@@ -309,10 +421,11 @@ pub async fn problems(client: &Client) -> Result<Vec<Problem>, Error> {
          LEFT JOIN LATERAL (
              SELECT status, error FROM engine.database_backups
              WHERE workload_uid = w.uid AND status IN ('succeeded', 'failed')
+               AND trigger <> 'upload'
              ORDER BY id DESC LIMIT 1) last ON true
          LEFT JOIN LATERAL (
              SELECT requested_at, finished_at FROM engine.database_backups
-             WHERE workload_uid = w.uid AND status = 'succeeded'
+             WHERE workload_uid = w.uid AND status = 'succeeded' AND trigger <> 'upload'
              ORDER BY id DESC LIMIT 1) good ON true
          WHERE s.enabled AND w.replicas > 0 ORDER BY w.id",
         utc("good.finished_at")

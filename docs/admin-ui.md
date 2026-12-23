@@ -149,6 +149,7 @@ the JSON those functions take and refuse what is not even a number.
 | `/workloads/{id}?tab=traffic` ("Trafik", not for databases) | Maintenance mode (on behind a dialog that says what happens; note and allowed addresses; off with one button; every state pill says "Bakım modunda"), requests/2xx/3xx/4xx/5xx, p50/p95 and bytes for the last hour (this clock hour and the previous one), 24 h and 7 d, two SVG charts, the 10 top failing paths without queries, redirect rules and, folded, extra response headers. Each change is a `PATCH` of the spec (`admin/rules_view.rs`). | `read`; changes `write` |
 | Scheduled tasks (workload page) | List with cron, command, timeout and state; a form that creates or replaces a task by name (a replaced one stays enabled or disabled); enable, disable, remove (**type the workload id**); the last 10 runs with exit code and output. Not shown for Compose workloads. The post-deploy command is shown with the workload's details and set through the API. | `write` |
 | Run now | Queues one run of a task. | `deploy` |
+| Database (general tab of a managed database) | Connection fields with a hidden password, reveal, new password, VPN access, size, connections, version and the biggest tables. See [databases.md](databases.md). | reveal, rotate, VPN: `admin` |
 | Backups (page of a managed database, or of a single-container workload with volumes) | The schedule, "back up now", the list with state, size, duration and error, and the restores. Restoring into a new database, or into a stopped workload's empty volumes, and moving an application's link **need the source's id typed**. For volumes the tab says that a copy of a running application is not one moment in time. Problems also show on `/status` and `/verify`. | `write` |
 | `/workloads/{id}/logs` (tab "Çalışma kaydı") | With Docker access: the last 200 lines as text; `/static/logview.js` replaces them with the server-sent event stream `/workloads/{id}/logs/stream` (the `/v1` follow path, same origin). Without a script the page still shows the tail. Without Docker (production) a `dv-` workload shows the collected log instead ([below](#çalışma-kaydı-runtime-logs)). | `read` (collected log: `admin`) |
 
@@ -613,6 +614,11 @@ the small line and the first domain underneath.
 
 ## Veritabanları
 
+- **A database's own page** (`admin/dbtools.rs`): the tools are POSTs under
+  `/workloads/{id}/database/…` and `/workloads/{id}/backups/…`, `admin` scope, audited. The upload is
+  the one multipart form: its `csrf` field must be the first part, because only the head of the body
+  is read before the file is streamed to disk. `/static/copy.js` adds the copy buttons; without
+  script the values are selected by hand.
 - **Yeni veritabanı** (`/workloads/new/database`, `write`): id, engine and version (from
   `DatabaseEngine` in the contract), memory and CPU limit. It calls `workloads::create` without a
   password, so the engine generates one. The spec has no backup settings: the schedule is set on the

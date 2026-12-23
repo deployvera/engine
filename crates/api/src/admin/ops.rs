@@ -151,6 +151,15 @@ pub fn notice(code: &str) -> Option<&'static str> {
         "backup_scheduled" => "Otomatik yedek kaydedildi.",
         "backup_unscheduled" => "Otomatik yedek kaldırıldı. Alınmış yedekler duruyor.",
         "backup_restored" => "Geri yükleme sıraya alındı. Sonuç bu sayfada görünür.",
+        "backup_deleted" => "Yedek silindi.",
+        "backup_uploaded" => {
+            "Dosya alındı, geri yükleme sıraya girdi. Sonucu aşağıda görmek için sayfayı yenile."
+        }
+        "database_rotate" => {
+            "Parola değiştiriliyor. Sonra sayfayı yenile: yeniden başlatılması gereken uygulamalar burada çıkar."
+        }
+        "database_vpn_on" => "VPN erişimi açılıyor. Veritabanı yeniden oluşturuluyor.",
+        "database_vpn_off" => "VPN erişimi kapatılıyor. Veritabanı yeniden oluşturuluyor.",
         "backup_moved" => "Bağlantı taşındı. Uygulamayı yeniden başlatınca geçerli olur.",
         "maintenance_on" => {
             "Bakım modu açıldı. Ziyaretçiler birkaç saniye içinde bakım sayfasını görür."

@@ -14,8 +14,9 @@ use crate::sleep::start_and_check;
 use crate::swap::Probe;
 use crate::work::{Ctx, text};
 use crate::{disk, facts, stateful};
+use contract::backups;
 use contract::cron::Cron;
-use contract::model::{Database, DatabaseEngine, Spec, Volume, Workload, valid_workload_id};
+use contract::model::{Database, DatabaseEngine, Spec, Volume, Workload};
 use contract::store;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -64,6 +65,8 @@ pub struct Restore {
     bytes: i64,
     sha256: String,
     items: i64,
+    /// Into the database the backup is of: a safety backup first, then its contents are replaced.
+    in_place: bool,
 }
 
 /// The workload a backup belongs to: a database, or else its volumes.
@@ -165,7 +168,7 @@ pub async fn start_queued(client: &Client, busy: &HashSet<String>) -> Result<Vec
                     OR (w.current_release IS NOT NULL AND w.replicas > 0))
              ORDER BY q.id LIMIT {ROOM} FOR UPDATE OF q SKIP LOCKED)
          RETURNING r.id, r.target_id, r.target_uid::text AS target_uid, b.id AS backup, b.workload_id, b.workload_uid::text AS uid,
-                   b.spec, b.bytes, b.sha256, b.items"
+                   b.spec, b.bytes, b.sha256, b.items, r.in_place"
     );
     let mut jobs = Vec::new();
     for row in client.query(&sql, &[&MAX_RUNNING, &busy]).await.map_err(text)? {
@@ -178,11 +181,14 @@ pub async fn start_queued(client: &Client, busy: &HashSet<String>) -> Result<Vec
             bytes: row.get("bytes"),
             sha256: row.get("sha256"),
             items: row.get("items"),
+            in_place: row.get("in_place"),
         }));
     }
     let sql = format!(
         "UPDATE engine.database_backups SET status = 'running', started_at = now()
          WHERE id IN (SELECT id FROM engine.database_backups WHERE status = 'queued'
+                      AND workload_uid NOT IN (SELECT target_uid FROM engine.database_restores
+                                               WHERE status = 'running' AND in_place)
                       ORDER BY id LIMIT {ROOM} FOR UPDATE SKIP LOCKED)
          RETURNING id, workload_id, workload_uid::text AS uid, spec"
     );
@@ -313,23 +319,10 @@ async fn finish_restore(
 // --- files --------------------------------------------------------------------------------------
 
 impl Source {
-    /// `<dir>/<workload id>-<uid>`: a later database with the same id has its own.
-    fn folder(&self, dir: &Path) -> Result<PathBuf, String> {
-        if !valid_workload_id(&self.workload) {
-            return Err("the workload id cannot be a directory name".into());
-        }
-        Ok(dir.join(format!("{}-{}", self.workload, self.uid)))
-    }
-
     fn file(&self, dir: &Path, backup: i64) -> Result<PathBuf, String> {
-        let extension = match self.database.as_ref().map(|database| database.engine) {
-            None => "tar.gz",
-            Some(DatabaseEngine::Postgres) => "dump",
-            Some(DatabaseEngine::Redis | DatabaseEngine::Valkey) => "rdb",
-            Some(DatabaseEngine::Mysql | DatabaseEngine::Mariadb) => "sql.gz",
-            Some(DatabaseEngine::Mongodb) => "archive.gz",
-        };
-        Ok(self.folder(dir)?.join(format!("{backup}.{extension}")))
+        let engine = self.database.as_ref().map(|database| database.engine);
+        backups::file(dir, &self.workload, &self.uid, engine, backup)
+            .ok_or_else(|| "the workload id cannot be a directory name".into())
     }
 }
 
@@ -422,7 +415,7 @@ async fn retain<R: Runtime>(ctx: &Ctx<'_, R>, source: &Source) -> Result<(), Str
              JOIN engine.workloads w ON w.uid = b.workload_uid
              JOIN engine.backup_schedules s ON s.workload_id = w.id
              WHERE b.workload_uid = $1::text::uuid AND b.status = 'succeeded'
-               AND b.removed_at IS NULL
+               AND b.removed_at IS NULL AND b.trigger <> 'upload'
                AND NOT EXISTS (SELECT 1 FROM engine.database_restores r
                                WHERE r.backup_id = b.id AND r.status IN ('queued', 'running'))
              ORDER BY b.id DESC",
@@ -485,6 +478,21 @@ const COUNT_COLLECTIONS: &str = "db = connect(\"mongodb://127.0.0.1/admin\"); \
      if (![\"admin\", \"config\", \"local\"].includes(d.name)) \
      n += db.getSiblingDB(d.name).getCollectionNames() \
      .filter(name => !name.startsWith(\"system.\")).length; print(n)";
+
+/// Every MongoDB database but its own.
+const DROP_DATABASES: &str = "db = connect(\"mongodb://127.0.0.1/admin\"); \
+     db.auth(\"root\", process.env.MONGO_INITDB_ROOT_PASSWORD); \
+     for (const d of db.adminCommand({listDatabases: 1, nameOnly: true}).databases) \
+     if (![\"admin\", \"config\", \"local\"].includes(d.name)) db.getSiblingDB(d.name).dropDatabase()";
+
+/// `pg_dump -Fc` files begin with this; anything else uploaded for Postgres is SQL.
+async fn is_custom_dump(file: &Path) -> Result<bool, String> {
+    use tokio::io::AsyncReadExt;
+    let mut head = Vec::new();
+    let open = tokio::fs::File::open(file).await.map_err(at(file))?;
+    open.take(5).read_to_end(&mut head).await.map_err(at(file))?;
+    Ok(head == b"PGDMP")
+}
 
 /// Reads an uncompressed SQL dump: prints its number of tables, fails without the line the dump
 /// program ends with. Text inside a routine or trigger is not looked at. Lines are cut before this,
@@ -641,6 +649,16 @@ impl<R: Runtime> Shell<'_, R> {
     async fn check(&self, file: &Path, bytes: u64) -> Result<Contents, String> {
         const WHAT: &str = "reading the dump back";
         let count = match self.database.engine {
+            DatabaseEngine::Postgres if !is_custom_dump(file).await? => {
+                // Plain SQL (an upload). No tool reads it without running it: the gzip
+                // checksum, when it is packed, and the last line of `pg_dump` are looked at.
+                let read =
+                    "gzip -cdf | tail -n 20 | grep -c \"^-- PostgreSQL database dump complete\"";
+                self.feed(WHAT, file, bytes, &bash(read)).await.map_err(|_| {
+                    "this is not a complete pg_dump file: it lacks the last line".to_owned()
+                })?;
+                "0".to_owned()
+            }
             DatabaseEngine::Postgres => {
                 // `--list` alone reads the table of contents only.
                 self.feed(WHAT, file, bytes, "pg_restore -f /dev/null").await?;
@@ -656,16 +674,16 @@ impl<R: Runtime> Shell<'_, R> {
             }
             // No server has a tool that reads SQL without running it.
             DatabaseEngine::Mysql | DatabaseEngine::Mariadb => {
-                self.feed(WHAT, file, bytes, &bash(&format!("gunzip | {SCAN_SQL}"))).await?
+                self.feed(WHAT, file, bytes, &bash(&format!("gzip -cdf | {SCAN_SQL}"))).await?
             }
             DatabaseEngine::Mongodb => {
                 // `--dryRun` alone reads the head only. With everything excluded the tool reads
                 // to the end and writes nothing.
                 let read =
-                    format!("gunzip | mongorestore {MONGO_LOGIN} --archive --nsExclude \"*\"");
+                    format!("gzip -cdf | mongorestore {MONGO_LOGIN} --archive --nsExclude \"*\"");
                 self.feed(WHAT, file, bytes, &bash(&read)).await?;
                 let count = format!(
-                    "gunzip | mongorestore {MONGO_LOGIN} --archive --dryRun -v 2>&1 \
+                    "gzip -cdf | mongorestore {MONGO_LOGIN} --archive --dryRun -v 2>&1 \
                      | grep \"archive prelude\" \
                      | grep -vcE \"prelude .((admin|config)[.]|[^.]*[.]system[.])\""
                 );
@@ -702,25 +720,29 @@ impl<R: Runtime> Shell<'_, R> {
     /// Loads a checked dump into this (empty) server.
     async fn load(&self, file: &Path, bytes: u64) -> Result<(), String> {
         let command = match self.database.engine {
+            // Stops at the first error: a dump that names roles this server lacks fails.
+            DatabaseEngine::Postgres if !is_custom_dump(file).await? => {
+                bash("gzip -cdf | psql -X -q -v ON_ERROR_STOP=1 -U postgres -d postgres >/dev/null")
+            }
             // Owners and grants name roles the new server does not have.
             DatabaseEngine::Postgres => {
                 "pg_restore --exit-on-error --no-owner --no-acl -U postgres -d postgres".to_owned()
             }
             // `--binary-mode`: the client runs no commands of its own that a dump may hold.
             DatabaseEngine::Mysql | DatabaseEngine::Mariadb => {
-                bash(&format!("gunzip | {} --binary-mode app", mysql(self.database).0))
+                bash(&format!("gzip -cdf | {} --binary-mode app", mysql(self.database).0))
             }
             // Its users stay out: they would replace the new password. A document that breaks a
             // validator added later was in the source too.
             DatabaseEngine::Mongodb => bash(&format!(
-                "gunzip | mongorestore {MONGO_LOGIN} {MONGO_ONE_BY_ONE} --archive --stopOnError \
+                "gzip -cdf | mongorestore {MONGO_LOGIN} {MONGO_ONE_BY_ONE} --archive --stopOnError \
                  --bypassDocumentValidation --nsExclude \"admin.*\" --nsExclude \"config.*\""
             )),
             // With the append-only file on, the server starts from that alone: the dump becomes
             // its base file. It is switched off first, because Redis 8 writes its own manifest
             // over ours when it stops; the restart switches it on again.
             engine @ (DatabaseEngine::Redis | DatabaseEngine::Valkey) => format!(
-                "sh -ec 'cd /data; mkdir appendonlydir.new; \
+                "sh -ec 'cd /data; rm -rf appendonlydir.new appendonlydir.empty; mkdir appendonlydir.new; \
                  cat > appendonlydir.new/appendonly.aof.1.base.rdb; \
                  echo \"file appendonly.aof.1.base.rdb seq 1 type b\" \
                  > appendonlydir.new/appendonly.aof.manifest; \
@@ -731,11 +753,31 @@ impl<R: Runtime> Shell<'_, R> {
         };
         self.feed("loading the dump", file, bytes, &command).await.map(|_| ())
     }
+
+    /// Empties the server before an in-place restore. Redis and Valkey need none: loading
+    /// replaces everything.
+    async fn wipe(&self) -> Result<(), String> {
+        const WHAT: &str = "emptying the database";
+        let command = match self.database.engine {
+            DatabaseEngine::Postgres => "psql -XAtq -v ON_ERROR_STOP=1 -U postgres -d template1 \
+                 -c \"DROP DATABASE postgres WITH (FORCE)\" -c \"CREATE DATABASE postgres\""
+                .to_owned(),
+            DatabaseEngine::Mysql | DatabaseEngine::Mariadb => format!(
+                "{} -e \"DROP DATABASE IF EXISTS app; CREATE DATABASE app\"",
+                mysql(self.database).0
+            ),
+            DatabaseEngine::Mongodb => {
+                format!("HOME=/tmp mongosh --quiet --norc --nodb --eval '{DROP_DATABASES}'")
+            }
+            DatabaseEngine::Redis | DatabaseEngine::Valkey => return Ok(()),
+        };
+        self.ask(WHAT, &command).await.map(|_| ())
+    }
 }
 
 // --- the two jobs -------------------------------------------------------------------------------
 
-async fn running<R: Runtime>(
+pub(crate) async fn running<R: Runtime>(
     ctx: &Ctx<'_, R>,
     id: &str,
     uid: Option<&str>,
@@ -867,11 +909,60 @@ async fn fill<R: Runtime>(ctx: &Ctx<'_, R>, restore: &Restore) -> Result<i64, St
         tag: restore_tag(restore.id),
         database,
     };
-    if shell.items().await? != 0 {
+    if !restore.in_place && shell.items().await? != 0 {
         return Err("the new database is not empty: nothing was restored".into());
     }
     let contents = shell.check(&file, bytes).await?;
-    shell.load(&file, bytes).await?;
+    let expected = contents.items.max(restore.items) - contents.volatile;
+    if !restore.in_place {
+        return load(ctx, &shell, &target, instance, &file, bytes, expected).await;
+    }
+    // Nothing is touched before what is there now is in a good backup of its own.
+    let safety = safety_backup(ctx, &restore.source).await?;
+    let loaded = async {
+        shell.wipe().await?;
+        load(ctx, &shell, &target, instance, &file, bytes, expected).await
+    }
+    .await;
+    let Err(reason) = loaded else { return loaded };
+    let back = async {
+        let (target, instance) = running(ctx, &restore.target, None).await?;
+        let shell = Shell {
+            runtime: ctx.runtime,
+            container: instance.id.clone(),
+            tag: restore_tag(restore.id),
+            database,
+        };
+        let file = restore.source.file(dir, safety)?;
+        let (bytes, _) = blocking({
+            let file = file.clone();
+            move || hash(&file)
+        })
+        .await?;
+        shell.wipe().await?;
+        load(ctx, &shell, &target, instance, &file, bytes, 0).await
+    }
+    .await;
+    Err(match back {
+        Ok(_) => format!("{reason}. The database was put back as before (backup {safety})"),
+        Err(second) => format!(
+            "{reason}. Putting it back failed too: {second}. What was there is in backup \
+             {safety}: restore it into a new database"
+        ),
+    })
+}
+
+/// Loads a checked file into the (empty) server and counts what arrived.
+async fn load<R: Runtime>(
+    ctx: &Ctx<'_, R>,
+    shell: &Shell<'_, R>,
+    target: &Workload,
+    instance: Instance,
+    file: &Path,
+    bytes: u64,
+    least: i64,
+) -> Result<i64, String> {
+    shell.load(file, bytes).await?;
     if matches!(shell.database.engine, DatabaseEngine::Redis | DatabaseEngine::Valkey) {
         ctx.runtime.halt(&instance.id, stateful::grace(&target.spec)).await?;
         let stopped = Instance { running: false, ..instance };
@@ -879,13 +970,54 @@ async fn fill<R: Runtime>(ctx: &Ctx<'_, R>, restore: &Restore) -> Result<i64, St
         start_and_check(ctx.runtime, &stopped, &Probe::of(&target.spec), timeout).await?;
     }
     let found = shell.items().await?;
-    let least = contents.items.max(restore.items) - contents.volatile;
     if found < least {
         return Err(format!(
             "{found} tables, collections or keys after the restore, the backup has {least}"
         ));
     }
     Ok(found)
+}
+
+/// An ordinary backup of `source`, made now, inside the restore that needs it.
+async fn safety_backup<R: Runtime>(ctx: &Ctx<'_, R>, source: &Source) -> Result<i64, String> {
+    let row = ctx
+        .client
+        .query_opt(
+            "INSERT INTO engine.database_backups
+                 (workload_id, workload_uid, spec, trigger, status, started_at, note)
+             SELECT id, uid, spec, 'manual', 'running', now(), 'geri yükleme öncesi otomatik'
+             FROM engine.workloads WHERE uid = $1::text::uuid
+             ON CONFLICT (workload_uid) WHERE status IN ('queued', 'running') DO NOTHING
+             RETURNING id",
+            &[&source.uid],
+        )
+        .await
+        .map_err(text)?
+        .ok_or("a backup of this database is queued or running: try again when it is done")?;
+    let backup = Backup {
+        id: row.get(0),
+        source: Source {
+            workload: source.workload.clone(),
+            uid: source.uid.clone(),
+            database: source.database.clone(),
+            volumes: Vec::new(),
+        },
+    };
+    let outcome = back_up(ctx, &backup).await;
+    let failure = outcome.as_ref().err().cloned();
+    // `finish_backup` replaces the note; this one says why the row is there.
+    let outcome = outcome.map(|good| Good {
+        note: Some(match good.note {
+            Some(note) => format!("geri yükleme öncesi otomatik; {note}"),
+            None => "geri yükleme öncesi otomatik".to_owned(),
+        }),
+        ..good
+    });
+    finish_backup(ctx, &backup, outcome).await?;
+    match failure {
+        None => Ok(backup.id),
+        Some(reason) => Err(format!("the safety backup failed, nothing was changed: {reason}")),
+    }
 }
 
 fn backup_tag(id: i64) -> String {
@@ -923,7 +1055,9 @@ pub async fn recover<R: Runtime>(ctx: &Ctx<'_, R>) -> Result<(), String> {
         left.push((source.workload, backup_tag(id)));
     }
     let sql = "UPDATE engine.database_restores SET status = 'failed', finished_at = now(),
-                   error = $1 WHERE status = 'running' RETURNING target_id, id";
+                   error = CASE WHEN in_place THEN $1 || ': the database may be half loaded; what \
+                       was there is in its newest backup' ELSE $1 END
+               WHERE status = 'running' RETURNING target_id, id";
     for row in ctx.client.query(sql, &[&REASON]).await.map_err(text)? {
         ctx.runtime.remove_helper(&format!("engine-{}", restore_tag(row.get(1)))).await;
         left.push((row.get(0), restore_tag(row.get(1))));

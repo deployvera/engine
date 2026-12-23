@@ -115,6 +115,13 @@ pub(crate) async fn check_links(
     Ok(())
 }
 
+/// A database password: 48 hex digits.
+pub(crate) fn new_password() -> Result<String, ApiError> {
+    let mut bytes = [0u8; 24];
+    getrandom::fill(&mut bytes).map_err(ApiError::internal)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 /// The variables a new database starts with. The password is never echoed, also not in an error.
 fn database_env(spec: &Spec, password: Option<String>) -> Result<Vec<(String, String)>, ApiError> {
     let Some(database) = &spec.database else {
@@ -136,11 +143,7 @@ fn database_env(spec: &Spec, password: Option<String>) -> Result<Vec<(String, St
                 "password must be 16 to 128 letters, digits, '-', '_', '.' or '~'",
             ));
         }
-        None => {
-            let mut bytes = [0u8; 24];
-            getrandom::fill(&mut bytes).map_err(ApiError::internal)?;
-            bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-        }
+        None => new_password()?,
     };
     let mut env = vec![(database.password_key().to_owned(), password)];
     env.extend(database.settings().iter().map(|(key, value)| ((*key).into(), (*value).into())));
@@ -481,6 +484,9 @@ pub async fn create(
             "id must be 1-40 characters: lowercase letters, digits and hyphens, not starting or ending with a hyphen",
         ));
     }
+    if body.spec.vpn_port.is_some() {
+        return Err(ApiError::bad_request("vpn_port is set in the admin UI: leave it out"));
+    }
     check_port(body.port)?;
     check_replicas(Some(body.replicas))?;
     body.spec.apply_database();
@@ -575,6 +581,11 @@ pub async fn update(
         let current = load(&client, &id).await?;
         check_text_scope(&actor, [body.spec.as_ref(), Some(&current.spec)])?;
         let mut spec = body.spec.clone().unwrap_or_else(|| current.spec.clone());
+        // Only the admin UI changes it; a client may send back what it read, or nothing.
+        if spec.vpn_port.is_some_and(|port| current.spec.vpn_port != Some(port)) {
+            return Err(ApiError::conflict("vpn_port is set in the admin UI: leave it out"));
+        }
+        spec.vpn_port = current.spec.vpn_port;
         if spec.database != current.spec.database {
             return Err(ApiError::conflict(
                 "database cannot be added, removed or changed: create a new database and restore",

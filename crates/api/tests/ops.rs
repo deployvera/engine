@@ -1187,7 +1187,9 @@ async fn a_database_is_created_and_linked_without_a_password_ever_being_shown() 
     assert!(app_page.contains(&format!("/databases/{db}/unlink")));
     assert!(db_page.contains("Bağlantı bilgileri") && db_page.contains(&app));
     for body in &seen_pages {
-        assert!(!body.contains(&password) && !body.contains("postgresql://"));
+        // The database's page writes its URL with the password left out.
+        let masked = body.replace("postgresql://postgres:••••••@", "");
+        assert!(!body.contains(&password) && !masked.contains("postgresql://"));
         assert!(!body.contains(SECRET));
     }
 

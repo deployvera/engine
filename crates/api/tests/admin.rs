@@ -839,3 +839,197 @@ async fn host_pages_show_the_snapshot_and_actions_are_checked_queued_and_audited
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn database_tools_are_for_admins_and_refuse_what_is_unsafe() {
+    let Ok(url) = std::env::var("ENGINE_TEST_DATABASE_URL") else {
+        eprintln!("ENGINE_TEST_DATABASE_URL not set, skipped");
+        return;
+    };
+    let mut db = contract::connect(&url).await.unwrap();
+    contract::migrate(&mut db).await.unwrap();
+    let dir = std::env::temp_dir().join(format!("engine-dbtools-{}", nonce()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tools = |vpn: Option<&str>| api::admin::DatabaseTools {
+        backup_dir: Some(dir.clone()),
+        upload_max_bytes: 100_000,
+        min_free_bytes: 0,
+        vpn: vpn.map(|ip| ip.parse().unwrap()),
+    };
+    let (public, plain) = start(&url).await;
+    let with = async |tools: api::admin::DatabaseTools| {
+        let state = api::AppState::new(&url, TOKEN, true).unwrap().with_node_capacity(None, None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let authority = listener.local_addr().unwrap().to_string();
+        let settings = api::admin::settings(&authority, None).unwrap().with_database_tools(tools);
+        let router = api::admin::router(state, &settings);
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        Ui { base: format!("http://{authority}"), authority, http: plain.http.clone() }
+    };
+    let ui = with(tools(None)).await;
+
+    let id = format!("pg{}", nonce() % 1_000_000_000);
+    let body = json!({"id": id, "spec": {"database": {"engine": "postgres", "version": "18"}},
+        "password": "Sx7-only_in.the~environment0"});
+    let (status, made) = api_call(&ui.http, &public, "POST", "/v1/workloads", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    // A client of /v1 never sets the VPN port.
+    let bad = json!({"id": format!("{id}b"), "spec": {"vpn_port": 20000,
+        "database": {"engine": "postgres", "version": "18"}}});
+    let (status, _) = api_call(&ui.http, &public, "POST", "/v1/workloads", Some(bad)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let live = "WITH r AS (UPDATE engine.releases SET status = 'live' WHERE workload_id = $1
+                           RETURNING id)
+                UPDATE engine.workloads SET current_release = (SELECT max(id) FROM r), image = 'postgres:18'
+                WHERE id = $1";
+    let release = contract::store::enqueue_image(&db, &id, "postgres", "test").await.unwrap();
+    db.execute(live, &[&id]).await.unwrap();
+    assert!(release.id > 0);
+
+    let cookie = ui.session(TOKEN).await;
+    let as_admin = [("Cookie", cookie.as_str())];
+    let page = |ui: &Ui, path: String| {
+        let request = ui.http.get(format!("{}{path}", ui.base)).header("Cookie", &cookie);
+        async move { request.send().await.unwrap().text().await.unwrap() }
+    };
+    let detail = page(&ui, format!("/workloads/{id}")).await;
+    let csrf = csrf_of(&detail);
+    assert!(!detail.contains("Sx7-only"), "hidden until asked");
+    assert!(!detail.contains("/database/vpn"), "no VPN address, no VPN card");
+    let at = |path: &str| format!("/workloads/{id}{path}");
+    let form = |rest: &str| format!("csrf={csrf}&{rest}");
+
+    // Every tool needs the admin scope.
+    let token =
+        make_token(&ui.http, &public, &format!("w{id}"), json!(["read", "write", "deploy"])).await;
+    let writer = ui.session(token["token"].as_str().unwrap()).await;
+    let theirs = csrf_of(&ui.get(&at(""), Some(&writer)).await.text().await.unwrap());
+    for tool in [
+        "database/reveal",
+        "database/rotate",
+        "database/vpn",
+        "backups/1/download",
+        "backups/1/delete",
+        "backups/1/inplace",
+    ] {
+        let body = format!("csrf={theirs}&confirm={id}&on=on");
+        let cookie = [("Cookie", writer.as_str())];
+        let response = ui.post(&at(&format!("/{tool}")), &body, &cookie).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{tool}");
+    }
+
+    // The password: with the token only, not cacheable, audited.
+    let reveal = at("/database/reveal");
+    assert_eq!(ui.post(&reveal, "x=1", &as_admin).await.status(), StatusCode::FORBIDDEN);
+    let shown = ui.post(&reveal, &form(""), &as_admin).await;
+    assert_eq!(shown.headers()["cache-control"], "no-store");
+    let shown = shown.text().await.unwrap();
+    assert!(shown.contains("Sx7-only_in.the~environment0") && shown.contains("postgresql://"));
+    assert_eq!(rows_at(&db, &reveal).await, 2, "the refusal by scope and the reveal");
+
+    // No encryption key in this test: a new password would be stored in clear, so none is made.
+    let rotate = at("/database/rotate");
+    let wrong = ui.post(&rotate, &form("confirm=no"), &as_admin).await;
+    assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+    let refused = ui.post(&rotate, &form(&format!("confirm={id}")), &as_admin).await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert!(refused.text().await.unwrap().contains("ENGINE_SECRET_KEY_FILE"));
+    let jobs =
+        "SELECT count(*) FROM engine.database_jobs WHERE workload_id = $1 AND kind = 'rotate'";
+    assert_eq!(db.query_one(jobs, &[&id]).await.unwrap().get::<_, i64>(0), 0);
+
+    // VPN: refused without the address; with it, a port and a new release.
+    let on = form(&format!("confirm={id}&on=on"));
+    let refused = ui.post(&at("/database/vpn"), &on, &as_admin).await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    let vpn = with(tools(Some("10.9.8.7"))).await;
+    let vpn_cookie = vpn.session(TOKEN).await;
+    let vpn_csrf =
+        csrf_of(&vpn.get(&at("?tab=danger"), Some(&vpn_cookie)).await.text().await.unwrap());
+    let body = format!("csrf={vpn_csrf}&confirm={id}&on=on");
+    let done = vpn.post(&at("/database/vpn"), &body, &[("Cookie", &vpn_cookie)]).await;
+    assert_eq!(done.status(), StatusCode::SEE_OTHER);
+    let port: Option<String> = db
+        .query_one("SELECT spec ->> 'vpn_port' FROM engine.workloads WHERE id = $1", &[&id])
+        .await
+        .unwrap()
+        .get(0);
+    assert!(port.is_some_and(|port| port.starts_with("20")));
+
+    // Uploads.
+    let upload = async |fields: &[(&str, &str)], file: &[u8]| {
+        let mut body = Vec::new();
+        for (name, value) in fields {
+            body.extend(
+                format!(
+                    "--x\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                )
+                .into_bytes(),
+            );
+        }
+        body.extend(
+            b"--x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\n",
+        );
+        body.extend(file);
+        body.extend(b"\r\n--x--\r\n");
+        ui.http
+            .post(format!("{}{}", ui.base, at("/backups/upload")))
+            .header("Cookie", &cookie)
+            .header("Content-Type", "multipart/form-data; boundary=x")
+            .body(body)
+            .send()
+            .await
+            .unwrap()
+    };
+    let stored = || {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            match entry.path().is_dir() {
+                true => found
+                    .extend(std::fs::read_dir(entry.path()).unwrap().flatten().map(|e| e.path())),
+                false => found.push(entry.path()),
+            }
+        }
+        found
+    };
+    let new = format!("{id}n");
+    let into_new = [("csrf", csrf.as_str()), ("target", "new"), ("name", new.as_str())];
+    // Larger than the listener's 4 KiB limit for forms.
+    let dump = &[b"PGDMP\x01".as_slice(), &[7; 20_000]].concat();
+    let forged = upload(&[("csrf", "nope"), ("target", "new"), ("name", &new)], dump).await;
+    assert_eq!(forged.status(), StatusCode::FORBIDDEN);
+    let zip = upload(&into_new, b"PK\x03\x04 not a dump").await;
+    assert_eq!(zip.status(), StatusCode::BAD_REQUEST);
+    let big = upload(&into_new, &[b"PGDMP".as_slice(), &vec![0; 300_000]].concat()).await;
+    assert_eq!(big.status(), StatusCode::BAD_REQUEST);
+    let same = upload(&[("csrf", &csrf), ("target", "same"), ("confirm", "no")], dump).await;
+    assert_eq!(same.status(), StatusCode::BAD_REQUEST);
+    let taken = upload(&[("csrf", &csrf), ("target", "new"), ("name", &id)], dump).await;
+    assert_eq!(taken.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(stored(), Vec::<std::path::PathBuf>::new(), "nothing is left behind");
+    let good = upload(&into_new, dump).await;
+    let status = good.status();
+    assert_eq!(status, StatusCode::SEE_OTHER, "{}", good.text().await.unwrap());
+    let files = stored();
+    assert_eq!(files.len(), 1);
+    let backup: i64 = files[0].file_stem().unwrap().to_str().unwrap().parse().unwrap();
+    let queued = "SELECT count(*) FROM engine.database_restores WHERE target_id = $1";
+    assert_eq!(db.query_one(queued, &[&new]).await.unwrap().get::<_, i64>(0), 1);
+
+    // Download, then delete (not while the restore waits for it).
+    let got = ui.post(&at(&format!("/backups/{backup}/download")), &form(""), &as_admin).await;
+    assert_eq!(got.status(), StatusCode::OK);
+    let name = got.headers()["content-disposition"].to_str().unwrap().to_owned();
+    assert!(name.contains(&format!("filename=\"{id}-")) && name.ends_with(".dump\""), "{name}");
+    assert_eq!(got.bytes().await.unwrap().as_ref(), dump);
+    let other = format!("/workloads/{new}/backups/{backup}/download");
+    assert_eq!(ui.post(&other, &form(""), &as_admin).await.status(), StatusCode::NOT_FOUND);
+    let delete = at(&format!("/backups/{backup}/delete"));
+    let busy = ui.post(&delete, &form(&format!("confirm={id}")), &as_admin).await;
+    assert_eq!(busy.status(), StatusCode::CONFLICT);
+    db.execute("DELETE FROM engine.database_restores WHERE target_id = $1", &[&new]).await.unwrap();
+    let done = ui.post(&delete, &form(&format!("confirm={id}")), &as_admin).await;
+    assert_eq!(done.status(), StatusCode::SEE_OTHER);
+    assert!(stored().is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

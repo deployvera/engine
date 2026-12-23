@@ -120,6 +120,8 @@ pub struct ContainerSpec {
     pub shm_bytes: Option<i64>,
     /// Publish `container_port` on the host's loopback address (not databases).
     pub publish: bool,
+    /// Also publish `container_port` on this address and port (a database on the VPN).
+    pub publish_at: Option<(std::net::IpAddr, u16)>,
     /// Link networks to join, where the container answers as its workload id. They must exist.
     pub networks: Vec<String>,
     /// The resource pool the container runs in ([`crate::pool`]).
@@ -853,7 +855,16 @@ impl Runtime for DockerRuntime {
             (LABEL_WORKLOAD.to_owned(), spec.workload.clone()),
             (LABEL_RELEASE.to_owned(), spec.release.to_string()),
         ]);
-        let publish = spec.publish.then(|| HashMap::from([(key.clone(), Some(vec![binding]))]));
+        let mut bindings = Vec::new();
+        if spec.publish {
+            bindings.push(binding);
+        }
+        if let Some((address, port)) = spec.publish_at {
+            let host_ip = Some(address.to_string());
+            bindings.push(PortBinding { host_ip, host_port: Some(port.to_string()) });
+        }
+        let publish =
+            (!bindings.is_empty()).then(|| HashMap::from([(key.clone(), Some(bindings))]));
         let body = ContainerCreateBody {
             image: Some(spec.image.clone()),
             env: Some(spec.env.iter().map(|(key, value)| format!("{key}={value}")).collect()),

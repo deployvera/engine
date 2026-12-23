@@ -847,7 +847,14 @@ pub struct Spec {
     /// ([`valid_cgroup_parent`]). The platform makes the slice; unset is Docker's own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cgroup_parent: Option<String>,
+    /// Databases only: the port published on `ENGINE_DATABASE_VPN_ADDRESS`. Set by the admin UI,
+    /// never by a `/v1` client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_port: Option<u16>,
 }
+
+/// Where the VPN ports of databases are taken from.
+pub const VPN_PORTS: std::ops::RangeInclusive<u16> = 20000..=20999;
 
 /// `deployvera-dv<32 lowercase hex digits>.slice` and nothing else: no path, no other slice.
 pub fn valid_cgroup_parent(slice: &str) -> bool {
@@ -895,6 +902,7 @@ impl Default for Spec {
             database: None,
             databases: Vec::new(),
             cgroup_parent: None,
+            vpn_port: None,
         }
     }
 }
@@ -1093,6 +1101,11 @@ impl Spec {
         }
         if self.cgroup_parent.as_deref().is_some_and(|slice| !valid_cgroup_parent(slice)) {
             return Err("cgroup_parent must be deployvera-dv<32 lowercase hex digits>.slice".into());
+        }
+        if let Some(port) = self.vpn_port
+            && (self.database.is_none() || !VPN_PORTS.contains(&port))
+        {
+            return Err("vpn_port is for databases, set by the admin UI".into());
         }
         self.edge.validate()?;
         if self.drain_seconds > 300 {
@@ -1879,6 +1892,15 @@ mod tests {
 
     #[test]
     fn cgroup_parent_is_one_exact_name() {
+        let vpn = |port, database| {
+            let spec = Spec { vpn_port: Some(port), ..Spec::default() };
+            let mut spec = Spec { database, ..spec };
+            spec.apply_database();
+            spec.validate()
+        };
+        let database = Some(Database { engine: DatabaseEngine::Postgres, version: "18".into() });
+        assert!(vpn(20000, database.clone()).is_ok());
+        assert!(vpn(5432, database).is_err() && vpn(20000, None).is_err());
         assert!(serde_json::to_value(Spec::default()).unwrap().get("cgroup_parent").is_none());
         let id = "0123456789abcdef0123456789abcdef";
         let check = |slice: String| {

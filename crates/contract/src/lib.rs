@@ -8,6 +8,7 @@ pub mod backups;
 pub mod bind;
 pub mod copy;
 pub mod cron;
+pub mod dbjobs;
 pub mod edge;
 pub mod files;
 pub mod host;
@@ -72,6 +73,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (25, include_str!("../schema/0025_service_files.sql")),
     (26, include_str!("../schema/0026_admin_sessions.sql")),
     (27, include_str!("../schema/0027_release_snapshot.sql")),
+    (29, include_str!("../schema/0029_database_tools.sql")),
     (30, include_str!("../schema/0030_traffic.sql")),
 ];
 

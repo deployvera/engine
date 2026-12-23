@@ -10,7 +10,8 @@ name = "engine-api"
 path = "src/main.rs"
 
 [dependencies]
-axum.workspace = true
+# `multipart`: a dump is uploaded from a plain HTML form and streamed to disk.
+axum = { workspace = true, features = ["multipart"] }
 # Basic auth passwords typed in the admin UI become the bcrypt hash Caddy checks. RustCrypto's
 # blowfish underneath; writing bcrypt by hand is not an option.
 bcrypt = "0.19"
