@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 //! One Coolify application, database or service: breadcrumb, status, domains, the container
 //! actions and the tabs (`?tab=`). The action forms are the Host page's (`/host/actions`), so scope,
-//! CSRF, typed confirmation, protected names, rate limit and audit are the ones there. There is no
-//! log tab: the engine's log path reads containers with its own labels only.
+//! CSRF, typed confirmation, protected names, rate limit and audit are the ones there. "Çalışma
+//! kaydı" (`runlog.rs`, `admin` only) is the container output from the server's log collector.
 
 use super::appinfo;
 use super::control::{self, Access, Outcome};
@@ -13,6 +13,7 @@ use super::inventory::domains_of;
 use super::inventory_routes::{now, resource_uuids};
 use super::owners::Owner;
 use super::pages::esc;
+use super::runlog::{self, RunQuery};
 use super::traffic::{self, Fetched as Traffic, Report, Stat};
 use super::ui::{card, crumbs, dialog, dot, empty, facts, icon, links, status_look};
 use super::{Admin, Signed, customers, not_found, page};
@@ -28,6 +29,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub struct DetailQuery {
     tab: Option<String>,
     skip: Option<String>,
+    #[serde(flatten)]
+    run: RunQuery,
 }
 
 pub async fn coolify_detail(
@@ -77,11 +80,30 @@ pub async fn coolify_detail(
     let refs: Vec<(u32, Option<&Report>)> =
         reports.iter().map(|(d, r)| (*d, r.as_deref())).collect();
     let tab = Tab::parse(query.tab.as_deref());
+    if tab == Tab::Logs && !me.actor.allows(Scope::Admin) {
+        return Err(not_found(&me));
+    }
     let skip = query.skip.and_then(|s| s.parse().ok()).unwrap_or(0).min(appinfo::MAX_SKIP);
     // Only what the open tab shows is asked for, and only for an application.
     let client = &admin.coolify;
     let copied = AtomicBool::new(false);
-    let mut asked = if !data.applications.iter().any(|a| a.get("uuid") == Some(&uuid)) {
+    let is_app = data.applications.iter().any(|a| a.get("uuid") == Some(&uuid));
+    // Only for a uuid the inventory (or the copy, above) knows.
+    let mut asked = if tab == Tab::Logs && resource_uuids(&data).contains(&uuid) {
+        let names = match copier.stored_variables(&uuid).await {
+            Some(found) => Some(found),
+            None if is_app && !down => appinfo::variables(client, &uuid).await.ok(),
+            None => None,
+        };
+        let names: Vec<String> = names.unwrap_or_default().into_keys().collect();
+        let keep = [("tab", "logs")];
+        let mut html = String::new();
+        if is_app {
+            html.push_str("<p><a href=\"?tab=deployments\">Derleme kayıtları &rarr;</a></p>");
+        }
+        html.push_str(&runlog::section(&admin.app_logs, &uuid, &names, &keep, &query.run).await);
+        Asked::Run(html)
+    } else if !is_app {
         Asked::Nothing
     } else {
         match tab {
@@ -116,7 +138,7 @@ pub async fn coolify_detail(
                 )
                 .await,
             ),
-            Tab::Containers | Tab::Backups | Tab::Traffic => Asked::Nothing,
+            Tab::Logs | Tab::Containers | Tab::Backups | Tab::Traffic => Asked::Nothing,
         }
     };
     if copied.load(Ordering::Relaxed) {
@@ -216,6 +238,7 @@ enum Tab {
     Backups,
     Traffic,
     Deployments,
+    Logs,
     Containers,
 }
 
@@ -225,17 +248,20 @@ enum Asked {
     Git(Result<Option<bool>, String>, Result<appinfo::History, String>),
     History(Result<appinfo::History, String>, u64),
     Variables(Result<std::collections::BTreeMap<String, appinfo::Variable>, String>),
+    /// The drawn "Çalışma kaydı".
+    Run(String),
 }
 
 impl Tab {
     /// Key and label of every tab; the ones before Deployments share the settings side menu.
-    const ALL: [(Tab, &'static str, &'static str); 7] = [
+    const ALL: [(Tab, &'static str, &'static str); 8] = [
         (Tab::General, "general", "Genel"),
         (Tab::Git, "git", "Git ve yayın"),
         (Tab::Environment, "environment", "Ortam değişkenleri"),
         (Tab::Backups, "backups", "Yedekler"),
         (Tab::Traffic, "traffic", "Trafik"),
         (Tab::Deployments, "deployments", "Yayınlar"),
+        (Tab::Logs, "logs", "Çalışma kaydı"),
         (Tab::Containers, "containers", "Konteynerler"),
     ];
 
@@ -248,13 +274,13 @@ impl Tab {
     }
 
     fn is_setting(self) -> bool {
-        !matches!(self, Tab::Deployments | Tab::Containers)
+        !matches!(self, Tab::Deployments | Tab::Logs | Tab::Containers)
     }
 
     /// Whether a resource of this kind has the tab at all.
     fn fits(self, kind: &str) -> bool {
         match self {
-            Tab::General | Tab::Containers => true,
+            Tab::General | Tab::Logs | Tab::Containers => true,
             Tab::Git | Tab::Environment | Tab::Deployments => kind == "application",
             Tab::Backups => kind == "database",
             Tab::Traffic => kind != "database",
@@ -396,6 +422,10 @@ fn render(view: &View) -> Option<(String, String)> {
     let mut top = vec![("?tab=general".to_owned(), "Ayarlar", tab.is_setting())];
     let mut side = Vec::new();
     for (one, key, label) in Tab::ALL.into_iter().filter(|(one, ..)| one.fits(kind)) {
+        // Without the `admin` scope there is no token here, and no runtime log.
+        if one == Tab::Logs && view.csrf.is_none() {
+            continue;
+        }
         let list = if one.is_setting() { &mut side } else { &mut top };
         list.push((format!("?tab={key}"), label, one == tab));
     }
@@ -440,6 +470,7 @@ fn render(view: &View) -> Option<(String, String)> {
             }
             out.push_str(&appinfo::deployments_tab(found, *skip, now()));
         }
+        (Tab::Logs, Asked::Run(html)) => out.push_str(html),
         (Tab::Containers, _) => container_list(&mut out, view, &containers),
         _ => {}
     }

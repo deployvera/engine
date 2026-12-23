@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Read access to the collected container logs for engine-api (docs/prod-install.md, step 22).
+[Unit]
+Description=Socket of the engine's log reader
+
+[Socket]
+ListenStream=/run/engine-app-logs.sock
+SocketUser=root
+SocketGroup=engine
+SocketMode=0660
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

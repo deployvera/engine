@@ -24,6 +24,8 @@
 //!   example `10.0.0.5:8081`). Unset: no admin listener. `0.0.0.0` and `::` are refused.
 //! - `ENGINE_ADMIN_ALLOWED_HOSTS`: extra `Host` values (`name:port`, comma separated) the admin
 //!   UI answers to besides its own address.
+//! - `ENGINE_APP_LOGS_SOCKET`: unix socket of the log reader (`ops/app-logs/`), for the admin
+//!   UI's "Çalışma kaydı" (`/run/engine-app-logs.sock`). Unset: off.
 //! - `ENGINE_SERVER_LOCATION`: where the server stands, `latitude,longitude` in decimal degrees
 //!   (for example `52.5,13.4`); the Erişim map draws a line from each country to it. Unset: no
 //!   lines. A value that is not a valid pair stops the start.
@@ -120,6 +122,10 @@ async fn serve() -> Result<(), String> {
                         .is_ok_and(|v| v.trim() == "true");
                     settings.with_admin_actions(&token, no_unlock)?
                 }
+                _ => settings,
+            };
+            let settings = match std::env::var("ENGINE_APP_LOGS_SOCKET") {
+                Ok(path) if !path.trim().is_empty() => settings.with_app_logs(path.trim()),
                 _ => settings,
             };
             // Optional; a value that is not "lat,lon" stops the start, like the other settings.

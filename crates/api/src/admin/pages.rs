@@ -314,7 +314,7 @@ pub fn shadow_section(rows: &[Release]) -> String {
 
 pub fn release(release: &Release) -> String {
     let (log, cut) = log_tail(release.log.as_deref().unwrap_or(""));
-    let note = if cut { "Logun yalnız son 200 KB'ı gösteriliyor." } else { "" };
+    let note = if cut { "Kaydın yalnız son 200 KB'ı gösteriliyor." } else { "" };
     let id = &release.workload_id;
     let title = format!("Sürüm {}", release.id);
     let mut rows = vec![
@@ -336,7 +336,7 @@ pub fn release(release: &Release) -> String {
         ]),
         esc(&title),
         card("Bilgiler", "", &facts(&rows)),
-        card("Log", note, &format!("<pre>{}</pre>", esc(log))),
+        card("Derleme kaydı", note, &format!("<pre>{}</pre>", esc(log))),
     )
 }
 

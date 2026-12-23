@@ -133,6 +133,16 @@ struct Ui {
 
 impl Ui {
     async fn start(url: &str, token: &str, coolify: Option<&str>, platform: &str) -> Ui {
+        Ui::start_with(url, token, coolify, platform, None).await
+    }
+
+    async fn start_with(
+        url: &str,
+        token: &str,
+        coolify: Option<&str>,
+        platform: &str,
+        app_logs: Option<&str>,
+    ) -> Ui {
         let state = api::AppState::new(url, TOKEN, true).unwrap().with_node_capacity(None, None);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let authority = listener.local_addr().unwrap().to_string();
@@ -144,6 +154,9 @@ impl Ui {
             settings = settings
                 .with_coolify(&format!("{coolify}/api/v1"), "coolify-read-token-0123")
                 .unwrap();
+        }
+        if let Some(socket) = app_logs {
+            settings = settings.with_app_logs(socket);
         }
         let router = api::admin::router(state, &settings);
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -205,6 +218,66 @@ async fn make_token(url: &str, name: &str, scope: &str) -> String {
     let request = Client::new().post(format!("{public}/v1/tokens")).bearer_auth(TOKEN).json(&body);
     let made: Value = request.send().await.unwrap().json().await.unwrap();
     made["token"].as_str().unwrap().to_owned()
+}
+
+/// The log reader: remembers what it was asked and answers one line that needs escaping.
+fn log_reader(dir: &std::path::Path) -> (String, Arc<Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let path = dir.join("app-logs.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = asked.clone();
+    tokio::spawn(async move {
+        loop {
+            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            seen.lock().unwrap().push(line);
+            let answer = json!({"days": [{"day": "2026-12-02", "containers": [{"name": "web-1"}]}],
+                "day": "2026-12-02", "lines": [{"container": "web-1",
+                "time": "2026-12-02T10:00:00.5Z", "stream": "stdout",
+                "text": "up <b> SHOP_KEY: s3cretvalue"}]});
+            stream.write_all(answer.to_string().as_bytes()).await.unwrap();
+        }
+    });
+    (path.to_str().unwrap().to_owned(), asked)
+}
+
+/// "Çalışma kaydı" of a Coolify resource and of an engine workload without Docker.
+async fn run_logs(url: &str, admin: &str, reader: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, asked) = log_reader(dir.path());
+    let ui = Ui::start_with(url, admin, None, DOWN, Some(&socket)).await;
+    let path = format!("/workloads/coolify/{A}?tab=logs");
+    let page = ui.get(&path).await;
+    assert!(page.contains("up &lt;b&gt; SHOP_KEY: ***") && !page.contains("s3cretvalue"), "{page}");
+    assert!(page.contains("Çalışma kaydı") && page.contains("?tab=deployments"));
+    assert!(asked.lock().unwrap().last().unwrap().contains(A));
+
+    // Without the admin scope: no tab, no page, the reader is not asked.
+    let before = asked.lock().unwrap().len();
+    let read = Ui::start_with(url, reader, None, DOWN, Some(&socket)).await;
+    assert!(!read.get(&path).await.contains("s3cret"));
+    assert!(!read.get(&format!("/workloads/coolify/{A}")).await.contains("?tab=logs"));
+    // Nor for a uuid nobody knows.
+    ui.get("/workloads/coolify/zzzzzzzzzzzzzzzzzzzz9999?tab=logs").await;
+    assert_eq!(asked.lock().unwrap().len(), before);
+
+    // An engine workload: the test's Docker socket answers nothing.
+    let id = "dv-0123456789ab";
+    let state = api::AppState::new(url, TOKEN, true).unwrap().with_node_capacity(None, None);
+    let public = serve(api::router(state)).await;
+    let body = json!({"id": id, "replicas": 0,
+        "source": {"kind": "git", "url": "https://github.com/traefik/whoami"}});
+    let request = Client::new().post(format!("{public}/v1/workloads")).bearer_auth(TOKEN);
+    let made = request.json(&body).send().await.unwrap().status();
+    assert!(made.is_success() || made == StatusCode::CONFLICT, "{made}");
+    let path = format!("/workloads/{id}/logs");
+    let page = ui.get(&path).await;
+    assert!(page.contains("up &lt;b&gt;") && page.contains("?tab=deployments"), "{page}");
+    assert!(!read.get(&path).await.contains("up &lt;b&gt;"));
+    let off = Ui::start(url, admin, None, DOWN).await;
+    assert!(off.get(&path).await.contains("ENGINE_APP_LOGS_SOCKET"));
 }
 
 const CLEAR: &str = "DELETE FROM engine.admin_copy; DELETE FROM engine.coolify_inventory;";
@@ -354,6 +427,8 @@ async fn the_copy_resumes_repeats_cheaply_keeps_no_secret_and_draws_the_pages_al
         let panel = ui.get("/coolify").await;
         assert_eq!(panel.contains("Şimdi kopyala"), coolify.is_some());
     }
+
+    run_logs(&url, &admin, &reader).await;
 
     // Logs from Coolify's database: scrubbed the same way, once, and only for what was copied.
     db.batch_execute("UPDATE engine.admin_copy SET log = NULL WHERE id = 'dep005'").await.unwrap();
