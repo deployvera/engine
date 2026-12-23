@@ -5,7 +5,7 @@
 
 use super::pages::{self, csrf_field, esc, log_box};
 use super::ui::{card, crumbs, dialog, dot, empty, facts, icon, links};
-use super::{appinfo, customers, git_view, host, inventory, ops, publish};
+use super::{appinfo, customers, host, inventory, ops, publish};
 use contract::host::Snapshot;
 use contract::model::{EnvScope, Release, Source, Workload, WwwRedirect};
 use std::collections::HashMap;

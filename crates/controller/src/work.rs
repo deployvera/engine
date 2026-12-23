@@ -1196,11 +1196,17 @@ mod tests {
         assert_eq!(access(own, plain, "https://evil.example/a.git").await, (None, false));
         assert_eq!(access(own, plain, "https://github.com:8443/a.git").await, (None, false));
         assert_eq!(access(other, plain, repo).await, (None, false));
-        let with =
-            contract::store::enqueue_build_with_token(&client, own, None, Some("once"), None, false)
-                .await
-                .unwrap()
-                .id;
+        let with = contract::store::enqueue_build_with_token(
+            &client,
+            own,
+            None,
+            Some("once"),
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .id;
         assert_eq!(access(own, with, repo).await, (Some("once".into()), true));
         for id in [own, other] {
             client.execute("DELETE FROM engine.workloads WHERE id = $1", &[&id]).await.unwrap();

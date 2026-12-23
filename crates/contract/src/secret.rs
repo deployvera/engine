@@ -100,12 +100,6 @@ pub fn check() -> Result<(), String> {
     configured().map(|_| ())
 }
 
-/// True when a key is configured. What must never be stored in clear text (repository access, hook
-/// secrets) is refused without one.
-pub fn enabled() -> bool {
-    matches!(configured(), Ok(Some(_)))
-}
-
 fn aad(workload: &str, name: &str) -> Aad<Vec<u8>> {
     // Postgres text cannot hold a NUL, so the pair is unambiguous.
     Aad::from(format!("{workload}\0{name}").into_bytes())

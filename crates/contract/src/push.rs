@@ -168,9 +168,15 @@ pub async fn receive(
     if result == "deployed" {
         // The branch's tip, not the pushed commit: a delivery that arrives late or again can never
         // bring an older commit back.
-        let queued =
-            store::enqueue_build_with_token(transaction.client(), workload, None, None, None, false)
-                .await?;
+        let queued = store::enqueue_build_with_token(
+            transaction.client(),
+            workload,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await?;
         release = Some(queued.id);
         transaction
             .execute(
