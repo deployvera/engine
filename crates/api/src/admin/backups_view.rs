@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
-//! The backups of a managed database on its page: schedule, list, restores, and the buttons.
+//! The backups of a managed database, or of a workload's volumes, on its page: schedule, list, restores, and the buttons.
 
 use super::appinfo::when;
 use super::ops;
@@ -23,6 +23,7 @@ fn count(engine: &str, items: i64) -> String {
     let word = match engine {
         "postgres" | "mysql" | "mariadb" => "tablo",
         "mongodb" => "koleksiyon",
+        "volumes" => "dosya",
         _ => "anahtar",
     };
     format!("{items} {word}")
@@ -37,8 +38,21 @@ fn seconds(value: Option<f64>) -> Option<String> {
     value.map(|s| format!("{} saniye", s.ceil()))
 }
 
-fn schedule_card(csrf: &str, can: Can, base: &str, schedule: Option<&Schedule>) -> String {
+fn schedule_card(
+    csrf: &str,
+    can: Can,
+    base: &str,
+    schedule: Option<&Schedule>,
+    volumes: bool,
+) -> String {
     let mut out = String::new();
+    if volumes {
+        out.push_str(
+            "<p class=\"hint\">Kalıcı birimler tek bir arşive alınır. Uygulama çalışırken alınan \
+             kopya tek bir ana ait değildir: tutarlı kopya için uygulamayı durdurup “Şimdi \
+             yedekle” düğmesine bas.</p>",
+        );
+    }
     if can.write {
         let run = "<button class=\"primary\">Şimdi yedekle</button>";
         let (cron, keep) = schedule.map_or(("0 3 * * *", 7), |s| (s.cron.as_str(), s.keep));
@@ -102,15 +116,30 @@ fn backup_row(csrf: &str, can: Can, id: &str, base: &str, backup: &Backup) -> St
     let error = backup.error.as_deref().map(|e| format!("<p class=\"bad\">{}</p>", esc(e)));
     let restore = if can.write && backup.status == "succeeded" && backup.removed_at.is_none() {
         let fields = "<label>Yeni veritabanının adı<input name=\"target\" required maxlength=\"40\" autocomplete=\"off\" spellcheck=\"false\"></label>";
+        let (label, button, text) = if backup.engine == "volumes" {
+            (
+                "Yedeğin yükleneceği durdurulmuş iş yükü",
+                "Boş birimlere geri yükle",
+                "Hedef durdurulmuş olmalı, aynı adlı birimleri boş olmalı; dolu birimin üstüne \
+                 yazılmaz. Bir iş yükü yalnızca bir kez hedef olabilir.",
+            )
+        } else {
+            (
+                "Yeni veritabanının adı",
+                "Yeni veritabanına geri yükle",
+                "Yeni bir veritabanı açılır ve yedek oraya yüklenir. Şu anki veritabanı değişmez.",
+            )
+        };
+        let fields = fields.replace("Yeni veritabanının adı", label);
         let inner =
             format!("{fields}{}<button class=\"primary\">Geri yükle</button>", confirm_input(id));
         dialog(
             &format!("restore-{}", backup.id),
             "quiet",
-            "Yeni veritabanına geri yükle",
+            button,
             &format!("{} numaralı yedeği geri yükle", backup.id),
             &format!(
-                "<p>Yeni bir veritabanı açılır ve yedek oraya yüklenir. Şu anki veritabanı değişmez.</p>{}",
+                "<p>{text}</p>{}",
                 form(csrf, &format!("{base}/{}/restore", backup.id), &inner)
             ),
         )
@@ -154,12 +183,14 @@ pub struct Shown<'a> {
     pub backups: &'a [Backup],
     pub restores: &'a [Restore],
     pub apps: &'a [String],
+    /// The workload is no database: its volumes are backed up.
+    pub volumes: bool,
 }
 
 pub fn section(csrf: &str, can: Can, id: &str, shown: &Shown) -> String {
     let can = Can { write: can.write && !ops::is_automation(id), ..can };
     let base = format!("/workloads/{}/backups", esc(id));
-    let mut out = schedule_card(csrf, can, &base, shown.schedule);
+    let mut out = schedule_card(csrf, can, &base, shown.schedule, shown.volumes);
     let list = if shown.backups.is_empty() {
         empty("Henüz yedek yok.")
     } else {
@@ -176,6 +207,7 @@ pub fn section(csrf: &str, can: Can, id: &str, shown: &Shown) -> String {
         let (class, word) = release_look(&restore.status);
         let error = restore.error.as_deref().map(|e| format!("<p class=\"bad\">{}</p>", esc(e)));
         let movable = can.write
+            && !shown.volumes
             && restore.status == "succeeded"
             && restore.source == id
             && !shown.apps.is_empty();
@@ -219,7 +251,7 @@ pub fn findings(problems: &[Problem]) -> Vec<Finding> {
         .iter()
         .map(|problem| Finding {
             severity: Severity::High,
-            resource: format!("veritabanı {}", problem.workload),
+            resource: format!("iş yükü {}", problem.workload),
             link: format!("/workloads/{}?tab=backups", problem.workload),
             text: problem_text(problem),
         })
@@ -259,6 +291,7 @@ mod tests {
             backups: &[good, removed, failed],
             restores: &[restore],
             apps: &["shop".to_owned()],
+            volumes: false,
         };
         let html = section("tok", Can { deploy: true, write: true }, "db", &shown);
         for needle in ["/backups/run", "/backups/schedule", "/backups/7/restore", "/backups/move"] {
@@ -269,6 +302,23 @@ mod tests {
         assert!(!html.contains("<script>") && !html.contains("<b><"));
         let read = section("tok", Can { deploy: true, write: false }, "db", &shown);
         assert!(!read.contains("<form"));
+    }
+
+    #[test]
+    fn a_volume_backup_says_it_is_not_one_moment_and_restores_into_a_stopped_workload() {
+        let good = Backup {
+            id: 3,
+            status: "succeeded".into(),
+            engine: "volumes".into(),
+            items: Some(2),
+            ..Backup::default()
+        };
+        let shown =
+            Shown { schedule: None, backups: &[good], restores: &[], apps: &[], volumes: true };
+        let html = section("tok", Can { deploy: true, write: true }, "shop", &shown);
+        assert!(html.contains("tek bir ana ait değildir") && html.contains("2 dosya"));
+        assert!(html.contains("/backups/3/restore") && html.contains("durdurulmuş iş yükü"));
+        assert!(!html.contains("veritabanı"), "{html}");
     }
 
     #[test]

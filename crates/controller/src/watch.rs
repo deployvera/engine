@@ -4,7 +4,9 @@
 //! a call: when it runs longer than a limit, one line says what is waiting and for how long, and
 //! another says when it ended. Nothing is cancelled or retried; this only makes the wait visible.
 
-use crate::runtime::{ComposeContainer, ContainerSpec, Exec, Instance, PinnedImage, Runtime};
+use crate::runtime::{
+    ComposeContainer, ContainerSpec, Exec, Helper, Instance, PinnedImage, Runtime,
+};
 use std::collections::HashSet;
 use std::fmt::Display;
 use std::future::Future;
@@ -105,6 +107,13 @@ impl<R: Runtime> Runtime for Watched<R> {
         let what = format!("command {tag} in {id}");
         let call = self.0.pipe(id, command, tag, timeout, input, output);
         watched(what, timeout + SLOW_CALL, call).await
+    }
+    async fn start_helper(&self, helper: &Helper) -> Result<String, String> {
+        let what = format!("docker start of {}", helper.name);
+        watched(what, SLOW_CALL, self.0.start_helper(helper)).await
+    }
+    async fn remove_helper(&self, name: &str) {
+        watched(format!("docker removal of {name}"), SLOW_CALL, self.0.remove_helper(name)).await
     }
     async fn kill_tagged(&self, id: &str, tag: &str) {
         watched(format!("stop of {tag} in {id}"), SLOW_CALL, self.0.kill_tagged(id, tag)).await

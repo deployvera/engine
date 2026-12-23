@@ -418,3 +418,102 @@ async fn data_outlives_releases_restarts_crashes_and_the_workload() {
     docker(&["volume", "rm", &volume]);
     remove_images(&id);
 }
+
+/// Backup of a volume and restore into an empty one, with the real helper container.
+#[tokio::test]
+async fn a_volume_is_archived_and_restored_with_owners_links_and_attributes() {
+    let (Ok(url), Ok(_)) =
+        (std::env::var("ENGINE_TEST_DATABASE_URL"), std::env::var("DOCKER_TESTS"))
+    else {
+        eprintln!("ENGINE_TEST_DATABASE_URL or DOCKER_TESTS not set, skipped");
+        return;
+    };
+    // A database of its own: queued jobs are claimed node-wide.
+    let admin = contract::connect(&url).await.unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    let id = format!("vb{:x}", now.as_nanos());
+    admin.batch_execute(&format!("CREATE DATABASE engine_{id}")).await.unwrap();
+    let url = format!("{}/engine_{id}", url.rsplit_once('/').unwrap().0);
+    let mut client = contract::connect(&url).await.unwrap();
+    contract::migrate(&mut client).await.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(&url, dir.path());
+    config.policy.backup_dir = Some(dir.path().join("backups"));
+    let runtime = DockerRuntime::connect().unwrap();
+    let builds = tokio::sync::Semaphore::new(1);
+    let ctx = controller::work::Ctx {
+        client: &client,
+        runtime: &runtime,
+        config: &config,
+        builds: &builds,
+    };
+    let work = async || {
+        for job in controller::backups::start_queued(&client, &Default::default()).await.unwrap() {
+            controller::backups::run(&ctx, job).await;
+        }
+    };
+    let stopped = async |name: &str| {
+        let new = NewWorkload {
+            id: name.into(),
+            source: Some(Source::Image { image: "busybox".into() }),
+            port: Some(8080),
+            hosts: vec![],
+            spec: Spec {
+                volumes: vec![Volume { name: "data".into(), path: "/data".into() }],
+                ..Spec::default()
+            },
+            replicas: 0,
+            node_id: None,
+        };
+        store::create_workload(&client, &new).await.unwrap()
+    };
+    let source = stopped(&id).await;
+    let target = stopped(&format!("{id}-new")).await;
+    let volume = volume_name(&id, "data");
+    docker(&[
+        "volume",
+        "create",
+        "--label",
+        "engine.managed=true",
+        "--label",
+        &format!("engine.workload={id}"),
+        "--label",
+        &format!("engine.uid={}", source.uid),
+        &volume,
+    ]);
+    docker(&[
+        "run",
+        "--rm",
+        "-v",
+        &format!("{volume}:/d"),
+        "busybox",
+        "sh",
+        "-c",
+        "cd /d; echo hi > a; ln a b; ln -s /etc/passwd out; chown 1234:4321 a; chmod 700 .",
+    ]);
+
+    let asked = contract::backups::request_backup(&client, &id).await.unwrap().unwrap();
+    work().await;
+    let (done, _) = contract::backups::backup(&client, &id, asked.id).await.unwrap().unwrap();
+    assert_eq!((done.status.as_str(), done.items), ("succeeded", Some(2)), "{done:?}");
+
+    contract::backups::request_restore(&client, asked.id, &target).await.unwrap().unwrap();
+    work().await;
+    let restore = contract::backups::restore_into(&client, &target).await.unwrap().unwrap();
+    assert_eq!((restore.status.as_str(), restore.items), ("succeeded", Some(2)), "{restore:?}");
+    let copy = volume_name(&target.id, "data");
+    let listed = docker(&[
+        "run",
+        "--rm",
+        "-v",
+        &format!("{copy}:/d:ro"),
+        "busybox",
+        "sh",
+        "-c",
+        "cd /d; stat -c '%n %u:%g %a %h' . a; readlink out",
+    ]);
+    assert_eq!(listed, ". 0:0 700 2\na 1234:4321 644 2\n/etc/passwd");
+    assert_eq!(docker(&["ps", "-aq", "--filter", "label=engine.helper"]), "");
+    docker(&["volume", "rm", &volume, &copy]);
+}

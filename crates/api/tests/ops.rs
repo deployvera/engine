@@ -846,3 +846,42 @@ async fn backups_are_run_restored_and_linked_through_the_api_and_the_page() {
         env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
     }
 }
+
+#[tokio::test]
+async fn volumes_are_backed_up_and_restored_through_the_api_and_the_page() {
+    let Some(env) = setup("127.0.0.50").await else { return };
+    let db = &env.db;
+    let nonce = nonce();
+    let [id, copy, plain] = ["v", "w", "x"].map(|p| format!("{p}{nonce:x}"));
+    let volumes = json!({"volumes": [{"name": "data", "path": "/data"}]});
+    env.make(&id, json!({"spec": volumes})).await;
+    env.make(&plain, json!({})).await;
+    env.make(&copy, json!({"spec": volumes})).await;
+    let base = format!("/v1/workloads/{id}/backups");
+    let nothing = format!("/v1/workloads/{plain}/backups");
+    assert_eq!(env.call("POST", &nothing, None).await.0, 400);
+
+    let (status, asked) = env.call("POST", &base, None).await;
+    assert_eq!((status.as_u16(), &asked["engine"]), (202, &json!("volumes")), "{asked}");
+    finish_backup_work(db, &id).await;
+    let restore = format!("{base}/{}/restore", asked["id"]);
+    let into = |id: &str| Some(json!({ "id": id }));
+    assert_eq!(env.call("POST", &restore, into(&plain)).await.0, 400, "no volumes");
+    assert_eq!(env.call("POST", &restore, into("not-there")).await.0, 404);
+    let stopped = "UPDATE engine.workloads SET replicas = $2 WHERE id = $1";
+    db.execute(stopped, &[&copy, &1i32]).await.unwrap();
+    assert_eq!(env.call("POST", &restore, into(&copy)).await.0, 409, "running");
+    db.execute(stopped, &[&copy, &0i32]).await.unwrap();
+
+    let (_, cookie, csrf) = env.session("vk", json!(["read", "write"])).await;
+    let page = format!("/workloads/{id}");
+    let html = env.ui.get(&format!("{page}?tab=backups"), &cookie).await.text().await.unwrap();
+    assert!(html.contains("tek bir ana ait değildir"), "{html}");
+    let path = format!("{page}/backups/{}/restore", asked["id"]);
+    let typed = [("target", copy.as_str()), ("confirm", id.as_str())];
+    assert_eq!(env.ui.post(&path, &cookie, Some(&csrf), &typed).await.status(), 303);
+    assert_eq!(env.call("POST", &restore, into(&copy)).await.0, 409, "a target once");
+    for id in [&id, &copy, &plain] {
+        env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
+    }
+}

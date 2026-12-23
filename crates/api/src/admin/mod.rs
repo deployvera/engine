@@ -749,13 +749,15 @@ async fn workload(
             contract::tasks::runs(&client, &id, None, TASK_RUN_ROWS).await.map_err(failed)?;
         section = tasks_view::section(&me.csrf, can, &id, &list, &runs);
     }
-    if tab == ops_view::Tab::Backups && found.spec.database.is_some() {
+    let volumes = contract::backups::backs_up_volumes(&found.spec);
+    if tab == ops_view::Tab::Backups && (volumes || found.spec.database.is_some()) {
         let schedule = contract::backups::schedule(&client, &id).await.map_err(failed)?;
         let shown = backups_view::Shown {
             schedule: schedule.as_ref(),
             backups: &contract::backups::backups(&client, &id).await.map_err(failed)?,
             restores: &contract::backups::restores(&client, &id).await.map_err(failed)?,
             apps: &store::linked_by(&client, &id).await.map_err(failed)?,
+            volumes,
         };
         section = backups_view::section(&me.csrf, can, &id, &shown);
     }

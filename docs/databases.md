@@ -201,6 +201,49 @@ restart, so restart it right away. What was written to the old database after th
 the new one: stop the application before the backup when nothing may be lost. The old database keeps
 running until somebody deletes it.
 
+## Volume backups
+
+A single-container workload with `spec.volumes` is backed up with the same schedule, endpoints,
+tables, limits, retention, notification and "Yedekler" tab as a database. Databases are still
+dumped, never copied as files. Compose volumes are not backed up (refused with 400).
+
+- **Archive:** one `<dir>/<workload id>-<workload uid>/<backup id>.tar.gz` with a directory per
+  volume, written by GNU tar 1.35 with numeric owners, modes, times, symlinks, hard links, extended
+  attributes and ACLs. Sockets are skipped. In the records `engine` is `volumes` and `items` counts
+  files and hard links; `bytes` is the compressed size.
+- **Helper:** a container of `postgres:18-trixie` (pulled when missing) holds the volumes at
+  `/v/<name>`: no network, read-only root, 512 MB of memory, 128 processes, low processor share.
+  For a backup the volumes are read-only and the only capability is `DAC_READ_SEARCH`. It blocks no
+  deploy or restart, and the application keeps running.
+- **Not one moment in time:** a running application writes while its files are read, and volumes are
+  read one after the other. A database that keeps its files on such a volume (SQLite included) may
+  be unusable in the copy. The engine does not stop the application. For a consistent copy stop it,
+  "back up now" (allowed while stopped; scheduled backups skip a stopped workload) and start it. A
+  backup during which tar saw a file change says so in `note`.
+- **Good** means: tar and gzip ended well (tar's exit 1, "a file changed", counts), the whole archive
+  was read back, every member lies inside one of the volumes, and size, sha256 and file count are
+  recorded. A volume that does not exist (never deployed) or belongs to another workload fails the
+  backup.
+- **Restore** never writes over data. `POST .../backups/{backup}/restore` with `{"id": "shop-2"}`
+  names an existing workload that is stopped (`replicas` 0) and has a volume of every name in the
+  backup; paths may differ. The controller refuses when one of those volumes holds anything, creates
+  the ones that do not exist, checks the file against the record and the member names, extracts and
+  compares the file count. Then start the workload. To restore into the source itself, stop it and
+  empty its volumes by hand first.
+- A workload can be the target of a restore **once** (the rule databases have). After a failed
+  restore use a new workload; its half-filled volumes stay for the operator to remove. Do not start
+  it in between.
+- **Hostile paths:** a member outside the volume directories, or with `..`, is refused before
+  anything is written. Extraction runs in the helper, whose root is read-only and which has no
+  network; it has `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID` and `SETFCAP`.
+- **Disk:** a backup follows `ENGINE_MIN_FREE_GB` on the backup disk as database backups do. A
+  restore needs the unpacked size plus that floor free on the Docker root.
+- **Rolling back** to a build without volume backups: delete their schedules and rows first, it
+  cannot read them. `DELETE FROM engine.database_restores r USING engine.database_backups b WHERE
+  b.id = r.backup_id AND b.spec->'database' IS NULL; DELETE FROM engine.database_backups WHERE
+  spec->'database' IS NULL; DELETE FROM engine.backup_schedules s USING engine.workloads w WHERE
+  w.id = s.workload_id AND w.spec->'database' IS NULL;`
+
 ## Next slices
 
 | # | Slice | Proving tests | Needs from the server |
