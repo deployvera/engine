@@ -766,8 +766,16 @@ async fn round_trip(
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn databases_go_live_keep_their_data_and_keep_their_password_to_themselves() {
+/// On a stack of 8 MiB, what the controller's main thread has. A test thread has 2 MiB, too little
+/// for the whole controller and this test in an unoptimized build.
+#[test]
+fn databases_go_live_keep_their_data_and_keep_their_password_to_themselves() {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let test = move || runtime.block_on(every_database());
+    std::thread::Builder::new().stack_size(8 << 20).spawn(test).unwrap().join().unwrap();
+}
+
+async fn every_database() {
     let (Ok(url), Ok(_)) =
         (std::env::var("ENGINE_TEST_DATABASE_URL"), std::env::var("DOCKER_TESTS"))
     else {
@@ -819,7 +827,6 @@ async fn databases_go_live_keep_their_data_and_keep_their_password_to_themselves
             {
                 let database = Database { engine, version: version.into() };
                 let nonce = now.as_nanos() + index as u128;
-                // Boxed: a test's stack is 2 MiB.
                 Box::pin(round_trip(&client, &runtime, &database, nonce, backup_dir.path())).await;
             }
             for (engine, version, short) in [
