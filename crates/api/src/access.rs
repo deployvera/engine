@@ -24,7 +24,7 @@ pub enum Scope {
     Deploy,
     /// Create, change and delete workloads; replace environment variables.
     Write,
-    /// Tokens and the audit log.
+    /// Tokens, the audit log, and Compose texts and files stored in the engine.
     Admin,
     /// The platform's shadow-build token and nothing else: it may only create, read, change and
     /// delete workloads that [`is_shadow_workload`] accepts and queue shadow builds on them. It is
@@ -158,6 +158,7 @@ pub fn required_scope(method: &Method, path: &str) -> Scope {
         }
         ["v1", "workloads", _, "releases", _, "cancel"] if method == Method::POST => Scope::Deploy,
         ["v1", "workloads", _, "tasks", _, "run"] if method == Method::POST => Scope::Deploy,
+        ["v1", "workloads", _, "files", ..] => Scope::Admin,
         ["v1", "workloads", ..] => Scope::Write,
         _ => Scope::Admin,
     }
@@ -312,6 +313,9 @@ mod tests {
         );
         assert_eq!(required_scope(&post, "/v1/workloads/a/backups/3/restore"), Scope::Write);
         assert_eq!(required_scope(&post, "/v1/workloads/a/databases/b/move"), Scope::Write);
+        assert_eq!(required_scope(&get, "/v1/workloads/a/files"), Scope::Read);
+        assert_eq!(required_scope(&Method::PUT, "/v1/workloads/a/files"), Scope::Admin);
+        assert_eq!(required_scope(&Method::DELETE, "/v1/workloads/a/files"), Scope::Admin);
         assert_eq!(required_scope(&get, "/v1/shadow/report"), Scope::Read);
         assert_eq!(required_scope(&post, "/v1/shadow/report"), Scope::Admin);
         assert_eq!(required_scope(&post, "/v1/workloads/a/shadow-builds/1"), Scope::Write);

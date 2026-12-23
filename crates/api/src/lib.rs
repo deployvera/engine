@@ -11,6 +11,7 @@ pub mod admin;
 mod admission;
 mod backups;
 mod error;
+mod files;
 mod lifecycle;
 mod logs;
 pub mod notify;
@@ -124,6 +125,7 @@ pub fn router(state: AppState) -> Router {
             "/v1/workloads/{id}/env",
             get(releases::env_keys).put(releases::env_replace).patch(releases::env_change),
         )
+        .route("/v1/workloads/{id}/files", get(files::list).put(files::put).delete(files::remove))
         .route("/v1/workloads/{id}/logs", get(logs::container_logs))
         .route("/v1/workloads/{id}/tasks", get(tasks::list))
         .route("/v1/workloads/{id}/tasks/{name}", put(tasks::put).delete(tasks::remove))
