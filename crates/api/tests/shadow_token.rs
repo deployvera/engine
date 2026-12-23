@@ -32,7 +32,7 @@ async fn a_git_token_is_validated_stored_apart_and_never_echoed() {
     )
     .await
     .unwrap();
-    let state = api::AppState::new(&url, TOKEN, true).unwrap();
+    let state = api::AppState::new(&url, TOKEN, true).unwrap().with_node_capacity(None, None);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, api::router(state)).await.unwrap() });
