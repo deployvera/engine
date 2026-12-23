@@ -594,6 +594,20 @@ domains, engine workloads (id, host, tag; customer for an imported `cf-` one), C
 by the container's resource uuid), and Host cards show the Coolify name as the title with the container name as
 the small line and the first domain underneath.
 
+## Veritabanları
+
+- **Yeni veritabanı** (`/workloads/new/database`, `write`): id, engine and version (from
+  `DatabaseEngine` in the contract), memory and CPU limit. It calls `workloads::create` without a
+  password, so the engine generates one. The spec has no backup settings: the schedule is set on the
+  database's "Yedekler" tab. The database runs after "Yayınla".
+- **Veritabanı bağlantıları**, on an application's environment tab (`POST /workloads/{id}/databases`,
+  `write`): adds an entry to `spec.databases` through `workloads::update`; the engine composes the
+  URL at deploy (docs/databases.md). The default name is `DATABASE_URL`, `REDIS_URL` or
+  `MONGODB_URL`. If the name is already a stored, linked or shared variable, the workload id must be
+  typed. The page cannot remove a link; that is still `PATCH /v1/workloads/{id}`.
+- **Bağlantı bilgileri**, on a database's page: host, port, database name, user and the linked
+  applications. No password and no URL.
+
 ## Mutating actions
 
 The container actions above are the first mutating routes. The rule stands for every later one:

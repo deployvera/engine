@@ -1112,3 +1112,82 @@ async fn the_form_sets_the_rest_of_the_spec_and_comes_back_filled_when_refused()
     assert!(body.contains("Kaydedilmedi") && body.contains("value=\"9999\""));
     env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
 }
+
+#[tokio::test]
+async fn a_database_is_created_and_linked_without_a_password_ever_being_shown() {
+    let Some(env) = setup("127.0.0.60").await else { return };
+    let (app, db) = (format!("l{:x}", nonce()), format!("d{:x}", nonce()));
+    env.make(&app, json!({})).await;
+    let set = [("key", "DATABASE_URL"), ("value", SECRET), ("scope", "runtime")];
+    let (name, cookie, csrf) = env.session("dbw", json!(["read", "write"])).await;
+    let stored =
+        env.ui.post(&format!("/workloads/{app}/env/set"), &cookie, Some(&csrf), &set).await;
+    assert_eq!(stored.status(), StatusCode::SEE_OTHER);
+    let new = "/workloads/new/database";
+    let link = format!("/workloads/{app}/databases");
+    let fields = [("id", db.as_str()), ("engine", "postgres:18"), ("memory_mb", "256")];
+    let to_db = [("database", db.as_str()), ("env", "")];
+
+    let (_, reader, token) = env.session("dbr", json!(["read"])).await;
+    assert_eq!(env.ui.get(new, &reader).await.status(), StatusCode::FORBIDDEN);
+    for (path, fields) in [(new, &fields[..]), (link.as_str(), &to_db[..])] {
+        let refused = env.ui.post(path, &reader, Some(&token), fields).await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{path}");
+        let refused = env.ui.post(path, &cookie, None, fields).await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN, "no CSRF: {path}");
+    }
+    assert_eq!(env.workload(&db).await.0, StatusCode::NOT_FOUND);
+
+    let mut seen_pages = Vec::new();
+    let (_, form) = seen(env.ui.get(new, &cookie).await).await;
+    assert!(form.contains("value=\"mongodb:8.0\"") && !form.contains("type=\"password\""));
+    let made = env.ui.post(new, &cookie, Some(&csrf), &fields).await;
+    assert_eq!(location(&made), format!("/workloads/{db}?done=database_created"));
+    assert_eq!(env.audit(&name, &format!("/workloads/{db}/create"), 303).await, 1);
+    let sql = "SELECT value FROM engine.workload_env WHERE workload_id = $1 AND key = 'POSTGRES_PASSWORD'";
+    let password: String = env.db.query_one(sql, &[&db]).await.unwrap().get(0);
+    assert_eq!(password.len(), 48);
+    let (status, body) = seen(env.ui.post(new, &cookie, Some(&csrf), &fields).await).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    seen_pages.push(body);
+
+    // DATABASE_URL is stored: without the typed id nothing changes.
+    let (status, body) = seen(env.ui.post(&link, &cookie, Some(&csrf), &to_db).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("zaten var"), "{body}");
+    assert!(env.workload(&app).await.1["spec"]["databases"].as_array().is_none_or(Vec::is_empty));
+    seen_pages.push(body);
+    let sure = [("database", db.as_str()), ("env", ""), ("confirm", app.as_str())];
+    let linked = env.ui.post(&link, &cookie, Some(&csrf), &sure).await;
+    assert_eq!(location(&linked), format!("/workloads/{app}?done=database_linked"));
+    assert_eq!(
+        env.workload(&app).await.1["spec"]["databases"],
+        json!([{"id": db, "env": "DATABASE_URL"}])
+    );
+    assert_eq!(env.audit(&name, &link, 303).await, 1);
+    let missing = [("database", "no-such-db"), ("env", "OTHER_URL")];
+    let (status, body) = seen(env.ui.post(&link, &cookie, Some(&csrf), &missing).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    seen_pages.push(body);
+    let gone = env.ui.post("/workloads/nope/databases", &cookie, Some(&csrf), &to_db).await;
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+
+    for path in [
+        format!("/workloads/{app}?tab=environment&done=database_linked"),
+        format!("/workloads/{db}"),
+        format!("/workloads/{db}?tab=environment"),
+    ] {
+        let (status, body) = seen(env.ui.get(&path, &cookie).await).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        seen_pages.push(body);
+    }
+    let [.., app_page, db_page, _] = &seen_pages[..] else { panic!("pages") };
+    assert!(app_page.contains(&format!("action=\"{link}\"")) && app_page.contains(&db));
+    assert!(db_page.contains("Bağlantı bilgileri") && db_page.contains(&app));
+    for body in &seen_pages {
+        assert!(!body.contains(&password) && !body.contains("postgresql://"));
+        assert!(!body.contains(SECRET));
+    }
+    env.call("DELETE", &format!("/v1/workloads/{app}"), None).await;
+    env.call("DELETE", &format!("/v1/workloads/{db}"), None).await;
+}

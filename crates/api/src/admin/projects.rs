@@ -307,6 +307,9 @@ pub async fn projects_page(
     } else {
         String::new()
     };
+    if me.actor.allows(Scope::Write) {
+        new.push_str("<a class=\"btn\" href=\"/workloads/new/database\">Yeni veritabanı</a>");
+    }
     if me.actor.allows(Scope::Admin) {
         let _ = write!(new, "<a class=\"btn\" href=\"/workloads/new/service\">Yeni servis</a>");
     }

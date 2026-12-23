@@ -42,7 +42,9 @@ impl Tab {
             (None, Some("service_created" | "service_saved" | "file_saved" | "file_removed")) => {
                 Tab::Service
             }
-            (None, Some("env_set" | "env_removed" | "env_bulk")) => Tab::Environment,
+            (None, Some("env_set" | "env_removed" | "env_bulk" | "database_linked")) => {
+                Tab::Environment
+            }
             (None, Some("deploy" | "restart" | "rollback")) => Tab::Deployments,
             (None, Some(code)) if code.starts_with("task_") => Tab::Tasks,
             (None, Some(code)) if code.starts_with("backup_") => Tab::Backups,

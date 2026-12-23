@@ -443,6 +443,23 @@ pub enum DatabaseEngine {
     Mongodb,
 }
 
+impl DatabaseEngine {
+    pub const ALL: [Self; 6] =
+        [Self::Postgres, Self::Redis, Self::Valkey, Self::Mysql, Self::Mariadb, Self::Mongodb];
+
+    /// The image version tags the engine runs.
+    pub fn versions(self) -> &'static [&'static str] {
+        match self {
+            Self::Postgres => &["16", "18"],
+            Self::Redis => &["7", "7.2", "8"],
+            Self::Valkey => &["9"],
+            Self::Mysql => &["8.4", "9.7"],
+            Self::Mariadb => &["11.8", "12.3"],
+            Self::Mongodb => &["8.0"],
+        }
+    }
+}
+
 /// A managed database: the engine picks the image, port, user, volume, command and health check
 /// (docs/databases.md). Never changes after creation: the data belongs to one major version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -461,14 +478,7 @@ const DATABASE_STOP_SECS: u64 = 60;
 
 impl Database {
     fn check_version(&self) -> Result<(), String> {
-        let supported: &[&str] = match self.engine {
-            DatabaseEngine::Postgres => &["16", "18"],
-            DatabaseEngine::Redis => &["7", "7.2", "8"],
-            DatabaseEngine::Valkey => &["9"],
-            DatabaseEngine::Mysql => &["8.4", "9.7"],
-            DatabaseEngine::Mariadb => &["11.8", "12.3"],
-            DatabaseEngine::Mongodb => &["8.0"],
-        };
+        let supported = self.engine.versions();
         if supported.contains(&self.version.as_str()) {
             return Ok(());
         }
@@ -650,6 +660,17 @@ impl Database {
             _ => "bash",
         };
         vec![shell.into(), "-c".into(), script]
+    }
+
+    /// The user and the database name [`Database::url`] connects with.
+    pub fn account(&self) -> (&'static str, &'static str) {
+        match self.engine {
+            DatabaseEngine::Postgres => ("postgres", "postgres"),
+            DatabaseEngine::Redis | DatabaseEngine::Valkey => ("default", "0"),
+            DatabaseEngine::Mysql | DatabaseEngine::Mariadb | DatabaseEngine::Mongodb => {
+                ("root", "app")
+            }
+        }
     }
 
     /// The connection URL of the database workload `host`. Passwords hold only characters that

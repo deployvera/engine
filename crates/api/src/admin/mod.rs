@@ -23,6 +23,7 @@ mod coolify;
 mod coolify_view;
 mod copy;
 mod customers;
+mod databases;
 mod dotenv;
 mod geomap;
 mod host;
@@ -388,6 +389,8 @@ pub fn router(
                 .post(services::create)
                 .layer(DefaultBodyLimit::max(services::SERVICE_FORM_LIMIT)),
         )
+        .route("/workloads/new/database", get(databases::create_page).post(databases::create))
+        .route("/workloads/{id}/databases", post(databases::link))
         .route(
             "/workloads/{id}/compose",
             post(services::save).layer(DefaultBodyLimit::max(services::SERVICE_FORM_LIMIT)),
@@ -833,10 +836,19 @@ async fn workload(
         let sets = contract::shared::list(&client).await.map_err(failed)?;
         let admin_scope = me.actor.allows(Scope::Admin) && !ops::is_automation(&found.id);
         section = settings_routes::inherited(&me.csrf, admin_scope, &id, &env, &sets);
+        if found.spec.compose.is_none() {
+            let list = store::list_workloads(&client).await.map_err(failed)?;
+            let can_link = can.write && !ops::is_automation(&id);
+            section = databases::link_card(&me.csrf, can_link, &found, &list) + &section;
+        }
     }
     if tab == ops_view::Tab::General {
         let (snapshot, age) = host_routes::current(&admin).await?;
         section = ops_view::containers(&found, &snapshot, age);
+        if let Some(database) = &found.spec.database {
+            let apps = store::linked_by(&client, &id).await.map_err(failed)?;
+            section = databases::connection(&id, database, &apps) + &section;
+        }
     }
     let notice = done.done.as_deref().and_then(ops::notice);
     let mut body = notice
