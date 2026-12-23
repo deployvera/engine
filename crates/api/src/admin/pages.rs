@@ -324,7 +324,7 @@ pub fn shadow_section(rows: &[Release]) -> String {
     card(TITLE, "", &out)
 }
 
-pub fn release(release: &Release) -> String {
+pub fn release(release: &Release, actions: &str) -> String {
     let (log, cut) = log_tail(release.log.as_deref().unwrap_or(""));
     let note = if cut { "Kaydın yalnız son 200 KB'ı gösteriliyor." } else { "" };
     let running = matches!(release.status.as_str(), "queued" | "building" | "deploying");
@@ -342,7 +342,7 @@ pub fn release(release: &Release) -> String {
         rows.push(("Hata", esc(error)));
     }
     format!(
-        "{}<h1>{}</h1>{}{}",
+        "{}<h1>{}</h1>{actions}{}{}",
         crumbs(&[
             (Some("/projects".to_owned()), "Projeler".to_owned()),
             (Some(format!("/workloads/{id}?tab=deployments")), id.clone()),

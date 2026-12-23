@@ -419,6 +419,22 @@ fn can_go_back(release: &Release, current: Option<i64>) -> bool {
         && Some(release.id) != current
 }
 
+/// For a release that is still queued or building; a shadow build cannot be cancelled.
+pub(super) fn cancel_button(csrf: &str, can: Can, r: &Release) -> String {
+    if !can.deploy
+        || ops::is_automation(&r.workload_id)
+        || r.kind != "normal"
+        || !matches!(r.status.as_str(), "queued" | "building")
+    {
+        return String::new();
+    }
+    let inner = format!(
+        "<input type=\"hidden\" name=\"release\" value=\"{}\"><button>İptal et</button>",
+        r.id
+    );
+    form(csrf, &format!("/workloads/{}/actions/cancel", esc(&r.workload_id)), &inner)
+}
+
 fn deployments(csrf: &str, can: Can, w: &Workload, releases: &[Release], now: i64) -> String {
     if releases.is_empty() {
         return empty("Henüz yayın yok.");
@@ -459,9 +475,10 @@ fn deployments(csrf: &str, can: Can, w: &Workload, releases: &[Release], now: i6
         } else {
             String::new()
         };
+        let cancel = cancel_button(csrf, can, r);
         let _ = write!(
             out,
-            "<li class=\"{class}\"><div>{}<span class=\"grow mono\">{}</span>{back}\
+            "<li class=\"{class}\"><div>{}<span class=\"grow mono\">{}</span>{cancel}{back}\
              <a class=\"line\" href=\"/workloads/{id}/releases/{n}\">Derleme logu</a></div>\
              <small title=\"{} UTC\">#{n} \u{b7} {} önce{took}</small>{error}</li>",
             dot(class, &word),

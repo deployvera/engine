@@ -126,6 +126,22 @@ async fn run(
             };
             lifecycle::rollback(State(app), id, Some(Json(typed(release)?))).await.map(|_| ())
         }
+        Action::Cancel => {
+            let release = form
+                .release
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| ApiError::bad_request("sürüm numarası sayı olmalı"))?;
+            releases::cancel(State(app), Path((id.0, release))).await.map(|_| ()).map_err(|error| {
+                if error.status() != StatusCode::CONFLICT {
+                    return error;
+                }
+                ApiError::conflict(
+                    "bu yayın artık iptal edilemez: bitmiş ya da yayına geçmiş. Yalnız sırada \
+                     bekleyen veya derlenen yayın iptal edilir",
+                )
+            })
+        }
         Action::Delete => workloads::remove(
             State(app),
             id,
@@ -185,7 +201,8 @@ pub async fn create_page(Extension(me): Extension<Signed>) -> Response {
     if let Some(response) = needs_write(&me, "Yeni uygulama") {
         return response;
     }
-    page(&me, "workloads", "Yeni uygulama", &workload_form::create_form(&me.csrf))
+    let form = workload_form::create_form(&me.csrf, &workload_form::blank(), None);
+    page(&me, "workloads", "Yeni uygulama", &form)
 }
 
 /// `POST /workloads/new`.
@@ -209,6 +226,11 @@ pub async fn create(
         Ok::<_, ApiError>("created")
     }
     .await;
+    if let Err(error) = &outcome {
+        audit(&admin, &me, &path, error.status().as_u16()).await;
+        let body = workload_form::create_form(&me.csrf, &form, Some(error.detail()));
+        return with_status(error.status(), page(&me, "workloads", "Yeni uygulama", &body));
+    }
     finish(&admin, &me, &id, &path, outcome).await
 }
 
@@ -236,7 +258,7 @@ pub async fn edit_page(
         &me,
         "workloads",
         &format!("{}: düzenle", found.id),
-        &workload_form::edit_form(&me.csrf, &found),
+        &workload_form::edit_form(&me.csrf, &found, None),
     ))
 }
 
@@ -254,10 +276,16 @@ pub async fn edit(
     if let Err(response) = gate(&admin, &me, &id, Scope::Write, Confirm::NotNeeded, &path).await {
         return response;
     }
-    let outcome = async {
+    let current = async {
         let client = admin.app.pool.get().await?;
-        let current = workloads::load(&client, &id).await?;
-        drop(client);
+        workloads::load(&client, &id).await
+    }
+    .await;
+    let current = match current {
+        Ok(current) => current,
+        Err(error) => return finish(&admin, &me, &id, &path, Err(error)).await,
+    };
+    let outcome = async {
         let edit = workload_form::edit_body(&form, &current).map_err(ApiError::bad_request)?;
         if edit.changes_hosts {
             let typed_id = Confirm::Typed(&form.confirm);
@@ -280,6 +308,11 @@ pub async fn edit(
         Ok("edited")
     }
     .await;
+    if let Err(error) = &outcome {
+        audit(&admin, &me, &path, error.status().as_u16()).await;
+        let body = workload_form::edit_form(&me.csrf, &current, Some((&form, error.detail())));
+        return with_status(error.status(), page(&me, "workloads", "Düzenle", &body));
+    }
     finish(&admin, &me, &id, &path, outcome).await
 }
 
