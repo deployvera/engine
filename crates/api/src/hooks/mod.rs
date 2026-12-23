@@ -35,20 +35,32 @@ pub(crate) use payload::check_watch_paths;
 /// A larger push is refused with 413 and has to be deployed by hand.
 const BODY_LIMIT: usize = 1 << 20;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
-/// Bytes of all bodies in memory at once, because the API unit may use 64 MiB (`MemoryMax`).
-const MEMORY: usize = 12 << 20;
-/// Bodies in progress at once: of unknown addresses, and as many again of forges ([`limit`]).
+/// Bytes of all bodies of one [`Share`] in memory at once: the API unit may use 64 MiB
+/// (`MemoryMax`).
+const MEMORY: usize = 6 << 20;
+/// Bodies of one [`Share`] in progress at once.
 const SLOTS: usize = 64;
 /// The name of these calls in the audit log.
 const ACTOR: &str = "push-hook";
+
+/// Unknown addresses have one and forges ([`limit`]) another, so neither can take the other's.
+struct Share {
+    memory: Semaphore,
+    slots: Semaphore,
+}
+
+impl Default for Share {
+    fn default() -> Self {
+        Self { memory: Semaphore::new(MEMORY), slots: Semaphore::new(SLOTS) }
+    }
+}
 
 #[derive(Clone)]
 struct Hooks {
     app: AppState,
     limits: Arc<Mutex<Limits>>,
-    memory: Arc<Semaphore>,
-    unknown_slots: Arc<Semaphore>,
-    forge_slots: Arc<Semaphore>,
+    unknown: Arc<Share>,
+    forges: Arc<Share>,
     /// Checked instead of a secret when there is none, so both take the same work.
     decoy: Arc<str>,
 }
@@ -59,9 +71,8 @@ pub fn router(app: AppState) -> Result<IntoMakeServiceWithConnectInfo<Router, So
     let hooks = Hooks {
         app,
         limits: Arc::default(),
-        memory: Arc::new(Semaphore::new(MEMORY)),
-        unknown_slots: Arc::new(Semaphore::new(SLOTS)),
-        forge_slots: Arc::new(Semaphore::new(SLOTS)),
+        unknown: Arc::default(),
+        forges: Arc::default(),
         decoy: decoy.into(),
     };
     Ok(Router::new()
@@ -144,12 +155,12 @@ async fn receive(
         return refused();
     }
     let from = limit::key(caller(&headers, peer));
-    let Some(Entered { forge, held }) = hooks.limits().enter(from, Instant::now()) else {
+    let Some(Entered { forge, held }) = hooks.limits().enter(from, &id, Instant::now()) else {
         return busy();
     };
     // A forge sends one call per workload of a repository at the same moment: they wait in line.
-    let slots = if forge { &hooks.forge_slots } else { &hooks.unknown_slots };
-    let places = async { (held.acquire().await, slots.acquire().await) };
+    let share = if forge { &hooks.forges } else { &hooks.unknown };
+    let places = async { (held.acquire().await, share.slots.acquire().await) };
     let Ok((Ok(_held), Ok(_slot))) = tokio::time::timeout(READ_TIMEOUT, places).await else {
         return busy();
     };
@@ -163,7 +174,7 @@ async fn receive(
     };
     let checked = secret.as_deref().unwrap_or(&hooks.decoy);
     let mut seal = seal(checked);
-    let reading = read_body(&hooks.memory, body, &mut seal, secret.is_some());
+    let reading = read_body(&share.memory, body, &mut seal, secret.is_some());
     let (body, _memory) = match tokio::time::timeout(READ_TIMEOUT, reading).await {
         Ok(Ok(read)) => read,
         Ok(Err(refusal)) => return refusal,
