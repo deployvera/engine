@@ -149,14 +149,16 @@ fn rotate_command(engine: DatabaseEngine) -> Option<String> {
         ),
         DatabaseEngine::Mysql => Some(mysql("mysql", "MYSQL_ROOT_PASSWORD")),
         DatabaseEngine::Mariadb => Some(mysql("mariadb", "MARIADB_ROOT_PASSWORD")),
+        // A loop, not a callback: mongosh waits for its calls only outside of callbacks.
         DatabaseEngine::Mongodb => Some(
             "read -r ENGINE_NEW ENGINE_EARLIER && export ENGINE_NEW ENGINE_EARLIER && \
              HOME=/tmp mongosh --quiet --norc --nodb --eval '\
              db = connect(\"mongodb://127.0.0.1/admin\"); \
              const tries = [process.env.MONGO_INITDB_ROOT_PASSWORD, \
              ...process.env.ENGINE_EARLIER.split(\" \").filter(Boolean), process.env.ENGINE_NEW]; \
-             if (!tries.some(p => { try { return db.auth(\"root\", p) } catch (e) { return false } })) \
-             quit(1); \
+             let ok = false; \
+             for (const p of tries) { try { db.auth(\"root\", p); ok = true; break } catch (e) {} } \
+             if (!ok) quit(1); \
              db.changeUserPassword(\"root\", process.env.ENGINE_NEW)'"
                 .to_owned(),
         ),
