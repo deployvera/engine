@@ -52,13 +52,14 @@ fn app(w: &Workload, may: Scopes) -> Value {
     hosts.extend(w.spec.compose.as_ref().map(|c| c.hosts()).unwrap_or_default());
     let mut tabs = vec!["general", "environment", "deployments", "logs", "events"];
     if compose {
-        tabs.push("service");
+        tabs.extend(["parts", "service"]);
     }
     if matches!(w.source, Some(Source::Git { .. })) {
         tabs.push("git");
     }
-    if w.spec.compose.is_none() {
-        tabs.push("tasks");
+    tabs.push("tasks");
+    if w.spec.compose.is_some() || !w.spec.volumes.is_empty() {
+        tabs.push("volumes");
     }
     if database || contract::backups::backs_up_volumes(&w.spec) {
         tabs.push("backups");

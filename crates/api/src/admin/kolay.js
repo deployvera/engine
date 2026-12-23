@@ -13,7 +13,8 @@
 
   var TABS = {
     general: 'Ayarlar', environment: 'Ortam değişkenleri', deployments: 'Yayınlar', logs: 'Çalışma kaydı',
-    events: 'Geçmiş', service: 'Servis', git: 'Git', tasks: 'Zamanlanmış görevler', backups: 'Yedekler',
+    events: 'Geçmiş', service: 'Servis', parts: 'Parçalar', git: 'Git', tasks: 'Görevler ve komutlar',
+    volumes: 'Diskler', backups: 'Yedekler',
     traffic: 'Trafik', danger: 'Uygulamayı sil'
   };
   var KINDS = { app: 'uygulama', db: 'veritabanı', service: 'servis' };
