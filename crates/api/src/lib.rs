@@ -18,6 +18,7 @@ mod lifecycle;
 mod logs;
 mod node;
 pub mod notify;
+mod previews;
 mod registries;
 mod releases;
 mod shadow;
@@ -49,6 +50,8 @@ pub struct AppState {
     admission_lock: Arc<tokio::sync::Mutex<()>>,
     /// `ENGINE_HOOK_URL`: where forges reach the push hooks. `None`: the hook listener is off.
     hook_url: Option<Arc<str>>,
+    /// `ENGINE_PREVIEW_DOMAIN`: previews of pull requests get names below it. `None`: no previews.
+    preview_domain: Option<Arc<str>>,
 }
 
 /// Tokens shorter than this are refused at startup.
@@ -80,6 +83,7 @@ impl AppState {
             node: admission::NodeLimits::from_env()?,
             admission_lock: Arc::default(),
             hook_url: None,
+            preview_domain: None,
         })
     }
 
@@ -94,6 +98,17 @@ impl AppState {
             }
             _ => Err("ENGINE_HOOK_URL must look like https://hooks.example.com".into()),
         }
+    }
+
+    /// The domain whose names one level down (`*.pr.example.com` in DNS) lead to this server.
+    pub fn with_preview_domain(mut self, domain: &str) -> Result<Self, String> {
+        let domain = domain.trim().trim_start_matches("*.").to_ascii_lowercase();
+        // Room for `<number>-<workload id>.`.
+        if !domain.contains('.') || domain.len() > 190 || !contract::model::valid_host(&domain) {
+            return Err("ENGINE_PREVIEW_DOMAIN must look like pr.example.com".into());
+        }
+        self.preview_domain = Some(domain.into());
+        Ok(self)
     }
 
     /// Replaces the node capacity read from the environment: memory in MiB and CPUs (overcommit
@@ -177,6 +192,12 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/workloads/{id}/git/test", post(git::test))
         .route("/v1/workloads/{id}/git/push", put(git::put_push))
         .route("/v1/workloads/{id}/git/push/rotate", post(git::rotate))
+        .route("/v1/workloads/{id}/previews", get(previews::show).put(previews::switch))
+        .route("/v1/workloads/{id}/previews/{number}", delete(previews::remove))
+        .route(
+            "/v1/workloads/{id}/previews/env/{key}",
+            put(previews::put_variable).delete(previews::remove_variable),
+        )
         .route("/v1/tokens", get(tokens::list).post(tokens::create))
         .route("/v1/tokens/{id}", delete(tokens::revoke))
         .route("/v1/audit", get(tokens::audit))

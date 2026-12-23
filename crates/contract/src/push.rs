@@ -147,33 +147,9 @@ pub async fn receive(
         _ => None,
     };
     let result = ignored.or(held).unwrap_or("deployed");
-    // Sent again after it deployed nothing (paused, stopped, another branch configured): judged
-    // anew. When its id or its body belongs to one that was deployed, the insert below still finds
-    // that one and the whole transaction, this deletion included, is dropped.
-    transaction
-        .execute(
-            "DELETE FROM engine.push_deliveries
-             WHERE workload_id = $1 AND (delivery = $2 OR body_hash = $3) AND result <> 'deployed'",
-            &[&workload, &delivery.id, &delivery.body_hash],
-        )
-        .await?;
-    let inserted = transaction
-        .query_opt(
-            "INSERT INTO engine.push_deliveries
-                 (workload_id, delivery, body_hash, branch, commit_id, result)
-             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING RETURNING id",
-            &[
-                &workload,
-                &delivery.id,
-                &delivery.body_hash,
-                &delivery.branch,
-                &delivery.commit,
-                &result,
-            ],
-        )
-        .await?;
-    let Some(row) = inserted else { return Ok(None) };
-    let id: i64 = row.get(0);
+    let Some(id) = record(transaction.client(), workload, delivery, result).await? else {
+        return Ok(None);
+    };
     let mut release = None;
     if result == "deployed" {
         // The branch's tip, not the pushed commit: a delivery that arrives late or again can never
@@ -195,7 +171,46 @@ pub async fn receive(
             )
             .await?;
     }
-    transaction
+    transaction.commit().await?;
+    Ok(Some((result, release)))
+}
+
+/// Writes a delivery with its result into the caller's transaction. `None`: it was acted on before,
+/// and the caller must drop the transaction.
+pub async fn record(
+    client: &Client,
+    workload: &str,
+    delivery: &Delivery<'_>,
+    result: &str,
+) -> Result<Option<i64>, Error> {
+    // Sent again after it deployed nothing (paused, stopped, another branch configured): judged
+    // anew. When its id or its body belongs to one that was deployed, the insert below still finds
+    // that one and the whole transaction, this deletion included, is dropped.
+    client
+        .execute(
+            "DELETE FROM engine.push_deliveries
+             WHERE workload_id = $1 AND (delivery = $2 OR body_hash = $3)
+               AND result NOT IN ('deployed', 'preview')",
+            &[&workload, &delivery.id, &delivery.body_hash],
+        )
+        .await?;
+    let inserted = client
+        .query_opt(
+            "INSERT INTO engine.push_deliveries
+                 (workload_id, delivery, body_hash, branch, commit_id, result)
+             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING RETURNING id",
+            &[
+                &workload,
+                &delivery.id,
+                &delivery.body_hash,
+                &delivery.branch,
+                &delivery.commit,
+                &result,
+            ],
+        )
+        .await?;
+    let Some(row) = inserted else { return Ok(None) };
+    client
         .execute(
             "DELETE FROM engine.push_deliveries WHERE workload_id = $1 AND id <= (
                  SELECT id FROM engine.push_deliveries WHERE workload_id = $1
@@ -203,8 +218,7 @@ pub async fn receive(
             &[&workload, &KEPT],
         )
         .await?;
-    transaction.commit().await?;
-    Ok(Some((result, release)))
+    Ok(Some(row.get(0)))
 }
 
 /// The newest deliveries first.

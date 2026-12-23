@@ -12,6 +12,11 @@ use tokio::process::Command;
 /// configured one `engine-build` as well. Nothing else is ever pruned.
 pub const BUILDER_PREFIX: &str = "engine-build";
 
+/// Prefix of the builders that build previews of pull requests and nothing else.
+pub const PREVIEW_BUILDER_PREFIX: &str = "engine-build-preview";
+/// Their part of the cap, all together.
+const PREVIEW_SHARE: u64 = 8;
+
 /// Names of the builders in `docker buildx ls` output that start with `prefix`, each once.
 ///
 /// The table (`NAME/NODE DRIVER/ENDPOINT STATUS ...`) has the builder at column 0, its nodes on
@@ -34,8 +39,8 @@ pub fn engine_builders(listing: &str, prefix: &str) -> Vec<String> {
 
 /// The builders to prune, each with the cache it may keep, in MB.
 ///
-/// The cap is split evenly (`limit_mb / builders`), so the total can never pass the cap, whatever
-/// each builder holds. The alternative, measuring the total with `docker buildx du` and trimming
+/// Builders of previews get an eighth of the cap together. The rest is split evenly, so the
+/// total can never pass the cap, whatever each builder holds. The alternative, measuring the total with `docker buildx du` and trimming
 /// the largest, needs the human-readable sizes parsed and one extra pass per build; the even split
 /// needs neither. Its price is that a builder that is idle keeps its share unused, which only
 /// makes the real total smaller. The configured builder (`None`: Docker's own BuildKit) is always
@@ -51,8 +56,22 @@ pub fn prune_plan(
             builders.push(Some(name.clone()));
         }
     }
-    let share = limit_mb / u64::try_from(builders.len()).unwrap_or(1);
-    builders.into_iter().map(|builder| (builder, share)).collect()
+    let preview = |builder: &Option<String>| {
+        builder.as_deref().is_some_and(|name| name.starts_with(PREVIEW_BUILDER_PREFIX))
+    };
+    let count = |of_previews: bool| {
+        let same = builders.iter().filter(|builder| preview(builder) == of_previews).count();
+        u64::try_from(same).unwrap_or(1).max(1)
+    };
+    let for_previews = if builders.iter().any(preview) { limit_mb / PREVIEW_SHARE } else { 0 };
+    let shares = (for_previews / count(true), (limit_mb - for_previews) / count(false));
+    builders
+        .into_iter()
+        .map(|builder| {
+            let share = if preview(&builder) { shares.0 } else { shares.1 };
+            (builder, share)
+        })
+        .collect()
 }
 
 /// Keeps the build cache of the Docker host under `limit_mb` in total, over every engine builder,
@@ -139,5 +158,11 @@ default                    docker
         assert_eq!(plan, [(Some("custom".into()), 500), (Some("engine-build-1m-0c".into()), 500)]);
         let plan = prune_plan(1000, None, &[]);
         assert_eq!(plan, [(None, 1000)]);
+
+        // Previews take an eighth, however many builders they have.
+        let names = ["engine-build-preview-1m-0c", "engine-build-preview-2m-0c"].map(String::from);
+        let plan = prune_plan(1600, None, &names);
+        let shares: Vec<u64> = plan.iter().map(|(_, keep)| *keep).collect();
+        assert_eq!(shares, [1400, 100, 100]);
     }
 }

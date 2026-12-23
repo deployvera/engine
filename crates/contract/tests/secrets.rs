@@ -5,8 +5,11 @@
 
 use contract::git::{self, Credential, Kind};
 use contract::model::{EnvScope, EnvVar};
-use contract::{files, notify, push, registries, secret, shared, store, trash};
+use contract::sealed_file::Sealer;
+use contract::{files, notify, offsite, previews, push, registries, secret, shared, store, trash};
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::process::Command;
 use tokio_postgres::Client;
 
@@ -14,7 +17,13 @@ const TEST: &str = "secrets_are_encrypted_in_the_database_and_opened_by_the_stor
 const URL: &str = "ENGINE_SECRETS_TEST_URL";
 const KEY_FILE: &str = "ENGINE_SECRET_KEY_FILE";
 const PASSWORD: &str = "s3cret-database-password";
+const DUMP: &[u8] = b"PGDMP the whole dump";
 const TOKEN: &str = "ghs_secretstest0123456789";
+
+/// Next to the key file of the process that has one.
+fn sealed_file() -> PathBuf {
+    PathBuf::from(std::env::var(KEY_FILE).unwrap()).with_extension("enc")
+}
 
 fn var(key: &str) -> EnvVar {
     EnvVar { key: key.into(), value: PASSWORD.into(), scope: EnvScope::Both }
@@ -33,8 +42,10 @@ async fn stored(client: &Client) -> String {
                            (SELECT string_agg(content, ' ') FROM engine.service_files),
                            (SELECT string_agg(secret, ' ') FROM engine.git_access),
                            (SELECT string_agg(secret, ' ') FROM engine.push_deploy),
+                           (SELECT string_agg(value, ' ') FROM engine.preview_env),
                            (SELECT string_agg(password, ' ') FROM engine.registry_credentials),
-                           (SELECT string_agg(snapshot::text, ' ') FROM engine.trash))",
+                           (SELECT string_agg(snapshot::text, ' ') FROM engine.trash),
+                           (SELECT secret_key FROM engine.backup_target))",
             &[],
         )
         .await
@@ -48,6 +59,18 @@ fn login() -> registries::Login {
         username: "bot".into(),
         password: PASSWORD.into(),
         for_customers: false,
+    }
+}
+
+fn bucket() -> offsite::Target {
+    offsite::Target {
+        endpoint: "https://s3.example.com".into(),
+        region: "auto".into(),
+        bucket: "copies".into(),
+        prefix: String::new(),
+        access_key: "id".into(),
+        secret_key: PASSWORD.into(),
+        keep_days: 0,
     }
 }
 
@@ -119,6 +142,10 @@ async fn without_a_key(client: &mut Client) {
     let refused = registries::put(client, &login()).await.unwrap_err().to_string();
     assert!(refused.contains("ENGINE_SECRET_KEY_FILE") && !refused.contains(PASSWORD));
     assert!(registries::list(client).await.unwrap().is_empty(), "never in clear text");
+    let refused = offsite::put(client, &bucket()).await.unwrap_err().to_string();
+    assert!(refused.contains("ENGINE_SECRET_KEY_FILE") && !refused.contains(PASSWORD));
+    assert!(offsite::shown(client).await.unwrap().is_none(), "never in clear text");
+    assert!(Sealer::new(&b"dump"[..]).is_err(), "no copy without a key");
     all_readable(client, compose, build).await;
     let text = stored(client).await;
     assert_eq!((text.matches(PASSWORD).count(), text.matches(TOKEN).count()), (8, 2));
@@ -129,6 +156,8 @@ async fn without_a_key(client: &mut Client) {
     assert!(git::set_token(client, "app", "example.com:443", TOKEN).await.is_err());
     assert!(push::set_secret(client, "app", PASSWORD).await.is_err());
     assert!(push::settings(client, "app").await.unwrap().is_none());
+    let refused = previews::put_variable(client, "app", &var("DB")).await.unwrap_err().to_string();
+    assert!(refused.contains("ENGINE_SECRET_KEY_FILE") && !refused.contains(PASSWORD));
 }
 
 const HOST: &str = "git.example.com:443";
@@ -167,6 +196,22 @@ async fn git_access(client: &Client) {
     let shown = git::stored(client, "app").await.unwrap();
     assert_eq!(shown.public_key, Some(public));
     assert_eq!(shown.token_host.as_deref(), Some(HOST));
+
+    // A preview variable opens for the previews of its workload and nowhere else.
+    assert!(previews::put_variable(client, "app", &var("DB")).await.unwrap());
+    assert!(!stored(client).await.contains(PASSWORD));
+    previews::copy_variables(client, "app", "b").await.unwrap();
+    let pairs = store::env_pairs(client, "b").await.unwrap();
+    assert!(pairs.contains(&("DB".into(), PASSWORD.into())));
+    client
+        .batch_execute(
+            "UPDATE engine.workload_env SET value = (SELECT value FROM engine.preview_env)
+                        WHERE workload_id = 'b'",
+        )
+        .await
+        .unwrap();
+    assert!(store::env_pairs(client, "b").await.is_err());
+    client.batch_execute("DELETE FROM engine.workload_env WHERE workload_id = 'b'").await.unwrap();
 
     // Rows copied to another workload do not open.
     client
@@ -253,6 +298,13 @@ async fn with_a_key(client: &mut Client) {
         store::enqueue_shadow_with_token(client, "app", None, None, Some(TOKEN), 9).await.unwrap();
     assert!(registries::put(client, &login()).await.unwrap());
     assert!(registries::logins(client).await.unwrap()[0].password == PASSWORD);
+    offsite::put(client, &bucket()).await.unwrap();
+    assert!(offsite::target(client).await.unwrap().unwrap().secret_key == PASSWORD);
+    assert!(offsite::shown(client).await.unwrap().unwrap().secret_key.is_empty());
+    // For `engine-migrate decrypt-backup`, which needs no database.
+    let mut sealed = Vec::new();
+    Sealer::new(DUMP).unwrap().read_to_end(&mut sealed).unwrap();
+    std::fs::write(sealed_file(), sealed).unwrap();
     // A deleted login leaves its host, and `convert` passes over it.
     let old = registries::Login { host: "old.example.com".into(), ..login() };
     assert!(registries::put(client, &old).await.unwrap());
@@ -280,6 +332,7 @@ async fn deleted(client: &mut Client) {
     git::create_key(client, "old").await.unwrap();
     git::set_token(client, "old", HOST, TOKEN).await.unwrap();
     push::set_secret(client, "old", PASSWORD).await.unwrap();
+    assert!(previews::put_variable(client, "old", &var("DB")).await.unwrap());
     let id = trash::delete_workload(client, "old", "test").await.unwrap().unwrap();
     for encrypt in [false, true] {
         secret::convert(client, encrypt).await.unwrap();
@@ -289,6 +342,9 @@ async fn deleted(client: &mut Client) {
     let pairs = store::env_pairs(client, "old").await.unwrap();
     assert_eq!(pairs, [("DB".into(), PASSWORD.to_owned())]);
     assert_eq!(files::contents(client, "old").await.unwrap()[0].content, PASSWORD);
+    previews::copy_variables(client, "old", "b").await.unwrap();
+    assert!(store::env_pairs(client, "b").await.unwrap().contains(&("DB".into(), PASSWORD.into())));
+    client.batch_execute("DELETE FROM engine.workload_env WHERE workload_id = 'b'").await.unwrap();
     let token = git::credential(client, "old", Kind::Token, HOST).await.unwrap();
     assert!(matches!(token, Some(Credential::Token(token)) if token == TOKEN));
     assert_eq!(push::active_secret(client, "old").await.unwrap().as_deref(), Some(PASSWORD));
@@ -300,6 +356,7 @@ async fn with_another_key(client: &mut Client) {
     let error = store::env_pairs(client, "app").await.unwrap_err().to_string();
     assert!(error.contains("another key") && !error.contains(PASSWORD), "{error}");
     assert!(secret::convert(client, true).await.is_err());
+    assert!(offsite::target(client).await.is_err() && offsite::shown(client).await.is_ok());
     // One bad login does not stop every build.
     assert!(registries::logins(client).await.unwrap().is_empty());
 }
@@ -357,11 +414,52 @@ async fn secrets_are_encrypted_in_the_database_and_opened_by_the_store() {
     assert_eq!(step("encrypt-secrets", None).0, Some(1));
     assert_eq!(step("decrypt-secrets", Some(2)).0, Some(1));
     assert_eq!(step("no-such-step", Some(1)).0, Some(2));
-    assert_eq!(step("decrypt-secrets", Some(1)), (Some(0), "decrypted 15 value(s)\n".into()));
-    assert_eq!(step("encrypt-secrets", Some(1)), (Some(0), "encrypted 15 value(s)\n".into()));
+    assert_eq!(step("decrypt-secrets", Some(1)), (Some(0), "decrypted 18 value(s)\n".into()));
+    assert_eq!(step("encrypt-secrets", Some(1)), (Some(0), "encrypted 18 value(s)\n".into()));
 
-    for n in [1, 2] {
-        std::fs::remove_file(file(n)).unwrap();
+    let (sealed, opened) = (file(1).with_extension("enc"), file(1).with_extension("dump"));
+    let decrypt = |key: Option<u8>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_engine-migrate"));
+        command.arg("decrypt-backup").args([&sealed, &opened]);
+        command.env_remove("ENGINE_DATABASE_URL").env_remove(KEY_FILE);
+        if let Some(n) = key {
+            command.env(KEY_FILE, file(n));
+        }
+        command.status().unwrap().code()
+    };
+    assert_eq!((decrypt(None), decrypt(Some(2))), (Some(1), Some(1)));
+    assert!(!opened.exists(), "nothing half written stays");
+    assert_eq!(decrypt(Some(1)), Some(0));
+    assert_eq!(std::fs::read(&opened).unwrap(), DUMP);
+    assert_eq!(decrypt(Some(1)), Some(1), "an existing file is never overwritten");
+    assert_eq!(std::fs::read(&opened).unwrap(), DUMP);
+
+    // Killed in the middle, it leaves nothing under the final name.
+    std::fs::remove_file(&opened).unwrap();
+    let pipe = file(1).with_extension("pipe");
+    assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_engine-migrate"))
+        .arg("decrypt-backup")
+        .args([&pipe, &opened])
+        .env(KEY_FILE, file(1))
+        .spawn()
+        .unwrap();
+    let partial = file(1).with_extension("dump.partial");
+    let writer = std::fs::OpenOptions::new().write(true).open(&pipe).unwrap();
+    for _ in 0..200 {
+        if partial.exists() || opened.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    drop(writer);
+    assert!(!opened.exists());
+    assert_eq!(std::fs::metadata(&partial).unwrap().permissions().mode() & 0o777, 0o600);
+
+    for path in [file(1), file(2), sealed, pipe, partial] {
+        std::fs::remove_file(path).unwrap();
     }
     drop(client);
     admin.batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)")).await.unwrap();

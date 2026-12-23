@@ -22,7 +22,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use contract::model::{Database, DatabaseEngine, Workload, valid_workload_id};
-use contract::{backups, dbjobs, store};
+use contract::{backups, dbjobs, offsite, store};
 use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -53,6 +53,9 @@ pub struct Config {
     pub min_free_bytes: u64,
     /// `ENGINE_DATABASE_VPN_ADDRESS`; unset hides "VPN üzerinden bağlan".
     pub vpn: Option<IpAddr>,
+    /// `ENGINE_OFFSITE_ALLOW_PRIVATE=true` (tests only): the bucket for copies of backups may be
+    /// `http://` or have a private address.
+    pub offsite_allow_private: bool,
 }
 
 impl Config {
@@ -71,6 +74,8 @@ impl Config {
             upload_max_bytes: number("ENGINE_DATABASE_UPLOAD_MAX_MB", DEFAULT_UPLOAD_MB)? << 20,
             min_free_bytes: number("ENGINE_MIN_FREE_GB", DEFAULT_MIN_FREE_GB)? << 30,
             vpn: contract::bind::vpn_address_from_env()?,
+            offsite_allow_private: std::env::var("ENGINE_OFFSITE_ALLOW_PRIVATE").as_deref()
+                == Ok("true"),
         })
     }
 }
@@ -101,6 +106,8 @@ pub struct ToolForm {
     on: String,
     /// Delete: `yes` when the only good backup may go.
     only: String,
+    /// Delete: `yes` when the copy in the bucket goes too.
+    remote: String,
 }
 
 /// Gate of every tool: the admin scope, a valid id and, when given, the typed confirmation.
@@ -357,20 +364,27 @@ async fn download(
         let gone = || ApiError::not_found("bu yedeğin dosyası yok");
         let (found, file) = backups::file_of(&client, dir, &id, backup)
             .await?
-            .filter(|(found, _)| found.status == "succeeded" && found.removed_at.is_none())
+            .filter(|(found, _)| found.obtainable())
             .ok_or_else(gone)?;
-        let mut open = tokio::fs::File::open(&file).await.map_err(|_| gone())?;
+        let Ok(mut open) = tokio::fs::File::open(&file).await else {
+            // Only in the bucket: the controller brings it back, the page shows when it is here.
+            return match offsite::request_fetch(&client, &id, backup).await? {
+                true => Ok(None),
+                false => Err(gone()),
+            };
+        };
         let size = open.metadata().await.map_err(ApiError::internal)?.len();
         let mut head = Vec::new();
         (&mut open).take(8).read_to_end(&mut head).await.map_err(ApiError::internal)?;
         let open = tokio::fs::File::open(&file).await.map_err(|_| gone())?;
         let day = found.requested_at.get(..10).unwrap_or("");
         let name = format!("{id}-{day}-{backup}.{}", extension(&found.engine, &head));
-        Ok::<_, ApiError>((open, size, name))
+        Ok::<_, ApiError>(Some((open, size, name)))
     }
     .await;
     let (file, size, name) = match outcome {
-        Ok(found) => found,
+        Ok(Some(found)) => found,
+        Ok(None) => return finish(&admin, &me, &id, &path, Ok("backup_fetching")).await,
         Err(error) => return finish(&admin, &me, &id, &path, Err(error)).await,
     };
     audit(&admin, &me, &path, 200).await;
@@ -402,9 +416,18 @@ async fn delete(
     let outcome = async {
         let dir = directory(&admin)?;
         let client = admin.app.pool.get().await?;
-        let (_, file) = backups::file_of(&client, dir, &id, backup)
+        let (found, file) = backups::file_of(&client, dir, &id, backup)
             .await?
             .ok_or_else(|| ApiError::not_found("böyle bir yedek yok"))?;
+        if found.removed_at.is_some() {
+            // Only the copy is left.
+            if form.remote == "yes" && offsite::request_delete(&client, &id, backup).await? {
+                return Ok("backup_copy_deleted");
+            }
+            return Err(ApiError::conflict(
+                "silinmedi: uzakta silinecek bir kopya yok ya da bir geri yüklemede kullanılıyor",
+            ));
+        }
         if !backups::mark_removed(&client, &id, backup, form.only == "yes").await? {
             return Err(ApiError::conflict(
                 "silinmedi: bu tek sağlam yedek (yine de silmek için kutuyu işaretle), bir geri \
@@ -416,7 +439,12 @@ async fn delete(
                 backups::unmark_removed(&client, backup).await?;
                 Err(ApiError::internal(error))
             }
-            _ => Ok("backup_deleted"),
+            _ => {
+                if form.remote == "yes" {
+                    offsite::request_delete(&client, &id, backup).await?;
+                }
+                Ok("backup_deleted")
+            }
         }
     }
     .await;

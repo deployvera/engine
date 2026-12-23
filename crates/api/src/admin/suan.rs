@@ -15,7 +15,7 @@ use axum::response::Response;
 use contract::events::{self, Burst, Instance};
 use contract::host::{Container, Kind};
 use contract::model::Workload;
-use contract::{backups, store};
+use contract::{backups, offsite, store};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -76,6 +76,8 @@ pub struct Input {
     pub bursts: Vec<Burst>,
     pub failed: HashMap<String, Deployed>,
     pub backups: Vec<backups::Problem>,
+    /// Backups that do not reach the bucket.
+    pub copies: Option<offsite::Failing>,
     /// `(mount, percent used)`.
     pub disks: Vec<(String, u64)>,
     pub coolify_error: Option<String>,
@@ -278,6 +280,14 @@ pub fn find(input: &Input, can: Can, now: i64) -> Vec<Problem> {
         let href = format!("/workloads/{id}?tab=backups");
         out.push(problem(rank::BACKUP, since, text, "Yedekleri aç", href));
     }
+    if let Some(failing) = &input.copies {
+        let text = format!(
+            "{} uygulamanın son yedeği uzağa kopyalanamadı: {}",
+            failing.count, failing.error
+        );
+        let href = "/settings/backup-target".into();
+        out.push(problem(rank::BACKUP, None, text, "Yedek hedefini aç", href));
+    }
     for (mount, percent) in input.disks.iter().filter(|(_, percent)| *percent >= DISK_WARN) {
         let name = if mount == "/" { "Sunucu diski" } else { "Docker diski" };
         let level = if *percent >= DISK_BAD { rank::DISK_FULL } else { rank::DISK };
@@ -306,7 +316,7 @@ pub async fn gather(admin: &Admin, disks: &[Value], look: bool) -> Result<(Input
         .filter_map(|d| Some((d["mount"].as_str()?.to_owned(), d["percent"].as_u64()?)))
         .collect();
     let client = admin.app.pool.get().await.map_err(failed)?;
-    input.workloads = store::list_workloads(&client).await.map_err(failed)?;
+    input.workloads = store::list_applications(&client).await.map_err(failed)?;
     input.asleep = store::sleep_states(&client)
         .await
         .map_err(failed)?
@@ -347,6 +357,7 @@ pub async fn gather(admin: &Admin, disks: &[Value], look: bool) -> Result<(Input
         input.failed.insert(w.id.clone(), deployed);
     }
     input.backups = backups::problems(&client).await.map_err(failed)?;
+    input.copies = offsite::failing(&client).await.map_err(failed)?;
     // The copy of Coolify's history: as old as the last "Şimdi kopyala".
     let rows = client
         .query(

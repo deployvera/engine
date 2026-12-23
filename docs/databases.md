@@ -197,8 +197,9 @@ backup fails with a text that names the setting.
 - **Deleting a database keeps its files and their rows**, and `GET .../backups` still lists them. Only
   an operator removes them, by hand. A later database with the same id has its own directory; the
   older backups are marked `earlier_workload`.
-- **Off-site copies are not the engine's.** The server's own backup job has to copy the directory. A
-  finished file never changes, and `.partial` files can be skipped.
+- **Off-site:** the engine copies each good backup to a bucket once a target is set
+  ([Copies in a bucket](#copies-in-a-bucket)). Another job may also copy the directory: a finished
+  file never changes, and `.partial`, `.fetch` and `.restore-<n>` files can be skipped.
 - **Not in a Postgres backup:** other databases of the same server (named in the backup's `note`),
   roles, and on restore the owners and grants. **Not in a Redis backup:** ACL users.
   **Not in a MySQL or MariaDB backup:** databases other than `app` (named in the `note`), users and
@@ -212,6 +213,102 @@ backup fails with a text that names the setting.
 A scheduled database whose last backup failed, or whose last good one is older than two intervals,
 is listed in `summary.backup_problems` of `/v1/status` and on the status and verification pages. It
 does not make `healthy` false. A schedule rarer than about once a month is not checked for age.
+
+## Copies in a bucket
+
+Set under Ayarlar, Yedek hedefi (`/settings/backup-target`, `admin`): address, region, bucket,
+folder, access key and how many days a copy stays. One target for the server. It cannot be saved
+without `ENGINE_SECRET_KEY_FILE`. "Bağlantıyı dene" writes, reads and deletes a small object
+(`<folder>/engine-test-…`) with the **saved** settings and says what is wrong. The requests follow the
+S3 API with Signature Version 4 and the bucket in the path (`https://address/bucket/object`).
+Tested against a server written for the tests only; **AWS, R2, B2 and MinIO were not tried yet.**
+
+- **What is copied:** every backup that succeeds after the target was saved, of databases and of
+  volumes, safety backups included. Older ones and uploaded files go with "Uzağa kopyala"
+  (`POST /workloads/{id}/backups/{backup}/copy`).
+- **States** (`copy.status` in `GET .../backups`): `waiting`, `uploading`, `copied`, `failed`,
+  `deleting`, `deleted`. One transfer at a time on a database connection of its own, so neither a
+  deploy nor the next backup waits. The local backup stays good whatever happens to its copy.
+- **Failing:** tried 10 times, after 2, 4, 8 … and at most 360 minutes. A missing or changed file is
+  given up at once. After the third try (or giving up) it is on "Şu an" and sent once through the
+  notification channels (event `backup_copy`), with one "Düzeldi" when it works again.
+- **A restart in the middle** aborts the open multipart upload and starts again. An upload is also
+  aborted when a part fails. If the bucket does not answer then, parts can stay behind: add a
+  lifecycle rule to the bucket that aborts incomplete multipart uploads after a few days.
+- **Too slow:** a transfer is stopped, and tried again, after half an hour plus a second for each MiB.
+- **Size:** parts of 8 MiB, 16 MiB for files above 78 GiB; the limit is about 156 GiB. One part is in
+  memory at a time.
+- **Before it leaves:** the file is compared with the recorded size and sha256 and
+  [encrypted](#the-encrypted-file).
+- **Retention:** the local `keep` does not touch the bucket. With "Uzakta kaç gün kalsın" at 0 (the
+  default) nothing is ever deleted there; with a number, older copies go, but never the newest copy
+  of a workload. Local retention holds a file whose copy is still to be made for one day after the
+  backup, not longer. It also runs when a backup finds the disk too full, so held files cannot keep it full.
+- **Deleting a backup** leaves the copy, unless the box for the copy is ticked.
+- **When only the copy is left,** a restore fetches it first (needs the same free space as a backup),
+  and compares size and sha256 after decrypting. "İndir" starts the fetch; press it again when the
+  file is here. The next retention run may remove the fetched file again.
+- **Another bucket:** copies made to an earlier target are listed but cannot be used until that
+  target is saved again. Copying one again to the new bucket keeps the old copy known until the new
+  one is complete. Removing the target deletes nothing in the bucket.
+- **A clone of the engine's database** (a second server, a rehearsal) knows the same bucket and the
+  same objects, and would copy to it and delete from it. **Remove the target in the clone before its
+  controller starts:** `DELETE FROM engine.backup_target;`
+- **Address rules:** `https` only, no redirects, and every connection goes to an address that was
+  just checked: loopback, private, link-local and shared addresses are refused.
+  `ENGINE_OFFSITE_ALLOW_PRIVATE=true` (controller and API) turns this off and exists for tests.
+
+### Names in the bucket
+
+```
+<folder>/<workload id>-<workload uid>/<backup id>.dump.<random>.enc        the encrypted backup
+<folder>/<workload id>-<workload uid>/<backup id>.dump.<random>.enc.json   what it is
+```
+
+The part before the 32 random characters is the local name (`.rdb`, `.sql.gz`, `.archive.gz`, or
+`.tar.gz` for volumes). They keep a new backup from replacing an older copy: when the engine's
+database comes back from a dump, the backup ids start again at a lower number. Copies made after that
+dump then stay in the bucket without being listed; the manifests name them. The manifest is written after the backup, so a pair is complete. It is not encrypted
+and has no secret and no customer address: `format` (`engine-backup-1`), `object`, `object_bytes`,
+`backup`, `workload`, `workload_uid`, `engine`, `version`, `created_at`, `file`, `bytes`, `sha256` (of the
+decrypted file), `items` and `key_id`, the id of the key that opens it.
+
+### The encrypted file
+
+**Without the 32 bytes of `ENGINE_SECRET_KEY_FILE` a copy cannot be opened by anyone.** Keep that
+file in a password manager, not in the bucket. After changing the key keep the old one too: copies
+made with it still need it, and the engine reads only the configured one.
+
+- Header, 48 bytes: `EVBACK01`, the key id (8 characters), 32 random bytes.
+- File key: `HMAC-SHA256(key = "engine-backup-file:" + the 32 key bytes, message = header)`.
+- Then chunks: AES-256-GCM of 1 MiB of the original, each followed by its 16-byte tag. The last chunk
+  holds what is left, possibly nothing. No associated data.
+- Nonce, 12 bytes: the chunk's number from 0 as 11 bytes big endian, then 1 for the last chunk and 0
+  for the others. A cut, reordered or extended file does not open.
+
+`engine-migrate` opens one with nothing but the key file; no database, no running engine:
+
+```sh
+ENGINE_SECRET_KEY_FILE=/path/to/secret.key engine-migrate decrypt-backup 12.dump.<random>.enc 12.dump
+sha256sum 12.dump        # must be "sha256" of 12.dump.<random>.enc.json
+```
+
+The new file must not exist and is `0600`. It is written as `12.dump.partial` and gets its name only
+when the whole copy opened. A run that was killed leaves the `.partial` file, readable: delete it.
+
+### After losing the server
+
+1. Get the key file from the password manager and any S3 client for the bucket.
+2. The folders name the workloads. In each, the `.json` with the newest `created_at` says which engine
+   and version it is.
+3. Download that `.enc` and run `decrypt-backup` as above.
+4. On the new server create a database of the same engine and version and load the file with
+   "Elindeki yedek dosyasını yükle" ([uploading](#uploading-a-dump), at most
+   `ENGINE_DATABASE_UPLOAD_MAX_MB`), or with the engine's own tool.
+5. A volume copy is a `tar.gz`; unpack it by hand. The new engine does not list copies it did not make.
+
+If the engine's own database was restored from its dump and the key and target are the same, the
+copies are listed and restorable from the page as before.
 
 ## Restoring
 
@@ -337,7 +434,7 @@ dumped, never copied as files. Compose volumes are not backed up (refused with 4
 | 4 | Volume size (XFS project quota; the production Docker disk is XFS with `prjquota`) and an alert at 80% | A full volume does not affect a neighbour | One manual test volume (the `size` driver option is not verified) |
 | 5 | Coolify import, host script, panel changes (Adminer, Redis browser, instant dump) | Rehearsal both ways on a copy | Root script; an explicit go per database |
 
-Slice 4 comes before any customer data. The offsite script (`offsite-backup.sh`, platform) and
+Slice 4 comes before any customer data. The platform's own offsite script (`offsite-backup.sh`, platform) and
 the weekly restore drill pick containers by image name, so they should cover engine databases
 unchanged (not verified). That script runs with `set -e`: one database that is not ready fails the
 whole night.

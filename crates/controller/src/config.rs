@@ -44,6 +44,9 @@ pub struct Policy {
     /// Where backups of managed databases go (`ENGINE_DATABASE_BACKUP_DIR`, an absolute path).
     /// `None`: every backup and restore fails and says so.
     pub backup_dir: Option<PathBuf>,
+    /// Copies of backups may go to `http://` and private addresses
+    /// (`ENGINE_OFFSITE_ALLOW_PRIVATE=true`, tests only).
+    pub offsite_allow_private: bool,
 }
 
 const GIB: u64 = 1 << 30;
@@ -66,6 +69,7 @@ impl Default for Policy {
             min_free_bytes: 0,
             warn_free_bytes: 0,
             backup_dir: None,
+            offsite_allow_private: false,
         }
     }
 }
@@ -222,6 +226,8 @@ impl Config {
             min_free_bytes: number("ENGINE_MIN_FREE_GB", 15)?.saturating_mul(GIB),
             warn_free_bytes: number("ENGINE_WARN_FREE_GB", 25)?.saturating_mul(GIB),
             backup_dir: backup_dir()?,
+            offsite_allow_private: std::env::var("ENGINE_OFFSITE_ALLOW_PRIVATE").as_deref()
+                == Ok("true"),
         };
         crate::compose::pool_range(&policy.compose_pool)?;
         Ok(Self {

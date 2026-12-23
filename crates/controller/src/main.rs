@@ -33,6 +33,8 @@
 //! - `ENGINE_DATABASE_BACKUP_DIR`: absolute path of the directory for backups of managed databases
 //!   (docs/databases.md). Unset: backups and restores fail and say so. The free space floor
 //!   (`ENGINE_MIN_FREE_GB`) holds for its disk too.
+//! - `ENGINE_OFFSITE_ALLOW_PRIVATE=true`: the bucket for copies of backups may be `http://` or have
+//!   a private address (tests only). Give `engine-api` the same value.
 //! - `ENGINE_STUCK_MINUTES` (10): a release job running longer than this is reported once in the
 //!   log (and again when it ends); Docker calls and loop steps are reported after 60 seconds.
 //! - `ENGINE_COMPOSE_POOL` (10.250.0.0/16): IPv4 block the project networks of Compose workloads are
@@ -97,6 +99,7 @@ async fn main() {
             }
             // Never ends; lives and dies with the converge loop (same thread, own connection).
             () = controller::host::run(&config.database_url, &protected) => {}
+            () = controller::offsite::run(&config.database_url, &config.policy) => {}
             () = controller::stats::run(&config.database_url) => {}
             () = controller::requests::run(&config.database_url, &runtime, &config.tools) => {}
             _ = tokio::signal::ctrl_c() => return,

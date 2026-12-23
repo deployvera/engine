@@ -85,7 +85,8 @@ async fn a_running_shadow_build_gives_way_to_a_customer_build() {
     let id = format!("y{nonce:x}");
     let repo = tempfile::tempdir().unwrap();
     git(repo.path(), &["init", "--quiet", "-b", "main"]);
-    commit(repo.path(), SLOW_BUILD);
+    // Its own step each time: a cached one would not be slow.
+    commit(repo.path(), &SLOW_BUILD.replace("echo slow", &format!("echo {nonce}")));
     let spec = Spec {
         health: Health {
             path: "/".into(),

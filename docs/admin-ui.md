@@ -746,6 +746,13 @@ functions behind [`/v1/workloads/{id}/git`](management-api.md#private-repositori
 - After a rollback every tab of the workload shows that deploy on push is paused, with "Devam ettir".
 - Without `ENGINE_SECRET_KEY_FILE`, or without the hook listener, the card says which step of the
   installation is missing and draws no button that would fail.
+- **"Önizlemeler".** The [previews of pull requests](management-api.md#previews-of-pull-requests): the switch, one
+  line per open or refused preview (number, title, address, last push, state, "Yayınları", "Sil"), and the
+  preview variables, by name only. When something is not set up, one sentence names the first missing
+  thing and there is no switch. Drawing and handlers are in `admin/previews_view.rs`
+  (`POST /workloads/{id}/previews/{on|off|remove|env|env-remove}`). A preview's own page says which application
+  it belongs to and has no buttons. Lists, search and "Şu an" leave previews out; the tile of an
+  application says how many are open.
 - "Dalları getir" in the deploy dialog and in the source form fills the branch field's suggestions
   (`POST /git/branches`, `static/git.js`). Without JavaScript the branch is typed.
 
@@ -788,6 +795,14 @@ deploy by a later successful one, a backup or task by a later success, low disk 
 unhealthy application after 10 quiet minutes with a live release. While an unhealthy, backup, task
 or disk problem has not recovered, repeats are held back for 24 hours. Three or more crashes of a
 container count as unhealthy.
+
+**Yedek hedefi** (`/settings/backup-target`, `admin`): the bucket for copies of backups. Kaydet,
+"Bağlantıyı dene" (`POST .../test`) and "Hedefi kaldır" (`POST .../delete`). The secret key is
+write-only; left empty it stays. Without `ENGINE_SECRET_KEY_FILE` there is no form, only the reason.
+On a workload's Yedekler tab each backup shows its copy ("Uzakta da var", "Yalnız uzakta", …) and the
+button "Uzağa kopyala"; İndir on one that is only in the bucket fetches it first. Failing copies are on
+"Şu an" and are the notification event "Yedeklerin uzak kopyası alınamıyor".
+See [databases.md](databases.md#copies-in-a-bucket).
 
 **Rapor indir.** `GET /workloads/{id}/report.txt`: state, hosts, variable names, last release, error
 explanation, last 60 build and 100 run log lines. Every value the workload is given (4 characters or

@@ -113,7 +113,7 @@ fn ticked(fields: &HashMap<String, String>) -> Vec<String> {
 fn left_out(action: Action, id: &str, found: Option<&Workload>) -> Option<&'static str> {
     let Some(w) = found else { return Some("böyle bir uygulama yok") };
     if ops::is_automation(id) {
-        Some("deneme derlemesi kaydı, buradan değiştirilmez")
+        Some("kaydı motor yönetiyor, buradan değiştirilmez")
     } else if action == Action::Stop && w.spec.database.is_some() {
         Some("veritabanları toplu durdurulmaz; gerekiyorsa kendi sayfasından durdur")
     } else {

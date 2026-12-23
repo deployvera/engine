@@ -33,6 +33,8 @@ version are additive (new tables, new nullable or defaulted columns).
 | `engine.traffic` | One row per workload and hour: request counts by status class, bytes, a latency histogram and at most 50 failing paths without queries (jsonb); no visitor address; rows older than 8 days are deleted; deleted with the workload (contract 30) | edge | API |
 | `engine.node_requests` | Unlogged: a question of the API that only the controller can answer (parts, one part's action, volumes, a registry login) and its answer; a row lives for seconds (contract 32) | API (asks), controller (answers) | controller, API |
 | `engine.registry_credentials` | Logins of private registries, one per host: user name, encrypted password (NULL after a delete: the host is remembered), `for_customers` (contract 32) | API | controller |
+| `engine.backup_target` | The one bucket for copies of backups: address, access key id, sealed secret key, `keep_days` (contract 37) | API | controller, API |
+| `engine.backup_copies` | One row per backup that has or had a copy: `status`, tries, `place` and `object` of the finished copy, `upload_place`, `upload_object` and `upload_id` of one under way, a requested fetch (contract 37) | controller; API (requests) | API |
 | `engine.compose_purge` | A request to delete the named volumes of a deleted Compose workload's project (`workload_id`, `requested_at`); without a row the volumes are kept (contract 13) | API | controller |
 | `engine.trash` | Workloads deleted in the admin UI that can still be brought back: name, kind, when, by whom, `expires_at` (7 days), `reused`, and `snapshot` with the deleted rows as they were stored (contract 34) | API; the controller removes expired rows | API |
 | `engine.heartbeats` | One row per long-running component (`controller`, `edge`): when it last finished a pass and a few facts (contract 5) | controller, edge | API (`/v1/status`) |
@@ -295,7 +297,8 @@ the migration.
   version of the contract and a migration period where both are supported.
 - `spec` carries references to secrets, never values. The values are in `workload_env.value`,
   `service_files.content`, `releases.compose` (its `file`), `release_credentials.git_token`, and
-  `git_access.secret`, `push_deploy.secret` and `registry_credentials.password` (the last three are
+  `git_access.secret`, `push_deploy.secret`, `registry_credentials.password` and
+  `backup_target.secret_key` (the last four are
   never stored in clear text). With `ENGINE_SECRET_KEY_FILE`
   set they are stored as `engine-sealed:v1:<key id>:<base64>`, without it in clear text. The columns
   and the schema version are the same in both cases. Read and write them through `contract::store`;
@@ -334,6 +337,18 @@ separately: `migrate` applies every version that is not recorded, in any order, 
 only the union of the `MIGRATIONS` entries (sorted) and `SCHEMA_VERSION` = the highest of them.
 The new controller also heartbeats as `sampler`. Older binaries ignore both tables.
 
+## Version 36: previews of pull requests
+
+`engine.push_deploy.previews` is the switch. `engine.preview_env(workload_id, key, value, scope)` holds the
+preview variables, always sealed. `engine.previews` has one row per pull request of a workload: `number`,
+`title`, `state` (`open`, `refused`, `closed`, `removed`, `expired`, `off`), `reason`, `commit_id`, `event_at`
+(the forge's clock, epoch seconds), `pushed_at` and `preview_id`, the workload made for it. A row outlives its
+preview by 90 days, so that a late event is known as one. A trigger deletes the workload with the row;
+deleting the parent cascades to both. The controller ends previews without a push for 7 days. An older binary
+lists previews as ordinary workloads and keeps serving them. In the trash (version 34) a deleted workload keeps
+its switch and its preview variables; its previews are gone and come back with the next push. 37 belongs
+to another branch.
+
 ## Version 33: locks, mutes, e-mail channels, token expiry
 
 `engine.env_locks(workload_id, key)`: variables whose value the admin UI never shows; rows are only
@@ -371,3 +386,12 @@ entries stay after their seven days (they are no longer shown) and the image may
 the operator's grouping in the admin UI, written and read by the API only. A project with a
 workload in it cannot be deleted; a deleted workload takes its row with it. They are tables and not
 `spec` fields so that an older binary still reads every workload. Older binaries ignore them.
+
+## Version 37: copies of backups in a bucket
+
+Two new tables, `engine.backup_target` and `engine.backup_copies` (see the table list), and the
+channel `engine_offsite`. Channels that listen to `backup` also get the new event `backup_copy`. A copy
+row goes with its backup row, so the controller keeps backup rows that have a copy. Older binaries
+ignore the tables, but their cleanup of old backup rows does not spare those rows: the objects stay in
+the bucket and are no longer listed. Rollback notes are in the header of `0037_offsite_backups.sql`.
+36 belongs to another branch.

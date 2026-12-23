@@ -16,11 +16,12 @@ mod remote;
 mod ssh;
 mod static_site;
 
-pub use prune::{BUILDER_PREFIX, prune_cache};
+pub use prune::{BUILDER_PREFIX, PREVIEW_BUILDER_PREFIX, prune_cache};
 pub use remote::{Branches, RemoteError, host_key, ls_remote, repository_host};
 pub use ssh::{normalize_git_url, sweep_leftovers};
 
 pub mod compose;
+pub mod s3;
 
 use contract::git::Credential;
 use std::path::{Path, PathBuf};
@@ -711,6 +712,9 @@ pub struct BuildOptions<'a> {
     pub start_command: Option<&'a str>,
     pub memory_mb: Option<u64>,
     pub cpus: Option<f64>,
+    /// The code is nobody's reviewed code: built on a builder, and so with a cache, that no other
+    /// build uses. A `RUN --mount=type=cache` would else hand its content to the next deploy.
+    pub untrusted: bool,
     /// `--build-arg`s of the Dockerfile strategy (a Compose service's `build.args`).
     pub args: &'a [(String, String)],
     /// `--target` stage of the Dockerfile strategy.
@@ -875,6 +879,11 @@ fn changes_the_client(name: &str) -> bool {
         || ["OTEL_", "EXPERIMENTAL_", "JAEGER_"].iter().any(|prefix| name.starts_with(prefix))
 }
 
+/// Limits of an untrusted build when neither the workload nor the engine sets any: the configured
+/// builder, which carries them otherwise, is not used.
+const UNTRUSTED_MEMORY_MB: u64 = 2048;
+const UNTRUSTED_CPUS: f64 = 1.0;
+
 /// The BuildKit builder that carries the limits of this build: the workload's own, else the
 /// engine's defaults. `None` when there are none (the configured builder is used as it is). One
 /// `docker-container` builder per limit pair, created on first use and reused, so its build cache
@@ -884,12 +893,15 @@ async fn limited_builder(
     tools: &Tools,
     log: &Log,
 ) -> Result<Option<String>, String> {
-    let memory_mb = options.memory_mb.or(tools.default_memory_mb);
-    let cpus = options.cpus.or(tools.default_cpus);
+    let untrusted = options.untrusted;
+    let memory_mb =
+        options.memory_mb.or(tools.default_memory_mb).or(untrusted.then_some(UNTRUSTED_MEMORY_MB));
+    let cpus = options.cpus.or(tools.default_cpus).or(untrusted.then_some(UNTRUSTED_CPUS));
     if memory_mb.is_none() && cpus.is_none() {
         return Ok(None);
     }
-    let name = limited_builder_name(memory_mb, cpus);
+    let prefix = if untrusted { PREVIEW_BUILDER_PREFIX } else { BUILDER_PREFIX };
+    let name = limited_builder_name(prefix, memory_mb, cpus);
     let mut inspect = Command::new("docker");
     inspect.args(["buildx", "inspect", &name]);
     let (quiet, _unused) = tokio::sync::mpsc::unbounded_channel();
@@ -907,9 +919,9 @@ async fn limited_builder(
     Ok(Some(name))
 }
 
-/// `engine-build-<MiB>m-<millicpus>c`, 0 for "not limited".
-fn limited_builder_name(memory_mb: Option<u64>, cpus: Option<f64>) -> String {
-    format!("{BUILDER_PREFIX}-{}m-{}c", memory_mb.unwrap_or(0), cpu_millis(cpus).unwrap_or(0))
+/// `<prefix>-<MiB>m-<millicpus>c`, 0 for "not limited".
+fn limited_builder_name(prefix: &str, memory_mb: Option<u64>, cpus: Option<f64>) -> String {
+    format!("{prefix}-{}m-{}c", memory_mb.unwrap_or(0), cpu_millis(cpus).unwrap_or(0))
 }
 
 fn cpu_millis(cpus: Option<f64>) -> Option<u64> {
@@ -1490,9 +1502,15 @@ mod tests {
 
     #[test]
     fn a_builder_with_limits_is_named_and_created_from_the_limits() {
-        assert_eq!(limited_builder_name(Some(2048), Some(1.5)), "engine-build-2048m-1500c");
-        assert_eq!(limited_builder_name(None, Some(0.5)), "engine-build-0m-500c");
-        assert_eq!(limited_builder_name(Some(512), None), "engine-build-512m-0c");
+        assert_eq!(
+            limited_builder_name(BUILDER_PREFIX, Some(2048), Some(1.5)),
+            "engine-build-2048m-1500c"
+        );
+        assert_eq!(limited_builder_name(BUILDER_PREFIX, None, Some(0.5)), "engine-build-0m-500c");
+        assert_eq!(limited_builder_name(BUILDER_PREFIX, Some(512), None), "engine-build-512m-0c");
+        let preview = limited_builder_name(PREVIEW_BUILDER_PREFIX, Some(2048), Some(1.0));
+        assert_eq!(preview, "engine-build-preview-2048m-1000c");
+        assert!(preview.starts_with(BUILDER_PREFIX), "the cache cleanup finds it");
         let args = limited_builder_create_args("n", Some(2048), Some(1.5));
         assert_eq!(args[..6], ["buildx", "create", "--name", "n", "--driver", "docker-container"]);
         assert_eq!(args[6], "--driver-opt");

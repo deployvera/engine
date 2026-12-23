@@ -14,8 +14,9 @@ use crate::swap::{Plan, Probe, pre_deploy, retire, start_and_wait};
 use crate::watch::watched;
 use builder::{Build, BuildOptions, Log, Strategy};
 use contract::git::{self, Credential, Kind};
-use contract::model::{Source, Workload, volume_name};
+use contract::model::{PREVIEW_PREFIX, Source, Workload, is_preview, volume_name};
 use contract::notify;
+use contract::previews;
 use contract::store;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -436,7 +437,15 @@ async fn build_phase<R: Runtime>(
     workload: &Workload,
     pending: &Pending,
 ) -> Result<Option<String>, String> {
-    let _permit = ctx.builds.acquire().await.map_err(text)?;
+    let preview = is_preview(&workload.id);
+    let _permit = loop {
+        let permit = ctx.builds.acquire().await.map_err(text)?;
+        if !preview || !real_build_queued(ctx.client).await? {
+            break permit;
+        }
+        drop(permit); // a real deploy goes first
+        sleep(SHADOW_POLL).await;
+    };
     // Refused as `failed` (not kept queued): a queued release would be planned again every
     // resync and wait on a disk nobody is freeing; `failed` tells the owner now and the live
     // release keeps serving. Measured here, with the slot held, so the answer is current.
@@ -464,6 +473,14 @@ async fn build_phase<R: Runtime>(
         ) => built,
         () = release_cancelled(ctx.client, pending.id) => {
             eprintln!("release {} was cancelled, its build was stopped", pending.id);
+            return Ok(None);
+        }
+        // Like a shadow build; the next resync starts it again.
+        () = real_build_waits(ctx), if preview => {
+            let line = "stopped: a deploy is waiting; this preview is built again after it\n";
+            let sql = "UPDATE engine.releases SET status = 'queued', log = log || $2
+                       WHERE id = $1 AND status = 'building'";
+            ctx.client.execute(sql, &[&pending.id, &line]).await.map_err(text)?;
             return Ok(None);
         }
     };
@@ -504,6 +521,12 @@ pub(crate) async fn git_access(
         return Ok((Some(Credential::Token(token)), true));
     }
     let Some(host) = builder::repository_host(url) else { return Ok((None, false)) };
+    // A preview is read with its parent's access: always the same repository.
+    let parent = match is_preview(workload) {
+        true => previews::parent(client, workload).await.map_err(text)?,
+        false => None,
+    };
+    let workload = parent.as_ref().map_or(workload, |(parent, _)| parent);
     let stored = git::credential(client, workload, Kind::of_url(url), &host).await;
     Ok((stored.map_err(text)?, false))
 }
@@ -584,6 +607,7 @@ async fn build<R: Runtime>(
             target: workload.spec.dockerfile_target.as_deref(),
             memory_mb: build_limits.memory_mb,
             cpus: build_limits.cpus,
+            untrusted: is_preview(&workload.id),
             no_cache,
             registry_auth: registry_auth.as_deref(),
             ..BuildOptions::default()
@@ -707,6 +731,24 @@ async fn normal_build_queued(client: &Client) {
     loop {
         sleep(SHADOW_POLL).await;
         if normal_builds(client).await.is_ok_and(|(queued, _)| shadow_must_yield(queued)) {
+            return;
+        }
+    }
+}
+
+/// Whether a deploy that is not a preview waits for a build slot.
+async fn real_build_queued(client: &Client) -> Result<bool, String> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM engine.releases WHERE kind = 'normal'
+                   AND status = 'queued' AND NOT starts_with(workload_id, $1))";
+    let row = client.query_one(sql, &[&PREVIEW_PREFIX]).await.map_err(text)?;
+    Ok(row.get(0))
+}
+
+/// Resolves once [`real_build_queued`] and no slot is free. A failed read counts as "not yet".
+async fn real_build_waits<R>(ctx: &Ctx<'_, R>) {
+    loop {
+        sleep(SHADOW_POLL).await;
+        if ctx.builds.available_permits() == 0 && real_build_queued(ctx.client).await == Ok(true) {
             return;
         }
     }
@@ -969,6 +1011,11 @@ pub async fn housekeeping<R: Runtime>(ctx: &Ctx<'_, R>) {
     let policy = &ctx.config.policy;
     prune_images(ctx).await;
     compose_work::housekeeping(ctx).await;
+    match previews::housekeeping(ctx.client).await {
+        Ok(0) => {}
+        Ok(count) => eprintln!("removed {count} preview(s) nobody pushed to for days"),
+        Err(error) => eprintln!("preview cleanup failed: {error}"),
+    }
     if policy.keep_release_logs > 0 {
         match store::trim_release_logs(ctx.client, policy.keep_release_logs).await {
             Ok(0) => {}

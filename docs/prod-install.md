@@ -161,7 +161,8 @@ value as its `ENGINE_ADMIN_ACTION_TOKEN`. It must differ from the owner lookup t
 Backups of managed databases ([databases.md](databases.md#backups)) need a directory of their own:
 `install -d -m 0700 -o engine -g engine /var/backups/engine-databases`, then
 `ENGINE_DATABASE_BACKUP_DIR=/var/backups/engine-databases` here, a restart of `engine-controller`, and
-the directory added to the server's off-site job. Do not put it inside `/var/backups/engine`, which
+an off-site copy, either the engine's own (step 21, i) or the server's job. Do not put it inside
+`/var/backups/engine`, which
 `engine-remove --delete-data` deletes. Not done on the server yet.
 
 For the domain card of the admin UI to judge DNS and show certificates, add
@@ -377,7 +378,8 @@ on the same disk as the database, so **it is not an off-site copy**.
 **The dump holds the workloads' environment variables**, in clear text until step 21 is done. It is `0600` in a `0700`
 directory; keep it so, and anything that copies it off this machine must encrypt it first.
 
-**Off-site copy: TODO, not part of this step.** The platform's own backup units and its off-site job
+**Off-site copy of these dumps: TODO, not part of this step** (step 21, i copies the customers'
+backups only, not the engine's own database). The platform's own backup units and its off-site job
 have not been read, so how the copy should join them (and with which encryption) is undecided; do
 that after reading them. Until then the only copies are on this machine. The restore drill of
 [prod-demo.md](prod-demo.md) section 6 follows.
@@ -595,6 +597,14 @@ Then deploy one demo workload that has a variable and check that the app sees it
 before step h still hold clear values: they leave with the retention (30 days) unless you delete
 them. The same goes for Postgres's write-ahead log until it is recycled.
 
+**i. Copies of the backups in a bucket (optional).** Needs the key above and
+`ENGINE_DATABASE_BACKUP_DIR`. Make a private bucket (R2, B2, S3), a key that may read, write and
+delete objects in that bucket only, and a lifecycle rule that aborts incomplete multipart uploads. In
+the admin UI: Ayarlar, Yedek hedefi, fill the form, Kaydet, "Bağlantıyı dene". Then "Şimdi yedekle" on
+one database, wait for the copy, and open it once on another machine with `engine-migrate
+decrypt-backup` and the key **from the password manager**: that proves both. See
+[databases.md](databases.md#copies-in-a-bucket).
+
 *Going back to a binary without encryption*, in this order:
 
 ```sh
@@ -685,6 +695,38 @@ Delete the route row again until it is right. Repeat this check whenever the pro
 Turn it on per application in the admin UI: the application, "Git", "Otomatik yayını aç". Undo: delete
 the route row and the two lines, restart `engine-api`. Not run on a server yet.
 
+**24. Previews of pull requests (optional).** Needs step 23 and the edge as the first hop: every preview has a
+host name of its own, and Traefik would need a route for each. Every open pull request of an application
+with the switch on gets `<number>-<application>.<ENGINE_PREVIEW_DOMAIN>`
+([management-api.md](management-api.md#previews-of-pull-requests)).
+
+Use a domain that nothing else runs on, best a separately registered one:
+
+- The code of a pull request runs on these names. A page on `7-shop.pr.example.com` can set cookies for
+  `example.com`, so the names must not be below the domain of the site, the panel or a customer.
+- There is no wildcard certificate. The edge asks for one certificate per preview when its address is first
+  opened, and only for names that have a route. Let's Encrypt issues at most 50 new certificates per
+  registered domain in 7 days (<https://letsencrypt.org/docs/rate-limits/>); below the platform's own
+  domain, previews would use up what customers' names need. The names also become public in the
+  certificate logs: put a password in front of the application if a preview must not be seen.
+
+Add one wildcard DNS record, `*.pr.example.com`, to the server's address. Then:
+
+```sh
+PREVIEW_DOMAIN=pr.example.com          # yours
+getent hosts 1-test.$PREVIEW_DOMAIN    # must be this machine
+docker exec engine-postgres psql -U engine -d engine -tAc \
+  "SELECT id FROM engine.workloads WHERE starts_with(id, 'pull-preview-')"   # must print nothing
+echo "ENGINE_PREVIEW_DOMAIN=$PREVIEW_DOMAIN" >> /etc/engine/engine.env
+systemctl restart engine-api
+```
+
+In the admin UI: the application, "Git", "Önizlemeleri aç". The webhook of the repository must also send pull
+request events: GitHub "Pull requests" besides "Pushes"; GitLab "Merge request events"; Gitea "Pull Request"
+and "Pull Request Synchronized". Open a pull request from a branch of the same repository, and check the
+address and that it answers with `X-Robots-Tag: noindex`. Undo: "Önizlemeleri kapat" on every application
+that has it, then remove the line and restart `engine-api`. Not run on a server yet.
+
 ## VPN access to databases
 
 Only needed with `ENGINE_DATABASE_VPN_ADDRESS` ([databases.md](databases.md)). **Nothing in this
@@ -733,6 +775,7 @@ database without the VPN port and writes a warning to the controller's log.
 | Transparent client IP (step 19, optional) | `/usr/local/sbin/engine-hop-apply`, `engine-hop-apply.{service,timer}`, `engine-hop.service`, `engine-hop-reload.{path,service}`, `/etc/engine/hop.env`, `/etc/systemd/networkd.conf.d/90-engine-foreign.conf`, `/var/lib/engine/hop/`, `/run/engine-hop/ready`; two lines in `engine.env`; container `engine-hop` (HAProxy, host network, loopback ports 19280/19281); ip rule 5110, table 1530, mangle chain `ENGINE_HOP_DIVERT` |
 | Moving one project (step 20, optional) | `/usr/local/sbin/engine-cutover`, `/etc/engine/cutover.env` (0600), `/var/lib/engine-cutover/<workload>.json` (0600); while a project is moved: one file `engine-cutover-<workload>.yaml` in the proxy's dynamic directory, and on the engine workload `hosts` and `replicas` set. Nothing of the old copy changes |
 | Deploy on push (step 23, optional) | two lines in `engine.env`, `127.0.0.1:19290`, one row in `engine.routes`, one host in the front proxy; package `openssh-client` |
+| Previews of pull requests (step 24, optional) | one line in `engine.env`, one wildcard DNS record |
 | Encrypted values (step 21) | `/etc/engine/secret.key` (0640, `root:engine`) and one line in `engine.env` |
 | Not changed | the platform's database, Coolify, Traefik's own configuration, the rest of the firewall, sysctl, cron, other timers, the proxy's networks |
 

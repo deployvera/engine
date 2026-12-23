@@ -13,7 +13,7 @@ use crate::runtime::{Exec, Instance, NETWORK, Runtime};
 use crate::sleep::start_and_check;
 use crate::swap::Probe;
 use crate::work::{Ctx, text};
-use crate::{disk, facts, link, stateful};
+use crate::{disk, facts, link, offsite, stateful};
 use contract::backups;
 use contract::cron::Cron;
 use contract::model::{Database, DatabaseEngine, Spec, Volume, Workload};
@@ -235,7 +235,12 @@ pub async fn run<R: Runtime>(ctx: &Ctx<'_, R>, job: Job) {
         }
         Job::Restore(restore) => {
             let what = format!("restore {} into {}", restore.id, restore.target);
-            let outcome = fill(ctx, &restore).await;
+            let outcome = async {
+                let policy = &ctx.config.policy;
+                offsite::ensure_file(ctx.client, policy, restore.backup, restore.id).await?;
+                fill(ctx, &restore).await
+            }
+            .await;
             (what, finish_restore(ctx.client, &restore, outcome).await)
         }
     };
@@ -262,9 +267,25 @@ async fn finish_backup<R: Runtime>(
             let bytes = i64::try_from(good.bytes).map_err(text)?;
             ctx.client
                 .execute(
-                    "UPDATE engine.database_backups SET status = 'succeeded', finished_at = now(),
-                         bytes = $2, sha256 = $3, items = $4, note = $5 WHERE id = $1",
-                    &[&backup.id, &bytes, &good.sha256, &good.items, &good.note],
+                    // With a backup target its copy is queued in the same statement, so no good
+                    // backup is forgotten.
+                    "WITH good AS (
+                         UPDATE engine.database_backups SET status = 'succeeded',
+                             finished_at = now(), bytes = $2, sha256 = $3, items = $4, note = $5
+                         WHERE id = $1 RETURNING id),
+                     queued AS (
+                         INSERT INTO engine.backup_copies (backup_id)
+                         SELECT good.id FROM good, engine.backup_target
+                         ON CONFLICT DO NOTHING RETURNING 1)
+                     SELECT pg_notify($6, '') FROM queued",
+                    &[
+                        &backup.id,
+                        &bytes,
+                        &good.sha256,
+                        &good.items,
+                        &good.note,
+                        &contract::offsite::OFFSITE_CHANNEL,
+                    ],
                 )
                 .await
                 .map_err(text)?;
@@ -282,14 +303,17 @@ async fn finish_backup<R: Runtime>(
                 .map_err(text)?;
         }
     }
-    // Rows without a file only; a good backup's row is never deleted.
+    // Rows without a file and without a copy only; a good backup's row is never deleted.
     ctx.client
         .execute(
             "DELETE FROM engine.database_backups b
              WHERE workload_uid = $1::text::uuid AND (status = 'failed' OR removed_at IS NOT NULL)
                AND id NOT IN (SELECT id FROM engine.database_backups
                               WHERE workload_uid = $1::text::uuid ORDER BY id DESC LIMIT $2)
-               AND NOT EXISTS (SELECT 1 FROM engine.database_restores WHERE backup_id = b.id)",
+               AND NOT EXISTS (SELECT 1 FROM engine.database_restores WHERE backup_id = b.id)
+               AND NOT EXISTS (SELECT 1 FROM engine.backup_copies
+                               WHERE backup_id = b.id
+                                 AND (object IS NOT NULL OR status NOT IN ('failed', 'deleted')))",
             &[&backup.source.uid, &ROWS_KEPT],
         )
         .await
@@ -339,13 +363,13 @@ fn at(path: &Path) -> impl Fn(io::Error) -> String + '_ {
 }
 
 /// Runs file work off the controller's only thread.
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     tokio::task::spawn_blocking(work).await.map_err(text)?
 }
 
-fn create(file: &Path) -> Result<std::fs::File, String> {
+pub(crate) fn create(file: &Path) -> Result<std::fs::File, String> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let folder = file.parent().ok_or("no directory")?;
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder).map_err(at(folder))?;
@@ -397,7 +421,7 @@ fn seal(partial: &Path, file: &Path, bytes: u64) -> Result<String, String> {
 
 /// Why nothing may be written to `dir` now, if so. An unreadable `df` holds nothing back, as for
 /// builds.
-async fn too_full(dir: &Path, min: u64) -> Option<String> {
+pub(crate) async fn too_full(dir: &Path, min: u64) -> Option<String> {
     let df = facts::df(dir.to_str()?).await?;
     let free = disk::parse_space(&df)?.free;
     (min > 0 && free < min).then(|| {
@@ -409,13 +433,32 @@ async fn too_full(dir: &Path, min: u64) -> Option<String> {
     })
 }
 
+/// Refuses a backup on a full disk, but only after retention had its turn: files that were held for
+/// their copy may be what fills it, and it otherwise runs after a good backup only.
+async fn make_room<R: Runtime>(
+    ctx: &Ctx<'_, R>,
+    source: &Source,
+    dir: &Path,
+) -> Result<(), String> {
+    let min = ctx.config.policy.min_free_bytes;
+    if too_full(dir, min).await.is_none() {
+        return Ok(());
+    }
+    retain(ctx, source).await?;
+    too_full(dir, min).await.map_or(Ok(()), Err)
+}
+
 /// Removes files of this database beyond the newest `keep` good ones that are really there.
 async fn retain<R: Runtime>(ctx: &Ctx<'_, R>, source: &Source) -> Result<(), String> {
     let Some(dir) = ctx.config.policy.backup_dir.as_deref() else { return Ok(()) };
     let rows = ctx
         .client
         .query(
-            "SELECT b.id, b.bytes, s.keep FROM engine.database_backups b
+            "SELECT b.id, b.bytes, s.keep,
+                    EXISTS (SELECT 1 FROM engine.backup_copies c WHERE c.backup_id = b.id
+                            AND c.status IN ('waiting', 'uploading')
+                            AND b.requested_at > now() - interval '1 day') AS copying
+             FROM engine.database_backups b
              JOIN engine.workloads w ON w.uid = b.workload_uid
              JOIN engine.backup_schedules s ON s.workload_id = w.id
              WHERE b.workload_uid = $1::text::uuid AND b.status = 'succeeded'
@@ -434,6 +477,10 @@ async fn retain<R: Runtime>(ctx: &Ctx<'_, R>, source: &Source) -> Result<(), Str
         let size = tokio::fs::metadata(&file).await.map(|found| found.len()).ok();
         if good < keep.max(1) {
             good += i32::from(size == u64::try_from(bytes).ok());
+            continue;
+        }
+        // Its copy is still to be made. For a day only, whatever keeps the copy from being made.
+        if row.get("copying") {
             continue;
         }
         match tokio::fs::remove_file(&file).await {
@@ -874,7 +921,7 @@ pub(crate) async fn running<R: Runtime>(
 }
 
 /// `work`, given up as soon as the backup disk falls below the floor.
-async fn while_there_is_room<T>(
+pub(crate) async fn while_there_is_room<T>(
     dir: &Path,
     min: u64,
     work: impl Future<Output = Result<T, String>>,
@@ -916,9 +963,7 @@ async fn back_up<R: Runtime>(ctx: &Ctx<'_, R>, backup: &Backup) -> Result<Good, 
         owners: false,
     };
     let done = async {
-        if let Some(reason) = too_full(dir, policy.min_free_bytes).await {
-            return Err(reason);
-        }
+        make_room(ctx, source, dir).await?;
         let dumped = dump(&shell, tokio::fs::File::from_std(output), &partial, &file);
         while_there_is_room(dir, policy.min_free_bytes, dumped).await
     }
@@ -1290,6 +1335,9 @@ fn restore_tag(id: i64) -> String {
 /// simply start.
 pub async fn recover<R: Runtime>(ctx: &Ctx<'_, R>) -> Result<(), String> {
     const REASON: &str = "interrupted by a controller restart";
+    if let Some(dir) = ctx.config.policy.backup_dir.as_deref() {
+        offsite::sweep(dir, offsite::RESTORE).await;
+    }
     let sql = "UPDATE engine.database_backups SET status = 'failed', finished_at = now(),
                    error = $1 WHERE status = 'running'
                RETURNING id, workload_id, workload_uid::text AS uid, spec";

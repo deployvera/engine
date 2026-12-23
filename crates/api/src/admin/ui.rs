@@ -66,6 +66,7 @@ pub(super) const NAV: [(&str, &[Entry]); 4] = [
             ("notifications", "/settings/notifications", "bell", "Bildirimler"),
             ("shared", "/settings/shared", "lock", "Ortak değişkenler"),
             ("registries", "/settings/registries", "box", "İmaj depoları"),
+            ("backup-target", "/settings/backup-target", "db", "Yedek hedefi"),
             ("trash", "/settings/trash", "trash", "Çöp kutusu"),
             ("tokens", "/tokens", "lock", "API anahtarları"),
         ],

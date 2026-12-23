@@ -10,7 +10,7 @@ use super::organize::{self, is_customer};
 use super::pages::{self, csrf_field, esc, without_userinfo};
 use super::ui::crumbs;
 use super::{Admin, Signed, failed, not_found, page};
-use crate::access::{SHADOW_PREFIX, Scope};
+use crate::access::Scope;
 use crate::error::ApiError;
 use crate::{lifecycle, workloads};
 use axum::Json;
@@ -176,7 +176,7 @@ async fn original(admin: &Admin, me: &Signed, id: &str) -> Result<Workload, Resp
     let found = store::get_workload(&client, id).await.map_err(failed)?;
     let Some(found) = found else { return Err(not_found(me)) };
     if is_customer(id) || ops::is_automation(id) {
-        let why = "müşteri uygulamaları ve deneme derlemeleri kopyalanamaz";
+        let why = "müşteri uygulamaları, deneme derlemeleri ve PR önizlemeleri kopyalanamaz";
         return Err(refusal(me, StatusCode::FORBIDDEN, why, id));
     }
     Ok(found)
@@ -305,10 +305,10 @@ async fn copy(
     let new_id = field(fields, "new_id").to_owned();
     if !valid_workload_id(&new_id)
         || new_id.starts_with(RUNTIME_PREFIX)
-        || new_id.starts_with(SHADOW_PREFIX)
+        || ops::is_automation(&new_id)
     {
         return Err(ApiError::bad_request(
-            "kimlik 1-40 küçük harf, rakam ve tire olmalı; dv- ve shadow- ile başlayamaz",
+            "kimlik 1-40 küçük harf, rakam ve tire olmalı; dv-, shadow- ve pull-preview- ile başlayamaz",
         ));
     }
     let publish = fields.contains_key("publish");

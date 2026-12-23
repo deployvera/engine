@@ -855,6 +855,7 @@ async fn database_tools_are_for_admins_and_refuse_what_is_unsafe() {
         upload_max_bytes: 100_000,
         min_free_bytes: 0,
         vpn: vpn.map(|ip| ip.parse().unwrap()),
+        offsite_allow_private: false,
     };
     let (public, plain) = start(&url).await;
     let with = async |tools: api::admin::DatabaseTools| {

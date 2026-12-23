@@ -22,6 +22,7 @@ pub mod disk;
 pub mod facts;
 pub mod host;
 pub mod link;
+pub mod offsite;
 pub mod plan;
 pub mod pool;
 pub mod registries;

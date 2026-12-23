@@ -6,6 +6,7 @@
 use crate::WORK_CHANNEL;
 use crate::cron::Cron;
 use crate::model::{DatabaseEngine, Spec, Workload, valid_workload_id};
+use crate::offsite;
 use crate::store::Error;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -97,6 +98,39 @@ pub struct Backup {
     pub removed_at: Option<String>,
     /// Of an earlier, deleted database with the same id.
     pub earlier_workload: bool,
+    /// Its copy in the bucket; absent when none was ever asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy: Option<RemoteCopy>,
+}
+
+impl Backup {
+    /// Good, and its file is here or can be fetched.
+    pub fn obtainable(&self) -> bool {
+        self.status == "succeeded"
+            && (self.removed_at.is_none() || self.copy.as_ref().is_some_and(RemoteCopy::usable))
+    }
+}
+
+/// The copy of a backup outside this server (`crate::offsite`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteCopy {
+    /// `waiting`, `uploading`, `copied`, `failed`, `deleting` or `deleted`.
+    pub status: String,
+    /// Tries that failed.
+    pub attempts: i32,
+    pub error: Option<String>,
+    pub copied_at: Option<String>,
+    /// It is in the bucket that is configured now.
+    pub here: bool,
+    /// Its file is being brought back.
+    pub fetching: bool,
+    pub fetch_error: Option<String>,
+}
+
+impl RemoteCopy {
+    pub fn usable(&self) -> bool {
+        self.status == "copied" && self.here
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -151,9 +185,15 @@ fn backup_columns() -> String {
          t.error, {} AS removed_at,
          NOT EXISTS (SELECT 1 FROM engine.workloads w WHERE w.uid = t.workload_uid)
              AND EXISTS (SELECT 1 FROM engine.workloads w WHERE w.id = t.workload_id)
-             AS earlier_workload",
+             AS earlier_workload,
+         (SELECT jsonb_build_object('status', c.status, 'attempts', c.attempts, 'error', c.error,
+                     'copied_at', {}, 'here', {}, 'fetching', c.fetch_at IS NOT NULL,
+                     'fetch_error', c.fetch_error)
+          FROM engine.backup_copies c WHERE c.backup_id = t.id) AS copy",
         times(),
-        utc("t.removed_at")
+        utc("t.removed_at"),
+        utc("c.copied_at"),
+        offsite::HERE
     )
 }
 
@@ -175,6 +215,9 @@ fn to_backup(row: &Row) -> Backup {
         error: row.get("error"),
         removed_at: row.get("removed_at"),
         earlier_workload: row.get("earlier_workload"),
+        copy: row
+            .get::<_, Option<serde_json::Value>>("copy")
+            .and_then(|copy| serde_json::from_value(copy).ok()),
     }
 }
 
@@ -297,11 +340,12 @@ pub async fn request_restore(
     let sql = format!(
         "WITH t AS (
              INSERT INTO engine.database_restores (backup_id, target_id, target_uid, status)
-             SELECT id, $2, $3::text::uuid, 'queued' FROM engine.database_backups
-             WHERE id = $1 AND status = 'succeeded' AND removed_at IS NULL
+             SELECT id, $2, $3::text::uuid, 'queued' FROM engine.database_backups b
+             WHERE id = $1 AND status = 'succeeded' AND {}
              RETURNING *)
          SELECT {}, pg_notify('{WORK_CHANNEL}', '')
          FROM t JOIN engine.database_backups b ON b.id = t.backup_id",
+        offsite::obtainable(),
         restore_columns()
     );
     let row = client.query_opt(&sql, &[&backup, &target.id, &target.uid]).await?;
@@ -329,12 +373,12 @@ pub async fn request_restore_in_place(
     let sql = format!(
         "WITH t AS (
              INSERT INTO engine.database_restores (backup_id, target_id, target_uid, status, in_place)
-             SELECT id, $2, $3::text::uuid, 'queued', true FROM engine.database_backups
-             WHERE id = $1 AND workload_uid = $3::text::uuid AND status = 'succeeded'
-               AND removed_at IS NULL
+             SELECT id, $2, $3::text::uuid, 'queued', true FROM engine.database_backups b
+             WHERE id = $1 AND workload_uid = $3::text::uuid AND status = 'succeeded' AND {}
              RETURNING *)
          SELECT {}, pg_notify('{WORK_CHANNEL}', '')
          FROM t JOIN engine.database_backups b ON b.id = t.backup_id",
+        offsite::obtainable(),
         restore_columns()
     );
     let row = client.query_opt(&sql, &[&backup, &target.id, &target.uid]).await?;
@@ -392,15 +436,25 @@ pub async fn mark_removed(
     id: i64,
     even_the_last: bool,
 ) -> Result<bool, Error> {
-    let sql = "UPDATE engine.database_backups b SET removed_at = now()
+    // A copy that was still to be made has nothing to read any more; an older one elsewhere stays.
+    let sql = "WITH gone AS (
+         UPDATE engine.database_backups b SET removed_at = now()
          WHERE b.workload_id = $1 AND b.id = $2 AND b.status = 'succeeded' AND b.removed_at IS NULL
            AND NOT EXISTS (SELECT 1 FROM engine.database_restores r
                            WHERE r.backup_id = b.id AND r.status IN ('queued', 'running'))
            AND ($3 OR b.trigger = 'upload' OR b.trigger <> 'safety' AND EXISTS (
                SELECT 1 FROM engine.database_backups o
                WHERE o.workload_uid = b.workload_uid AND o.id <> b.id AND o.status = 'succeeded'
-                 AND o.removed_at IS NULL AND o.trigger <> 'upload'))";
-    Ok(client.execute(sql, &[&workload_id, &id, &even_the_last]).await? > 0)
+                 AND o.removed_at IS NULL AND o.trigger <> 'upload'))
+         RETURNING b.id),
+         dropped AS (DELETE FROM engine.backup_copies c USING gone
+                     WHERE c.backup_id = gone.id AND c.status IN ('waiting', 'failed')
+                       AND c.object IS NULL),
+         kept AS (UPDATE engine.backup_copies c SET status = 'copied', error = NULL FROM gone
+                  WHERE c.backup_id = gone.id AND c.status IN ('waiting', 'failed')
+                    AND c.object IS NOT NULL)
+         SELECT id FROM gone";
+    Ok(!client.query(sql, &[&workload_id, &id, &even_the_last]).await?.is_empty())
 }
 
 /// Takes [`mark_removed`] back when the file could not be removed.

@@ -3,6 +3,8 @@
 //! and a runtime that plays the database's container: claiming, the caps, what counts as good,
 //! retention and the restart. The round trip through real databases is in `databases.rs`.
 
+mod fake_s3;
+
 use contract::backups::{self, Schedule};
 use contract::model::{Database, DatabaseEngine, Source, Spec, Volume, Workload};
 use contract::store::{self, NewWorkload};
@@ -1059,4 +1061,97 @@ async fn swapping_two_databases_is_one_transaction() {
     for name in [live, previous] {
         bench.client.batch_execute(&format!("DROP DATABASE {name}")).await.unwrap();
     }
+}
+
+/// The key is read once per process: the test runs itself again with a key file.
+#[tokio::test]
+async fn a_good_backup_is_copied_and_one_that_is_only_remote_is_restored_from_there() {
+    const NAME: &str = "a_good_backup_is_copied_and_one_that_is_only_remote_is_restored_from_there";
+    const KEY_FILE: &str = "ENGINE_SECRET_KEY_FILE";
+    if std::env::var(KEY_FILE).is_err() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("key");
+        std::fs::write(&key, "02".repeat(32)).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(KEY_FILE, &key)
+            .status()
+            .unwrap();
+        return assert!(status.success());
+    }
+    let Some(mut bench) = bench("offsite").await else { return };
+    bench.config.policy.offsite_allow_private = true;
+    let db = bench.database("db", true).await;
+    backups::put_schedule(&bench.client, "db", &every_minute(1)).await.unwrap();
+    assert_eq!(bench.back_up("db").await.copy, None, "no target, no copy");
+
+    let s3 = fake_s3::FakeS3::start().await;
+    let target = contract::offsite::Target {
+        endpoint: s3.endpoint.clone(),
+        region: "auto".into(),
+        bucket: fake_s3::BUCKET.into(),
+        prefix: String::new(),
+        access_key: fake_s3::ACCESS_KEY.into(),
+        secret_key: fake_s3::secret_key(),
+        keep_days: 0,
+    };
+    contract::offsite::put(&bench.client, &target).await.unwrap();
+    let first = bench.back_up("db").await;
+    assert_eq!(first.copy.unwrap().status, "waiting");
+    // One file is kept here, but not before the older one has its copy.
+    let second = bench.back_up("db").await;
+    let folder = bench.folder(&db);
+    let names = |ids: &[i64]| ids.iter().map(|id| format!("{id}.dump")).collect::<Vec<_>>();
+    assert_eq!(files(&folder), names(&[first.id, second.id]));
+    let policy = &bench.config.policy;
+    while controller::offsite::step(&bench.client, policy).await.unwrap() {}
+    let third = bench.back_up("db").await;
+    assert_eq!(files(&folder), names(&[third.id]));
+    let first = bench.backup("db", first.id).await;
+    assert!(first.removed_at.is_some() && first.obtainable(), "{first:?}");
+
+    // The bucket does not answer: the restore says so and nothing was loaded.
+    let new = bench.database("new", true).await;
+    s3.fail("GET", 403, "AccessDenied", 1);
+    backups::request_restore(&bench.client, first.id, &new).await.unwrap().unwrap();
+    assert_eq!(bench.work().await, 1);
+    let done = backups::restore_into(&bench.client, &new).await.unwrap().unwrap();
+    assert!(done.error.unwrap().contains("Uzaktaki kopya indirilemedi"));
+    assert!(bench.fake.loaded.lock().unwrap().is_empty());
+
+    // A file that was arriving when the controller was killed is swept, and the restore works.
+    std::fs::write(folder.join(format!("{}.restore-9", first.id)), "half").unwrap();
+    bench.with_ctx(async |ctx| jobs::recover(ctx).await.unwrap()).await;
+    assert_eq!(files(&folder), names(&[third.id]));
+    let again = bench.database("again", true).await;
+    backups::request_restore(&bench.client, first.id, &again).await.unwrap().unwrap();
+    assert_eq!(bench.work().await, 1);
+    let done = backups::restore_into(&bench.client, &again).await.unwrap().unwrap();
+    assert_eq!((done.status.as_str(), done.items), ("succeeded", Some(3)), "{done:?}");
+    assert_eq!(bench.fake.loaded.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn files_held_for_a_copy_that_is_never_made_do_not_fill_the_disk_for_good() {
+    let Some(mut bench) = bench("held").await else { return };
+    let db = bench.database("db", true).await;
+    backups::put_schedule(&bench.client, "db", &every_minute(1)).await.unwrap();
+    let old = bench.back_up("db").await.id;
+    let copying = "INSERT INTO engine.backup_copies (backup_id, status) VALUES ($1, 'uploading')";
+    bench.client.execute(copying, &[&old]).await.unwrap();
+    let newest = bench.back_up("db").await.id;
+    let folder = bench.folder(&db);
+    let names = |ids: &[i64]| ids.iter().map(|id| format!("{id}.dump")).collect::<Vec<_>>();
+    assert_eq!(files(&folder), names(&[old, newest]), "held for a day");
+
+    let aged = "UPDATE engine.database_backups SET requested_at = now() - interval '25 hours'
+                WHERE id = $1";
+    bench.client.execute(aged, &[&old]).await.unwrap();
+    bench.config.policy.min_free_bytes = 1 << 60;
+    backups::request_backup(&bench.client, "db").await.unwrap().unwrap();
+    assert_eq!(bench.work().await, 1);
+    let failed = bench.backup("db", newest + 1).await;
+    assert!(failed.error.unwrap().contains("ENGINE_MIN_FREE_GB"));
+    assert_eq!(files(&folder), names(&[newest]), "the full disk was relieved first");
 }

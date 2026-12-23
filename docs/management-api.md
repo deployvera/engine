@@ -71,7 +71,7 @@ private network or behind the edge).
 | `GET/PUT/PATCH .../env` | `GET` returns names and scopes (`{"keys": [...], "vars": [{"key", "scope"}]}`), never values. `PUT {"vars": {...}}` replaces all variables; `PATCH {"set": {...}, "unset": ["KEY"]}` changes only the named ones and answers like `GET`. A value is a string (a runtime variable) or `{"value": "...", "scope": "runtime" \| "build" \| "both"}`. Runtime variables reach the container at the next deploy or restart; **build variables** at the next build. Values are stored in clear text in Postgres (see [schema.md](schema.md)). |
 | Build variables | A `build` or `both` variable is given to the build as a BuildKit **secret**, never as image environment, never on a command line, and masked as `***` in the build log (values shorter than four characters are not masked). Dockerfile builds see them as environment variables in every `RUN`, as on Coolify: the engine builds a copy of the Dockerfile that has `--mount=type=secret,id=NAME,env=NAME` on each `RUN` (the repository is not changed), and inside `RUN` the variable wins over an `ARG` or `ENV` of the same name. A `RUN` that already mounts that name is left as it is. If the Dockerfile itself declares `ARG NAME`, the value is also passed as a build argument and therefore **lands in image history**, as with Docker and Coolify (not for names that would steer the Docker client, such as `*_PROXY`). The copy needs the Dockerfile frontend 1.10 or newer: with an older or unknown `# syntax=` line, or a file the engine cannot follow, the original is built, the log says the variables were not added, and `RUN --mount=type=secret,id=NAME` (the value is at `/run/secrets/NAME`) still works. Compose builds get no build variables. Railpack builds see them as environment variables in every build step, and `RAILPACK_*` names configure Railpack itself. Names such as `PATH`, `HOME`, `DOCKER_*`, `BUILDKIT_*`, `BUILDX_*`, `ENGINE_*` and `GIT_*` are refused for build variables (they would change how the build tools run). A changed value busts the build cache (of a rewritten Dockerfile through an `ENGINE_SECRETS_HASH` argument, an HMAC with the engine's key). Restart and rollback reuse an image and do not build. |
 | `GET .../tasks`, `PUT/DELETE .../tasks/{name}` | Scheduled tasks. Read scope to list, `write` to change. See [Scheduled tasks](#scheduled-tasks-and-the-post-deploy-command). |
-| `GET .../backups`, `POST .../backups` | Backups of a managed database, or of the volumes of a single-container workload (`engine` is then `volumes`; 400 for Compose and for a workload with neither): `{schedule, backups, restores}`, newest first, at most 100 each (read; a deleted workload still answers), and back up now (`write`, 202; 409 while one is open or a database is stopped). |
+| `GET .../backups`, `POST .../backups` | Backups of a managed database, or of the volumes of a single-container workload (`engine` is then `volumes`; 400 for Compose and for a workload with neither): `{schedule, backups, restores}`, newest first, at most 100 each (read; a deleted workload still answers; a backup with a copy in the bucket has `copy`), and back up now (`write`, 202; 409 while one is open or a database is stopped). |
 | `PUT/DELETE .../backups/schedule` | `{"cron": "0 3 * * *", "keep": 7, "enabled": true}`, UTC (`write`). Deleting it removes no backup. |
 | `POST .../backups/{backup}/restore` | `{"id": "new-id"}`: creates a new database and restores into it (`write`, 202 with `restore` and `workload`; 409 when the id is taken or the backup has no file). See [databases.md](databases.md#restoring). For a volume backup `id` is an existing stopped workload with volumes of the same names (404 unknown, 400 a volume is missing or it is a database, 409 running or a target before; a runtime token only `dv-*`); non-empty volumes fail the restore. See [volume backups](databases.md#volume-backups). |
 | `POST .../databases/{database}/move` | `{"to": "new-id"}` on an application: its link now names a database restored from `{database}` (`write`; 409 when it is not one). |
@@ -354,7 +354,7 @@ and a wrong signature all get 401 `refused`, and so does a workload whose stored
 `ENGINE_TRUSTED_PROXIES` is set, and then everyone shares one limit
 ([prod-install.md](prod-install.md), step 23). A push with a payload above 1 MiB has to be deployed by hand.
 
-The answer is `{"result"}`, 202 for `deployed` and 200 otherwise (400 for `not_json`):
+The answer is `{"result"}`, 202 for `deployed` and `preview` and 200 otherwise (400 for `not_json`):
 
 | `result` | Meaning |
 |---|---|
@@ -363,6 +363,7 @@ The answer is `{"result"}`, 202 for `deployed` and 200 otherwise (400 for `not_j
 | `other_branch`, `tag`, `deleted`, `ping`, `other_event` | Not a push to the workload's branch (`source.ref`, or the default branch the payload names). |
 | `skip_marker` | The newest commit's message has `[skip ci]` or `[ci skip]`. |
 | `watch_paths` | No changed file matches `watch_paths`. |
+| `preview...` | An event about a pull request, see [below](#previews-of-pull-requests). |
 | `paused`, `stopped`, `no_git` | A rollback holds pushes back; the workload has 0 replicas; it no longer has a git source. |
 
 `watch_paths` holds at most 20 patterns of 100 characters, relative to the repository root. `*` and `?` stay
@@ -373,6 +374,50 @@ count.
 
 A rollback sets `paused_at`; `{"paused": false}` ends it, and so does switching deploy on push off and on.
 The last 200 deliveries per workload are kept. Deployed pushes are in the audit log as `push-hook`.
+
+### Previews of pull requests
+
+An open pull request (GitLab: merge request) can get a temporary copy of the workload at
+`<number>-<workload>.<ENGINE_PREVIEW_DOMAIN>`. It is off until three things are set: `ENGINE_PREVIEW_DOMAIN`
+([prod-install.md](prod-install.md), step 24), deploy on push for the workload, and the switch below. Only
+git workloads of the engine itself have previews: not `dv-*`, `cf-*`, `shadow-*`, databases or Compose.
+
+| Call | What it does |
+|---|---|
+| `GET .../previews` | `enabled`, `missing` (the first thing that is not set up, or null), `domain`, `limits` (`per_workload`, `total`), `previews` (`number`, `title`, `state`, `reason`, `commit`, `pushed_at`, `workload`, `host`, `release`) and `vars` (`key` and `scope`, never a value). `title` is text by whoever opened the pull request. |
+| `PUT .../previews` | `{"enabled": true}` or `false`. Off deletes the previews that exist. 409 says what is missing. |
+| `DELETE .../previews/{number}` | Deletes one preview. Later pushes do not bring it back, closing and reopening the pull request does. |
+| `PUT .../previews/env/{key}` | `{"value", "scope"?}`, a variable for the previews (scope `runtime`, `build` or `both`), at most 50. 409 without `ENGINE_SECRET_KEY_FILE`. Used from a preview's next push on. |
+| `DELETE .../previews/env/{key}` | Removes it. |
+
+The events come to the same address with the same signature, limits and delivery check as pushes. GitHub
+([`pull_request`](https://docs.github.com/en/webhooks/webhook-events-and-payloads#pull_request)) and Gitea
+([payload](https://github.com/go-gitea/gitea/blob/main/modules/structs/hook.go)): `opened`, `reopened`,
+`synchronize` (Gitea: `synchronized`), `closed`. GitLab
+([merge request events](https://docs.gitlab.com/user/project/integrations/webhook_events/#merge-request-events)):
+`open`, `reopen`, `update` with new commits, `close`, `merge`.
+
+| `result` | Meaning |
+|---|---|
+| `preview` | A build of the event's exact commit is queued for the preview. |
+| `preview_closed` | The pull request is closed or merged; its preview is deleted. |
+| `preview_fork` | The code is in another repository or in one that no longer exists, or on no branch (a Gitea or Forgejo pull request made with `refs/for/`). Never built. |
+| `preview_off` | The switch is off, or the workload cannot have previews. |
+| `preview_refused` | No room or no address; `reason` of the preview: `limit_workload` (3 open), `limit_total` (10 open on the engine), `node_full`, `host_taken` (this also ends an open preview whose new name is taken). The next push asks again. |
+| `preview_stale` | Older than what is known (the forge's `updated_at`), or about a closed or removed one. |
+
+A preview is a workload named `pull-preview-<n>`. Nobody can create such a name, and every call that would
+change one is refused with 403, whatever the token. `GET /v1/workloads` and the counters leave previews
+out; `GET /v1/workloads/{id}` and its releases and logs work. It takes over the source, port, health check,
+build and start settings, `read_only`, `user` and the password in front of the site. It does not get the workload's variables,
+databases, volumes, tasks, deploy commands, custom headers or tags. Memory and CPU are the workload's
+own, at most 512 MB and 0.5; `X-Robots-Tag: noindex` is always sent. Watch paths, `[skip ci]`, a paused
+deploy on push and a stopped workload do not hold previews back.
+
+With deploy on push off the engine hears of no event: previews that are open then stay until the 7 days
+are over or somebody deletes them. A preview ends when its pull request closes, when the switch goes off, when the workload is deleted, and
+after 7 days without a push. Its build waits while a deploy is queued, and a running one is stopped and
+queued again when a deploy waits for a build slot.
 
 ### Scheduled tasks and the post-deploy command
 
