@@ -137,6 +137,11 @@ fn checked_var(key: String, value: EnvValue) -> Result<EnvVar, ApiError> {
     Ok(EnvVar { key, value, scope })
 }
 
+/// The same checks for a variable that is not a workload's own (a shared set).
+pub(crate) fn checked(key: String, value: String, scope: EnvScope) -> Result<EnvVar, ApiError> {
+    checked_var(key, EnvValue::Scoped(ScopedValue { value, scope }))
+}
+
 /// Adds or changes one variable (the admin UI). One statement on that row, so two changes at the same
 /// moment do not undo each other.
 pub(crate) async fn env_set_one(

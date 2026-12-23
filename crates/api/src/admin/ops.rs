@@ -135,6 +135,18 @@ pub fn notice(code: &str) -> Option<&'static str> {
             "Yeni veritabanı açılıyor, yedek ardından yüklenecek. Sonuç bu sayfada görünür."
         }
         "backup_moved" => "Bağlantı taşındı. Uygulamayı yeniden başlatınca geçerli olur.",
+        "channel_added" => "Kanal eklendi. Test gönder ile dene.",
+        "channel_saved" => "Kanal kaydedildi.",
+        "channel_removed" => "Kanal silindi.",
+        "channel_tested" => "Deneme bildirimi gönderildi.",
+        "set_added" => "Küme oluşturuldu.",
+        "set_removed" => "Küme silindi.",
+        "set_var_saved" | "set_var_removed" => {
+            "Kaydedildi. Bağlı uygulamalarda bir sonraki yayında veya yeniden başlatmada geçerli olur."
+        }
+        "attached" | "detached" => {
+            "Kaydedildi. Bir sonraki yayında veya yeniden başlatmada geçerli olur."
+        }
         _ => return None,
     })
 }

@@ -267,3 +267,11 @@ button,.btn{min-height:40px}
 /* Author display rules must never open a closed dialog. */
 .dialog:not(:popover-open){display:none}
 .nowrap{white-space:nowrap}
+/* Çalışma kaydı: one line per entry; the colour of the left edge and the name is the container. */
+.rl{list-style:none;margin:0 0 12px;padding:8px 0;background:var(--panel);border:1px solid var(--line);border-radius:12px;font:12px/1.5 var(--mono)}
+.rl li{padding:1px 10px;border-left:3px solid var(--k);white-space:pre-wrap;overflow-wrap:anywhere}
+.rl time{color:var(--mute)}.rl b{color:var(--k);font-weight:600}
+.rl li.err{background:#2a1010}.rl em{font-style:normal;color:var(--bad)}
+.rl-legend{display:flex;flex-wrap:wrap;gap:6px 14px;margin:12px 0 8px}.rl-legend a{color:var(--k,var(--text));overflow-wrap:anywhere}.rl-legend a[aria-current]{text-decoration:underline}
+.c0{--k:#7aa2f7}.c1{--k:#c6f35c}.c2{--k:#f5b942}.c3{--k:#bb9af7}.c4{--k:#4fd6be}.c5{--k:#ff9e64}
+.find select{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line2);border-radius:8px;padding:6px 10px}

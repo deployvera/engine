@@ -28,6 +28,9 @@ impl Runtime for Fake {
     async fn stop(&self, _id: &str, _grace: Duration) -> Result<(), String> {
         Ok(())
     }
+    async fn sick(&self) -> Result<Vec<(String, i64)>, String> {
+        Ok(vec![(self.workload.clone(), 1)])
+    }
     async fn list(&self) -> Result<Vec<Instance>, String> {
         Ok(vec![Instance {
             id: "c1".into(),
@@ -84,6 +87,30 @@ async fn database(name: &str) -> Option<(Client, Config)> {
         policy: Default::default(),
     };
     Some((client, config))
+}
+
+#[tokio::test]
+async fn a_sick_live_release_is_queued_once_and_only_while_it_is_live() {
+    let Some((client, _)) = database("sick").await else { return };
+    workload(&client, "sick").await;
+    let fake = Fake { workload: "sick".into(), killed: Mutex::default() };
+    let secrets = contract::notify::Secrets {
+        kind: "slack".into(),
+        target: "https://hooks.slack.com/services/x".into(),
+        extra: String::new(),
+    };
+    let events = ["unhealthy".to_owned()];
+    contract::notify::create(&client, "team", &secrets, &events).await.unwrap().unwrap();
+    let count = "SELECT count(*) FROM engine.notifications";
+    let report = || async {
+        let views = controller::work::snapshot(&client, &fake).await.unwrap().views;
+        controller::work::report_sick(&client, &fake, &views).await.unwrap();
+        client.query_one(count, &[]).await.unwrap().get::<_, i64>(0)
+    };
+    assert_eq!(report().await, 0, "release 1 is not the live one");
+    client.execute("UPDATE engine.workloads SET current_release = 1", &[]).await.unwrap();
+    assert_eq!(report().await, 1);
+    assert_eq!(report().await, 1);
 }
 
 async fn workload(client: &Client, id: &str) {
@@ -240,6 +267,7 @@ async fn a_real_container_runs_the_command_and_a_timeout_kills_its_processes() {
         shm_bytes: None,
         publish: true,
         networks: Vec::new(),
+        cgroup_parent: None,
     };
     let container = runtime.start(&spec).await.unwrap().id;
     let limit = Duration::from_secs(20);

@@ -130,6 +130,25 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
     release ran with. Railpack also gets it at build time (`RAILPACK_START_CMD`), so after
     removing it a Railpack workload keeps running that command until its next deploy (a restart
     or rollback reuses an image).
+- `spec.pre_deploy`, `spec.post_deploy` (**deploy commands**): `{"command": "...",
+  "timeout_seconds": 300}`, command 1 to 2048 bytes, timeout 1 to 3600 s, run with `/bin/sh -c`.
+  A non-zero exit or a timeout fails the release and the previous one keeps serving. The output
+  goes to the release log, the command itself does not. Not for Compose.
+  `post_deploy` runs in each new container after it is healthy, before traffic moves.
+  `pre_deploy` (not for databases) runs before the new container starts (with volumes, before the
+  old one is stopped), in a one-off container of the new image with the app's variables, database
+  links, limits and user, **without its volumes** (two containers never share one; migrate a file
+  database in `post_deploy`) and without a port. The image needs `/bin/sh` and `sleep`. Both run
+  on every release, including restart and rollback.
+- `spec.www_redirect` (`"www"` or `"non-www"`, unset: both names serve): the edge answers the other
+  name with 308 to the same scheme, path and query. Setting it needs both `x` and `www.x` among the
+  workload's hosts; if one is removed later the remaining name is simply served. The redirect
+  wakes no sleeping app. Not for Compose or databases. Applied at the edge's next routing reload.
+- `spec.dockerfile_target`: `docker buildx build --target`, a stage name (a letter, then letters,
+  digits, `_.-`, at most 128 bytes). Git sources built with a Dockerfile only; otherwise refused,
+  by the API or, when the repository turns out to have no Dockerfile, by the build.
+- `spec.tags`: at most 10 different labels of 1 to 32 letters, digits, `-`, `_`, `.`. Shown and
+  searched in the admin UI; the engine does nothing else with them.
 - `spec.strategy`: `nixpacks` is accepted on input and **stored and shown as `railpack`** (Nixpacks
   apps are built with Railpack).
 - `spec.strategy: "compose"` with `spec.compose` (**Docker Compose apps**, contract 13):
@@ -202,15 +221,31 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
   address on the `engine` network instead of its loopback port (visible in `engine.routes`); health
   probes still go to the published loopback port. Changing the mode moves the routes within one
   controller pass, without a new release.
+- `spec.cgroup_parent`: the shared resource pool of one customer service, a systemd slice that the
+  platform makes on the host with the plan's memory and CPU limit. Only the form
+  `deployvera-dv<32 lowercase hex digits>.slice` is accepted (400 otherwise), for every kind of
+  workload; each container of a Compose project gets it, and a customer's file still cannot set it.
+  `spec.limits` stays the limit of each container, so the containers of one service together get at
+  most the pool. Builds do not run in it. A change takes effect at the next deploy or restart.
+  Docker makes a slice that does not exist without any limit and says nothing, so before each start
+  the controller reads `memory.max` and `cpu.max` in
+  `/sys/fs/cgroup/deployvera.slice/<slice>/`. When the slice is missing, has no memory or no CPU
+  limit, or Docker does not use the systemd cgroup driver, nothing is started: a release fails with
+  the reason and the previous one keeps serving; a stopped or lost container is tried again at every
+  pass until the pool is back. Containers that already run are never stopped for it: the controller
+  looks once a minute, logs `runs without its shared limit`, and reports the number of such workloads
+  as `missing_pools` in its heartbeat (`GET /v1/status`).
 - `spec.volumes`: persistent directories, `[{"name": "data", "path": "/var/lib/postgresql"}]`. At
   most 8. `name` is 1 to 32 lowercase letters, digits and hyphens, unique in the workload. `path` is
   an absolute, normalized container directory without `:`: not `/`, not `/proc`, `/sys`, `/dev`, `/etc`,
   `/run`, `/var/run` or anything below them, and not equal to or nested in another volume's path.
   No host paths, drivers or options. Refused (400) together with `spec.compose`. See
   [Volumes](#volumes).
-- `spec.database`: `{"engine": "postgres", "version": "16"|"18"}` `{"engine": "redis",
-  "version": "7"|"7.2"|"8"}` or `{"engine": "valkey", "version": "9"}` makes the workload a managed database. `POST` also takes a write-only
-  `password`. The engine sets image, port, user, volume and health check; rules and refusals are in
+- `spec.database`: `{"engine": "...", "version": "..."}` makes the workload a managed database:
+  `postgres` `16`, `18`; `mysql` `8.4`, `9.7`; `mariadb` `11.8`, `12.3`; `mongodb` `8.0`; `redis` `7`,
+  `7.2`, `8`; `valkey` `9`. `POST` also takes a write-only `password`. The engine sets image, port,
+  user, volumes and health check; `limits.memory_mb` is at least 512 for MySQL and MariaDB and 1024
+  for MongoDB, which is also what they get without one. Rules and refusals are in
   [databases.md](databases.md).
 - `spec.databases`: `[{"id": "<database workload>", "env": "POSTGRES_URL"}]` gives a workload a
   private path to managed databases; `env` (optional) receives the connection URL at deploy.

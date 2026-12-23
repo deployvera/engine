@@ -55,8 +55,11 @@ async fn mock_coolify(apps: Apps, seen: Seen, db_uuid: String) -> String {
                     let Some(app) = apps.iter().find(|app| app["uuid"] == uuid) else {
                         return (StatusCode::NOT_FOUND, "no").into_response();
                     };
-                    let settings = app.get("settings").cloned();
-                    json!({"settings": settings.unwrap_or(json!({"is_static": false, "is_spa": false}))})
+                    let mut page = app.clone();
+                    if page.get("settings").is_none() {
+                        page["settings"] = json!({"is_static": false, "is_spa": false});
+                    }
+                    page
                 }
                 _ => return (StatusCode::NOT_FOUND, "no").into_response(),
             };
@@ -169,7 +172,7 @@ async fn the_import_is_a_dry_run_until_a_write_token_types_the_words_and_never_w
     let (a, b, c, p, d, l) = (uuid('a'), uuid('b'), uuid('c'), uuid('p'), uuid('d'), uuid('l'));
     let (s, v) = (uuid('s'), uuid('v'));
     let apps: Apps = Arc::new(Mutex::new(vec![
-        app(&a, "Shop <i>A</i>", 1, json!({})),
+        app(&a, "Shop <i>A</i>", 1, json!({"build_command": "make KEY=COMMAND-SECRET"})),
         app(&b, "Layout B", 1, json!({"build_pack": "dockerfile", "base_directory": "/a/../x"})),
         app(
             &l,
@@ -236,7 +239,16 @@ async fn the_import_is_a_dry_run_until_a_write_token_types_the_words_and_never_w
             && !page.contains(&format!("value=\"{p}\" checked"))
     );
     assert!(!page.contains(&format!("value=\"{b}\"")) && !page.contains(&format!("value=\"{c}\"")));
-    assert!(!page.contains(ENV_VALUE));
+    assert!(!page.contains(ENV_VALUE) && !page.contains("COMMAND-SECRET"));
+    assert!(page.contains("aktarılacak: derleme komutu") && page.contains("komutlarını"));
+    let copy = db
+        .query_one(
+            "SELECT coalesce(string_agg(i::text, ''), '') FROM engine.coolify_inventory i",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(!copy.get::<_, String>(0).contains("COMMAND-SECRET"), "not in the stored copy");
     assert_eq!(row_count(&db, &ours).await, 0, "the dry run creates nothing");
     assert!(
         !seen.lock().unwrap().iter().any(|line| line.contains("/envs")),
@@ -316,8 +328,14 @@ async fn the_import_is_a_dry_run_until_a_write_token_types_the_words_and_never_w
     assert_eq!(response.status(), StatusCode::OK);
     let text = response.text().await.unwrap();
     assert!(text.contains("1 oluşturuldu, 0 güncellendi, 0 atlandı, 0 başarısız"), "{text}");
-    assert!(!text.contains(ENV_VALUE));
+    assert!(!text.contains(ENV_VALUE) && !text.contains("COMMAND-SECRET"));
     let id = format!("cf-{a}");
+    let command: String = db
+        .query_one("SELECT spec->>'build_command' FROM engine.workloads WHERE id = $1", &[&id])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(command, "make KEY=COMMAND-SECRET");
     let w = db
         .query_one(
             "SELECT replicas, cardinality(hosts), port, spec->>'strategy', source->>'url', source->>'ref', generation
@@ -404,6 +422,8 @@ async fn the_import_is_a_dry_run_until_a_write_token_types_the_words_and_never_w
 
     // Coolify changes: the page says so, the workload stays as it is until the operator imports.
     apps.lock().unwrap()[0]["ports_exposes"] = json!("8080");
+    // Emptied in Coolify: the re-import clears it.
+    apps.lock().unwrap()[0]["build_command"] = Value::Null;
     db.execute(
         "UPDATE engine.workloads SET spec = jsonb_set(spec, '{limits}', '{\"memory_mb\": 256}'), hosts = ARRAY[$2]::text[] WHERE id = $1",
         &[&id, &format!("{a}.example.test")],
@@ -433,6 +453,11 @@ async fn the_import_is_a_dry_run_until_a_write_token_types_the_words_and_never_w
     assert_eq!(w.get::<_, i32>(1), 0);
     assert_eq!(w.get::<_, Vec<String>>(2), [format!("{a}.example.test")], "hosts stay");
     assert_eq!(w.get::<_, String>(3), "256", "the rest of the spec stays");
+    let cleared = db
+        .query_one("SELECT spec ? 'build_command' FROM engine.workloads WHERE id = $1", &[&id])
+        .await
+        .unwrap();
+    assert!(!cleared.get::<_, bool>(0));
     assert_eq!(w.get::<_, String>(4), "railpack");
     assert_eq!(w.get::<_, i64>(5), generation + 1);
     let new_hash: String = db

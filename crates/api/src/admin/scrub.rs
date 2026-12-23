@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
-//! Blanks secrets in the text of a build log before it is stored. It errs on the side of blanking:
+//! Blanks secrets in the text of a build log before it is stored, and of a runtime log before it
+//! is shown. It errs on the side of blanking:
 //! private key blocks, `user:password@` in URLs, the value of every `UPPER_CASE=` assignment and of
 //! every name that sounds secret or is one of the application's variables, what follows `Bearer`
 //! and `Basic`, tokens with a well-known prefix, and long mixed-case random words.
@@ -102,22 +103,39 @@ fn cap(text: &str) -> String {
 
 /// `names`: the application's own variable names, whose values are blanked whatever they are called.
 pub fn text(raw: &str, names: &[String]) -> String {
-    let mut out = Vec::new();
-    let mut in_key = false;
-    for line in plain(raw).lines() {
-        if in_key {
-            in_key = !line.contains("-----END");
-            continue;
-        }
-        match line.find("-----BEGIN").filter(|_| line.contains("PRIVATE KEY")) {
-            Some(at) => {
-                out.push(format!("{}{MASK}", assignments(&line[..at], names)));
-                in_key = !line[at..].contains("-----END");
-            }
-            None => out.push(assignments(&urls(&words(line)), names)),
-        }
-    }
+    let mut scrubber = Scrubber::default();
+    let out: Vec<String> =
+        plain(raw).lines().filter_map(|line| scrubber.one(line, names)).collect();
     out.join("\n")
+}
+
+/// The same for a log that arrives line by line: a private key block spans several of them.
+#[derive(Default)]
+pub struct Scrubber {
+    in_key: bool,
+}
+
+impl Scrubber {
+    /// `None`: the line is inside a key block and is left out.
+    pub fn line(&mut self, raw: &str, names: &[String]) -> Option<String> {
+        let clean = plain(raw);
+        let out: Vec<String> = clean.split('\n').filter_map(|line| self.one(line, names)).collect();
+        (!out.is_empty()).then(|| out.join("\n"))
+    }
+
+    fn one(&mut self, line: &str, names: &[String]) -> Option<String> {
+        if self.in_key {
+            self.in_key = !line.contains("-----END");
+            return None;
+        }
+        Some(match line.find("-----BEGIN").filter(|_| line.contains("PRIVATE KEY")) {
+            Some(at) => {
+                self.in_key = !line[at..].contains("-----END");
+                format!("{}{MASK}", assignments(&line[..at], names))
+            }
+            None => assignments(&urls(&words(line)), names),
+        })
+    }
 }
 
 /// Without colour codes and control characters: they would split a name from its value.

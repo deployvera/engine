@@ -6,7 +6,7 @@
 use super::pages::{self, csrf_field, esc};
 use super::ui::{card, crumbs, dialog, dot, empty, facts, icon, links};
 use super::{appinfo, customers, inventory, ops};
-use contract::model::{EnvScope, Release, Source, Workload};
+use contract::model::{EnvScope, Release, Source, Workload, WwwRedirect};
 use std::fmt::Write;
 
 /// What the session's token may do.
@@ -122,7 +122,7 @@ fn shell(csrf: &str, can: Can, w: &Workload, tab: Tab, content: &str) -> String 
     let mut top = vec![
         (at("general"), "Ayarlar", tab.is_setting()),
         (at("deployments"), "Yayınlar", tab == Tab::Deployments),
-        (format!("/workloads/{}/logs", w.id), "Loglar", tab == Tab::Logs),
+        (format!("/workloads/{}/logs", w.id), "Çalışma kaydı", tab == Tab::Logs),
     ];
     if w.spec.compose.is_none() {
         top.push((at("tasks"), "Zamanlanmış görevler", tab == Tab::Tasks));
@@ -187,6 +187,25 @@ fn general(can: Can, w: &Workload) -> String {
         "Sağlık kontrolü",
         format!("{} (en çok {} saniye)", mono(&health.path), health.timeout_seconds),
     ));
+    if let Some(step) = &spec.pre_deploy {
+        rows.push((
+            "Yayın öncesi komut",
+            format!("{} (en çok {} saniye)", mono(&step.command), step.timeout_seconds),
+        ));
+    }
+    if let Some(mode) = spec.www_redirect {
+        let to = match mode {
+            WwwRedirect::Www => "www'li adrese",
+            WwwRedirect::NonWww => "www'siz adrese",
+        };
+        rows.push(("Yönlendirme", to.to_owned()));
+    }
+    if let Some(target) = &spec.dockerfile_target {
+        rows.push(("Dockerfile hedef aşaması", mono(target)));
+    }
+    if !spec.tags.is_empty() {
+        rows.push(("Etiketler", esc(&spec.tags.join(", "))));
+    }
     if let Some(step) = &spec.post_deploy {
         rows.push((
             "Yayın sonrası komut",
@@ -208,6 +227,9 @@ fn general(can: Can, w: &Workload) -> String {
         ("İşlemci", spec.limits.cpus.map_or_else(none, |cpus| format!("{cpus} çekirdek"))),
         ("Kopya sayısı", w.replicas.to_string()),
     ];
+    if let Some(slice) = &spec.cgroup_parent {
+        limits.push(("Ortak kaynak havuzu", mono(slice)));
+    }
     if let Some(node) = &w.node_id {
         limits.push(("Sunucu", esc(node)));
     }
@@ -228,7 +250,7 @@ fn general(can: Can, w: &Workload) -> String {
     out
 }
 
-fn scope_word(scope: EnvScope) -> &'static str {
+pub(super) fn scope_word(scope: EnvScope) -> &'static str {
     match scope.as_str() {
         "build" => "derleme",
         "runtime" => "çalışma",
@@ -439,13 +461,22 @@ pub fn workload_page(
     now: i64,
 ) -> String {
     let content = match tab {
-        Tab::Environment => environment(csrf, can, w, env),
+        Tab::Environment => environment(csrf, can, w, env) + section,
         Tab::Danger => danger(csrf, can, w),
         Tab::Deployments => deployments(csrf, can, w, releases, now),
         Tab::Tasks | Tab::Backups => section.to_owned(),
         Tab::General | Tab::Logs => general(can, w),
     };
     shell(csrf, can, w, tab, &content)
+}
+
+/// The log tab drawn by `runlog` (the collected log), for when the API cannot reach Docker.
+pub fn run_log_page(csrf: &str, can: Can, w: &Workload, run_log: &str) -> String {
+    let builds = format!(
+        "<p><a href=\"/workloads/{}?tab=deployments\">Derleme kayıtları &rarr;</a></p>{run_log}",
+        esc(&w.id)
+    );
+    shell(csrf, can, w, Tab::Logs, &builds)
 }
 
 /// The log page: the server-rendered tail, and the live stream when the script is allowed to run.
@@ -507,6 +538,16 @@ mod tests {
         assert!(draw(deploy_only, "app", &env, Tab::General).contains("/actions/restart"));
         assert!(!draw(deploy_only, "app", &env, Tab::Danger).contains("/actions/delete"));
         assert!(!draw(deploy_only, "app", &env, Tab::Environment).contains("/env/"));
+    }
+
+    #[test]
+    fn the_overview_names_the_resource_pool() {
+        let mut app = workload("app");
+        let slice = "deployvera-dv0123456789abcdef0123456789abcdef.slice";
+        let page = |app: &Workload| workload_page("tok", ALL, app, &[], &[], "", Tab::General, 0);
+        assert!(!page(&app).contains("Ortak kaynak havuzu"));
+        app.spec.cgroup_parent = Some(slice.into());
+        assert!(page(&app).contains("Ortak kaynak havuzu") && page(&app).contains(slice));
     }
 
     #[test]

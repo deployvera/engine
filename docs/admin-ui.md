@@ -36,13 +36,13 @@ same token check:
 - `GET /login` shows a form; `POST /login` takes an API token and validates it with the code
   every `/v1` call uses (the bootstrap token or a stored token, revoked ones refused). It needs at
   least the `read` scope.
-- On success the daemon creates a random 256-bit session id (hex) held **in memory only**: at most
-  8 sessions (the ninth login evicts the oldest), 8 hours from login, expired ones pruned on
-  access, all lost on restart. The cookie is `engine_admin=<id>; HttpOnly; SameSite=Strict;
+- On success the daemon creates a random 256-bit session id (hex), valid for 8 hours from login.
+  `engine.admin_sessions` keeps only its SHA-256 and that of the API token, so a restart or an
+  update signs nobody out and the table holds nothing that opens a session. The cookie is `engine_admin=<id>; HttpOnly; SameSite=Strict;
   Path=/; Max-Age=28800`. It has **no `Secure` flag** because the listener speaks plain HTTP inside
   the VPN tunnel and browsers do not keep a `Secure` cookie from a plain-HTTP origin; the tunnel
   is the transport protection.
-- The session keeps the token and checks it again on every request, so revoking a token (or
+- The session keeps the token's hash and checks it again on every request, so revoking a token (or
   taking its `read` scope away) ends its sessions at once.
 - `POST /logout` destroys the session. Successful logins and logouts go to the audit log, one row
   each, with the token's name; the token itself is never written anywhere. Failed logins are
@@ -83,8 +83,8 @@ login only, as a pure state machine with an injectable clock.
 
 ### CSRF tokens
 
-Every session has a random 256-bit token (hex, made with the session id, kept in memory beside it,
-never logged). Every signed-in page puts it into every form as the hidden field `csrf` (the sign-out
+Every session has a 256-bit token (hex, a hash of the session's secret id, so it survives a restart
+without being stored; never logged). Every signed-in page puts it into every form as the hidden field `csrf` (the sign-out
 form in the layout today). `require_csrf`, a layer on the whole signed-in router, refuses every
 request that is not a `GET` or `HEAD` unless its urlencoded body carries `csrf=<this session's
 token>` (constant-time comparison): `403`, and the handler never runs. A token of another session,
@@ -140,7 +140,7 @@ the JSON those functions take and refuse what is not even a number.
 | Scheduled tasks (workload page) | List with cron, command, timeout and state; a form that creates or replaces a task by name (a replaced one stays enabled or disabled); enable, disable, remove (**type the workload id**); the last 10 runs with exit code and output. Not shown for Compose workloads. The post-deploy command is shown with the workload's details and set through the API. | `write` |
 | Run now | Queues one run of a task. | `deploy` |
 | Backups (page of a managed database) | The schedule, "back up now", the list with state, size, duration and error, and the restores. Restoring into a new database and moving an application's link **need the database's id typed**. Problems also show on `/status` and `/verify`. | `write` |
-| `/workloads/{id}/logs` | The last 200 lines as text; `/static/logs.js` replaces them with the server-sent event stream `/workloads/{id}/logs/stream` (the `/v1` follow path, same origin). Without a script the page still shows the tail. | `read` |
+| `/workloads/{id}/logs` (tab "Çalışma kaydı") | With Docker access: the last 200 lines as text; `/static/logs.js` replaces them with the server-sent event stream `/workloads/{id}/logs/stream` (the `/v1` follow path, same origin). Without a script the page still shows the tail. Without Docker (production) a `dv-` workload shows the collected log instead ([below](#çalışma-kaydı-runtime-logs)). | `read` (collected log: `admin`) |
 
 **Rules, enforced by the server (`admin/ops.rs::check`), not by what a page shows:**
 
@@ -221,7 +221,7 @@ the owner and the actions. `/host/actions` lists the last 50 requests and their 
   usual `audit_log`). An accepted one is `pending`; the controller claims it (`running`), inspects the
   container **again** and checks the protected list against what Docker says now, executes it
   (stop and restart wait 10 s) and records `done`, `failed` or `refused`. A request nobody finished
-  in 5 minutes is marked failed. Logs of containers are not offered (kept out to stay small).
+  in 5 minutes is marked failed. Logs of containers are not part of this page; see [Çalışma kaydı](#çalışma-kaydı-runtime-logs).
 
 **Protected list** (cannot be started, stopped or restarted from here; shown disabled with the
 reason, enforced by the API and again by the controller, by container name first so a wrong
@@ -428,8 +428,8 @@ and for an application Deployments and Environment (below). The bar is the Host 
 `/host/actions`, so every rule of [Host](#host-live-topology-and-container-actions-contract-9)
 applies unchanged; Stop and Restart open a field for the typed container name (`<details>`, no
 script). It is drawn for an `admin` session only, protected containers get disabled buttons, and a
-resource with several containers has one bar per container on the Containers tab. There is no Logs
-tab: the engine's log path finds containers by its own labels, and the API has no other.
+resource with several containers has one bar per container on the Containers tab. An `admin` session
+also has the "Çalışma kaydı" tab ([below](#çalışma-kaydı-runtime-logs)).
 
 **Asked on demand** (`admin/appinfo.rs`, applications only, read token, nothing cached; a failure is
 a short note in the tab). Checked against Coolify's v4.7.13 source, not against a live server:
@@ -476,6 +476,38 @@ newer one can be fetched, cached in memory for 5 minutes per range, 5 s timeout 
 at a time. None of these pages ever waits for Coolify or the traffic endpoint: a cold cache shows
 a loading note with a 3 s reload while the fetch runs in the background, and an old answer is
 shown while a new one is fetched.
+
+## Çalışma kaydı (runtime logs)
+
+Two logs, two names: **Derleme kaydı** is what a build printed (tab "Yayınlar"), **Çalışma kaydı**
+is what the running containers print. Each page links to the other.
+
+`engine-api` has no Docker access and Coolify's API refuses logs for its token, so the source is the
+log collector that already runs on the server (`app_logs.py`, installed by the platform; about 2 s
+behind live, kept while the project exists, old days fetched from remote storage). It is read
+through `ops/app-logs/`: `engine-app-logs.socket` (`/run/engine-app-logs.sock`, `root:engine` 0660,
+at most 4 connections) starts one hardened root process per request. One JSON line goes in (at most
+4 KB, 5 s), one JSON document comes out (`days`, `tail`, forward `read`); log text never goes to the
+journal. `tail` is the newest 1000 lines or 512 KB of a day over all containers, read from the end
+of the files; a sealed `.gz` part has no end to seek to and is streamed once with only those lines
+held. The API takes at most 2 MB per answer, 2 at a time, and gives up after 30 s.
+`ENGINE_APP_LOGS_SOCKET` unset: the tab says the feature is off
+([prod-install.md](prod-install.md), step 22).
+
+- **Who:** the `admin` scope, like build logs. The resource must be one the inventory, the copy or
+  the engine knows. Keys are the Coolify uuid or the engine id `dv-<12 hex>`; other engine ids are
+  not collected.
+- **Shown:** newest lines at the bottom with UTC time, short container name (one colour per
+  container, so the old and the new one of a redeploy differ) and a mark on stderr. Day selector,
+  container filter, "Günün başından" with forward pages of 500 lines (by container, then time), and
+  "Canlı": `/static/runlog.js` asks for the same page again about every 4 s and waits while the
+  reader has scrolled up or the tab is hidden.
+- **Scrubbing** is the build log's (`admin/scrub.rs`), with the application's variable names. It is
+  applied to what one page shows: a private key block whose first line is on an earlier page is not
+  recognised as a block.
+
+Reader test: `APP_LOG_MODULE=/path/to/app_logs.py python3 ops/app-logs/test_engine_app_logs.py`; the
+same variable makes `cargo test -p api --lib` drive the real reader from the Rust client.
 
 ## Canvas, Customers and search
 
@@ -562,6 +594,28 @@ to look, not to change), write one audit row per action through the same code as
 API, never put a secret or an environment value on a page, and answer the form with a redirect so
 a reload does not repeat it.
 
+## Bildirimler and Ortak değişkenler (contract 24)
+
+`/settings/notifications` and `/settings/shared`. Reading needs a signed-in token, every change the
+`admin` scope; there is no `/v1` endpoint, so a runtime token reaches neither.
+
+- **Channels:** Discord (`https://discord.com/api/webhooks/...`), Slack
+  (`https://hooks.slack.com/...`), Telegram (bot token and chat id), generic webhook (JSON with
+  `event`, `workload`, `name`, `release`, `time`, `link`, `text`, and
+  `X-Engine-Signature: sha256=<HMAC-SHA256 of the body>`). At most 20. Addresses and keys are
+  sealed, never shown again and never logged.
+- **Events and repeat limit** (per channel and workload): deploy failed (10 min), deploy succeeded
+  (1 min, off by default), backup failed or overdue (60 min), scheduled task failed (60 min), disk
+  below the warning level (6 h), crashed or unhealthy after being live (60 min).
+- **Sending:** `engine-api`, every 10 s, 5 messages a pass, 5 s timeout, up to 5 tries (after 2,
+  4, 8, 16 minutes). It reads the last hour of releases, backups, task runs and the node row. The
+  controller queues only `unhealthy` (once a minute), because the API has no Docker access.
+- **Destinations:** HTTPS only; the name is resolved, refused unless every address is public
+  (no loopback, private, link-local, metadata or carrier-grade NAT), and that address is connected
+  to. No redirects; only the status line of the answer is read.
+- **Shared variables:** server-wide sets, attached per workload on its "Ortam değişkenleri" tab
+  (engine workloads belong to no project). Applied at the next deploy or restart.
+
 ## Licence note
 
 Coolify is Apache-2.0 (checked against its `LICENSE` file on 2026-12-20; it has no `NOTICE` file). Apache-2.0
@@ -597,3 +651,17 @@ application (`/workloads/coolify/{uuid}`) asks the DeployVera API to make the ch
 
 The API side: `POST .../admin/unlock` and `.../admin/actions` next to the lookup's `/owners` URL,
 on the same internal address, with the engine's own secret as bearer token.
+
+## Application settings and tags
+
+The create and settings forms also have the two deploy commands, the www redirect, the Dockerfile
+target stage and tags ([management-api.md](management-api.md)). A command's timeout is kept; change
+it through the API. Tags show on the project list and on "Tüm kaynaklar", and both searches match
+them.
+
+The import also copies install, build, start, pre-deploy and post-deploy commands, the www redirect
+(only when Coolify has both names) and the Dockerfile target. The preview says that a command
+exists, never what it is; commands are read from the application's own page and are not stored in
+the inventory copy. Coolify returns commands only to tokens that may read sensitive values (seen in
+`ApplicationsController::removeSensitiveData` of its `v4.x` branch), so with a `read` token they
+are missing: the page says so and the engine's fields are left as they are.

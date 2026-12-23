@@ -28,6 +28,7 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
         names,
         [
             "admin_copy",
+            "admin_sessions",
             "api_tokens",
             "audit_log",
             "backup_schedules",
@@ -37,10 +38,14 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
             "coolify_inventory",
             "database_backups",
             "database_restores",
+            "env_set_vars",
+            "env_sets",
             "heartbeats",
             "host_topology",
             "instances",
             "nodes",
+            "notifications",
+            "notify_channels",
             "release_credentials",
             "releases",
             "routes",
@@ -48,6 +53,7 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
             "schema_version",
             "task_runs",
             "workload_env",
+            "workload_env_sets",
             "workloads"
         ]
     );

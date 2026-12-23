@@ -10,14 +10,15 @@ use crate::link;
 use crate::plan::{self, RouteView, WorkloadView};
 use crate::runtime::{ComposeContainer, ContainerSpec, Instance, Runtime};
 use crate::stateful;
-use crate::swap::{Plan, Probe, retire, start_and_wait};
+use crate::swap::{Plan, Probe, pre_deploy, retire, start_and_wait};
 use crate::watch::watched;
 use builder::{Build, BuildOptions, Log, Strategy};
 use contract::model::{Source, Workload, volume_name};
+use contract::notify;
 use contract::store;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::time::sleep;
@@ -115,6 +116,30 @@ fn view(workload: &Workload, latest_release: Option<String>) -> WorkloadView {
         database: workload.spec.database.is_some(),
         links: workload.spec.databases.iter().map(|link| link.id.clone()).collect(),
     }
+}
+
+/// Queues the "unhealthy" notification for live releases whose container is sick. A container that
+/// is simply gone is redeployed instead (`converge`), which is reported from that release.
+/// shortcut: Compose containers carry no release label and are only covered by that.
+pub async fn report_sick<R: Runtime>(
+    client: &Client,
+    runtime: &R,
+    views: &[WorkloadView],
+) -> Result<(), String> {
+    if !notify::any_enabled(client).await.map_err(text)? {
+        return Ok(());
+    }
+    let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64());
+    for (subject, release) in runtime.sick().await? {
+        if !views.iter().any(|v| v.id == subject && v.current_release == Some(release)) {
+            continue; // not live yet, or not any more
+        }
+        let reference = format!("unhealthy:{release}:{}", (at / 3600.0).floor());
+        let event =
+            notify::Event { event: "unhealthy", subject, reference, release: Some(release), at };
+        notify::enqueue(client, &event).await.map_err(text)?;
+    }
+    Ok(())
 }
 
 /// Releases that were being worked on when the controller stopped cannot be resumed safely.
@@ -531,6 +556,7 @@ async fn build<R: Runtime>(
             install_command: workload.spec.install_command.as_deref(),
             build_command: workload.spec.build_command.as_deref(),
             start_command: workload.spec.start_command.as_deref(),
+            target: workload.spec.dockerfile_target.as_deref(),
             memory_mb: build_limits.memory_mb,
             cpus: build_limits.cpus,
             ..BuildOptions::default()
@@ -813,6 +839,7 @@ async fn deploy_phase<R: Runtime>(
             shm_bytes: database.map(|_| DATABASE_SHM_BYTES),
             publish: database.is_none(),
             networks,
+            cgroup_parent: workload.spec.cgroup_parent.clone(),
         },
         probe: Probe::of(&workload.spec),
         secrets,
@@ -820,11 +847,14 @@ async fn deploy_phase<R: Runtime>(
         interval: Duration::from_millis(health.interval_ms),
         retries: health.retries,
         start_period: Duration::from_secs(health.start_period_secs),
+        pre_deploy: workload.spec.pre_deploy.clone(),
         post_deploy: workload.spec.post_deploy.clone(),
     };
     let drain = Duration::from_secs(workload.spec.drain_seconds);
 
     let outcome = logged(ctx.client, pending.id, |log| async move {
+        // Before anything stops or moves: a failure leaves the old release as it is.
+        pre_deploy(ctx.runtime, &plan, &log).await?;
         if !plan.spec.volumes.is_empty() {
             return stateful::deploy(ctx, workload, pending.id, &image, &plan, &log).await;
         }
@@ -1062,6 +1092,10 @@ async fn converge<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &str) -> Result<(),
         let upstreams = plan::desired_upstreams(&view, &instances);
         if !plan::served(&view, &instances) {
             if view.latest_release.as_deref() == Some("live") && !workload.image.is_empty() {
+                // Checked here, so that a missing pool is tried again: a failed release is not.
+                if let Some(slice) = &workload.spec.cgroup_parent {
+                    ctx.runtime.check_pool(slice).await?;
+                }
                 eprintln!("{workload_id}: the container is gone, redeploying the live image");
                 store::enqueue_image(client, workload_id, &workload.image, "recovery")
                     .await

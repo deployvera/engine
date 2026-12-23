@@ -12,6 +12,7 @@
 //! Design: `docs/admin-ui.md`.
 
 mod access;
+mod app_logs;
 mod appinfo;
 mod backups_routes;
 mod backups_view;
@@ -36,9 +37,11 @@ mod owners;
 mod pages;
 mod projects;
 mod resource;
+mod runlog;
 mod scrub;
 mod server;
 mod session;
+mod settings_routes;
 mod tasks_view;
 mod throttle;
 mod traffic;
@@ -47,7 +50,7 @@ mod verify;
 mod workload_form;
 
 use crate::AppState;
-use crate::access::{Actor, Scope, identify, record};
+use crate::access::{Actor, Scope, identify, identify_hash, record};
 use axum::body::Body;
 use axum::extract::connect_info::IntoMakeServiceWithConnectInfo;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, Path, Query, Request, State};
@@ -77,6 +80,8 @@ const CLEAR_COOKIE: &str = "engine_admin=; HttpOnly; SameSite=Strict; Path=/; Ma
 const FORM_LIMIT: usize = 4096;
 /// A task's command (up to 2048 bytes) grows when it is urlencoded.
 const TASK_FORM_LIMIT: usize = 8 * 1024;
+/// The settings form holds five commands of that size.
+const WORKLOAD_FORM_LIMIT: usize = 48 * 1024;
 
 const CONTENT_SECURITY: &str = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; \
      form-action 'self'; frame-ancestors 'none'; connect-src 'self'; img-src 'self'";
@@ -93,6 +98,7 @@ const CANVAS_JS: &str = include_str!("canvas.js");
 const TOPOLOGY_JS: &str = include_str!("topology.js");
 const TOPOLOGY_LAYOUT_JS: &str = include_str!("topology-layout.js");
 const LOGS_JS: &str = include_str!("logs.js");
+const RUNLOG_JS: &str = include_str!("runlog.js");
 /// The DeployVera mark, the same file the panel serves; reachable without a session.
 const FAVICON: &str = include_str!("favicon.svg");
 
@@ -106,11 +112,25 @@ pub struct Settings {
     server_location: Option<geomap::Location>,
     protected: Vec<String>,
     actions: Option<control::Config>,
+    notices: crate::notify::Config,
+    app_logs: Option<std::path::PathBuf>,
 }
 
 impl Settings {
     pub fn listen(&self) -> SocketAddr {
         self.listen
+    }
+
+    /// The address a link in a notification uses: the last allowed host (a name, when one is
+    /// configured), else the listen address.
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.hosts.last().cloned().unwrap_or_else(|| self.listen.to_string()))
+    }
+
+    /// What the "Test gönder" button needs to know.
+    pub fn with_notices(mut self, notices: crate::notify::Config) -> Self {
+        self.notices = notices;
+        self
     }
 
     /// Turns the read-only Coolify explorer on (`COOLIFY_API_URL`, `COOLIFY_READ_TOKEN`).
@@ -143,6 +163,13 @@ impl Settings {
     pub fn with_admin_actions(mut self, token: &str, no_unlock: bool) -> Result<Self, String> {
         self.actions = Some(control::Config::new(self.owners.as_ref(), token, no_unlock)?);
         Ok(self)
+    }
+
+    /// The socket of the log reader (`ENGINE_APP_LOGS_SOCKET`, `ops/app-logs/`); without it
+    /// "Çalışma kaydı" says it is off.
+    pub fn with_app_logs(mut self, socket: &str) -> Self {
+        self.app_logs = Some(socket.into());
+        self
     }
 
     /// Turns the on-demand owner lookup on (`DEPLOYVERA_OWNER_LOOKUP_URL` and `_TOKEN`); without
@@ -197,6 +224,8 @@ pub fn settings(listen: &str, allowed_hosts: Option<&str>) -> Result<Settings, S
         server_location: None,
         protected: Vec::new(),
         actions: None,
+        notices: crate::notify::Config::default(),
+        app_logs: None,
     })
 }
 
@@ -213,6 +242,8 @@ struct Admin {
     traffic: Arc<traffic::Traffic>,
     copier: Arc<copy::Copier>,
     server_location: Option<geomap::Location>,
+    notices: crate::notify::Config,
+    app_logs: Arc<app_logs::AppLogs>,
 }
 
 /// A std mutex, never held across an await point.
@@ -281,6 +312,8 @@ pub fn router(
         traffic,
         copier,
         server_location: settings.server_location,
+        notices: settings.notices.clone(),
+        app_logs: Arc::new(app_logs::AppLogs::new(settings.app_logs.clone())),
     };
     // Refresh now (the first click after a start is instant) and then every few minutes, so the
     // stored copy stays recent.
@@ -334,9 +367,19 @@ pub fn router(
         .route("/customers", get(inventory_routes::customers))
         .route("/customers/{code}", get(inventory_routes::customer))
         .route("/search", get(inventory_routes::search))
-        .route("/workloads/new", get(ops_routes::create_page).post(ops_routes::create))
+        .route(
+            "/workloads/new",
+            get(ops_routes::create_page)
+                .post(ops_routes::create)
+                .layer(DefaultBodyLimit::max(WORKLOAD_FORM_LIMIT)),
+        )
         .route("/workloads/{id}", get(workload))
-        .route("/workloads/{id}/edit", get(ops_routes::edit_page).post(ops_routes::edit))
+        .route(
+            "/workloads/{id}/edit",
+            get(ops_routes::edit_page)
+                .post(ops_routes::edit)
+                .layer(DefaultBodyLimit::max(WORKLOAD_FORM_LIMIT)),
+        )
         .route("/workloads/{id}/actions/{action}", post(ops_routes::action))
         .route(
             "/workloads/{id}/tasks",
@@ -347,9 +390,18 @@ pub fn router(
         .route("/workloads/{id}/backups/{backup}/restore", post(backups_routes::restore))
         .route("/workloads/{id}/env/set", post(ops_routes::env_set))
         .route("/workloads/{id}/env/remove", post(ops_routes::env_remove))
+        .route("/workloads/{id}/env/shared/{verb}", post(settings_routes::attach))
+        .route(
+            "/settings/notifications",
+            get(settings_routes::notifications_page).post(settings_routes::add_channel),
+        )
+        .route("/settings/notifications/{id}/{verb}", post(settings_routes::channel_verb))
+        .route("/settings/shared", get(settings_routes::shared_page).post(settings_routes::add_set))
+        .route("/settings/shared/{set}/{verb}", post(settings_routes::set_verb))
         .route("/workloads/{id}/logs", get(ops_routes::logs_page))
         .route("/workloads/{id}/logs/stream", get(ops_routes::logs_stream))
         .route("/static/logs.js", get(logs_js))
+        .route("/static/runlog.js", get(runlog_js))
         .route("/workloads/{id}/releases/{release}", get(release))
         .route("/logout", post(logout))
         .route_layer(middleware::from_fn(require_csrf))
@@ -417,22 +469,42 @@ fn session_cookie(headers: &HeaderMap) -> Option<String> {
         .map(str::to_owned)
 }
 
+async fn find_session(admin: &Admin, id: &str) -> Result<Option<String>, String> {
+    let client = admin.app.pool.get().await.map_err(|error| error.to_string())?;
+    session::find(&client, id).await.map_err(|error| error.to_string())
+}
+
+async fn open_session(admin: &Admin, id: &str, token: &str) -> Result<(), String> {
+    let client = admin.app.pool.get().await.map_err(|error| error.to_string())?;
+    session::open(&client, id, token).await.map_err(|error| error.to_string())
+}
+
+async fn close_session(admin: &Admin, id: &str) -> Result<(), String> {
+    admin.sessions().remove(id);
+    let client = admin.app.pool.get().await.map_err(|error| error.to_string())?;
+    session::close(&client, id).await.map_err(|error| error.to_string())
+}
+
 /// Pages behind the login: a live session whose token still passes the `/v1` check with `read`.
 async fn require_session(State(admin): State<Admin>, mut request: Request, next: Next) -> Response {
     let to_login = || Redirect::to("/login").into_response();
     let Some(id) = session_cookie(request.headers()) else { return to_login() };
-    let found = admin.sessions().lookup(&id, Instant::now());
-    let Some((token, csrf)) = found else { return to_login() };
+    let token = match find_session(&admin, &id).await {
+        Ok(Some(token)) => token,
+        Ok(None) => return to_login(),
+        Err(error) => return failed(error),
+    };
     // Asked again on every request, so a revoked token ends its session at once.
-    match identify(&admin.app, &token).await {
+    match identify_hash(&admin.app, &token).await {
         Ok(Some(actor)) if actor.allows(Scope::Read) => {
+            let csrf = session::csrf_of(&id);
             request.extensions_mut().insert(Signed { actor, id, csrf });
             next.run(request).await
         }
-        Ok(_) => {
-            admin.sessions().remove(&id);
-            to_login()
-        }
+        Ok(_) => match close_session(&admin, &id).await {
+            Ok(()) => to_login(),
+            Err(error) => failed(error),
+        },
         Err(_) => server_error(),
     }
 }
@@ -461,6 +533,10 @@ async fn require_csrf(request: Request, next: Next) -> Response {
     let path = parts.uri.path();
     let limit = if path.starts_with("/workloads/coolify/") && path.ends_with("/env") {
         control::ENV_FORM_LIMIT
+    } else if path == "/workloads/new"
+        || (path.starts_with("/workloads/") && path.ends_with("/edit"))
+    {
+        WORKLOAD_FORM_LIMIT
     } else if path.starts_with("/workloads/") && path.ends_with("/tasks") {
         TASK_FORM_LIMIT
     } else {
@@ -568,20 +644,24 @@ async fn login(
         collect_failures(&admin, source, count, StatusCode::UNAUTHORIZED.as_u16()).await;
     }
     record(&admin.app, name, &Method::POST, "/login", status.as_u16()).await;
-    let (id, csrf) = match (session::new_id(), session::new_id()) {
-        (Ok(id), Ok(csrf)) => (id, csrf),
-        (Err(error), _) | (_, Err(error)) => return failed(error),
+    let id = match session::new_id() {
+        Ok(id) => id,
+        Err(error) => return failed(error),
     };
+    if let Err(error) = open_session(&admin, &id, &form.token).await {
+        return failed(error);
+    }
     let cookie = format!(
         "{COOKIE_NAME}={id}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
         SESSION_LIFETIME.as_secs()
     );
-    admin.sessions().insert(id, form.token, csrf, Instant::now());
     ([(SET_COOKIE, cookie)], Redirect::to("/projects")).into_response()
 }
 
 async fn logout(State(admin): State<Admin>, Extension(me): Extension<Signed>) -> Response {
-    admin.sessions().remove(&me.id);
+    if let Err(error) = close_session(&admin, &me.id).await {
+        return failed(error);
+    }
     record(&admin.app, &me.actor.name, &Method::POST, "/logout", 303).await;
     ([(SET_COOKIE, CLEAR_COOKIE)], Redirect::to("/login")).into_response()
 }
@@ -659,6 +739,10 @@ async fn logs_js() -> Response {
     ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], LOGS_JS).into_response()
 }
 
+async fn runlog_js() -> Response {
+    ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], RUNLOG_JS).into_response()
+}
+
 #[derive(Deserialize)]
 struct Done {
     done: Option<String>,
@@ -698,6 +782,11 @@ async fn workload(
             apps: &store::linked_by(&client, &id).await.map_err(failed)?,
         };
         section = backups_view::section(&me.csrf, can, &id, &shown);
+    }
+    if tab == ops_view::Tab::Environment && found.spec.database.is_none() {
+        let sets = contract::shared::list(&client).await.map_err(failed)?;
+        let admin_scope = me.actor.allows(Scope::Admin) && !ops::is_automation(&found.id);
+        section = settings_routes::inherited(&me.csrf, admin_scope, &id, &env, &sets);
     }
     let notice = done.done.as_deref().and_then(ops::notice);
     let mut body = notice

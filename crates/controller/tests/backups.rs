@@ -35,6 +35,8 @@ struct Fake {
     tables: Mutex<std::collections::HashMap<String, i64>>,
     load_exit: Mutex<i64>,
     loaded: Mutex<Vec<(String, String)>>,
+    /// Everything that was run in a container.
+    commands: Mutex<Vec<String>>,
     killed: Mutex<Vec<(String, String)>>,
 }
 
@@ -68,10 +70,12 @@ impl Runtime for Fake {
         _tag: &str,
         _timeout: Duration,
     ) -> Result<Exec, String> {
-        if command.contains("pg_database") {
+        self.commands.lock().unwrap().push(command.to_owned());
+        if command.contains("pg_database") || command.contains("information_schema.schemata") {
             return exec(0, "\n");
         }
-        assert!(command.contains("pg_class"), "{command}");
+        let counts = ["pg_class", "information_schema.tables", "getCollectionNames"];
+        assert!(counts.iter().any(|count| command.contains(count)), "{command}");
         exec(0, &format!("{}\n", self.tables.lock().unwrap().get(id).unwrap_or(&0)))
     }
     async fn pipe(
@@ -83,8 +87,10 @@ impl Runtime for Fake {
         input: Option<File>,
         output: Option<File>,
     ) -> Result<Exec, String> {
+        self.commands.lock().unwrap().push(command.to_owned());
         if let Some(mut output) = output {
-            assert!(command.starts_with("pg_dump -Fc"), "{command}");
+            let dumps = ["pg_dump -Fc", "mysqldump --", "mariadb-dump --", "mongodump --"];
+            assert!(dumps.iter().any(|dump| command.contains(dump)), "{command}");
             let text = self.dump.lock().unwrap().clone();
             output.write_all(text.as_bytes()).await.unwrap();
             output.flush().await.unwrap();
@@ -92,13 +98,19 @@ impl Runtime for Fake {
         }
         let mut text = String::new();
         input.unwrap().read_to_string(&mut text).await.unwrap();
-        if command.contains("--list") {
+        let unreadable = i64::from(*self.unreadable.lock().unwrap());
+        // SQL is read and counted in one go.
+        if command.contains("awk \"") {
+            return exec(unreadable, "3\n");
+        }
+        if command.contains("--list") || command.contains("--dryRun") {
             return exec(0, "3\n");
         }
-        if command.contains("/dev/null") {
-            return exec(i64::from(*self.unreadable.lock().unwrap()), "pg_restore: error: bad");
+        if command.contains("/dev/null") || command.contains("--nsExclude \"*\"") {
+            return exec(unreadable, "pg_restore: error: bad");
         }
-        assert!(command.contains("pg_restore --exit-on-error"), "{command}");
+        let loads = ["pg_restore --exit-on-error", " --binary-mode app", "--stopOnError"];
+        assert!(loads.iter().any(|load| command.contains(load)), "{command}");
         self.loaded.lock().unwrap().push((id.to_owned(), text));
         let code = *self.load_exit.lock().unwrap();
         self.tables.lock().unwrap().insert(id.to_owned(), if code == 0 { 3 } else { 1 });
@@ -146,13 +158,17 @@ async fn bench(name: &str) -> Option<Bench> {
 impl Bench {
     /// A database workload; `live` gives it a release and a running container.
     async fn database(&self, id: &str, live: bool) -> Workload {
-        let database = Database { engine: DatabaseEngine::Postgres, version: "18".into() };
+        let postgres = Database { engine: DatabaseEngine::Postgres, version: "18".into() };
+        self.database_of(id, postgres, live).await
+    }
+
+    async fn database_of(&self, id: &str, database: Database, live: bool) -> Workload {
         let mut spec = Spec { database: Some(database.clone()), ..Spec::default() };
         spec.apply_database();
         let new = NewWorkload {
             id: id.into(),
             source: Some(Source::Image { image: database.image() }),
-            port: Some(5432),
+            port: Some(database.port().into()),
             hosts: vec![],
             spec,
             replicas: 1,
@@ -475,4 +491,63 @@ async fn a_restore_fills_only_its_own_new_and_empty_database() {
     let into: Vec<&str> = loaded.iter().map(|(container, _)| container.as_str()).collect();
     assert_eq!(into, ["container-new", "container-broken"]);
     assert_eq!(loaded[0].1, DUMP);
+}
+
+#[tokio::test]
+async fn mysql_mariadb_and_mongodb_are_dumped_read_back_and_loaded_with_their_own_tools() {
+    let Some(bench) = bench("engines").await else { return };
+    for (engine, version, extension, dump, load) in [
+        (
+            DatabaseEngine::Mysql,
+            "8.4",
+            "sql.gz",
+            &["--single-transaction", "--routines", "--triggers", "--events"][..],
+            "gunzip | MYSQL_PWD=\"$MYSQL_ROOT_PASSWORD\" mysql -uroot",
+        ),
+        (
+            DatabaseEngine::Mariadb,
+            "11.8",
+            "sql.gz",
+            &["--single-transaction", "--routines", "--triggers", "--events"][..],
+            "gunzip | MYSQL_PWD=\"$MARIADB_ROOT_PASSWORD\" mariadb -uroot",
+        ),
+        (
+            DatabaseEngine::Mongodb,
+            "8.0",
+            "archive.gz",
+            &["--archive", "--config <("][..],
+            "--nsExclude \"admin.*\" --nsExclude \"config.*\"",
+        ),
+    ] {
+        let database = Database { engine, version: version.into() };
+        let id = format!("{engine:?}").to_lowercase();
+        let source = bench.database_of(&id, database.clone(), true).await;
+        bench.fake.commands.lock().unwrap().clear();
+        let good = bench.back_up(&id).await;
+        assert_eq!((good.status.as_str(), good.items), ("succeeded", Some(3)), "{good:?}");
+        assert_eq!(files(&bench.folder(&source)), [format!("{}.{extension}", good.id)]);
+
+        let target = bench.database_of(&format!("{id}-new"), database, true).await;
+        backups::request_restore(&bench.client, good.id, &target).await.unwrap().unwrap();
+        assert_eq!(bench.work().await, 1);
+        // The fake cannot restart a container: only the Redis family needs that.
+        let done = backups::restore_into(&bench.client, &target).await.unwrap().unwrap();
+        assert_eq!((done.status.as_str(), done.items), ("succeeded", Some(3)), "{done:?}");
+        assert_eq!(
+            bench.fake.loaded.lock().unwrap().last().unwrap(),
+            &(format!("container-{id}-new"), DUMP.to_owned())
+        );
+        {
+            let commands = bench.fake.commands.lock().unwrap();
+            let dumped = commands.iter().find(|c| c.contains("dump --")).unwrap();
+            assert!(dump.iter().all(|flag| dumped.contains(flag)), "{dumped}");
+            assert!(commands.iter().any(|command| command.contains(load)), "{commands:?}");
+        }
+
+        // A file the tools cannot read to its end is not a backup.
+        *bench.fake.unreadable.lock().unwrap() = true;
+        assert_eq!(bench.back_up(&id).await.status, "failed");
+        *bench.fake.unreadable.lock().unwrap() = false;
+        assert_eq!(files(&bench.folder(&source)).len(), 1);
+    }
 }

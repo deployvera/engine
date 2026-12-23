@@ -106,6 +106,11 @@ fn client_config(ca_file: Option<&Path>) -> Result<rustls::ClientConfig, String>
     Ok(builder.with_root_certificates(roots).with_no_client_auth())
 }
 
+/// TLS for an outgoing HTTPS request: the system roots, verified.
+pub fn https_config() -> Result<rustls::ClientConfig, String> {
+    client_config(None)
+}
+
 /// `None` for a plaintext connection, a connector for TLS. Errors when policy forbids the URL.
 pub fn tls_connector(
     url: &str,

@@ -27,6 +27,7 @@ dependencies = [
  "deadpool-postgres",
  "futures-util",
  "getrandom 0.4.4",
+ "hmac",
  "reqwest",
  "serde",
  "serde_json",
@@ -35,6 +36,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-postgres",
+ "tokio-rustls",
 ]
 
 [[package]]

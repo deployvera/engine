@@ -7,6 +7,7 @@
 
 use super::ops::{self, Action, Confirm};
 use super::ops_view::{self, Can};
+use super::runlog::{self, RunQuery};
 use super::workload_form::{self, WorkloadForm};
 use super::{Admin, Signed, failed, not_found, page, pages};
 use crate::access::{Scope, record};
@@ -455,29 +456,54 @@ pub async fn logs_page(
     State(admin): State<Admin>,
     Extension(me): Extension<Signed>,
     Path(id): Path<String>,
+    Query(run): Query<RunQuery>,
 ) -> Result<Response, Response> {
     let client = admin.app.pool.get().await.map_err(failed)?;
     let Some(found) = store::get_workload(&client, &id).await.map_err(failed)? else {
         return Ok(not_found(&me));
     };
+    let env = store::env_entries(&client, &id).await.map_err(failed)?;
     drop(client);
+    let title = format!("{id} çalışma kaydı");
     let query = logs_query(false).map_err(|error| failed(error.detail()))?;
-    let (tail, note) =
-        match logs::container_logs(State(admin.app.clone()), Path(id.clone()), query).await {
-            Ok(response) => {
-                let bytes = axum::body::to_bytes(response.into_body(), LOG_PAGE_BYTES)
-                    .await
-                    .unwrap_or_default();
-                (String::from_utf8_lossy(&bytes).into_owned(), None)
-            }
-            Err(error) => (String::new(), Some(error.detail().to_owned())),
-        };
+    let answer = logs::container_logs(State(admin.app.clone()), Path(id.clone()), query).await;
+    // Without Docker (or for a Compose workload, whose containers the path above cannot pick by
+    // itself) the collected log serves the engine's own names.
+    let collected = collected_key(&id)
+        && answer.as_ref().is_err_and(|error| {
+            error.status() == StatusCode::SERVICE_UNAVAILABLE || found.spec.compose.is_some()
+        });
+    if collected {
+        if !me.actor.allows(Scope::Admin) {
+            return Err(not_found(&me));
+        }
+        let names: Vec<String> = env.into_iter().map(|(name, _)| name).collect();
+        let section = runlog::section(&admin.app_logs, &id, &names, &[], &run).await;
+        let body = ops_view::run_log_page(&me.csrf, can(&me), &found, &section);
+        return Ok(page(&me, "projects", &title, &body));
+    }
+    let (tail, note) = match answer {
+        Ok(response) => {
+            let bytes = axum::body::to_bytes(response.into_body(), LOG_PAGE_BYTES)
+                .await
+                .unwrap_or_default();
+            (String::from_utf8_lossy(&bytes).into_owned(), None)
+        }
+        Err(error) => (String::new(), Some(error.detail().to_owned())),
+    };
     Ok(page(
         &me,
         "projects",
-        &format!("{id} logları"),
+        &title,
         &ops_view::logs_page(&me.csrf, can(&me), &found, &tail, note.as_deref()),
     ))
+}
+
+/// The collector keeps engine containers under `dv-<12 hex>` names only.
+fn collected_key(id: &str) -> bool {
+    id.strip_prefix("dv-").is_some_and(|rest| {
+        rest.len() == 12 && rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 /// `GET /workloads/{id}/logs/stream`: the `/v1` follow stream (server-sent events), same origin.

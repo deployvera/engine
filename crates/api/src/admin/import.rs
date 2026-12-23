@@ -10,13 +10,17 @@
 //! recorded for the operator; values are never read.
 
 use super::coolify::{Data, Item};
+use contract::model::{Spec, WwwRedirect};
+
+/// The [`SETTING_FIELDS`] of one application's own page.
+pub type Raw = serde_json::Map<String, serde_json::Value>;
 use super::owners::Owner;
 use super::pages::{csrf_field, esc, pill};
 use super::ui::{card, empty};
 use contract::host::is_resource_uuid;
 use contract::model::valid_workload_id;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
 /// The Coolify project that holds DeployVera's own platform: listed apart, never ticked by default.
@@ -46,9 +50,157 @@ pub struct Proposal {
     pub publish_directory: Option<String>,
     /// `spec.spa`.
     pub spa: bool,
+    pub settings: Settings,
+    /// Coolify did not give the commands to this token (or the application's page did not load).
+    pub commands_hidden: bool,
     /// SHA-256 of the mapped fields; a different one later means Coolify changed.
     pub hash: String,
     pub notes: Vec<String>,
+}
+
+/// Spec fields Coolify owns: `Some` sets one, `None` clears it, a field that is not listed is
+/// left as it is. Commands may hold secrets, so `Debug` shows the names only.
+#[derive(Clone, PartialEq, Default)]
+pub struct Settings(pub BTreeMap<&'static str, Option<String>>);
+
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
+impl Settings {
+    /// The values as `spec` stores them.
+    pub fn spec_values(&self) -> serde_json::Map<String, serde_json::Value> {
+        self.0
+            .iter()
+            .filter_map(|(name, value)| {
+                let value = value.clone()?;
+                let value = match *name {
+                    "pre_deploy" | "post_deploy" => serde_json::json!({"command": value}),
+                    _ => value.into(),
+                };
+                Some(((*name).to_owned(), value))
+            })
+            .collect()
+    }
+}
+
+/// Engine field, Coolify field and the word the page uses.
+const COMMANDS: [(&str, &str, &str); 5] = [
+    ("install_command", "install_command", "kurulum komutu"),
+    ("build_command", "build_command", "derleme komutu"),
+    ("start_command", "start_command", "başlatma komutu"),
+    ("pre_deploy", "pre_deployment_command", "yayın öncesi komut"),
+    ("post_deploy", "post_deployment_command", "yayın sonrası komut"),
+];
+
+/// The fields of an application's own page that the import reads and the inventory copy never
+/// holds (commands may carry secrets).
+pub const SETTING_FIELDS: [&str; 7] = [
+    "install_command",
+    "build_command",
+    "start_command",
+    "pre_deployment_command",
+    "post_deployment_command",
+    "redirect",
+    "dockerfile_target_build",
+];
+
+/// What Coolify's `fqdn` list names, without scheme, port and path.
+fn domain_names(item: &Item) -> Vec<String> {
+    item.get("fqdn")
+        .map_or("", String::as_str)
+        .split(',')
+        .filter_map(|url| {
+            let rest = url.trim().split_once("://").map_or(url.trim(), |(_, rest)| rest);
+            let host = rest.split(['/', ':']).next()?.to_ascii_lowercase();
+            (!host.is_empty()).then_some(host)
+        })
+        .collect()
+}
+
+/// `raw` holds the [`SETTING_FIELDS`] Coolify returned: a key that is there with `null` or an
+/// empty text clears the engine's field, a missing key leaves it.
+fn settings_of(
+    item: &Item,
+    raw: &Raw,
+    strategy: &'static str,
+    publish: Option<&str>,
+    notes: &mut Vec<String>,
+) -> Settings {
+    let mut out = Settings::default();
+    let dockerfile = strategy == "dockerfile";
+    // A value the engine's own validation refuses is not carried over.
+    let fits = |name: &str, value: &str| {
+        let mut spec = serde_json::json!({"strategy": strategy});
+        if let Some(publish) = publish {
+            spec["publish_directory"] = publish.into();
+        }
+        spec[name] = match name {
+            "pre_deploy" | "post_deploy" => serde_json::json!({"command": value}),
+            _ => value.into(),
+        };
+        serde_json::from_value::<Spec>(spec).is_ok_and(|spec| spec.validate().is_ok())
+    };
+    let text = |key: &str| raw.get(key).map(|value| value.as_str().unwrap_or("").trim());
+    let mut carried = Vec::new();
+    for (name, theirs, word) in COMMANDS {
+        // Commands the engine never runs for this kind of application.
+        if (dockerfile && matches!(name, "install_command" | "build_command"))
+            || (publish.is_some() && name == "start_command")
+        {
+            out.0.insert(name, None);
+            continue;
+        }
+        let Some(value) = text(theirs) else { continue };
+        // Coolify runs a deploy command as one line (`sh -c`, newlines turned into spaces).
+        let value = value.replace("\r\n", " ").replace(['\r', '\n'], " ");
+        if value.is_empty() {
+            out.0.insert(name, None);
+        } else if dockerfile && name == "start_command" {
+            // Coolify does not use it here; carrying a leftover would replace the image's CMD.
+            notes.push(format!("{word} var ama Dockerfile uygulamasında aktarılmaz"));
+        } else if fits(name, &value) {
+            out.0.insert(name, Some(value));
+            carried.push(word);
+        } else {
+            notes.push(format!("{word} motorun sınırlarına uymuyor, aktarılmaz"));
+        }
+    }
+    if !carried.is_empty() {
+        notes.push(format!("aktarılacak: {}", carried.join(", ")));
+    }
+    if out.0.get("pre_deploy").is_some_and(Option::is_some) {
+        notes.push(
+            "yayın öncesi komut motorda yeni imajla ayrı konteynerde çalışır (Coolify eski \
+             konteynerde çalıştırır)"
+                .into(),
+        );
+    }
+    if let Some(mode) = text("redirect") {
+        let hosts = domain_names(item);
+        let paired = serde_json::from_value::<WwwRedirect>(mode.into())
+            .ok()
+            .filter(|mode| hosts.iter().any(|host| mode.target(host, &hosts).is_some()));
+        if paired.is_some() {
+            notes.push(format!("yönlendirme: {mode}"));
+        }
+        out.0.insert("www_redirect", paired.map(|_| mode.to_owned()));
+    }
+    if !dockerfile {
+        out.0.insert("dockerfile_target", None);
+    } else if let Some(target) = text("dockerfile_target_build") {
+        if target.is_empty() {
+            out.0.insert("dockerfile_target", None);
+        } else if fits("dockerfile_target", target) {
+            notes.push(format!("Dockerfile hedef aşaması: {target}"));
+            out.0.insert("dockerfile_target", Some(target.to_owned()));
+        } else {
+            notes.push("Dockerfile hedef aşamasının adı kabul edilmiyor, aktarılmaz".into());
+        }
+    }
+    out
 }
 
 /// Why an application cannot be imported, with a short code the page and tests can match on.
@@ -69,7 +221,7 @@ fn hash_of(
     port: Option<i32>,
     base: Option<&str>,
     dockerfile: Option<&str>,
-    site: Option<(&str, bool)>,
+    (site, settings): (Option<(&str, bool)>, &Settings),
 ) -> String {
     let mut text = format!(
         "{url}\n{}\n{strategy}\n{}\n{}\n{}",
@@ -81,6 +233,12 @@ fn hash_of(
     // Only for static sites: the hashes of rows imported before them stay as they are.
     if let Some((publish, spa)) = site {
         let _ = write!(text, "\n{publish}\n{spa}");
+    }
+    // Only what is set, for the same reason.
+    for (name, value) in &settings.0 {
+        if let Some(value) = value {
+            let _ = write!(text, "\n{name}={value}");
+        }
     }
     Sha256::digest(text.as_bytes()).iter().fold(String::with_capacity(64), |mut out, byte| {
         let _ = write!(out, "{byte:02x}");
@@ -155,7 +313,7 @@ fn port_of(item: &Item, notes: &mut Vec<String>) -> Option<i32> {
 }
 
 /// Maps one Coolify application. `allow_local` is the API's own switch for `file://` sources.
-pub fn propose(item: &Item, allow_local: bool) -> Result<Proposal, Unsupported> {
+pub fn propose(item: &Item, raw: &Raw, allow_local: bool) -> Result<Proposal, Unsupported> {
     let uuid = item.get("uuid").map_or("", String::as_str);
     let id = workload_id(uuid);
     if !is_resource_uuid(uuid) || !valid_workload_id(&id) {
@@ -186,7 +344,7 @@ pub fn propose(item: &Item, allow_local: bool) -> Result<Proposal, Unsupported> 
     let (publish_directory, spa) = static_of(item, &pack)?;
     let mut notes = Vec::new();
     if publish_directory.is_some() {
-        notes.push("statik site; özel nginx ayarı ve komutlar kopyalanmaz".into());
+        notes.push("statik site; özel nginx ayarı kopyalanmaz".into());
     }
     let repo = item.get("git_repository").map_or("", |v| v.trim());
     let url = if is_short_repo(repo) {
@@ -205,6 +363,8 @@ pub fn propose(item: &Item, allow_local: bool) -> Result<Proposal, Unsupported> 
     }
     // Coolify serves a static site on port 80 whatever `ports_exposes` says.
     let port = if publish_directory.is_some() { Some(80) } else { port_of(item, &mut notes) };
+    let settings = settings_of(item, raw, strategy, publish_directory.as_deref(), &mut notes);
+    let commands_hidden = COMMANDS.iter().any(|(_, theirs, _)| !raw.contains_key(*theirs));
     let hash = hash_of(
         &url,
         git_ref.as_deref(),
@@ -212,7 +372,7 @@ pub fn propose(item: &Item, allow_local: bool) -> Result<Proposal, Unsupported> 
         port,
         base_directory.as_deref(),
         dockerfile.as_deref(),
-        publish_directory.as_deref().map(|publish| (publish, spa)),
+        (publish_directory.as_deref().map(|publish| (publish, spa)), &settings),
     );
     Ok(Proposal {
         workload_id: id,
@@ -224,6 +384,8 @@ pub fn propose(item: &Item, allow_local: bool) -> Result<Proposal, Unsupported> 
         dockerfile,
         publish_directory,
         spa,
+        settings,
+        commands_hidden,
         hash,
         notes,
     })
@@ -323,6 +485,7 @@ pub fn plan<'a>(
     data: &'a Data,
     owners: &'a HashMap<String, Owner>,
     mappings: &'a HashMap<String, Mapping>,
+    raw: &HashMap<String, Raw>,
     allow_local: bool,
 ) -> Plan<'a> {
     let places = projects_by_environment(data);
@@ -344,7 +507,7 @@ pub fn plan<'a>(
                 environment,
                 platform,
                 owner: owners.get(uuid),
-                outcome: propose(item, allow_local),
+                outcome: propose(item, raw.get(uuid).unwrap_or(&Raw::new()), allow_local),
                 mapping: mappings.get(uuid),
             }
         })
@@ -509,6 +672,12 @@ pub fn page(plan: &Plan, csrf: &str, can_write: bool, notes: &[String]) -> Strin
         table.push_str("</table>");
         table
     };
+    if plan.apps.iter().any(|r| r.outcome.as_ref().is_ok_and(|p| p.commands_hidden)) {
+        out.push_str(
+            "<p class=\"note\">Coolify bu belirtece bazı uygulamaların komutlarını (kurulum, derleme, \
+             başlatma, yayın öncesi ve sonrası) vermiyor. Coolify'da varsa aktarımdan sonra elle gir.</p>",
+        );
+    }
     let _ = write!(out, "<form method=\"post\" action=\"/import\">{}", csrf_field(csrf));
     let body = if customers.is_empty() {
         empty("Müşteri uygulaması yok.")
@@ -526,7 +695,7 @@ pub fn page(plan: &Plan, csrf: &str, can_write: bool, notes: &[String]) -> Strin
     if can_write {
         let _ = write!(
             out,
-            "<p>İşaretli satırlar oluşturulur (Coolify'da değiştiyse güncellenir: yalnız kaynak, port ve yöntem; kopya sayısı, alan adları ve diğer ayarlar kalır). \
+            "<p>İşaretli satırlar oluşturulur (Coolify'da değiştiyse güncellenir: yalnız kaynak, port, yöntem, komutlar, yönlendirme ve hedef aşaması; kopya sayısı, alan adları ve diğer ayarlar kalır). \
              Bir seferde en fazla {MAX_PER_IMPORT} satır. Onaylamak için <code>import N</code> yaz; N işaretli satır sayısıdır.</p>\
              <p><input name=\"confirm\" autocomplete=\"off\" required placeholder=\"import N\"> <button>İşaretlileri içe aktar</button></p>"
         );
@@ -676,37 +845,68 @@ mod tests {
     }
 
     fn code(pairs: &[(&'static str, &str)]) -> &'static str {
-        propose(&app(pairs), false).expect_err("must be unsupported").code
+        propose(&app(pairs), &Raw::new(), false).expect_err("must be unsupported").code
     }
 
     #[test]
     fn nixpacks_and_railpack_become_railpack_and_dockerfile_stays() {
         for pack in ["nixpacks", "railpack", "Nixpacks"] {
-            let p = propose(&app(&[("build_pack", pack)]), false).unwrap();
+            let p = propose(&app(&[("build_pack", pack)]), &Raw::new(), false).unwrap();
             assert_eq!(
                 (p.strategy, p.workload_id.as_str()),
                 ("railpack", "cf-aaaaaaaaaaaaaaaaaaaa1111")
             );
             assert_eq!((p.port, p.git_ref.as_deref()), (Some(3000), Some("main")));
         }
-        let p = propose(&app(&[("build_pack", "dockerfile")]), false).unwrap();
+        let p = propose(&app(&[("build_pack", "dockerfile")]), &Raw::new(), false).unwrap();
         assert_eq!(p.strategy, "dockerfile");
         assert_eq!(p.url, "https://github.com/acme/shop.git");
     }
 
     #[test]
+    fn coolify_settings_are_carried_and_their_values_never_shown() {
+        let raw: Raw = serde_json::from_value(serde_json::json!({
+            "install_command": "npm ci --token=SECRET", "build_command": null,
+            "start_command": "", "pre_deployment_command": "a\nb",
+            "post_deployment_command": "x".repeat(3000), "redirect": "non-www",
+            "dockerfile_target_build": "runner"
+        }))
+        .unwrap();
+        let fqdn = ("fqdn", "https://a.com,https://www.a.com:3000/x");
+        let p = propose(&app(&[fqdn]), &raw, false).unwrap();
+        let values = serde_json::Value::Object(p.settings.spec_values());
+        assert_eq!(
+            values,
+            serde_json::json!({"install_command": "npm ci --token=SECRET",
+                "pre_deploy": {"command": "a b"}, "www_redirect": "non-www"})
+        );
+        assert_eq!(p.settings.0.get("build_command"), Some(&None), "cleared");
+        assert!(!p.settings.0.contains_key("post_deploy"), "too long: left alone");
+        assert!(!p.commands_hidden && !format!("{p:?}").contains("SECRET"));
+        assert!(!p.notes.join(" ").contains("SECRET"));
+        // A token that gets no commands changes nothing, and the hash says nothing changed.
+        let hidden = propose(&app(&[]), &Raw::new(), false).unwrap();
+        assert!(hidden.commands_hidden && hidden.settings.spec_values().is_empty());
+        assert_ne!(hidden.hash, p.hash);
+        let file = propose(&app(&[("build_pack", "dockerfile")]), &raw, false).unwrap();
+        assert_eq!(file.settings.0.get("dockerfile_target"), Some(&Some("runner".into())));
+        assert_eq!(file.settings.0.get("install_command"), Some(&None));
+        assert_eq!(file.settings.0.get("www_redirect"), Some(&None), "only one domain");
+    }
+
+    #[test]
     fn static_sites_map_to_a_publish_directory() {
-        let plain = propose(&app(&[("build_pack", "static")]), false).unwrap();
+        let plain = propose(&app(&[("build_pack", "static")]), &Raw::new(), false).unwrap();
         assert_eq!((plain.publish_directory.as_deref(), plain.spa), (Some("/"), false));
         assert_eq!((plain.strategy, plain.port), ("railpack", Some(80)));
         let built =
             app(&[("is_static", "true"), ("is_spa", "true"), ("publish_directory", "/dist")]);
-        let built = propose(&built, false).unwrap();
+        let built = propose(&built, &Raw::new(), false).unwrap();
         assert_eq!((built.publish_directory.as_deref(), built.spa), (Some("/dist"), true));
         // A publish directory left over on an app that is not static says nothing.
-        let server = propose(&app(&[("publish_directory", "/dist")]), false).unwrap();
+        let server = propose(&app(&[("publish_directory", "/dist")]), &Raw::new(), false).unwrap();
         assert_eq!(server.publish_directory, None);
-        assert_eq!(server.hash, propose(&app(&[]), false).unwrap().hash);
+        assert_eq!(server.hash, propose(&app(&[]), &Raw::new(), false).unwrap().hash);
         assert_ne!(built.hash, server.hash);
         assert_eq!(
             code(&[("is_static", "true"), ("publish_directory", "/../x")]),
@@ -723,7 +923,7 @@ mod tests {
             ("", "build_pack"),
             ("weird", "build_pack"),
         ] {
-            let found = propose(&app(&[("build_pack", pack)]), false).unwrap_err();
+            let found = propose(&app(&[("build_pack", pack)]), &Raw::new(), false).unwrap_err();
             assert_eq!(found.code, expected, "{pack}");
             assert!(!found.reason.is_empty());
         }
@@ -731,9 +931,9 @@ mod tests {
 
     #[test]
     fn base_directory_and_dockerfile_location_map_to_the_source_fields() {
-        let root = propose(&app(&[]), false).unwrap();
+        let root = propose(&app(&[]), &Raw::new(), false).unwrap();
         assert_eq!((root.base_directory, root.dockerfile), (None, None));
-        let nested = propose(&app(&[("base_directory", "/apps/web")]), false).unwrap();
+        let nested = propose(&app(&[("base_directory", "/apps/web")]), &Raw::new(), false).unwrap();
         assert_eq!(nested.base_directory.as_deref(), Some("/apps/web"));
         let docker = propose(
             &app(&[
@@ -741,6 +941,7 @@ mod tests {
                 ("base_directory", "/apps/web"),
                 ("dockerfile_location", "/docker/Dockerfile.prod"),
             ]),
+            &Raw::new(),
             false,
         )
         .unwrap();
@@ -749,13 +950,21 @@ mod tests {
         for (pack, file) in
             [("dockerfile", "/Dockerfile"), ("dockerfile", ""), ("nixpacks", "/x/Dockerfile")]
         {
-            let p = propose(&app(&[("build_pack", pack), ("dockerfile_location", file)]), false)
-                .unwrap();
+            let p = propose(
+                &app(&[("build_pack", pack), ("dockerfile_location", file)]),
+                &Raw::new(),
+                false,
+            )
+            .unwrap();
             assert_eq!(p.dockerfile, None, "{pack} {file}");
         }
-        let blank = propose(&app(&[("base_directory", ""), ("dockerfile_location", "")]), false);
+        let blank = propose(
+            &app(&[("base_directory", ""), ("dockerfile_location", "")]),
+            &Raw::new(),
+            false,
+        );
         assert_eq!(blank.unwrap().base_directory, None);
-        let same = propose(&app(&[("base_directory", "/")]), false).unwrap();
+        let same = propose(&app(&[("base_directory", "/")]), &Raw::new(), false).unwrap();
         assert_eq!(same.hash, root.hash);
         assert_ne!(nested.hash, root.hash, "a directory change is detected");
         assert_ne!(docker.hash, nested.hash);
@@ -764,12 +973,13 @@ mod tests {
     #[test]
     fn a_path_the_contract_refuses_is_unsupported_with_its_message() {
         for (key, value) in [("base_directory", "/a/../b"), ("base_directory", "/a b")] {
-            let found = propose(&app(&[(key, value)]), false).unwrap_err();
+            let found = propose(&app(&[(key, value)]), &Raw::new(), false).unwrap_err();
             assert_eq!(found.code, "unsupported_path");
             assert!(found.reason.contains("without .."), "{}", found.reason);
         }
         let found = propose(
             &app(&[("build_pack", "dockerfile"), ("dockerfile_location", "/../x/Dockerfile")]),
+            &Raw::new(),
             false,
         );
         assert_eq!(found.unwrap_err().code, "unsupported_path");
@@ -780,20 +990,20 @@ mod tests {
         assert_eq!(code(&[("git_repository", "git@github.com:acme/shop.git")]), "git_url");
         assert_eq!(code(&[("git_repository", "ssh://git@host/x.git")]), "git_url");
         assert_eq!(code(&[("git_repository", "")]), "git_url");
-        let short = propose(&app(&[("git_repository", "acme/shop")]), false).unwrap();
+        let short = propose(&app(&[("git_repository", "acme/shop")]), &Raw::new(), false).unwrap();
         assert_eq!(short.url, "https://github.com/acme/shop");
         assert!(short.notes.iter().any(|n| n.contains("github.com varsayıldı")));
         assert_eq!(code(&[("git_branch", "--upload-pack=x")]), "git_ref");
-        assert_eq!(propose(&app(&[("git_branch", "")]), false).unwrap().git_ref, None);
+        assert_eq!(propose(&app(&[("git_branch", "")]), &Raw::new(), false).unwrap().git_ref, None);
     }
 
     #[test]
     fn the_port_is_the_first_exposed_one_and_odd_values_are_noted() {
-        let many = propose(&app(&[("ports_exposes", "8080, 9090")]), false).unwrap();
+        let many = propose(&app(&[("ports_exposes", "8080, 9090")]), &Raw::new(), false).unwrap();
         assert_eq!(many.port, Some(8080));
         assert!(many.notes[0].contains("birden çok port"));
         for bad in ["", "abc", "0", "70000"] {
-            let p = propose(&app(&[("ports_exposes", bad)]), false).unwrap();
+            let p = propose(&app(&[("ports_exposes", bad)]), &Raw::new(), false).unwrap();
             assert_eq!(p.port, None, "{bad}");
             assert!(p.notes.iter().any(|n| n.contains("kullanılabilir port yok")));
         }
@@ -807,8 +1017,10 @@ mod tests {
 
     #[test]
     fn the_hash_follows_exactly_the_mapped_fields() {
-        let base = propose(&app(&[]), false).unwrap();
-        let name_only = propose(&app(&[("name", "Renamed"), ("status", "exited")]), false).unwrap();
+        let base = propose(&app(&[]), &Raw::new(), false).unwrap();
+        let name_only =
+            propose(&app(&[("name", "Renamed"), ("status", "exited")]), &Raw::new(), false)
+                .unwrap();
         assert_eq!(base.hash, name_only.hash, "names and status are not mapped");
         assert_eq!(base.hash.len(), 64);
         for (key, value) in [
@@ -817,7 +1029,11 @@ mod tests {
             ("build_pack", "dockerfile"),
             ("git_repository", "https://github.com/acme/other.git"),
         ] {
-            assert_ne!(base.hash, propose(&app(&[(key, value)]), false).unwrap().hash, "{key}");
+            assert_ne!(
+                base.hash,
+                propose(&app(&[(key, value)]), &Raw::new(), false).unwrap().hash,
+                "{key}"
+            );
         }
     }
 
@@ -859,10 +1075,10 @@ mod tests {
     #[test]
     fn state_is_new_up_to_date_or_changed_and_only_new_customer_rows_are_ticked() {
         let item = app(&[]);
-        let current = propose(&item, false).unwrap();
+        let current = propose(&item, &Raw::new(), false).unwrap();
         let (owners, mut mappings) = (HashMap::new(), HashMap::new());
         let d = data(vec![item.clone()], "Shop");
-        let p = plan(&d, &owners, &mappings, false);
+        let p = plan(&d, &owners, &mappings, &HashMap::new(), false);
         assert_eq!((p.apps[0].state(), p.apps[0].preselected()), (State::New, true));
         let html = page(&p, "csrfcsrf", true, &[]);
         assert!(html.contains(&format!("value=\"{UUID}\" checked")));
@@ -877,12 +1093,12 @@ mod tests {
                 ..Mapping::default()
             },
         );
-        let p = plan(&d, &owners, &mappings, false);
+        let p = plan(&d, &owners, &mappings, &HashMap::new(), false);
         assert_eq!((p.apps[0].state(), p.apps[0].actionable()), (State::UpToDate, false));
         assert!(!page_has_tick(&p));
 
         mappings.get_mut(UUID).unwrap().spec_hash = "0".repeat(64);
-        let p = plan(&d, &owners, &mappings, false);
+        let p = plan(&d, &owners, &mappings, &HashMap::new(), false);
         assert_eq!(
             (p.apps[0].state(), p.apps[0].actionable(), p.apps[0].preselected()),
             (State::Changed, true, false)
@@ -892,7 +1108,7 @@ mod tests {
 
         let unsupported = app(&[("build_pack", "dockercompose")]);
         let d = data(vec![unsupported], "Shop");
-        let p = plan(&d, &owners, &mappings, false);
+        let p = plan(&d, &owners, &mappings, &HashMap::new(), false);
         assert_eq!(p.apps[0].state(), State::Unmappable);
         assert!(!p.apps[0].actionable());
     }
@@ -905,7 +1121,7 @@ mod tests {
     fn platform_resources_are_listed_apart_and_never_ticked() {
         let d = data(vec![app(&[])], "deployvera");
         let (owners, mappings) = (HashMap::new(), HashMap::new());
-        let p = plan(&d, &owners, &mappings, false);
+        let p = plan(&d, &owners, &mappings, &HashMap::new(), false);
         assert!(p.apps[0].platform && p.apps[0].actionable() && !p.apps[0].preselected());
         let html = page(&p, "c", true, &[]);
         assert!(html.contains("Platform kaynakları") && !html.contains("checked"));
@@ -916,7 +1132,12 @@ mod tests {
     fn a_read_only_session_sees_no_import_controls_and_everything_is_escaped() {
         let d = data(vec![app(&[("name", "<script>alert(1)</script>")])], "Shop");
         let (owners, mappings) = (HashMap::new(), HashMap::new());
-        let html = page(&plan(&d, &owners, &mappings, false), "c", false, &["<b>x</b>".to_owned()]);
+        let html = page(
+            &plan(&d, &owners, &mappings, &HashMap::new(), false),
+            "c",
+            false,
+            &["<b>x</b>".to_owned()],
+        );
         assert!(!html.contains("<script>") && !html.contains("<b>x</b>"));
         assert!(!html.contains("name=\"confirm\"") && html.contains("write</code> yetkili"));
     }

@@ -47,6 +47,9 @@ impl<R: Runtime> Runtime for Watched<R> {
         let what = format!("docker preparation of {}", spec.name);
         watched(what, SLOW_CALL, self.0.prepare(spec)).await
     }
+    async fn check_pool(&self, slice: &str) -> Result<(), String> {
+        watched(format!("check of the pool {slice}"), SLOW_CALL, self.0.check_pool(slice)).await
+    }
     async fn volumes_of(&self, workload: &str) -> Result<Vec<String>, String> {
         watched("docker list of volumes", SLOW_CALL, self.0.volumes_of(workload)).await
     }
@@ -142,6 +145,9 @@ impl<R: Runtime> Runtime for Watched<R> {
     async fn ensure_link_network(&self, name: &str, subnet: &str) -> Result<(), String> {
         let what = format!("docker creation of network {name}");
         watched(what, SLOW_CALL, self.0.ensure_link_network(name, subnet)).await
+    }
+    async fn sick(&self) -> Result<Vec<(String, i64)>, String> {
+        watched("docker list of unhealthy containers", SLOW_CALL, self.0.sick()).await
     }
     async fn link_networks(&self) -> Result<Vec<String>, String> {
         watched("docker list of link networks", SLOW_CALL, self.0.link_networks()).await

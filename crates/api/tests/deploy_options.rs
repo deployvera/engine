@@ -157,6 +157,48 @@ async fn git_app_options_are_validated_stored_and_a_release_can_be_cancelled() {
     let (status, _) = call(&base, "DELETE", &format!("/v1/workloads/{sid}"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
+    // Deploy commands, www redirect, Dockerfile target and tags.
+    let nid = format!("n{nonce:x}");
+    let (bare, www) = (format!("n{nonce:x}.example.com"), format!("www.n{nonce:x}.example.com"));
+    let from_image = json!({"kind": "image", "image": "busybox:1"});
+    let with = |source: Value, hosts: Value, spec: Value| {
+        let mut body = create(&nid, source, spec);
+        body["hosts"] = hosts;
+        body
+    };
+    for (source, hosts, spec) in [
+        (git(json!({})), json!([bare]), json!({"www_redirect": "www"})),
+        (git(json!({})), json!([]), json!({"www_redirect": "www"})),
+        (git(json!({})), json!([bare, www]), json!({"www_redirect": "both"})),
+        (from_image, json!([]), json!({"dockerfile_target": "runner"})),
+        (git(json!({})), json!([]), json!({"dockerfile_target": "--load"})),
+        (git(json!({})), json!([]), json!({"strategy": "railpack", "dockerfile_target": "a"})),
+        (git(json!({})), json!([]), json!({"pre_deploy": {"command": ""}})),
+        (git(json!({})), json!([]), json!({"tags": ["a b"]})),
+    ] {
+        let body = with(source, hosts, spec.clone());
+        let (status, text) = call(&base, "POST", "/v1/workloads", Some(body)).await;
+        assert!(status.is_client_error(), "{spec}: {status} {text}");
+    }
+    let spec = json!({"www_redirect": "non-www", "dockerfile_target": "runner",
+        "pre_deploy": {"command": "./migrate", "timeout_seconds": 60}, "tags": ["prod"]});
+    let body = with(git(json!({})), json!([bare, www]), spec.clone());
+    let (status, text) = call(&base, "POST", "/v1/workloads", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let shown: Value = serde_json::from_str(&text).unwrap();
+    for name in ["www_redirect", "dockerfile_target", "pre_deploy", "tags"] {
+        assert_eq!(shown["spec"][name], spec[name], "{name}");
+    }
+    // A cutover changes hosts alone: the stored setting does not hold it back.
+    let path = format!("/v1/workloads/{nid}");
+    let (status, text) = call(&base, "PATCH", &path, Some(json!({"hosts": [bare]}))).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let patch = json!({"spec": {"www_redirect": "www"}});
+    let (status, _) = call(&base, "PATCH", &path, Some(patch)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(&base, "DELETE", &path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
     // Custom commands: stored as given, refused where nothing would run them.
     let cid = format!("c{nonce:x}");
     let from_image = json!({"kind": "image", "image": "busybox:1"});
@@ -199,6 +241,45 @@ async fn git_app_options_are_validated_stored_and_a_release_can_be_cancelled() {
     assert_eq!(status, StatusCode::OK, "{text}");
     let (status, _) = call(&base, "DELETE", &format!("/v1/workloads/{cid}"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // The resource pool: one exact form of name, for every kind of workload; a PATCH replaces it.
+    let slice = "deployvera-dv0123456789abcdef0123456789abcdef.slice";
+    let routes = json!({"file": "compose.yml", "routes": []});
+    for (n, (source, spec)) in [
+        (Some(git(json!({}))), json!({})),
+        (Some(git(json!({}))), json!({"publish_directory": "dist"})),
+        (Some(git(json!({}))), json!({"strategy": "compose", "compose": routes})),
+        (Some(json!({"kind": "image", "image": "busybox:1"})), json!({})),
+        (None, json!({"database": {"engine": "redis", "version": "8"}})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pid = format!("p{n}{nonce:x}");
+        let mut body = json!({"id": pid, "spec": spec});
+        if let Some(source) = source {
+            body["source"] = source;
+        }
+        for bad in ["", "system.slice", "/deployvera.slice", "deployvera-dv0123.slice"] {
+            body["spec"]["cgroup_parent"] = json!(bad);
+            let (status, text) = call(&base, "POST", "/v1/workloads", Some(body.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {text}");
+            assert!(text.contains("cgroup_parent"), "{text}");
+        }
+        body["spec"]["cgroup_parent"] = json!(slice);
+        let (status, text) = call(&base, "POST", "/v1/workloads", Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{text}");
+        let mut shown: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(shown["spec"]["cgroup_parent"], slice);
+        shown["spec"].as_object_mut().unwrap().remove("cgroup_parent");
+        let patch = json!({"spec": shown["spec"]});
+        let path = format!("/v1/workloads/{pid}");
+        let (status, text) = call(&base, "PATCH", &path, Some(patch)).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(!text.contains("cgroup_parent"), "{text}");
+        let (status, _) = call(&base, "DELETE", &path, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
 
     // A token: https git sources only, one printable word.
     let deploy = |id: &str| format!("/v1/workloads/{id}/deploy");

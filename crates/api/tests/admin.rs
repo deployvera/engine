@@ -419,16 +419,6 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(ui.get("/workloads", Some(&cookie)).await.status(), StatusCode::SEE_OTHER);
 
-    // At most eight sessions: the ninth login evicts the oldest.
-    let mut cookies = Vec::new();
-    for _ in 0..9 {
-        cookies.push(ui.session(TOKEN).await);
-    }
-    assert_eq!(ui.get("/", Some(&cookies[0])).await.status(), StatusCode::SEE_OTHER);
-    for cookie in &cookies[1..] {
-        assert_eq!(ui.get("/", Some(cookie)).await.status(), StatusCode::OK);
-    }
-
     api_call(&http, &public, "DELETE", &format!("/v1/workloads/{id}"), None).await;
 }
 
@@ -524,6 +514,32 @@ async fn logins_held_beyond_the_cap_are_refused_at_once_with_retry_after() {
     // Refusals cost the database nothing: three held plus two sequential failures in one window
     // are one row.
     assert_eq!(rows_of(&db, &name, 403).await, 1);
+}
+
+/// A restart of engine-api is a second server on the same database.
+#[tokio::test]
+async fn a_session_survives_a_restart_and_ends_on_time() {
+    let Some((db, _, ui)) = setup().await else { return };
+    let cookie = ui.session(TOKEN).await;
+    let id = cookie.strip_prefix("engine_admin=").unwrap();
+    let page = ui.get("/projects", Some(&cookie)).await.text().await.unwrap();
+
+    let (_, restarted) = start(&std::env::var("ENGINE_TEST_DATABASE_URL").unwrap()).await;
+    let again = restarted.get("/projects", Some(&cookie)).await;
+    assert_eq!(again.status(), StatusCode::OK, "still signed in");
+    let csrf = csrf_of(&again.text().await.unwrap());
+    assert_eq!(csrf, csrf_of(&page), "forms of a page opened before the restart still work");
+
+    // Neither the cookie nor the API token can be read from the database.
+    let row = "SELECT count(*) FROM engine.admin_sessions
+               WHERE id_hash IN ($1, $2) OR token_hash IN ($1, $2)";
+    let clear: i64 = db.query_one(row, &[&id, &TOKEN]).await.unwrap().get(0);
+    assert_eq!(clear, 0);
+
+    let sql = "UPDATE engine.admin_sessions SET expires_at = now()
+               WHERE id_hash = encode(sha256($1::text::bytea), 'hex')";
+    assert_eq!(db.execute(sql, &[&id]).await.unwrap(), 1);
+    assert_eq!(restarted.get("/projects", Some(&cookie)).await.status(), StatusCode::SEE_OTHER);
 }
 
 #[tokio::test]

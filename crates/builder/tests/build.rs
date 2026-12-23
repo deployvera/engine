@@ -623,6 +623,31 @@ async fn cloning_from_a_private_address_is_refused_and_a_public_repository_still
 }
 
 #[tokio::test]
+async fn a_dockerfile_target_builds_that_stage_only() {
+    if !enabled("DOCKER_TESTS") {
+        return;
+    }
+    // The last stage would fail: only the named one is built.
+    let file = "FROM busybox AS good\nCMD [\"true\"]\nFROM busybox\nRUN exit 9\n";
+    let repo = repository(&[("Dockerfile", file)]);
+    let source = tempfile::tempdir().unwrap();
+    fetch(repo.path(), None, source.path()).await.unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let tag = "engine-test/target-build:1";
+    let (log, _lines) = unbounded_channel();
+    let request = Build {
+        context: source.path(),
+        tag,
+        strategy: None,
+        scratch: scratch.path(),
+        secrets: &[],
+        options: BuildOptions { target: Some("good"), ..BuildOptions::default() },
+    };
+    build(&request, &Tools::default(), &log).await.unwrap();
+    remove_image(tag);
+}
+
+#[tokio::test]
 async fn builds_a_subdirectory_with_a_named_dockerfile() {
     if !enabled("DOCKER_TESTS") {
         return;

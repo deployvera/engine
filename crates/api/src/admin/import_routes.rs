@@ -99,8 +99,8 @@ pub async fn import_page(
         let client = admin.app.pool.get().await.map_err(failed)?;
         mappings(&client).await.map_err(db_failed)?
     };
-    let data = with_static_flags(&admin, (*data).clone(), None).await;
-    let plan = import::plan(&data, &resolved.owners, &known, admin.app.allow_local_sources);
+    let (data, raw) = with_details(&admin, (*data).clone(), None).await;
+    let plan = import::plan(&data, &resolved.owners, &known, &raw, admin.app.allow_local_sources);
     let body = import::page(&plan, &me.csrf, me.actor.allows(Scope::Write), &notes);
     Ok(page(&me, "import", "İçe aktar", &body))
 }
@@ -135,45 +135,57 @@ fn source_json(proposal: &Proposal) -> serde_json::Value {
     source
 }
 
-/// The list of applications does not say which are static sites: each one's own page does.
-/// Only the two switches are kept, on a copy of the items.
-async fn with_static_flags(admin: &Admin, mut data: Data, only: Option<&[String]>) -> Data {
+/// The list of applications does not say which are static sites: each one's own page does. The
+/// two switches are kept on a copy of the items; the settings the import reads (commands may hold
+/// secrets) are returned apart and never stored with the inventory.
+async fn with_details(
+    admin: &Admin,
+    mut data: Data,
+    only: Option<&[String]>,
+) -> (Data, HashMap<String, import::Raw>) {
     let asked: Vec<String> = data
         .applications
         .iter()
         .filter(|item| {
             let pack = item.get("build_pack").map_or("", |v| v.trim()).to_ascii_lowercase();
-            ["nixpacks", "railpack", "static"].contains(&pack.as_str())
+            ["nixpacks", "railpack", "static", "dockerfile"].contains(&pack.as_str())
         })
         .filter_map(|item| item.get("uuid"))
         .filter(|uuid| only.is_none_or(|only| only.contains(uuid)))
         .cloned()
         .collect();
-    let found: HashMap<String, Option<(bool, bool)>> = futures_util::stream::iter(asked)
+    type Page = (Option<(bool, bool)>, import::Raw);
+    let found: HashMap<String, Page> = futures_util::stream::iter(asked)
         .map(|uuid| async move {
             let raw = admin.coolify.get_json(&format!("/applications/{uuid}")).await.ok();
-            let flags = raw.and_then(|raw| {
+            let flags = raw.as_ref().and_then(|raw| {
                 let is_static = raw["settings"]["is_static"].as_bool()?;
                 Some((is_static, raw["settings"]["is_spa"].as_bool().unwrap_or(false)))
             });
-            (uuid, flags)
+            let settings = import::SETTING_FIELDS
+                .iter()
+                .filter_map(|key| Some(((*key).to_owned(), raw.as_ref()?.get(key)?.clone())))
+                .collect();
+            (uuid, (flags, settings))
         })
         .buffer_unordered(coolify::DETAIL_CONCURRENCY)
         .collect()
         .await;
     for item in &mut data.applications {
+        // A Dockerfile application is never a static site: its switches do not matter.
+        let dockerfile = item.get("build_pack").is_some_and(|v| v == "dockerfile");
         match item.get("uuid").and_then(|uuid| found.get(uuid)) {
-            Some(Some((is_static, is_spa))) => {
+            Some((Some((is_static, is_spa)), _)) => {
                 item.insert("is_static", is_static.to_string());
                 item.insert("is_spa", is_spa.to_string());
             }
-            Some(None) => {
+            Some((None, _)) if !dockerfile => {
                 item.insert("settings_unknown", "true".into());
             }
-            None => {}
+            _ => {}
         }
     }
-    data
+    (data, found.into_iter().map(|(uuid, (_, raw))| (uuid, raw)).collect())
 }
 
 /// A new workload (0 replicas, no hosts) and its mapping row in one statement.
@@ -184,13 +196,16 @@ async fn create(
     names: &[String],
     by: &str,
 ) -> Result<(), tokio_postgres::Error> {
-    let spec = serde_json::to_value(Spec {
+    let mut spec = serde_json::to_value(Spec {
         strategy: Some(proposal.strategy.to_owned()),
         publish_directory: proposal.publish_directory.clone(),
         spa: proposal.spa,
         ..Spec::default()
     })
     .unwrap_or_default();
+    if let Some(map) = spec.as_object_mut() {
+        map.extend(proposal.settings.spec_values());
+    }
     client
         .execute(
             "WITH w AS (
@@ -214,14 +229,16 @@ async fn create(
         .map(|_| ())
 }
 
-/// Source, port, strategy and static site of a changed row; replicas, hosts and the rest of the spec stay.
+/// Source, port, strategy, static site and the Coolify-owned settings of a changed row; replicas,
+/// hosts and the rest of the spec stay.
 async fn update(
     client: &Client,
     proposal: &Proposal,
     names: &[String],
     by: &str,
 ) -> Result<bool, tokio_postgres::Error> {
-    let mut site = serde_json::Map::new();
+    let mut site = proposal.settings.spec_values();
+    let owned: Vec<&str> = proposal.settings.0.keys().copied().collect();
     if let Some(publish) = &proposal.publish_directory {
         site.insert("publish_directory".into(), publish.clone().into());
     }
@@ -234,7 +251,7 @@ async fn update(
             "WITH w AS (
                  UPDATE engine.workloads SET port = $2,
                      spec = (jsonb_set(spec, '{strategy}', to_jsonb($3::text))
-                         - 'publish_directory' - 'spa') || $8, source = $4,
+                         - 'publish_directory' - 'spa' - $9::text[]) || $8, source = $4,
                      generation = generation + 1, updated_at = now()
                  WHERE id = $1 RETURNING id)
              UPDATE engine.coolify_import SET spec_hash = $5, env_names = $6,
@@ -249,6 +266,7 @@ async fn update(
                 &names,
                 &by,
                 &site,
+                &owned,
             ],
         )
         .await?;
@@ -361,9 +379,9 @@ pub async fn import_post(
     };
     let client = admin.app.pool.get().await.map_err(failed)?;
     let known = mappings(&client).await.map_err(db_failed)?;
-    let data = with_static_flags(&admin, (*data).clone(), Some(&uuids)).await;
+    let (data, raw) = with_details(&admin, (*data).clone(), Some(&uuids)).await;
     let no_owners = HashMap::new();
-    let plan: Plan = import::plan(&data, &no_owners, &known, admin.app.allow_local_sources);
+    let plan: Plan = import::plan(&data, &no_owners, &known, &raw, admin.app.allow_local_sources);
     let mut done = Vec::with_capacity(uuids.len());
     for uuid in &uuids {
         let Some(row) = plan.apps.iter().find(|row| row.uuid() == uuid) else {

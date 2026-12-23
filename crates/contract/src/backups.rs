@@ -49,7 +49,7 @@ pub struct Backup {
     pub trigger: String,
     /// `queued`, `running`, `succeeded` or `failed`.
     pub status: String,
-    /// `postgres`, `redis` or `valkey`.
+    /// `spec.database.engine`.
     pub engine: String,
     pub version: String,
     pub requested_at: String,
@@ -58,7 +58,8 @@ pub struct Backup {
     pub seconds: Option<f64>,
     pub bytes: Option<i64>,
     pub sha256: Option<String>,
-    /// Tables (Postgres) or keys (Redis, Valkey) in the file.
+    /// Tables (Postgres, MySQL, MariaDB), collections and views (MongoDB) or keys (Redis, Valkey)
+    /// in the file.
     pub items: Option<i64>,
     /// What the backup does not hold, if anything.
     pub note: Option<String>,

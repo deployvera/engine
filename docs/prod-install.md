@@ -487,6 +487,12 @@ header** that Caddy's reverse proxy adds to every response and neither Traefik n
 (seen with `caddy:2` 2.11.9 in `tests/cutover.sh`; the engine's edge uses the plain `reverse_proxy`
 handler). Without it the switch undoes itself.
 
+*Capacity.* The API sums the memory limits of all running workloads and answers 409 above the host's
+memory. Customers' plan limits overcommit it by design (2026-12-23: 330 GB of limits on Coolify, 24 GB
+of memory), so set `ENGINE_NODE_MEMORY_MB` (and `ENGINE_NODE_CPU_OVERCOMMIT`) in engine.env above the
+sum of the workloads to be moved before moving them. `spec.cgroup_parent` caps each customer, not the host:
+watch the host's real memory while moving.
+
 *Settings.* Environment variables, or `KEY=value` lines in `/etc/engine/cutover.env` (mode 0600; read
 like `/etc/engine/edge-firewall.env`, which already has `PROXY_CONTAINER`). `PROXY_DIR` is **new in a file**:
 add it (`printf 'PROXY_DIR=%s\n' "$PROXY_DIR" >> /etc/engine/cutover.env`). The token, the API address, the edge address and the disk floor are read
@@ -591,6 +597,25 @@ sed -i '/^ENGINE_SECRET_KEY_FILE=/d' /etc/engine/engine.env
 # point /opt/engine/current at the older release, then:
 systemctl start engine-controller engine-api
 ```
+
+**22. Runtime logs in the admin UI (optional)** ([admin-ui.md](admin-ui.md#çalışma-kaydı-runtime-logs)).
+Needs the platform's log collector (`/usr/local/lib/deployvera/app_logs.py`, `python3`, its rclone
+settings for old days). Copy `ops/app-logs/` of the engine's repository to
+`/root/engine-install/app-logs/`, then as root:
+
+```sh
+bash /root/engine-install/app-logs/install.sh install     # the reader, engine-app-logs.socket and @.service
+ls -l /run/engine-app-logs.sock                            # srw-rw---- root engine
+echo '{"action":"days","app":"000000000000000000000000"}' | sudo -u engine python3 -c \
+  'import socket,sys;s=socket.socket(socket.AF_UNIX);s.connect("/run/engine-app-logs.sock");s.sendall(sys.stdin.buffer.read());print(s.recv(200))'
+# b'{"days": [], "before": null}'
+echo 'ENGINE_APP_LOGS_SOCKET=/run/engine-app-logs.sock' >> /etc/engine/engine.env
+systemctl restart engine-api
+```
+
+Then open "Çalışma kaydı" of one resource. Undo: delete the line from `engine.env`, restart
+`engine-api`, `install.sh uninstall` (the log data belongs to the collector and stays).
+`engine-remove` does not know these files. Not run on a server yet.
 
 ## Expected changes on the server
 

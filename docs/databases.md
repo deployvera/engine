@@ -1,6 +1,6 @@
 # Managed databases
 
-The engine runs Postgres, Redis and Valkey as workloads of its own, so that databases can move off
+The engine runs Postgres, MySQL, MariaDB, MongoDB, Redis and Valkey as workloads of its own, so that databases can move off
 Coolify. The databases, links from applications, and backup and restore are built. The slices under
 "Next slices" are the design and are not built; "not verified" marks what nobody has run.
 
@@ -21,8 +21,18 @@ A database is a workload with `spec.database`:
 | Port | 5432 | 5432 | 6379 | 6379 |
 | Health command in the container | `pg_isready -h 127.0.0.1` | the same | `redis-cli ping` answers `PONG` | `valkey-cli ping` |
 
-These are the families production runs. No MySQL, MariaDB or MongoDB. Valkey takes the same
-`REDIS_PASSWORD` and `redis://` URL.
+| | MySQL 8.4, 9.7 | MariaDB 11.8, 12.3 | MongoDB 8.0 |
+|---|---|---|---|
+| Image | `mysql:<version>` | `mariadb:<version>` | `mongo:8.0` |
+| User (`uid:gid`) | `999:999` | `999:999` | `999:999` |
+| Volume `data` mounted at | `/var/lib/mysql` | `/var/lib/mysql` | `/data/db` |
+| Port | 3306 | 3306 | 27017 |
+| Health command in the container | `mysqladmin ping` over TCP | `mariadb-admin ping` over TCP | an HTTP request to the port, which the server answers itself |
+| Least `limits.memory_mb` | 512 | 512 | 1024 |
+
+Production runs Postgres, Redis and Valkey. Valkey takes the same `REDIS_PASSWORD` and `redis://`
+URL. The other three are there for new databases; the versions are the long-term ones (MongoDB 9.0
+is a few months old and left out). KeyDB, Dragonfly and ClickHouse are not offered: nobody uses them.
 
 The two Postgres paths differ because the images do (`PGDATA` and `VOLUME`): mounted at
 `/var/lib/postgresql`, 16 would keep its data in an anonymous volume and lose it at the next deploy.
@@ -33,7 +43,7 @@ its configuration from stdin, through the image's entrypoint so that the bundled
 the password is in no process argument. The health check is TCP for Postgres because the server the
 image starts for `initdb` listens on the socket only.
 
-- **Set by the client:** id, limits, `password` (optional, write-only, 16 to 128 letters, digits,
+- **Set by the client:** id, limits, `cgroup_parent`, `password` (optional, write-only, 16 to 128 letters, digits,
   `-_.~`; generated when left out).
 - **Refused (400):** hosts, another port or source, `strategy`, `compose`, `edge`,
   `client_ip_mode: transparent`, `read_only`, other `user` or `volumes`.
@@ -44,6 +54,22 @@ image starts for `initdb` listens on the socket only.
   in the release and as the live image. Restart, rollback, start and crash recovery use that digest.
 - **Deploys have downtime:** the same stop-then-start as any workload with a volume. If the new
   container does not become healthy, the old one is started again.
+- **MySQL, MariaDB, MongoDB memory:** a smaller limit than in the table is refused (400), and a
+  database without a limit gets that one. The InnoDB buffer pool is 40% of the limit, in steps of
+  32 MB. With 192 MB of pool an idle server used 237 MB (MySQL 8.4), 285 MB (9.7) and 149 MB
+  (MariaDB 11.8). MongoDB sizes its cache itself, 256 MB at a 1 GB limit; at 512 MB it spent its
+  time reading pages back in (one count took 19 s, at 1 GB 0.4 s).
+- **MySQL** runs without the binary log, the performance schema and the X protocol port. MySQL
+  accounts use `caching_sha2_password`; a client without TLS may have to allow fetching the server's
+  public key.
+- **MongoDB is one standalone server**, not a replica set: no transactions and no change streams. Its
+  second volume, `configdb`, stays empty; the image declares it. On Linux 6.19 to 7.0.13 the server
+  refuses to start by itself, so there the engine sets `GLIBC_TUNABLES=glibc.pthread.rseq=1`, which
+  makes its allocator slower. MongoDB 5.0 and later need a CPU with AVX.
+- **MongoDB licence:** `mongo:8.0` is under the Server Side Public License v1; its section 13 says
+  that whoever makes the program's functionality available to third parties as a service must offer
+  the "Service Source Code" (including management, user interface, API, automation, monitoring,
+  backup, storage and hosting software) to everyone at no charge under that licence.
 - No port is published on the host. The planner takes a database's running container as its sign
   of life (an application's is its upstream).
 - Postgres starts through a small wrapper: a volume whose first `initdb` was killed is emptied and
@@ -51,7 +77,10 @@ image starts for `initdb` listens on the socket only.
   half-made cluster that looks healthy. A marker next to the data directory lasts from before the
   first run until it succeeded, so nothing that ever listened is removed. The engine sets `PGDATA`
   (16: `data/pgdata`; 18: `18/docker` under its mount). A database created by an earlier build of
-  slice 1 keeps its 16 files elsewhere; none was ever deployed.
+  slice 1 keeps its 16 files elsewhere; none was ever deployed. MySQL, MariaDB and MongoDB have the
+  same wrapper; their data is in `data` below the mount.
+- An engine from before MySQL, MariaDB and MongoDB cannot read their specs: delete such databases
+  before going back to one.
 - The `engine` network must have `enable_icc=false`. An existing network without it stops every
   start on it until an operator recreates it.
 
@@ -62,7 +91,8 @@ image starts for `initdb` listens on the socket only.
 ```
 
 - At each deploy the engine sets `env` to `postgresql://postgres:…@shop-db:5432/postgres` (Redis:
-  `redis://default:…@shop-cache:6379/0`) in the container's environment. It is not stored with the
+  `redis://default:…@shop-cache:6379/0`, MySQL and MariaDB: `mysql://root:…@shop-db:3306/app`,
+  MongoDB: `mongodb://root:…@shop-db:27017/app?authSource=admin`) in the container's environment. It is not stored with the
   application, builds do not get it, it replaces a stored variable of the same name, and the
   password is blanked in container output copied to the release log. Without `env` only the
   network is opened.
@@ -81,10 +111,12 @@ image starts for `initdb` listens on the socket only.
 
 ## Credentials
 
-`POSTGRES_PASSWORD`, `POSTGRES_USER=postgres` and `POSTGRES_DB=postgres`, or `REDIS_PASSWORD`, are
+`POSTGRES_PASSWORD`, `POSTGRES_USER=postgres` and `POSTGRES_DB=postgres`, or `REDIS_PASSWORD`, or
+`MYSQL_ROOT_PASSWORD` and `MYSQL_DATABASE=app`, or `MARIADB_ROOT_PASSWORD` and
+`MARIADB_DATABASE=app`, or `MONGO_INITDB_ROOT_PASSWORD` and `MONGO_INITDB_ROOT_USERNAME=root`, are
 rows of `workload_env`, in clear text (the exception in [schema.md](schema.md), accepted only until
 the first customer database, see [security-review.md](security-review.md)). The platform's offsite
-script reads these names. The API and the admin UI return names, never values. Container output
+script reads the Postgres and Redis names; whether it covers the others was not checked. The API and the admin UI return names, never values. Container output
 copied into a release log has the password blanked.
 
 ## Backups
@@ -97,15 +129,29 @@ backup fails with a text that names the setting.
   at a time on the node, the rest wait. A tick that passed while the controller was down is not
   made up for, and a stopped database is not backed up.
 - **What:** Postgres: `pg_dump -Fc` of the database `postgres`, over the local socket. Redis and
-  Valkey: `redis-cli --rdb -` with the password in `REDISCLI_AUTH`. Both run in the database's own
-  container, so client and server have the same version, and are streamed to the file.
+  Valkey: `redis-cli --rdb -` with the password in `REDISCLI_AUTH`. MySQL and MariaDB: `mysqldump` or
+  `mariadb-dump` of the database `app` with routines, triggers and events, the password in
+  `MYSQL_PWD`. MongoDB: `mongodump --archive` of all databases, the password through a pipe that bash
+  writes. These three are packed with gzip. All run in the database's own container, so client and server have the same version, and are streamed to the file.
+- **Consistency:** a MySQL or MariaDB dump is one transaction (`--single-transaction`) and locks
+  nothing. That covers InnoDB tables only, and `ALTER`, `DROP`, `RENAME` or `TRUNCATE TABLE` during
+  the dump can spoil it. **A MongoDB dump is not one moment in time:** collections are read one after
+  the other while writes go on, and the option that repairs this (`--oplog`) needs a replica set.
+  Stop the application first when collections must agree with each other.
 - **When it counts as good:** the command ended with 0, the mark the engine prints after it is at
   the end of the file, and the server's own tool read the whole file (`pg_restore -f /dev/null`,
   `redis-check-rdb`). `pg_restore --list` alone accepts half a file, and a full read still accepts a
   file that lost its last few hundred bytes; hence the mark, which is taken off again. Then the file
-  is synced and renamed, and size, sha256 and the number of tables or keys are recorded. Anything
+  is synced and renamed, and size, sha256 and the number of tables, collections (with views) or keys
+  are recorded. Anything
   else is `failed` with a reason, and its file is removed.
-- **Where:** `<dir>/<workload id>-<workload uid>/<backup id>.dump` (or `.rdb`), directories `0700`,
+- **The same for the other three:** MySQL and MariaDB have no tool that reads a dump without running
+  it, so the engine unpacks all of it (gzip has a checksum), wants the line `-- Dump completed` last
+  and counts the tables. That does not prove the SQL runs; only a restore does. For MongoDB
+  `mongorestore` reads the whole archive with every collection excluded, which writes nothing
+  (`--dryRun` alone accepts half a file). A cut file and a changed byte were refused for all three.
+- **Where:** `<dir>/<workload id>-<workload uid>/<backup id>.dump` (`.rdb`, `.sql.gz`,
+  `.archive.gz`), directories `0700`,
   files `0600`. While it is written it is called `.partial`.
 - **Disk:** a backup does not start, and one that is running is stopped, when the disk of that
   directory has less free space than `ENGINE_MIN_FREE_GB`.
@@ -119,6 +165,10 @@ backup fails with a text that names the setting.
   finished file never changes, and `.partial` files can be skipped.
 - **Not in a Postgres backup:** other databases of the same server (named in the backup's `note`),
   roles, and on restore the owners and grants. **Not in a Redis backup:** ACL users.
+  **Not in a MySQL or MariaDB backup:** databases other than `app` (named in the `note`), users and
+  grants; a view or routine whose definer is not `root` needs that user created again. A MariaDB table
+  with transaction-precise history makes the backup fail. **MongoDB users** are in the file but not
+  restored.
 - The dump and the check run inside the container and count against its memory limit; Redis also forks.
   How much a large database needs is not measured.
 - A deploy, restart or stop of the database during a backup makes that backup fail.
@@ -132,11 +182,13 @@ does not make `healthy` false. A schedule rarer than about once a month is not c
 `POST /v1/workloads/shop-db/backups/12/restore` with `{"id": "shop-db-2"}`:
 
 1. The engine creates the database `shop-db-2` with the engine, version and limits of the backed up
-   one and a new password, and deploys it. An id that is taken is refused, so nothing is overwritten.
+   one and a new password, and deploys it, in the resource pool that `shop-db` has now (when it is
+   deleted: the one it had at the backup). An id that is taken is refused, so nothing is overwritten.
 2. When it is live, the controller compares the file with the recorded size and sha256, checks that
    the new database is empty, has its tools read the file, and loads it. Redis and Valkey get the
-   dump as the base of their append-only file and are restarted once.
-3. It counts tables or keys. Fewer than in the backup is a failure (keys with an expiry may be
+   dump as the base of their append-only file and are restarted once. A MySQL, MariaDB or MongoDB
+   load stops at its first error.
+3. It counts tables, collections or keys. Fewer than in the backup is a failure (keys with an expiry may be
    missing). Row counts are not compared.
 
 A failed restore says why and leaves the half-filled new database for the operator to delete. The
@@ -169,6 +221,9 @@ the same service** before linking them. Compose apps cannot link to a managed da
 
 - An app moves together with its databases: it has no private path to a database left on Coolify.
 - Postgres 16 and 18 (both are in production), official alpine images only.
+- MySQL 8.4 and 9.7, MariaDB 11.8 and 12.3, MongoDB 8.0: supported long-term versions, official
+  images (they have no alpine ones). Applications log in as `root`, like `postgres` in Postgres: a
+  database belongs to one customer and has no other tenants.
 - Redis 7, 7.2 and 8, Valkey 9 (production has `valkey:9-alpine`, `redis:7-alpine`, `redis:7.2`
   and `redis:7.2-alpine`; the Debian `redis:7.2` one moves to the alpine image, not rehearsed).
 - No public databases. None in production is public.

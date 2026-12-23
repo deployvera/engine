@@ -8,7 +8,7 @@
 
 use crate::runtime::{ContainerSpec, Instance, Runtime};
 use builder::Log;
-use contract::model::{PostDeploy, Spec};
+use contract::model::{DeployStep, Spec};
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
@@ -67,8 +67,10 @@ pub struct Plan {
     pub retries: u32,
     /// Added to `timeout`; probes that fail during it are not counted.
     pub start_period: Duration,
+    /// Runs in a one-off container of the image before the new one starts ([`pre_deploy`]).
+    pub pre_deploy: Option<DeployStep>,
     /// Runs in the new container once it is healthy, before it may get traffic.
-    pub post_deploy: Option<PostDeploy>,
+    pub post_deploy: Option<DeployStep>,
 }
 
 impl Plan {
@@ -114,7 +116,8 @@ pub async fn start_and_wait<R: Runtime>(
         if plan.probe.passes(runtime, &instance.id, port).await {
             let _ = log.send("healthy".to_owned());
             if let Some(step) = &plan.post_deploy
-                && let Err(reason) = post_deploy(runtime, &instance, plan, step, log).await
+                && let Err(reason) =
+                    run_step(runtime, &instance, plan, step, "post-deploy", log).await
             {
                 discard(runtime, &instance, plan, grace, log).await;
                 return Err(reason);
@@ -143,33 +146,56 @@ pub async fn start_and_wait<R: Runtime>(
     }
 }
 
+/// Runs `spec.pre_deploy` in a throwaway container of the new image: the app's variables and
+/// networks, no volumes (the old container has them) and no port. It only sleeps, so the command
+/// runs, times out and is logged exactly as a post-deploy command does.
+pub async fn pre_deploy<R: Runtime>(runtime: &R, plan: &Plan, log: &Log) -> Result<(), String> {
+    let Some(step) = &plan.pre_deploy else { return Ok(()) };
+    let mut spec = plan.spec.clone();
+    spec.name.push_str("-pre");
+    spec.volumes = Vec::new();
+    spec.publish = false;
+    spec.command = None;
+    // Longer than the command may take; a leftover of a crash is removed as an orphan.
+    let sleep = format!("exec sleep {}", step.timeout_seconds + 60);
+    spec.entrypoint = Some(vec!["/bin/sh".into(), "-c".into(), sleep]);
+    let instance = runtime
+        .start(&spec)
+        .await
+        .map_err(|error| format!("the pre-deploy command could not be run: {error}"))?;
+    let result = run_step(runtime, &instance, plan, step, "pre-deploy", log).await;
+    if let Err(error) = runtime.stop(&instance.id, Duration::ZERO).await {
+        let _ = log.send(format!("could not remove the pre-deploy container: {error}"));
+    }
+    result
+}
+
 /// The command is not logged (it may hold a secret); what it prints is.
-async fn post_deploy<R: Runtime>(
+async fn run_step<R: Runtime>(
     runtime: &R,
     instance: &Instance,
     plan: &Plan,
-    step: &PostDeploy,
+    step: &DeployStep,
+    name: &str,
     log: &Log,
 ) -> Result<(), String> {
-    let _ = log.send("running the post-deploy command".to_owned());
+    let _ = log.send(format!("running the {name} command"));
     let timeout = Duration::from_secs(step.timeout_seconds);
     let done = runtime
-        .exec(&instance.id, &step.command, "post-deploy", timeout)
+        .exec(&instance.id, &step.command, name, timeout)
         .await
-        .map_err(|error| format!("the post-deploy command could not be run: {error}"))?;
+        .map_err(|error| format!("the {name} command could not be run: {error}"))?;
     for line in done.output.lines() {
         let _ = log.send(plan.blanked(line));
     }
     match done.exit_code {
         Some(0) if runtime.is_running(&instance.id).await => {
-            let _ = log.send("the post-deploy command succeeded".to_owned());
+            let _ = log.send(format!("the {name} command succeeded"));
             Ok(())
         }
-        Some(0) => Err("the container stopped during the post-deploy command".into()),
-        Some(code) => Err(format!("the post-deploy command exited with code {code}")),
-        None => {
-            Err(format!("the post-deploy command did not finish within {} s", step.timeout_seconds))
-        }
+        Some(0) => Err(format!("the container stopped during the {name} command")),
+        Some(code) => Err(format!("the {name} command exited with code {code}")),
+        None => Err(format!("the {name} command did not finish within {} s", step.timeout_seconds)),
     }
 }
 
@@ -226,16 +252,24 @@ mod tests {
         exits: bool,
         probes: Mutex<usize>,
         stopped: Mutex<Vec<String>>,
+        started: Mutex<Vec<ContainerSpec>>,
     }
 
     impl Fake {
         fn new(healthy_after: Option<usize>, exits: bool) -> Self {
-            Self { healthy_after, exits, probes: Mutex::new(0), stopped: Mutex::new(vec![]) }
+            Self {
+                healthy_after,
+                exits,
+                probes: Mutex::new(0),
+                stopped: Mutex::new(vec![]),
+                started: Mutex::new(vec![]),
+            }
         }
     }
 
     impl Runtime for Fake {
         async fn start(&self, spec: &ContainerSpec) -> Result<Instance, String> {
+            self.started.lock().unwrap().push(spec.clone());
             Ok(Instance {
                 id: format!("c-{}", spec.release),
                 workload: spec.workload.clone(),
@@ -296,6 +330,7 @@ mod tests {
                 shm_bytes: None,
                 publish: true,
                 networks: Vec::new(),
+                cgroup_parent: None,
             },
             probe: Probe::Http("/".into()),
             secrets: Vec::new(),
@@ -303,6 +338,7 @@ mod tests {
             interval: Duration::from_millis(5),
             retries: 0,
             start_period: Duration::ZERO,
+            pre_deploy: None,
             post_deploy: None,
         }
     }
@@ -333,6 +369,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_pre_deploy_command_runs_in_a_throwaway_container_without_volumes() {
+        for (command, wanted) in [("0", None), ("3", Some("pre-deploy command exited with code 3"))]
+        {
+            let runtime = Fake::new(Some(0), false);
+            let (log, _lines) = unbounded_channel();
+            let mut plan = plan(2_000);
+            plan.spec.volumes = vec![("v".into(), "/data".into())];
+            plan.spec.env = vec![("A".into(), "1".into())];
+            plan.pre_deploy = Some(DeployStep { command: command.into(), timeout_seconds: 7 });
+            let result = pre_deploy(&runtime, &plan, &log).await;
+            assert_eq!(
+                result.err().map(|e| e.contains(wanted.unwrap_or("-"))),
+                wanted.map(|_| true)
+            );
+            let started = runtime.started.lock().unwrap();
+            assert_eq!(started.len(), 1);
+            let one = &started[0];
+            assert!(one.volumes.is_empty() && !one.publish);
+            assert_eq!((one.name.as_str(), &one.env), ("engine-app-r2-pre", &plan.spec.env));
+            assert_eq!(one.entrypoint.as_ref().unwrap()[2], "exec sleep 67");
+            assert_eq!(*runtime.stopped.lock().unwrap(), ["c-2"], "removed either way");
+        }
+    }
+
+    #[tokio::test]
     async fn the_post_deploy_command_gates_the_release() {
         for (command, wanted) in [
             ("0", None),
@@ -341,7 +402,7 @@ mod tests {
         ] {
             let runtime = Fake::new(Some(0), false);
             let (log, mut lines) = unbounded_channel();
-            let step = PostDeploy { command: command.into(), timeout_seconds: 7 };
+            let step = DeployStep { command: command.into(), timeout_seconds: 7 };
             let plan = Plan { post_deploy: Some(step), ..plan(2_000) };
             let result = start_and_wait(&runtime, &plan, &log).await;
             drop(log);

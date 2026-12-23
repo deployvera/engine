@@ -47,6 +47,7 @@ fn spec(name: &str, read_only: bool, user: Option<&str>) -> ContainerSpec {
         shm_bytes: None,
         publish: true,
         networks: Vec::new(),
+        cgroup_parent: None,
     }
 }
 
@@ -165,6 +166,52 @@ async fn containers_start_locked_down_and_cannot_reach_each_other() {
     }
 }
 
+/// `spec.cgroup_parent`: refused while the limits cannot be read back, and otherwise what Docker
+/// gets. The limits are files of the test's own; the slice Docker then makes on the host has none.
+#[tokio::test]
+async fn a_container_starts_only_in_a_pool_that_has_limits() {
+    if std::env::var("DOCKER_TESTS").is_err() {
+        eprintln!("DOCKER_TESTS not set, skipped");
+        return;
+    }
+    build_image();
+    let root = tempfile::tempdir().unwrap();
+    let runtime = DockerRuntime::connect().unwrap().with_cgroup_root(root.path());
+    let slice = "deployvera-dv0123456789abcdef0123456789abcdef.slice";
+    let mut wanted = spec("harden-pool", false, None);
+    let outside = runtime.start(&wanted).await.unwrap();
+    let init = inspect(&outside.id, "{{.HostConfig.Init}}");
+    runtime.stop(&outside.id, std::time::Duration::ZERO).await.unwrap();
+    assert_eq!(init, "true");
+
+    wanted.cgroup_parent = Some(slice.into());
+    assert!(runtime.start(&wanted).await.is_err(), "started without a pool");
+    let filter = format!("name={}", wanted.name);
+    assert_eq!(docker(&["ps", "-aq", "--filter", &filter]).1, "");
+
+    let dir = root.path().join("deployvera.slice").join(slice);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("memory.max"), "1073741824\n").unwrap();
+    std::fs::write(dir.join("cpu.max"), "100000 100000\n").unwrap();
+    if docker(&["info", "-f", "{{.CgroupDriver}}"]).1 != "systemd" {
+        let error = runtime.start(&wanted).await.unwrap_err();
+        assert!(error.contains("systemd"), "{error}");
+        return;
+    }
+    let inside = runtime.start(&wanted).await.unwrap();
+    let parent = inspect(&inside.id, "{{.HostConfig.CgroupParent}}");
+    // Kept, then started again: its pool is looked at again.
+    runtime.halt(&inside.id, std::time::Duration::ZERO).await.unwrap();
+    std::fs::write(dir.join("memory.max"), "max\n").unwrap();
+    let refused = runtime.resume(&inside).await;
+    std::fs::write(dir.join("memory.max"), "1073741824\n").unwrap();
+    let resumed = runtime.resume(&inside).await;
+    runtime.stop(&inside.id, std::time::Duration::ZERO).await.unwrap();
+    assert_eq!(parent, slice);
+    assert!(refused.unwrap_err().contains("no memory limit"));
+    resumed.unwrap();
+}
+
 #[tokio::test]
 async fn image_cleanup_removes_only_unlisted_engine_tags() {
     if std::env::var("DOCKER_TESTS").is_err() {
@@ -181,4 +228,41 @@ async fn image_cleanup_removes_only_unlisted_engine_tags() {
     assert!(!docker(&["image", "inspect", "engine/prune-test:1"]).0, "the unlisted tag stays");
     assert!(docker(&["image", "inspect", "engine/prune-test:2"]).0, "the listed tag is gone");
     docker(&["rmi", "engine/prune-test:2"]);
+}
+
+/// `spec.pre_deploy`: the command runs in a throwaway container of the image with its variables,
+/// its failure fails the release, and the container is gone either way.
+#[tokio::test]
+async fn a_pre_deploy_command_runs_in_a_one_off_container() {
+    if std::env::var("DOCKER_TESTS").is_err() {
+        eprintln!("DOCKER_TESTS not set, skipped");
+        return;
+    }
+    build_image();
+    let runtime = DockerRuntime::connect().unwrap();
+    let plan = |command: &str| controller::swap::Plan {
+        spec: spec("harden-pre", false, None),
+        probe: controller::swap::Probe::Http("/".into()),
+        secrets: Vec::new(),
+        timeout: std::time::Duration::from_secs(10),
+        interval: std::time::Duration::from_millis(100),
+        retries: 0,
+        start_period: std::time::Duration::ZERO,
+        pre_deploy: Some(contract::model::DeployStep {
+            command: command.into(),
+            timeout_seconds: 20,
+        }),
+        post_deploy: None,
+    };
+    let (log, mut lines) = tokio::sync::mpsc::unbounded_channel();
+    controller::swap::pre_deploy(&runtime, &plan("echo port=$PORT"), &log).await.unwrap();
+    let failed = controller::swap::pre_deploy(&runtime, &plan("exit 7"), &log).await;
+    assert!(failed.unwrap_err().contains("exited with code 7"));
+    drop(log);
+    let mut text = String::new();
+    while let Some(line) = lines.recv().await {
+        text.push_str(&line);
+    }
+    assert!(text.contains("port=8080"), "{text}");
+    assert!(!docker(&["inspect", "engine-harden-pre-r1-pre"]).0, "removed");
 }

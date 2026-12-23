@@ -8,9 +8,7 @@ use crate::error::ApiError;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
-use contract::model::{
-    DatabaseEngine, Source, Spec, Workload, is_engine_image, valid_host, valid_workload_id,
-};
+use contract::model::{Source, Spec, Workload, is_engine_image, valid_host, valid_workload_id};
 use contract::store::{self, NewWorkload, WorkloadPatch};
 use serde::Deserialize;
 use tokio_postgres::Client;
@@ -145,10 +143,7 @@ fn database_env(spec: &Spec, password: Option<String>) -> Result<Vec<(String, St
         }
     };
     let mut env = vec![(database.password_key().to_owned(), password)];
-    if database.engine == DatabaseEngine::Postgres {
-        env.push(("POSTGRES_DB".into(), "postgres".into()));
-        env.push(("POSTGRES_USER".into(), "postgres".into()));
-    }
+    env.extend(database.settings().iter().map(|(key, value)| ((*key).into(), (*value).into())));
     Ok(env)
 }
 
@@ -238,6 +233,31 @@ fn check_commands(spec: &Spec, source: Option<&Source>) -> Result<(), ApiError> 
         }
         _ => Ok(()),
     }
+}
+
+/// Asked when the setting is set: the workload must have both names of a pair. A later change of
+/// hosts is not held back by it (a cutover adds one name at a time); the edge redirects only while
+/// both are there.
+fn check_www_redirect(spec: &Spec, hosts: &[String]) -> Result<(), ApiError> {
+    match spec.www_redirect {
+        Some(mode) if !hosts.iter().any(|host| mode.target(host, hosts).is_some()) => {
+            Err(ApiError::bad_request(
+                "www_redirect needs both a host and its www. name among the workload's hosts",
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A stage can only be named where a Dockerfile is built; one that is only missing from the
+/// repository is refused by the builder.
+fn check_target(spec: &Spec, source: Option<&Source>) -> Result<(), ApiError> {
+    if spec.dockerfile_target.is_some() && matches!(source, Some(Source::Image { .. })) {
+        return Err(ApiError::bad_request(
+            "dockerfile_target needs a git source: an image is run as it is",
+        ));
+    }
+    Ok(())
 }
 
 /// Hosts of a Compose workload's routes.
@@ -441,6 +461,8 @@ pub async fn create(
     let env = database_env(&body.spec, body.password)?;
     check_compose(&mut body.spec, body.source.as_ref(), &hosts, body.port)?;
     check_noindex_hosts(&body.spec, &hosts)?;
+    check_www_redirect(&body.spec, &hosts)?;
+    check_target(&body.spec, body.source.as_ref())?;
 
     let client = app.pool.get().await?;
     let _room = app.admission_lock.lock().await;
@@ -535,6 +557,10 @@ pub async fn update(
         check_commands(&spec, source)?;
         check_compose(&mut spec, source, hosts_now, port)?;
         check_noindex_hosts(&spec, hosts_now)?;
+        if spec.www_redirect != current.spec.www_redirect {
+            check_www_redirect(&spec, hosts_now)?;
+        }
+        check_target(&spec, source)?;
         check_links(&client, &spec, runtime.is_some()).await?;
         ensure_hosts_free(&client, &id, &compose_hosts(&spec)).await?;
         if body.spec.is_some() {

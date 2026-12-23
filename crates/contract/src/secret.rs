@@ -159,7 +159,7 @@ pub(crate) fn open(workload: &str, name: &str, stored: &str) -> Result<String, S
 
 /// Every place a sealed value is stored: how to read (workload, name, stored text, row address)
 /// and how to write it back, encrypted and in clear text.
-const PLACES: [(&str, &str, &str); 3] = [
+const PLACES: [(&str, &str, &str); 6] = [
     (
         "SELECT workload_id, key, value, ctid::text FROM engine.workload_env",
         "UPDATE engine.workload_env SET value = $1 WHERE ctid = $2::text::tid",
@@ -179,6 +179,21 @@ const PLACES: [(&str, &str, &str); 3] = [
         "UPDATE engine.release_credentials SET git_token = $1 WHERE ctid = $2::text::tid",
         "UPDATE engine.release_credentials SET git_token = $1 WHERE ctid = $2::text::tid",
     ),
+    (
+        "SELECT 'envset:' || set_name, key, value, ctid::text FROM engine.env_set_vars",
+        "UPDATE engine.env_set_vars SET value = $1 WHERE ctid = $2::text::tid",
+        "UPDATE engine.env_set_vars SET value = $1 WHERE ctid = $2::text::tid",
+    ),
+    (
+        "SELECT 'notify:' || name, 'notify.target', target, ctid::text FROM engine.notify_channels",
+        "UPDATE engine.notify_channels SET target = $1 WHERE ctid = $2::text::tid",
+        "UPDATE engine.notify_channels SET target = $1 WHERE ctid = $2::text::tid",
+    ),
+    (
+        "SELECT 'notify:' || name, 'notify.extra', extra, ctid::text FROM engine.notify_channels",
+        "UPDATE engine.notify_channels SET extra = $1 WHERE ctid = $2::text::tid",
+        "UPDATE engine.notify_channels SET extra = $1 WHERE ctid = $2::text::tid",
+    ),
 ];
 
 /// Encrypts every clear value (`encrypt`), or brings every encrypted one back to clear text, in
@@ -191,7 +206,8 @@ pub async fn convert(client: &mut Client, encrypt: bool) -> Result<u64, String> 
     // Writers wait, so no row moves between its read and its update.
     transaction
         .batch_execute(
-            "LOCK TABLE engine.workload_env, engine.releases, engine.release_credentials
+            "LOCK TABLE engine.workload_env, engine.releases, engine.release_credentials,
+                 engine.env_set_vars, engine.notify_channels
              IN SHARE ROW EXCLUSIVE MODE",
         )
         .await
