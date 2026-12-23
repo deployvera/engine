@@ -110,6 +110,9 @@ pub fn check(id: &str, allowed: bool, needed: Scope, confirm: Confirm) -> Result
 pub fn notice(code: &str) -> Option<&'static str> {
     Some(match code {
         "created" => "Uygulama oluşturuldu. Çalışması için yayınla.",
+        "service_created" => "Servis oluşturuldu. Dosya gerekiyorsa ekle, sonra yayınla.",
+        "service_saved" | "file_saved" => "Kaydedildi. Bir sonraki yayında geçerli olur.",
+        "file_removed" => "Dosya silindi. Bir sonraki yayında geçerli olur.",
         "edited" => "Kaydedildi. Bir sonraki yayında veya yeniden başlatmada geçerli olur.",
         "unchanged" => "Değişen bir şey yok.",
         "deploy" => "Yayın sıraya alındı.",

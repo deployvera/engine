@@ -96,6 +96,15 @@ pub async fn deploy(
     let _room = app.admission_lock.lock().await;
     admit_start(&app, &client, &workload).await?;
     let release = match &workload.source {
+        None if workload.spec.compose_text().is_some() => {
+            if body.git_ref.is_some() || body.git_token.is_some() || body.image.is_some() {
+                return Err(ApiError::bad_request(
+                    "ref, git_token and image do not apply to a stored Compose text",
+                ));
+            }
+            let queued = store::enqueue_build_with_token(&client, &id, None, None, key).await;
+            or_existing(&client, &id, key, queued).await?
+        }
         None => return Err(ApiError::conflict("the workload has no source to deploy")),
         Some(Source::Git { url, .. }) => {
             if body.image.is_some() {

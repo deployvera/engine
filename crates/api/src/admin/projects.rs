@@ -299,7 +299,7 @@ pub async fn projects_page(
     if matches!(found, super::coolify::Fetched::Loading) {
         body.push_str(RELOAD_WHILE_LOADING);
     }
-    let new = if me.actor.allows(Scope::Write) {
+    let mut new = if me.actor.allows(Scope::Write) {
         format!(
             "<a class=\"btn primary\" href=\"/workloads/new\">{} Yeni uygulama</a>",
             icon("plus")
@@ -307,6 +307,9 @@ pub async fn projects_page(
     } else {
         String::new()
     };
+    if me.actor.allows(Scope::Admin) {
+        let _ = write!(new, "<a class=\"btn\" href=\"/workloads/new/service\">Yeni servis</a>");
+    }
     let _ = write!(
         body,
         "<header class=\"head\"><h1>Projeler</h1><div class=\"acts\">{new}</div></header>"

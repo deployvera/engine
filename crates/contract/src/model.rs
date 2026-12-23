@@ -195,19 +195,25 @@ pub struct ComposeRoute {
     pub hosts: Vec<String>,
 }
 
-/// `spec.compose` of a workload with the `compose` strategy: the repository's Compose file and the
-/// routes to its services. The workload's own `hosts` and `port` stay unused.
+/// `spec.compose` of a workload with the `compose` strategy: the repository's Compose file (or a
+/// text the operator stored) and the routes to its services. The workload's own `hosts` and `port`
+/// stay unused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ComposeSpec {
     /// Path of the Compose file inside the repository, as `source.git.dockerfile` is written.
     #[serde(default = "default_compose_file")]
     pub file: String,
+    /// The Compose file itself, for a service without a repository (admin scope): prebuilt images
+    /// only, no source, `file` unused. Readable through the API: secrets belong in variables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
     #[serde(default)]
     pub routes: Vec<ComposeRoute>,
 }
 
 pub const DEFAULT_COMPOSE_FILE: &str = "docker-compose.yml";
+pub const MAX_COMPOSE_TEXT_BYTES: usize = 64 * 1024;
 pub const MAX_COMPOSE_ROUTES: usize = 20;
 pub const MAX_COMPOSE_HOSTS: usize = 20;
 pub const COMPOSE_STRATEGY: &str = "compose";
@@ -224,10 +230,26 @@ pub fn valid_service_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_.-".contains(c))
 }
 
+impl Spec {
+    /// The Compose text the engine stores, when the workload runs one.
+    pub fn compose_text(&self) -> Option<&str> {
+        self.compose.as_ref()?.text.as_deref()
+    }
+}
+
 impl ComposeSpec {
     /// Shape only; the file path is judged by the API (it needs the builder's path rules) and the
     /// service names against the resolved file at build time.
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(text) = &self.text {
+            if text.trim().is_empty() || text.len() > MAX_COMPOSE_TEXT_BYTES || text.contains('\0')
+            {
+                return Err(format!("compose.text must be 1 to {MAX_COMPOSE_TEXT_BYTES} bytes"));
+            }
+            if self.file != DEFAULT_COMPOSE_FILE {
+                return Err("compose.file cannot be combined with compose.text".into());
+            }
+        }
         if self.routes.len() > MAX_COMPOSE_ROUTES {
             return Err(format!("compose.routes: at most {MAX_COMPOSE_ROUTES} routes"));
         }
@@ -288,7 +310,7 @@ pub fn volume_name(workload: &str, name: &str) -> String {
 const RESERVED_MOUNTS: [&str; 6] = ["/proc", "/sys", "/dev", "/etc", "/run", "/var/run"];
 
 /// Absolute and normalized: no empty, `.` or `..` segment and no trailing slash.
-fn valid_mount_path(path: &str) -> bool {
+pub(crate) fn valid_mount_path(path: &str) -> bool {
     path.len() <= 255
         && path
             .strip_prefix('/')
@@ -1382,6 +1404,18 @@ mod tests {
         assert!(serde_json::from_str::<Spec>(r#"{"compose":{"fle":"x"}}"#).is_err());
         let plain = serde_json::to_value(Spec::default()).unwrap();
         assert!(plain.get("compose").is_none(), "an absent compose spec is not stored");
+        let stored = serde_json::to_value(&good).unwrap();
+        assert!(stored["compose"].get("text").is_none(), "older binaries read a git Compose spec");
+        let with = |text: &str, file: &str| {
+            let mut spec = good.clone();
+            let compose = spec.compose.as_mut().unwrap();
+            (compose.text, compose.file) = (Some(text.into()), file.into());
+            spec.validate()
+        };
+        assert!(with("services: {}", DEFAULT_COMPOSE_FILE).is_ok());
+        assert!(with("services: {}", "other.yml").is_err());
+        assert!(with(" \n", DEFAULT_COMPOSE_FILE).is_err());
+        assert!(with(&"x".repeat(MAX_COMPOSE_TEXT_BYTES + 1), DEFAULT_COMPOSE_FILE).is_err());
     }
 
     #[test]

@@ -177,6 +177,27 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
   /v1/workloads/{id}` takes the project down and **keeps its volumes**; `?purge=true` removes them
   too. `GET .../logs?service=<name>` reads one service (required for Compose workloads). `spec.client_ip_mode: "transparent"` is refused for Compose
   workloads (400) for now; `header` applies. `spec.edge.noindex_hosts` may name route hosts.
+- `spec.compose.text` (**services without a repository**, contract 25): the Compose file itself, 1 to
+  65536 bytes, instead of a git source: `{"strategy": "compose", "compose": {"text": "services: ...",
+  "routes": [...]}}`. The workload has no `source` (400 with one) and `file` cannot be given with it.
+  The text passes the same sandbox and allowlist as a repository's file, and two things more are
+  refused: `build` (name a prebuilt image) and bind mounts (use a named volume or a file, below).
+  Creating such a workload, changing its spec or source and turning another workload into one need
+  the `admin` scope, so runtime tokens and the private listener cannot (403); `deploy`, `restart`,
+  `stop`, `start`, `rollback` and the variables follow the ordinary scopes. `deploy` takes no `ref`,
+  `git_token` or `image`. A changed text runs at the next deploy; the release keeps the text it was
+  built from (`releases.compose`), and a rollback runs that one again. `GET` returns the text to every
+  token that can read the workload: put passwords in variables and write `${NAME}`.
+- `GET/PUT/DELETE /v1/workloads/{id}/files` (contract 25): small files mounted read-only into the
+  services of a workload with `spec.compose.text` (400 for any other). `PUT {"service", "path",
+  "content"}` adds one or replaces the one at that place and answers with the list; `DELETE
+  ?service=<name>&path=<path>` removes one; both need `admin`. `GET` (`read`) lists `service`, `path`
+  and `bytes`. The content is sealed like a variable and never returned or logged. At most 10 files,
+  64 KiB each and 256 KiB together, text only. `path` is absolute and follows the rules of
+  `spec.volumes` (nothing in `/proc`, `/sys`, `/dev`, `/etc`, `/run`, `/var/run`; no `:`) and has no
+  `$`. A file for a service the text does not have, or on top of one of its mounts, fails the release.
+  Changes run at the next deploy. A restart, stop and start, a recovery and a rollback use the files
+  of the release they run.
 - `spec.health.retries` (0 to 100, default 0 = only the timeout ends the wait) and
   `spec.health.start_period_secs` (0 to 600, default 0). The start period is added to
   `timeout_seconds`; probes that fail during it are not counted; a probe that succeeds in it makes

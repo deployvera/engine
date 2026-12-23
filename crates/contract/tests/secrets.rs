@@ -4,7 +4,7 @@
 //! in its own database because the conversion touches every row.
 
 use contract::model::{EnvScope, EnvVar};
-use contract::{notify, secret, shared, store};
+use contract::{files, notify, secret, shared, store};
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use tokio_postgres::Client;
@@ -19,7 +19,7 @@ fn var(key: &str) -> EnvVar {
     EnvVar { key: key.into(), value: PASSWORD.into(), scope: EnvScope::Both }
 }
 
-/// Every stored text of the three places, as one string.
+/// Every stored text of every place, as one string.
 async fn stored(client: &Client) -> String {
     client
         .query_one(
@@ -28,7 +28,8 @@ async fn stored(client: &Client) -> String {
                            (SELECT string_agg(git_token, ' ') FROM engine.release_credentials),
                            (SELECT string_agg(value, ' ') FROM engine.env_set_vars),
                            (SELECT string_agg(target || ' ' || extra, ' ')
-                            FROM engine.notify_channels))",
+                            FROM engine.notify_channels),
+                           (SELECT string_agg(content, ' ') FROM engine.service_files))",
             &[],
         )
         .await
@@ -49,6 +50,8 @@ async fn all_readable(client: &Client, compose: i64, build: i64) {
     assert_eq!(store::build_pairs(client, "app").await.unwrap(), pairs);
     assert_eq!(store::release_compose(client, compose).await.unwrap().unwrap(), pinned());
     assert_eq!(store::git_token(client, build).await.unwrap().as_deref(), Some(TOKEN));
+    let kept = files::contents(client, "app").await.unwrap();
+    assert!(kept.len() == 1 && kept[0].content == PASSWORD);
     let (images, checkouts) = store::compose_to_keep(client, 2).await.unwrap();
     assert!(images.contains("engine/app-web:1") && checkouts.len() == 1, "cleanup needs no key");
 }
@@ -77,6 +80,12 @@ async fn without_a_key(client: &mut Client) {
     assert!(shared::create(client, "set").await.unwrap());
     assert!(shared::set_var(client, "set", &var("SHARED")).await.unwrap());
     shared::attach(client, "b", "set", true).await.unwrap();
+    let file = files::ServiceFile {
+        service: "web".into(),
+        path: "/app/config.yml".into(),
+        content: PASSWORD.into(),
+    };
+    files::put(client, "app", &file).await.unwrap();
     let secrets = notify::Secrets {
         kind: "webhook".into(),
         target: format!("https://example.com/{TOKEN}"),
@@ -85,7 +94,7 @@ async fn without_a_key(client: &mut Client) {
     notify::create(client, "team", &secrets, &[]).await.unwrap().unwrap();
     all_readable(client, compose, build).await;
     let text = stored(client).await;
-    assert_eq!((text.matches(PASSWORD).count(), text.matches(TOKEN).count()), (5, 2));
+    assert_eq!((text.matches(PASSWORD).count(), text.matches(TOKEN).count()), (6, 2));
     assert!(secret::convert(client, true).await.unwrap_err().contains("is not set"));
 }
 
@@ -95,7 +104,7 @@ async fn with_a_key(client: &mut Client) {
     let (compose, build): (i64, i64) = (ids[0].get(0), ids[1].get(0));
     // Clear rows stay readable; the step encrypts them once, and once only.
     all_readable(client, compose, build).await;
-    assert_eq!(secret::convert(client, true).await.unwrap(), 7);
+    assert_eq!(secret::convert(client, true).await.unwrap(), 8);
     assert_eq!(store::env_pairs(client, "b").await.unwrap(), [("SHARED".into(), PASSWORD.into())]);
     let channel = notify::list(client).await.unwrap()[0].id;
     assert_eq!(notify::secrets(client, channel).await.unwrap().unwrap().extra, PASSWORD);
@@ -124,10 +133,10 @@ async fn with_a_key(client: &mut Client) {
         assert!(store::remove_env_var(client, workload, key).await.unwrap());
     }
 
-    assert_eq!(secret::convert(client, false).await.unwrap(), 7);
+    assert_eq!(secret::convert(client, false).await.unwrap(), 8);
     assert_eq!(secret::convert(client, false).await.unwrap(), 0);
     let text = stored(client).await;
-    assert_eq!((text.matches(PASSWORD).count(), text.matches(TOKEN).count()), (5, 2));
+    assert_eq!((text.matches(PASSWORD).count(), text.matches(TOKEN).count()), (6, 2));
     all_readable(client, compose, build).await;
 
     client
@@ -136,6 +145,10 @@ async fn with_a_key(client: &mut Client) {
         .unwrap();
 
     // New writes of every kind are encrypted.
+    let file = files::contents(client, "app").await.unwrap().remove(0);
+    files::put(client, "app", &file).await.unwrap();
+    let listed = files::list(client, "app").await.unwrap();
+    assert_eq!(listed[0].bytes as usize, PASSWORD.len(), "the size is the clear text's");
     store::replace_env(client, "app", &[var("DB")]).await.unwrap();
     store::set_env_var(client, "app", &var("URL")).await.unwrap();
     store::set_release_compose(client, "app", compose, &pinned()).await.unwrap();
@@ -211,8 +224,8 @@ async fn secrets_are_encrypted_in_the_database_and_opened_by_the_store() {
     assert_eq!(step("encrypt-secrets", None).0, Some(1));
     assert_eq!(step("decrypt-secrets", Some(2)).0, Some(1));
     assert_eq!(step("no-such-step", Some(1)).0, Some(2));
-    assert_eq!(step("decrypt-secrets", Some(1)), (Some(0), "decrypted 5 value(s)\n".into()));
-    assert_eq!(step("encrypt-secrets", Some(1)), (Some(0), "encrypted 5 value(s)\n".into()));
+    assert_eq!(step("decrypt-secrets", Some(1)), (Some(0), "decrypted 6 value(s)\n".into()));
+    assert_eq!(step("encrypt-secrets", Some(1)), (Some(0), "encrypted 6 value(s)\n".into()));
 
     for n in [1, 2] {
         std::fs::remove_file(file(n)).unwrap();

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 //! Encryption of the secret values kept in the engine schema: environment variables, the pinned
-//! Compose file (it holds interpolated variables) and repository tokens. Only [`crate::store`]
-//! seals and opens them.
+//! Compose file (it holds interpolated variables), service files and repository tokens. Only this
+//! crate seals and opens them.
 //!
 //! The key is a file named by `ENGINE_SECRET_KEY_FILE` (32 random bytes, hex or base64). Without
 //! it values are written in clear text; clear rows stay readable with it. A stored value is
@@ -159,7 +159,7 @@ pub(crate) fn open(workload: &str, name: &str, stored: &str) -> Result<String, S
 
 /// Every place a sealed value is stored: how to read (workload, name, stored text, row address)
 /// and how to write it back, encrypted and in clear text.
-const PLACES: [(&str, &str, &str); 6] = [
+const PLACES: [(&str, &str, &str); 7] = [
     (
         "SELECT workload_id, key, value, ctid::text FROM engine.workload_env",
         "UPDATE engine.workload_env SET value = $1 WHERE ctid = $2::text::tid",
@@ -194,6 +194,12 @@ const PLACES: [(&str, &str, &str); 6] = [
         "UPDATE engine.notify_channels SET extra = $1 WHERE ctid = $2::text::tid",
         "UPDATE engine.notify_channels SET extra = $1 WHERE ctid = $2::text::tid",
     ),
+    (
+        "SELECT workload_id, 'file:' || service || ':' || path, content, ctid::text
+         FROM engine.service_files",
+        "UPDATE engine.service_files SET content = $1 WHERE ctid = $2::text::tid",
+        "UPDATE engine.service_files SET content = $1 WHERE ctid = $2::text::tid",
+    ),
 ];
 
 /// Encrypts every clear value (`encrypt`), or brings every encrypted one back to clear text, in
@@ -207,7 +213,7 @@ pub async fn convert(client: &mut Client, encrypt: bool) -> Result<u64, String> 
     transaction
         .batch_execute(
             "LOCK TABLE engine.workload_env, engine.releases, engine.release_credentials,
-                 engine.env_set_vars, engine.notify_channels
+                 engine.env_set_vars, engine.notify_channels, engine.service_files
              IN SHARE ROW EXCLUSIVE MODE",
         )
         .await

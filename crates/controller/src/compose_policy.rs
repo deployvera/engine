@@ -13,7 +13,7 @@
 //! `src/compose.rs` (MIT) and the check catalogue of gotempsh/temps
 //! `docs/features/compose-security-policies.md` (Apache-2.0).
 
-use contract::model::{is_engine_image, valid_service_name};
+use contract::model::{is_engine_image, valid_service_name, within};
 use serde_json::{Map, Value, json};
 
 /// Capabilities every service keeps; everything else is dropped.
@@ -48,6 +48,42 @@ pub struct Policy<'a> {
     /// Memory of a service that asks for none and has no workload limit to share.
     pub default_memory_mb: u64,
     pub pids_limit: i64,
+    /// The file is a text stored in the engine: there is no repository, so builds and bind mounts
+    /// (whose data would be lost with the release's directory) are refused as well.
+    pub stored_text: bool,
+}
+
+/// An operator's file, written by the controller at `source` on this host.
+pub struct FileMount {
+    pub service: String,
+    pub target: String,
+    pub source: String,
+}
+
+/// Mounts the files read-only into their services of an accepted (sanitized) file. The host side
+/// is always a path the controller made up; the caller's part is only the path in the container,
+/// which `contract::files::check` judged.
+pub fn mount_files(file: &mut Value, mounts: &[FileMount]) -> Result<(), String> {
+    for mount in mounts {
+        let FileMount { service, target, source } = mount;
+        let Some(service) = file["services"].get_mut(service).and_then(Value::as_object_mut) else {
+            return Err(format!("file {target}: the Compose file has no service {service}"));
+        };
+        let list = service.entry("volumes").or_insert_with(|| json!([]));
+        let list = list.as_array_mut().ok_or("volumes is not a list")?;
+        if let Some(other) = list
+            .iter()
+            .filter_map(|other| other["target"].as_str())
+            .find(|other| within(other.trim_end_matches('/'), target))
+        {
+            return Err(format!("file {target}: the service already mounts {other}"));
+        }
+        list.push(json!({
+            "type": "bind", "source": source, "target": target, "read_only": true,
+            "bind": { "create_host_path": false },
+        }));
+    }
+    Ok(())
 }
 
 /// A service to build from the repository (the engine builds it, Compose never does).
@@ -368,6 +404,9 @@ fn check_service(
                     by this engine (engine/...) and local ids are refused",
                 ),
             },
+            "build" if ctx.policy.stored_text => {
+                ctx.refuse(errors, key, "a stored Compose text has no repository: name an image");
+            }
             "build" => build_spec = check_build(ctx, value, errors),
             "environment" => {
                 if let Some(env) = check_environment(ctx, value, errors) {
@@ -651,6 +690,11 @@ fn check_mount(ctx: &ServiceCtx, mount: &Value) -> Result<Value, String> {
     };
     let source = object.get("source").and_then(Value::as_str);
     match kind {
+        "bind" if ctx.policy.stored_text => {
+            return Err("a stored Compose text has no repository to mount from: use a named \
+                        volume, or a file of the workload"
+                .into());
+        }
         "bind" => {
             sub("bind", &["create_host_path"])?;
             let relative = inside(ctx.policy.mount_root, source.unwrap_or_default())
@@ -667,7 +711,7 @@ fn check_mount(ctx: &ServiceCtx, mount: &Value) -> Result<Value, String> {
         }
         _ => {
             sub("tmpfs", &["size", "mode"])?;
-            let size = object["tmpfs"].get("size").and_then(Value::as_u64);
+            let size = object.get("tmpfs").and_then(|options| options["size"].as_u64());
             if size.is_some_and(|size| size > MAX_TMPFS_BYTES) {
                 return Err("tmpfs size is capped at 256 MiB".into());
             }

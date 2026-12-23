@@ -14,7 +14,7 @@ use tokio_postgres::Client;
 
 const DEFAULT_LIMIT: i64 = 20;
 const MAX_LIMIT: i64 = 100;
-const MAX_ENV_VARS: usize = 256;
+pub(crate) const MAX_ENV_VARS: usize = 256;
 const MAX_ENV_VALUE: usize = 16 * 1024;
 
 #[derive(Debug, Deserialize)]

@@ -159,6 +159,16 @@ bookkeeping never wakes it. `NOTIFY` is lossy by nature, so the controller also 
 `env_pairs` and `build_pairs` merge a workload's own variables with those of its sets: an own name
 wins, then the set that comes first by name.
 
+## Files of stored Compose texts (contract 25)
+
+`service_files` (`workload_id`, `service`, `path`, `content`, `bytes`) is written by the API and read
+by the controller when it builds a release: files the operator mounts read-only into the services of
+a workload with `spec.compose.text`. `content` is sealed like `workload_env.value`; `bytes` is the
+size of the clear text. The rows go with the workload. `releases.compose` has one more field for
+these workloads, `text`: what the release was built from. The table is additive, but a binary of
+version 24 cannot read a workload whose spec has `compose.text`, so create the first one after the
+controller and the API are both updated. Rollback notes are in the header of `0025_service_files.sql`.
+
 ## Deploying (contract 2)
 
 A workload has a `source` (a git repository, or an image) and a `spec` (health check, limits,
@@ -244,7 +254,7 @@ you change a workload's spec. For a static setup, write `engine.routes` directly
 - Within version 1, changes are additive. Removing or repurposing a column needs a new major
   version of the contract and a migration period where both are supported.
 - `spec` carries references to secrets, never values. The values are in `workload_env.value`,
-  `releases.compose` (its `file`) and `release_credentials.git_token`. With `ENGINE_SECRET_KEY_FILE`
+  `service_files.content`, `releases.compose` (its `file`) and `release_credentials.git_token`. With `ENGINE_SECRET_KEY_FILE`
   set they are stored as `engine-sealed:v1:<key id>:<base64>`, without it in clear text. The columns
   and the schema version are the same in both cases. Read and write them through `contract::store`;
   a binary older than this format hands the encrypted text on as if it were the value, so run

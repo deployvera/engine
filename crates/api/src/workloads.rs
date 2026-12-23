@@ -2,7 +2,7 @@
 //! Workload CRUD and the validation of what clients send.
 
 use crate::AppState;
-use crate::access::{Actor, RUNTIME_PREFIX, RuntimeOnly, SHADOW_PREFIX};
+use crate::access::{Actor, RUNTIME_PREFIX, RuntimeOnly, SHADOW_PREFIX, Scope};
 use crate::admission::Footprint;
 use crate::error::ApiError;
 use axum::extract::{Path, State};
@@ -265,8 +265,19 @@ fn compose_hosts(spec: &Spec) -> Vec<String> {
     spec.compose.as_ref().map(|compose| compose.hosts()).unwrap_or_default()
 }
 
-/// A Compose workload runs a git repository's file and is routed only through `spec.compose`:
-/// its own `hosts` and `port` stay empty. Route hosts are normalised like `hosts`.
+/// A Compose text stored in the engine and its files are the operator's: whoever changes the spec
+/// or the source of such a workload, or makes one, needs `admin`. Runtime tokens never have it.
+fn check_text_scope(actor: &Actor, specs: [Option<&Spec>; 2]) -> Result<(), ApiError> {
+    if specs.into_iter().flatten().any(|spec| spec.compose_text().is_some())
+        && !actor.allows(Scope::Admin)
+    {
+        return Err(ApiError::forbidden(Scope::Admin.name()));
+    }
+    Ok(())
+}
+
+/// A Compose workload runs a git repository's file, or the text in its spec and then has no
+/// source. It is routed only through `spec.compose`: its own `hosts` and `port` stay empty. Route hosts are normalised like `hosts`.
 fn check_compose(
     spec: &mut Spec,
     source: Option<&Source>,
@@ -274,8 +285,18 @@ fn check_compose(
     port: Option<i32>,
 ) -> Result<(), ApiError> {
     let Some(compose) = spec.compose.as_mut() else { return Ok(()) };
-    if !matches!(source, Some(Source::Git { .. })) {
-        return Err(ApiError::bad_request("a Compose workload needs a git source"));
+    match (compose.text.is_some(), source) {
+        (true, None) | (false, Some(Source::Git { .. })) => {}
+        (true, Some(_)) => {
+            return Err(ApiError::bad_request(
+                "a workload with spec.compose.text has no source; create a new workload for it",
+            ));
+        }
+        (false, _) => {
+            return Err(ApiError::bad_request(
+                "a Compose workload needs a git source or spec.compose.text",
+            ));
+        }
     }
     if !hosts.is_empty() || port.is_some() {
         return Err(ApiError::bad_request(
@@ -442,6 +463,7 @@ pub async fn create(
     if actor.is_shadow() {
         check_shadow_create(&body)?;
     }
+    check_text_scope(&actor, [Some(&body.spec), None])?;
     if !valid_workload_id(&body.id) {
         return Err(ApiError::bad_request(
             "id must be 1-40 characters: lowercase letters, digits and hyphens, not starting or ending with a hyphen",
@@ -538,6 +560,7 @@ pub async fn update(
     if body.spec.is_some() || body.source.is_some() || hosts.is_some() || body.port.is_some() {
         // A change to one of these must leave the whole workload consistent.
         let current = load(&client, &id).await?;
+        check_text_scope(&actor, [body.spec.as_ref(), Some(&current.spec)])?;
         let mut spec = body.spec.clone().unwrap_or_else(|| current.spec.clone());
         if spec.database != current.spec.database {
             return Err(ApiError::conflict(
