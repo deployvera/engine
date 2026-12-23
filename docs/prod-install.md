@@ -598,7 +598,7 @@ sed -i '/^ENGINE_SECRET_KEY_FILE=/d' /etc/engine/engine.env
 systemctl start engine-controller engine-api
 ```
 
-**23. Runtime logs in the admin UI (optional)** ([admin-ui.md](admin-ui.md#çalışma-kaydı-runtime-logs)).
+**22. Runtime logs in the admin UI (optional)** ([admin-ui.md](admin-ui.md#çalışma-kaydı-runtime-logs)).
 Needs the platform's log collector (`/usr/local/lib/deployvera/app_logs.py`, `python3`, its rclone
 settings for old days). Copy `ops/app-logs/` of the engine's repository to
 `/root/engine-install/app-logs/`, then as root:

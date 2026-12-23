@@ -492,7 +492,7 @@ journal. `tail` is the newest 1000 lines or 512 KB of a day over all containers,
 of the files; a sealed `.gz` part has no end to seek to and is streamed once with only those lines
 held. The API takes at most 2 MB per answer, 2 at a time, and gives up after 30 s.
 `ENGINE_APP_LOGS_SOCKET` unset: the tab says the feature is off
-([prod-install.md](prod-install.md), step 23).
+([prod-install.md](prod-install.md), step 22).
 
 - **Who:** the `admin` scope, like build logs. The resource must be one the inventory, the copy or
   the engine knows. Keys are the Coolify uuid or the engine id `dv-<12 hex>`; other engine ids are
