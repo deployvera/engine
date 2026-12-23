@@ -591,6 +591,17 @@ pub struct Spec {
     /// Managed databases this workload can reach; it reaches no other.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub databases: Vec<DatabaseLink>,
+    /// The systemd slice the containers run in: the shared limits of one customer service
+    /// ([`valid_cgroup_parent`]). The platform makes the slice; unset is Docker's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cgroup_parent: Option<String>,
+}
+
+/// `deployvera-dv<32 lowercase hex digits>.slice` and nothing else: no path, no other slice.
+pub fn valid_cgroup_parent(slice: &str) -> bool {
+    slice.strip_prefix("deployvera-dv").and_then(|rest| rest.strip_suffix(".slice")).is_some_and(
+        |id| id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+    )
 }
 
 pub const MAX_DATABASE_LINKS: usize = 8;
@@ -627,6 +638,7 @@ impl Default for Spec {
             post_deploy: None,
             database: None,
             databases: Vec::new(),
+            cgroup_parent: None,
         }
     }
 }
@@ -785,6 +797,9 @@ impl Spec {
         }
         if self.build.cpus.is_some_and(|cpus| !(MIN_BUILD_CPUS..=MAX_CPUS).contains(&cpus)) {
             return Err(format!("build.cpus must be between {MIN_BUILD_CPUS} and {MAX_CPUS}"));
+        }
+        if self.cgroup_parent.as_deref().is_some_and(|slice| !valid_cgroup_parent(slice)) {
+            return Err("cgroup_parent must be deployvera-dv<32 lowercase hex digits>.slice".into());
         }
         self.edge.validate()?;
         if self.drain_seconds > 300 {
@@ -1430,6 +1445,32 @@ mod tests {
         assert_eq!(EnvScope::parse("both"), Some(EnvScope::Both));
         assert_eq!(EnvScope::parse("secret"), None);
         assert!(EnvScope::Build.at_build() && !EnvScope::Runtime.at_build());
+    }
+
+    #[test]
+    fn cgroup_parent_is_one_exact_name() {
+        assert!(serde_json::to_value(Spec::default()).unwrap().get("cgroup_parent").is_none());
+        let id = "0123456789abcdef0123456789abcdef";
+        let check = |slice: String| {
+            Spec { cgroup_parent: Some(slice), ..Spec::default() }.validate().is_ok()
+        };
+        assert!(check(format!("deployvera-dv{id}.slice")));
+        for bad in [
+            String::new(),
+            "system.slice".into(),
+            "deployvera.slice".into(),
+            format!("deployvera-dv{}.slice", &id[1..]),
+            format!("deployvera-dv{id}0.slice"),
+            format!("deployvera-dv{}.slice", id.to_uppercase()),
+            format!("deployvera-dv{id}-x.slice"),
+            format!("/deployvera-dv{id}.slice"),
+            format!("deployvera.slice/deployvera-dv{id}.slice"),
+            format!("deployvera-dv{id}.slice\n"),
+            format!("deployvera-dv{id}"),
+            format!("dv{id}.slice"),
+        ] {
+            assert!(!check(bad.clone()), "{bad:?}");
+        }
     }
 
     #[test]

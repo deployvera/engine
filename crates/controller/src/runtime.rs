@@ -4,6 +4,7 @@
 //! The trait exists so the swap logic can be tested without Docker and so a remote node (an agent
 //! command instead of a local socket) can implement it later.
 
+use crate::pool;
 use crate::work::log_tail;
 use bollard::Docker;
 use bollard::container::LogOutput;
@@ -14,7 +15,7 @@ use bollard::models::{
     ContainerSummaryStateEnum, EndpointSettings, ExecConfig, HostConfig, HostConfigLogConfig, Ipam,
     IpamConfig, Mount, MountType, NetworkConnectRequest, NetworkCreateRequest,
     NetworkDisconnectRequest, PortBinding, RestartPolicy, RestartPolicyNameEnum,
-    VolumeCreateRequest,
+    SystemInfoCgroupDriverEnum, VolumeCreateRequest,
 };
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectContainerOptions,
@@ -26,9 +27,11 @@ use bollard::query_parameters::{
 use contract::model::{ClientIpMode, VOLUME_PREFIX, is_engine_image, within};
 use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::OnceCell;
 
 // Marks containers the engine created; everything else on the host is left alone.
 pub use contract::{LABEL_COMPOSE, LABEL_MANAGED, LABEL_RELEASE, LABEL_UID, LABEL_WORKLOAD};
@@ -108,6 +111,8 @@ pub struct ContainerSpec {
     pub publish: bool,
     /// Link networks to join, where the container answers as its workload id. They must exist.
     pub networks: Vec<String>,
+    /// The resource pool the container runs in ([`crate::pool`]).
+    pub cgroup_parent: Option<String>,
 }
 
 /// A container of a Compose workload's project. These are not [`Instance`]s: they carry no
@@ -188,6 +193,11 @@ pub trait Runtime {
     /// volumes that no volume of the spec covers (what is written there does not survive).
     async fn prepare(&self, _spec: &ContainerSpec) -> Result<Vec<String>, String> {
         Ok(Vec::new())
+    }
+    /// Is the resource pool here, with its limits ([`crate::pool::check`])? [`Runtime::prepare`],
+    /// [`Runtime::start`] and [`Runtime::resume`] ask this themselves.
+    async fn check_pool(&self, _slice: &str) -> Result<(), String> {
+        Ok(())
     }
     /// Names of the volumes labelled with this workload. Nothing in the engine removes them.
     async fn volumes_of(&self, _workload: &str) -> Result<Vec<String>, String> {
@@ -369,6 +379,9 @@ pub struct DockerRuntime {
     docker: Docker,
     http: reqwest::Client,
     hardening: Hardening,
+    cgroup_root: PathBuf,
+    /// Asked once: changing it takes a new daemon configuration.
+    systemd_cgroups: OnceCell<bool>,
 }
 
 /// Images the engine built (`engine/...`) and local image ids exist only on this host. When one is
@@ -400,7 +413,13 @@ impl DockerRuntime {
             .pool_max_idle_per_host(0)
             .build()
             .map_err(|error| error.to_string())?;
-        Ok(Self { docker, http, hardening })
+        let cgroup_root = pool::CGROUP_ROOT.into();
+        Ok(Self { docker, http, hardening, cgroup_root, systemd_cgroups: OnceCell::new() })
+    }
+
+    /// Reads the limits of resource pools below another directory (tests).
+    pub fn with_cgroup_root(self, root: &Path) -> Self {
+        Self { cgroup_root: root.to_owned(), ..self }
     }
 
     /// Creates the shared network if it is not there yet (a race with another creator is fine).
@@ -630,6 +649,9 @@ fn published_of(info: &ContainerInspectResponse) -> (Option<u16>, Option<String>
 
 impl Runtime for DockerRuntime {
     async fn prepare(&self, spec: &ContainerSpec) -> Result<Vec<String>, String> {
+        if let Some(slice) = &spec.cgroup_parent {
+            self.check_pool(slice).await?;
+        }
         self.ensure_image(&spec.image).await?;
         self.ensure_network().await?;
         for (name, _) in &spec.volumes {
@@ -651,6 +673,20 @@ impl Runtime for DockerRuntime {
                 !spec.volumes.iter().any(|(_, path)| within(dir, path))
             })
             .collect())
+    }
+
+    async fn check_pool(&self, slice: &str) -> Result<(), String> {
+        let systemd = self
+            .systemd_cgroups
+            .get_or_try_init(|| async {
+                let info = self.docker.info().await.map_err(describe)?;
+                Ok::<_, String>(info.cgroup_driver == Some(SystemInfoCgroupDriverEnum::SYSTEMD))
+            })
+            .await?;
+        if !systemd {
+            return Err("a resource pool needs Docker's systemd cgroup driver".into());
+        }
+        pool::check(&self.cgroup_root, slice)
     }
 
     async fn volumes_of(&self, workload: &str) -> Result<Vec<String>, String> {
@@ -707,6 +743,9 @@ impl Runtime for DockerRuntime {
                 nano_cpus: spec.nano_cpus,
                 shm_size: spec.shm_bytes,
                 pids_limit: Some(self.hardening.pids_limit),
+                cgroup_parent: spec.cgroup_parent.clone(),
+                // Reaps orphaned processes, which would otherwise fill the process limit.
+                init: Some(true),
                 network_mode: Some(NETWORK.into()),
                 mounts: (!mounts.is_empty()).then_some(mounts),
                 cap_drop: Some(vec!["ALL".into()]),
@@ -784,6 +823,11 @@ impl Runtime for DockerRuntime {
             .inspect_container(&instance.id, None::<InspectContainerOptions>)
             .await
             .map_err(describe)?;
+        // The pool the container was made for: Docker would start it without limits if it is gone.
+        let pool = info.host_config.and_then(|config| config.cgroup_parent);
+        if let Some(slice) = pool.filter(|slice| !slice.is_empty()) {
+            self.check_pool(&slice).await?;
+        }
         for mount in info.mounts.unwrap_or_default() {
             if let Some(name) = mount.name.filter(|name| name.starts_with(VOLUME_PREFIX)) {
                 self.ensure_unused(&name, &instance.id).await?;

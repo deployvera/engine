@@ -208,6 +208,9 @@ fn general(can: Can, w: &Workload) -> String {
         ("İşlemci", spec.limits.cpus.map_or_else(none, |cpus| format!("{cpus} çekirdek"))),
         ("Kopya sayısı", w.replicas.to_string()),
     ];
+    if let Some(slice) = &spec.cgroup_parent {
+        limits.push(("Ortak kaynak havuzu", mono(slice)));
+    }
     if let Some(node) = &w.node_id {
         limits.push(("Sunucu", esc(node)));
     }
@@ -507,6 +510,16 @@ mod tests {
         assert!(draw(deploy_only, "app", &env, Tab::General).contains("/actions/restart"));
         assert!(!draw(deploy_only, "app", &env, Tab::Danger).contains("/actions/delete"));
         assert!(!draw(deploy_only, "app", &env, Tab::Environment).contains("/env/"));
+    }
+
+    #[test]
+    fn the_overview_names_the_resource_pool() {
+        let mut app = workload("app");
+        let slice = "deployvera-dv0123456789abcdef0123456789abcdef.slice";
+        let page = |app: &Workload| workload_page("tok", ALL, app, &[], &[], "", Tab::General, 0);
+        assert!(!page(&app).contains("Ortak kaynak havuzu"));
+        app.spec.cgroup_parent = Some(slice.into());
+        assert!(page(&app).contains("Ortak kaynak havuzu") && page(&app).contains(slice));
     }
 
     #[test]

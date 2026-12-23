@@ -813,6 +813,7 @@ async fn deploy_phase<R: Runtime>(
             shm_bytes: database.map(|_| DATABASE_SHM_BYTES),
             publish: database.is_none(),
             networks,
+            cgroup_parent: workload.spec.cgroup_parent.clone(),
         },
         probe: Probe::of(&workload.spec),
         secrets,
@@ -1062,6 +1063,10 @@ async fn converge<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &str) -> Result<(),
         let upstreams = plan::desired_upstreams(&view, &instances);
         if !plan::served(&view, &instances) {
             if view.latest_release.as_deref() == Some("live") && !workload.image.is_empty() {
+                // Checked here, so that a missing pool is tried again: a failed release is not.
+                if let Some(slice) = &workload.spec.cgroup_parent {
+                    ctx.runtime.check_pool(slice).await?;
+                }
                 eprintln!("{workload_id}: the container is gone, redeploying the live image");
                 store::enqueue_image(client, workload_id, &workload.image, "recovery")
                     .await

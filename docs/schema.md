@@ -112,7 +112,9 @@ notes are in the header of `0018_scheduled_tasks.sql`.
 `spec.install_command`, `spec.build_command` and `spec.start_command` need no column either, but
 older binaries cannot read a workload that uses any of them (`spec` refuses unknown fields; unset
 fields are not written). Set them only after every component is updated, and remove them before
-going back to an older version.
+going back to an older version. The same goes for `spec.cgroup_parent`; this removes it everywhere:
+`UPDATE engine.workloads SET spec = spec - 'cgroup_parent' WHERE spec ? 'cgroup_parent'`. Backups keep
+the spec of their database, so an older binary cannot restore a backup that was made with the field.
 
 **Contract 20** (the admin UI's copy of Coolify, see [admin-ui.md](admin-ui.md)) is additive: the
 table `engine.admin_copy`. Older binaries ignore it. Migrate before starting the new API. Rollback
@@ -199,6 +201,8 @@ Every container the controller starts gets the same hardening: all capabilities 
 memory limit (512 MiB unless `spec.limits.memory_mb` says otherwise; no swap); logs kept by Docker's
 `local` driver at three files of 10 MB at most; and the shared `engine` bridge network, on which
 containers cannot talk to each other (the edge reaches them through a port published on loopback).
+Docker's init is process 1, so orphaned processes are reaped. `spec.cgroup_parent` puts the containers
+of one customer service under a shared limit as well ([management-api.md](management-api.md)).
 Two optional `spec` fields tighten it further: `read_only` (read-only root file system with a 64 MB
 in-memory `/tmp`) and `user` (numeric `uid` or `uid:gid`; unset keeps the image's user).
 

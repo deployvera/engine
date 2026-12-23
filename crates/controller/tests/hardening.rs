@@ -47,6 +47,7 @@ fn spec(name: &str, read_only: bool, user: Option<&str>) -> ContainerSpec {
         shm_bytes: None,
         publish: true,
         networks: Vec::new(),
+        cgroup_parent: None,
     }
 }
 
@@ -163,6 +164,52 @@ async fn containers_start_locked_down_and_cannot_reach_each_other() {
     for container in [&a, &b, &c] {
         runtime.stop(&container.id, std::time::Duration::ZERO).await.unwrap();
     }
+}
+
+/// `spec.cgroup_parent`: refused while the limits cannot be read back, and otherwise what Docker
+/// gets. The limits are files of the test's own; the slice Docker then makes on the host has none.
+#[tokio::test]
+async fn a_container_starts_only_in_a_pool_that_has_limits() {
+    if std::env::var("DOCKER_TESTS").is_err() {
+        eprintln!("DOCKER_TESTS not set, skipped");
+        return;
+    }
+    build_image();
+    let root = tempfile::tempdir().unwrap();
+    let runtime = DockerRuntime::connect().unwrap().with_cgroup_root(root.path());
+    let slice = "deployvera-dv0123456789abcdef0123456789abcdef.slice";
+    let mut wanted = spec("harden-pool", false, None);
+    let outside = runtime.start(&wanted).await.unwrap();
+    let init = inspect(&outside.id, "{{.HostConfig.Init}}");
+    runtime.stop(&outside.id, std::time::Duration::ZERO).await.unwrap();
+    assert_eq!(init, "true");
+
+    wanted.cgroup_parent = Some(slice.into());
+    assert!(runtime.start(&wanted).await.is_err(), "started without a pool");
+    let filter = format!("name={}", wanted.name);
+    assert_eq!(docker(&["ps", "-aq", "--filter", &filter]).1, "");
+
+    let dir = root.path().join("deployvera.slice").join(slice);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("memory.max"), "1073741824\n").unwrap();
+    std::fs::write(dir.join("cpu.max"), "100000 100000\n").unwrap();
+    if docker(&["info", "-f", "{{.CgroupDriver}}"]).1 != "systemd" {
+        let error = runtime.start(&wanted).await.unwrap_err();
+        assert!(error.contains("systemd"), "{error}");
+        return;
+    }
+    let inside = runtime.start(&wanted).await.unwrap();
+    let parent = inspect(&inside.id, "{{.HostConfig.CgroupParent}}");
+    // Kept, then started again: its pool is looked at again.
+    runtime.halt(&inside.id, std::time::Duration::ZERO).await.unwrap();
+    std::fs::write(dir.join("memory.max"), "max\n").unwrap();
+    let refused = runtime.resume(&inside).await;
+    std::fs::write(dir.join("memory.max"), "1073741824\n").unwrap();
+    let resumed = runtime.resume(&inside).await;
+    runtime.stop(&inside.id, std::time::Duration::ZERO).await.unwrap();
+    assert_eq!(parent, slice);
+    assert!(refused.unwrap_err().contains("no memory limit"));
+    resumed.unwrap();
 }
 
 #[tokio::test]

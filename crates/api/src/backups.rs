@@ -114,12 +114,16 @@ pub async fn restore(
 ) -> Result<(StatusCode, Json<Restoring>), ApiError> {
     let gone = || ApiError::conflict("this backup has no file to restore: it failed or is removed");
     let client = app.pool.get().await?;
-    let (found, spec) = backups::backup(&client, &id, backup)
+    let (found, mut spec) = backups::backup(&client, &id, backup)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("{id} has no backup {backup}")))?;
     let image = spec.database.as_ref().map(|database| database.image()).ok_or_else(gone)?;
     if found.status != "succeeded" || found.removed_at.is_some() {
         return Err(gone());
+    }
+    // The pool is where the source runs today, not where it ran when the backup was made.
+    if let Some(source) = store::get_workload(&client, &id).await? {
+        spec.cgroup_parent = source.spec.cgroup_parent;
     }
     let new = serde_json::from_value(json!({ "id": body.id, "spec": spec }))
         .map_err(ApiError::internal)?;

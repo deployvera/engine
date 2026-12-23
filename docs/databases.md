@@ -33,7 +33,7 @@ its configuration from stdin, through the image's entrypoint so that the bundled
 the password is in no process argument. The health check is TCP for Postgres because the server the
 image starts for `initdb` listens on the socket only.
 
-- **Set by the client:** id, limits, `password` (optional, write-only, 16 to 128 letters, digits,
+- **Set by the client:** id, limits, `cgroup_parent`, `password` (optional, write-only, 16 to 128 letters, digits,
   `-_.~`; generated when left out).
 - **Refused (400):** hosts, another port or source, `strategy`, `compose`, `edge`,
   `client_ip_mode: transparent`, `read_only`, other `user` or `volumes`.
@@ -132,7 +132,8 @@ does not make `healthy` false. A schedule rarer than about once a month is not c
 `POST /v1/workloads/shop-db/backups/12/restore` with `{"id": "shop-db-2"}`:
 
 1. The engine creates the database `shop-db-2` with the engine, version and limits of the backed up
-   one and a new password, and deploys it. An id that is taken is refused, so nothing is overwritten.
+   one and a new password, and deploys it, in the resource pool that `shop-db` has now (when it is
+   deleted: the one it had at the backup). An id that is taken is refused, so nothing is overwritten.
 2. When it is live, the controller compares the file with the recorded size and sha256, checks that
    the new database is empty, has its tools read the file, and loads it. Redis and Valkey get the
    dump as the base of their append-only file and are restarted once.

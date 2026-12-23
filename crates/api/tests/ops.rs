@@ -765,9 +765,16 @@ async fn backups_are_run_restored_and_linked_through_the_api_and_the_page() {
     assert_eq!(env.call("POST", &restore(&json!(999_999_999)), into(&new)).await.0, 404);
     let elsewhere = format!("/v1/workloads/{app}/backups/{}/restore", asked["id"]);
     assert_eq!(env.call("POST", &elsewhere, into(&new)).await.0, 404, "another's backup");
+    // The copy runs in the pool the source has now, which it did not have when it was backed up.
+    let pool = "deployvera-dv0123456789abcdef0123456789abcdef.slice";
+    let set =
+        "UPDATE engine.workloads SET spec = spec || jsonb_build_object('cgroup_parent', $2::text)
+               WHERE id = $1";
+    db.execute(set, &[&id, &pool]).await.unwrap();
     let (status, made) = env.call("POST", &good, into(&new)).await;
     assert_eq!(status, 202, "{made}");
     assert_eq!(made["workload"]["spec"]["database"], database["database"]);
+    assert_eq!(made["workload"]["spec"]["cgroup_parent"], pool);
     assert_eq!(made["restore"]["status"], "queued");
     let password = |id: String| async move {
         let pairs = contract::store::env_pairs(db, &id).await.unwrap();

@@ -47,6 +47,9 @@ impl<R: Runtime> Runtime for Watched<R> {
         let what = format!("docker preparation of {}", spec.name);
         watched(what, SLOW_CALL, self.0.prepare(spec)).await
     }
+    async fn check_pool(&self, slice: &str) -> Result<(), String> {
+        watched(format!("check of the pool {slice}"), SLOW_CALL, self.0.check_pool(slice)).await
+    }
     async fn volumes_of(&self, workload: &str) -> Result<Vec<String>, String> {
         watched("docker list of volumes", SLOW_CALL, self.0.volumes_of(workload)).await
     }
