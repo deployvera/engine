@@ -30,6 +30,8 @@ version are additive (new tables, new nullable or defaulted columns).
 | `engine.coolify_inventory` | One row: the last successful Coolify answer, allow-listed fields only (jsonb), and `taken_at` (contract 15) | API | API |
 | `engine.admin_copy` | The admin UI's copy of Coolify's resources, deployment history (with scrubbed build logs), backup runs, and the last traffic reports; allow-listed fields only, rows are never deleted (contract 20) | API | API |
 | `engine.traffic` | One row per workload and hour: request counts by status class, bytes, a latency histogram and at most 50 failing paths without queries (jsonb); no visitor address; rows older than 8 days are deleted; deleted with the workload (contract 30) | edge | API |
+| `engine.node_requests` | Unlogged: a question of the API that only the controller can answer (parts, one part's action, volumes, a registry login) and its answer; a row lives for seconds (contract 32) | API (asks), controller (answers) | controller, API |
+| `engine.registry_credentials` | Logins of private registries, one per host: user name, encrypted password, `for_customers` (contract 32) | API | controller |
 | `engine.compose_purge` | A request to delete the named volumes of a deleted Compose workload's project (`workload_id`, `requested_at`); without a row the volumes are kept (contract 13) | API | controller |
 | `engine.heartbeats` | One row per long-running component (`controller`, `edge`): when it last finished a pass and a few facts (contract 5) | controller, edge | API (`/v1/status`) |
 
@@ -275,14 +277,21 @@ when `spec -> 'edge'` changes. Migrate first. A binary from before this contract
 `spec.edge` that holds `maintenance`, `redirects` or `headers` (unknown fields are refused), and an
 older edge then does not serve those hosts at all: remove the rules before going back.
 
+Contract 32 adds the two tables above and `engine.scheduled_tasks.service` (the Compose service a task
+runs in). A task with an empty `cron` is a saved command. `engine_requests` is the channel of
+`node_requests`. Older binaries ignore all of it. Migrate first, then start the controller before the
+API: until then the new pages say that the controller did not answer. Rollback is in the header of
+the migration.
+
 ## Compatibility rules
 
 - A change is a new numbered SQL file; released files are never edited.
 - Within version 1, changes are additive. Removing or repurposing a column needs a new major
   version of the contract and a migration period where both are supported.
 - `spec` carries references to secrets, never values. The values are in `workload_env.value`,
-  `service_files.content`, `releases.compose` (its `file`), `release_credentials.git_token`, `git_access.secret` and
-  `push_deploy.secret` (the last two are never stored in clear text). With `ENGINE_SECRET_KEY_FILE`
+  `service_files.content`, `releases.compose` (its `file`), `release_credentials.git_token`, and
+  `git_access.secret`, `push_deploy.secret` and `registry_credentials.password` (the last three are
+  never stored in clear text). With `ENGINE_SECRET_KEY_FILE`
   set they are stored as `engine-sealed:v1:<key id>:<base64>`, without it in clear text. The columns
   and the schema version are the same in both cases. Read and write them through `contract::store`;
   a binary older than this format hands the encrypted text on as if it were the value, so run

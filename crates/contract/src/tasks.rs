@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
-//! Scheduled tasks of a workload, as a client sees them (contract 18). The controller claims the
+//! Scheduled tasks and saved commands of a workload, as a client sees them (contracts 18 and 32). A
+//! saved command is a task without a cron line: it runs only when somebody asks. The controller claims the
 //! ticks and runs the commands; its queries are in the controller crate.
 
 use crate::WORK_CHANNEL;
 use crate::cron::Cron;
-use crate::model::{check_command, default_command_timeout, valid_workload_id};
+use crate::model::{check_command, default_command_timeout, valid_service_name, valid_workload_id};
 use crate::store::Error;
 use serde::{Deserialize, Serialize};
 use tokio_postgres::{Client, Row};
 
-pub const MAX_TASKS_PER_WORKLOAD: i64 = 10;
+pub const MAX_TASKS_PER_WORKLOAD: i64 = 20;
 /// Runs kept per task; older finished ones are deleted.
 pub const RUNS_KEPT: i64 = 20;
 
@@ -21,12 +22,17 @@ fn enabled() -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskInput {
+    /// Five fields, UTC. Empty: it runs only by hand.
+    #[serde(default)]
     pub cron: String,
     pub command: String,
     #[serde(default = "default_command_timeout")]
     pub timeout_seconds: u64,
     #[serde(default = "enabled")]
     pub enabled: bool,
+    /// Compose workloads: the service whose container runs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -60,11 +66,33 @@ pub fn check(name: &str, input: &TaskInput) -> Result<(), String> {
                     starting or ending with a hyphen"
             .into());
     }
-    Cron::parse(&input.cron)?;
+    if !input.cron.is_empty() {
+        Cron::parse(&input.cron)?;
+    }
     check_command(&input.command, input.timeout_seconds)
 }
 
-const TASK_COLUMNS: &str = "name, cron, command, timeout_seconds, enabled";
+/// A Compose workload has several containers, so its task names one of its `services` (empty when
+/// it was never deployed: then only the form of the name is checked).
+pub fn check_service(
+    compose: bool,
+    services: &[String],
+    service: Option<&str>,
+) -> Result<(), String> {
+    match service {
+        None if compose => Err("a task of a Compose workload needs a service".into()),
+        Some(_) if !compose => Err("service only applies to Compose workloads".into()),
+        Some(name)
+            if !valid_service_name(name)
+                || !(services.is_empty() || services.iter().any(|s| s == name)) =>
+        {
+            Err("the Compose file has no such service".into())
+        }
+        _ => Ok(()),
+    }
+}
+
+const TASK_COLUMNS: &str = "name, cron, command, timeout_seconds, enabled, service";
 
 fn to_task(row: &Row) -> Task {
     Task {
@@ -74,6 +102,7 @@ fn to_task(row: &Row) -> Task {
             command: row.get("command"),
             timeout_seconds: row.get::<_, i32>("timeout_seconds").unsigned_abs().into(),
             enabled: row.get("enabled"),
+            service: row.get("service"),
         },
     }
 }
@@ -96,13 +125,14 @@ pub async fn put(
     let sql = format!(
         "WITH changed AS (
              INSERT INTO engine.scheduled_tasks
-                 (workload_id, name, cron, command, timeout_seconds, enabled)
-             SELECT $1::text, $2::text, $3::text, $4::text, $5::integer, $6::boolean
+                 (workload_id, name, cron, command, timeout_seconds, enabled, service)
+             SELECT $1::text, $2::text, $3::text, $4::text, $5::integer, $6::boolean, $8::text
              WHERE (SELECT count(*) FROM engine.scheduled_tasks
                     WHERE workload_id = $1 AND name <> $2) < $7
              ON CONFLICT (workload_id, name) DO UPDATE
                  SET cron = EXCLUDED.cron, command = EXCLUDED.command,
-                     timeout_seconds = EXCLUDED.timeout_seconds, enabled = EXCLUDED.enabled
+                     timeout_seconds = EXCLUDED.timeout_seconds, enabled = EXCLUDED.enabled,
+                     service = EXCLUDED.service
              RETURNING {TASK_COLUMNS})
          SELECT {TASK_COLUMNS}, pg_notify('{WORK_CHANNEL}', '') FROM changed"
     );
@@ -118,6 +148,7 @@ pub async fn put(
                 &timeout,
                 &input.enabled,
                 &MAX_TASKS_PER_WORKLOAD,
+                &input.service,
             ],
         )
         .await?;

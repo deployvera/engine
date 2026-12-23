@@ -16,7 +16,9 @@ mod git;
 pub mod hooks;
 mod lifecycle;
 mod logs;
+mod node;
 pub mod notify;
+mod registries;
 mod releases;
 mod shadow;
 mod status;
@@ -144,6 +146,15 @@ pub fn router(state: AppState) -> Router {
             get(releases::env_keys).put(releases::env_replace).patch(releases::env_change),
         )
         .route("/v1/workloads/{id}/files", get(files::list).put(files::put).delete(files::remove))
+        .route("/v1/workloads/{id}/files/content", get(files::content))
+        .route("/v1/workloads/{id}/parts", get(node::parts))
+        .route("/v1/workloads/{id}/parts/{service}/{action}", post(node::act))
+        .route("/v1/workloads/{id}/volumes", get(node::volumes))
+        .route("/v1/workloads/{id}/volumes/{volume}/files", get(node::volume_files))
+        .route("/v1/workloads/{id}/volumes/{volume}/file", get(node::volume_file))
+        .route("/v1/registries", get(registries::list))
+        .route("/v1/registries/{host}", put(registries::put).delete(registries::remove))
+        .route("/v1/registries/{host}/test", post(registries::test))
         .route("/v1/workloads/{id}/logs", get(logs::container_logs))
         .route("/v1/workloads/{id}/tasks", get(tasks::list))
         .route("/v1/workloads/{id}/tasks/{name}", put(tasks::put).delete(tasks::remove))

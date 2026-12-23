@@ -563,6 +563,7 @@ async fn build<R: Runtime>(
         let names: Vec<&str> = secrets.iter().map(|(key, _)| key.as_str()).collect();
         let _ = log.send(format!("build variables: {}", names.join(", ")));
     }
+    let registry_auth = crate::registries::build_auth(ctx, &workload.id).await?;
     let build_limits = &workload.spec.build;
     let no_cache = store::no_cache(ctx.client, pending.id).await.map_err(text)?;
     let request = Build {
@@ -583,6 +584,7 @@ async fn build<R: Runtime>(
             memory_mb: build_limits.memory_mb,
             cpus: build_limits.cpus,
             no_cache,
+            registry_auth: registry_auth.as_deref(),
             ..BuildOptions::default()
         },
     };
@@ -835,6 +837,11 @@ async fn deploy_phase<R: Runtime>(
             .execute("UPDATE engine.releases SET image = $2 WHERE id = $1", &[&pending.id, &image])
             .await
             .map_err(text)?;
+    }
+    if database.is_none()
+        && let Err(reason) = crate::registries::fetch(ctx, &workload.id, &image).await
+    {
+        return fail_release(ctx.client, pending.id, &reason).await;
     }
     let plan = Plan {
         spec: ContainerSpec {

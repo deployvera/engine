@@ -231,6 +231,36 @@ anything that ends TLS in front of the engine sees it. Whoever may push to the b
 that is the purpose. A deploy key made for one workload can be added to several GitLab projects by its
 owner; the engine cannot see that.
 
+## Parts, volumes and registry logins (contract 32)
+
+The API still has no Docker socket. It asks the controller through rows of `engine.node_requests`, a
+fixed list of questions. The controller checks each one again.
+
+| Risk | What holds it | Test |
+|---|---|---|
+| A request reaches a container of another workload, of the engine or of the host | the controller looks only among containers labelled `engine.compose=true` with this workload's id | `only_the_workloads_own_parts_are_touched_...` |
+| An action during a deploy fights the deploy | refused while a release is `deploying`; the whole workload's stop still wins | same test |
+| Path tricks in the volume browser | `..`, absolute paths and control characters refused twice; the path reaches the shell as octal digits; the real path must equal the wanted one, so no link is followed | `a_path_cannot_leave_the_volume`, `a_path_reaches_the_shell_as_digits_only`, `a_real_volume_is_listed_...` (Docker) |
+| A link swapped in during the read | the reader is a throwaway container: no network, read-only root, this one volume read-only, `DAC_READ_SEARCH` only. The link leads into that container | - |
+| Stored HTML runs in the admin UI | downloads are `application/octet-stream`, `attachment`, `nosniff`; names are escaped | `parts_disks_files_commands_and_registries` |
+| Reading customers' data unseen | contents need `admin`; each downloaded or opened file is an audit row with its path | same test |
+| Registry password leaks | encrypted at rest or refused; pulls get it through the Docker API, builds and the login test in `DOCKER_AUTH_CONFIG`, so not in an argument or a file of ours; never returned | `contract` secrets tests, same test |
+| A customer's Dockerfile pulls the operator's private images | a login serves `dv-*` only with `for_customers`; without it the registry is asked anonymously even for a local image | `contract::registries` tests |
+
+Open: directory listings are not audited, only file contents. Layers of a private base image stay in
+the shared build cache. A downloaded file passes through the database, in an unlogged table, in clear
+text, until the API has read it. Audit rows are written after the read; a failed write is logged and
+does not stop it.
+
+**Console, not built.** A saved command covers routine work without a shell. An interactive terminal
+into a container needs all of this before it ships: off unless `ENGINE_CONSOLE=true`; `admin` only;
+the same container lookup as above, never `engine-*` or a host container; a ticket for one connection,
+made by a CSRF-checked POST and gone after seconds; an `Origin` check at the WebSocket; the
+container's own user, no added capability; an idle limit, a session limit and a cap on open sessions; the
+process killed when the browser leaves; start and end audited, not what is typed. The API has no
+Docker socket, so the bytes must go through the controller. `node_requests` is made for one question
+and one answer, not for a stream.
+
 ## How the review closes
 
 1. Write the missing tests first (isolation, hostile builds) so each finding is reproducible.

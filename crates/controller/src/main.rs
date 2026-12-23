@@ -97,6 +97,7 @@ async fn main() {
             // Never ends; lives and dies with the converge loop (same thread, own connection).
             () = controller::host::run(&config.database_url, &protected) => {}
             () = controller::stats::run(&config.database_url) => {}
+            () = controller::requests::run(&config.database_url, &runtime, &config.tools) => {}
             _ = tokio::signal::ctrl_c() => return,
         }
         tokio::time::sleep(RESTART_DELAY).await;

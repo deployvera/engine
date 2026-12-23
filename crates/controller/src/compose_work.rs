@@ -217,6 +217,7 @@ async fn build_in<R: Runtime>(
         add_files(ctx, &workload.id, dir, &mut sanitized.file, log).await?;
     }
 
+    let registry_auth = crate::registries::build_auth(ctx, &workload.id).await?;
     let build_limits = &workload.spec.build;
     let no_cache = store::no_cache(ctx.client, release).await.map_err(text)?;
     for service in &sanitized.builds {
@@ -243,6 +244,7 @@ async fn build_in<R: Runtime>(
                 build_command: None,
                 start_command: None,
                 no_cache,
+                registry_auth: registry_auth.as_deref(),
             },
         };
         let _ = log.send(format!("building service {}", service.service));
@@ -262,6 +264,7 @@ async fn build_in<R: Runtime>(
         .chain(sanitized.pulls.iter().cloned())
         .collect();
     for (service, image) in to_pin {
+        crate::registries::fetch(ctx, &workload.id, &image).await?;
         let pinned = ctx.runtime.pin_image(&image).await?;
         let _ = log.send(format!("{service}: {} ({})", pinned.reference, pinned.id));
         sanitized.file["services"][&service]["image"] = json!(pinned.reference);

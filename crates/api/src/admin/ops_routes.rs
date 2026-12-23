@@ -34,7 +34,7 @@ pub fn can(me: &Signed) -> Can {
 }
 
 /// A page for a refused or failed action, with the status the API would have used.
-fn refusal(me: &Signed, status: StatusCode, why: &str, id: &str) -> Response {
+pub(super) fn refusal(me: &Signed, status: StatusCode, why: &str, id: &str) -> Response {
     let back = if valid_workload_id(id) {
         format!("<a href=\"/workloads/{0}\">&larr; {0}</a>", pages::esc(id))
     } else {
@@ -467,6 +467,7 @@ pub async fn env_remove(
 #[serde(default)]
 pub struct TaskForm {
     name: String,
+    service: String,
     cron: String,
     command: String,
     timeout: String,
@@ -497,10 +498,20 @@ pub async fn task_save(
         let client = admin.app.pool.get().await?;
         let existing = contract::tasks::list(&client, &id).await?;
         drop(client);
-        let enabled = existing.iter().find(|t| t.name == name).is_none_or(|t| t.input.enabled);
+        let old = existing.iter().find(|t| t.name == name);
+        // Saving a command must not take the schedule of a task with its name, nor give it one.
+        if old.is_some_and(|t| t.input.cron.is_empty() != form.cron.trim().is_empty()) {
+            return Err(ApiError::conflict(
+                "bu ad hem komutta hem zamanlanmış görevde kullanılamaz; başka bir ad seç",
+            ));
+        }
+        let enabled = old.is_none_or(|t| t.input.enabled);
         let mut body = json!({
             "cron": form.cron.trim(), "command": form.command.trim(), "enabled": enabled,
         });
+        if !form.service.trim().is_empty() {
+            body["service"] = form.service.trim().into();
+        }
         match form.timeout.trim() {
             "" => {}
             text => {
@@ -556,8 +567,19 @@ pub async fn task_verb(
     finish(&admin, &me, &id, &path, outcome).await
 }
 
-fn logs_query(follow: bool) -> Result<Query<logs::LogsQuery>, ApiError> {
-    typed(json!({ "tail": LOG_TAIL_LINES, "follow": follow })).map(Query)
+/// The part of a Compose workload whose log is wanted.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct PartQuery {
+    service: Option<String>,
+}
+
+fn logs_query(follow: bool, part: &PartQuery) -> Result<Query<logs::LogsQuery>, ApiError> {
+    let mut query = json!({ "tail": LOG_TAIL_LINES, "follow": follow });
+    if let Some(service) = &part.service {
+        query["service"] = service.as_str().into();
+    }
+    typed(query).map(Query)
 }
 
 /// `GET /workloads/{id}/logs`: the last lines as text; `/static/logview.js` follows the stream.
@@ -566,21 +588,29 @@ pub async fn logs_page(
     Extension(me): Extension<Signed>,
     Path(id): Path<String>,
     Query(run): Query<RunQuery>,
+    Query(part): Query<PartQuery>,
 ) -> Result<Response, Response> {
     let client = admin.app.pool.get().await.map_err(failed)?;
     let Some(found) = store::get_workload(&client, &id).await.map_err(failed)? else {
         return Ok(not_found(&me));
     };
     let env = store::env_entries(&client, &id).await.map_err(failed)?;
+    let services = crate::node::services(&client, &found).await.map_err(|e| failed(e.detail()))?;
     drop(client);
+    let parts = ops_view::log_parts(&found, &services, part.service.as_deref());
     let title = format!("{id} çalışma kaydı");
-    let query = logs_query(false).map_err(|error| failed(error.detail()))?;
+    // A Compose workload whose log is not collected: the first part, until another is chosen.
+    let first = || services.first().filter(|_| !collected_key(&id)).cloned();
+    let part = PartQuery { service: part.service.or_else(first) };
+    let query = logs_query(false, &part).map_err(|error| failed(error.detail()))?;
     let answer = logs::container_logs(State(admin.app.clone()), Path(id.clone()), query).await;
     // Without Docker (or for a Compose workload, whose containers the path above cannot pick by
     // itself) the collected log serves the engine's own names.
     let collected = collected_key(&id)
         && answer.as_ref().is_err_and(|error| {
-            error.status() == StatusCode::SERVICE_UNAVAILABLE || found.spec.compose.is_some()
+            part.service.is_none()
+                && (error.status() == StatusCode::SERVICE_UNAVAILABLE
+                    || found.spec.compose.is_some())
         });
     if collected {
         if !me.actor.allows(Scope::Admin) {
@@ -588,7 +618,7 @@ pub async fn logs_page(
         }
         let names: Vec<String> = env.into_iter().map(|(name, _)| name).collect();
         let section = runlog::section(&admin.app_logs, &id, &names, &[], &run).await;
-        let body = ops_view::run_log_page(&me.csrf, can(&me), &found, &section);
+        let body = ops_view::run_log_page(&me.csrf, can(&me), &found, &(parts + &section));
         return Ok(page(&me, "projects", &title, &body));
     }
     let (tail, note) = match answer {
@@ -598,13 +628,14 @@ pub async fn logs_page(
                 .unwrap_or_default();
             (String::from_utf8_lossy(&bytes).into_owned(), None)
         }
-        Err(error) => (String::new(), Some(error.detail().to_owned())),
+        Err(error) => (String::new(), Some(super::parts_view::plain(error).detail().to_owned())),
     };
+    let stream = part.service.map_or_else(String::new, |s| format!("?service={}", pages::esc(&s)));
     Ok(page(
         &me,
         "projects",
         &title,
-        &ops_view::logs_page(&me.csrf, can(&me), &found, &tail, note.as_deref()),
+        &ops_view::logs_page(&me.csrf, can(&me), &found, &tail, note.as_deref(), &parts, &stream),
     ))
 }
 
@@ -616,8 +647,12 @@ fn collected_key(id: &str) -> bool {
 }
 
 /// `GET /workloads/{id}/logs/stream`: the `/v1` follow stream (server-sent events), same origin.
-pub async fn logs_stream(State(admin): State<Admin>, Path(id): Path<String>) -> Response {
-    let query = match logs_query(true) {
+pub async fn logs_stream(
+    State(admin): State<Admin>,
+    Path(id): Path<String>,
+    Query(part): Query<PartQuery>,
+) -> Response {
+    let query = match logs_query(true, &part) {
         Ok(query) => query,
         Err(error) => return error.into_response(),
     };

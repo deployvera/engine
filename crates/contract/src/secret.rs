@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 //! Encryption of the secret values kept in the engine schema: environment variables, the pinned
-//! Compose file (it holds interpolated variables), service files and repository tokens. Only this
+//! Compose file (it holds interpolated variables), service files, registry passwords and repository
+//! tokens. Only this
 //! crate seals and opens them.
 //!
 //! The key is a file named by `ENGINE_SECRET_KEY_FILE` (32 random bytes, hex or base64). Without
@@ -100,6 +101,11 @@ pub fn check() -> Result<(), String> {
     configured().map(|_| ())
 }
 
+/// Whether new values are encrypted. What may never be stored in clear is refused without.
+pub fn has_key() -> bool {
+    matches!(configured(), Ok(Some(_)))
+}
+
 fn aad(workload: &str, name: &str) -> Aad<Vec<u8>> {
     // Postgres text cannot hold a NUL, so the pair is unambiguous.
     Aad::from(format!("{workload}\0{name}").into_bytes())
@@ -185,7 +191,7 @@ fn digest_with(key: Option<&Key>, uid: &str, name: &str, value: &str) -> String 
 
 /// Every place a sealed value is stored: how to read (workload, name, stored text, row address)
 /// and how to write it back, encrypted and in clear text.
-const PLACES: [(&str, &str, &str); 9] = [
+const PLACES: [(&str, &str, &str); 10] = [
     (
         "SELECT workload_id, key, value, ctid::text FROM engine.workload_env",
         "UPDATE engine.workload_env SET value = $1 WHERE ctid = $2::text::tid",
@@ -236,6 +242,12 @@ const PLACES: [(&str, &str, &str); 9] = [
         "UPDATE engine.push_deploy SET secret = $1 WHERE ctid = $2::text::tid",
         "UPDATE engine.push_deploy SET secret = $1 WHERE ctid = $2::text::tid",
     ),
+    (
+        "SELECT 'registry:' || host, 'registry.password', password, ctid::text
+         FROM engine.registry_credentials",
+        "UPDATE engine.registry_credentials SET password = $1 WHERE ctid = $2::text::tid",
+        "UPDATE engine.registry_credentials SET password = $1 WHERE ctid = $2::text::tid",
+    ),
 ];
 
 /// Encrypts every clear value (`encrypt`), or brings every encrypted one back to clear text, in
@@ -250,7 +262,7 @@ pub async fn convert(client: &mut Client, encrypt: bool) -> Result<u64, String> 
         .batch_execute(
             "LOCK TABLE engine.workload_env, engine.releases, engine.release_credentials,
                  engine.env_set_vars, engine.notify_channels, engine.service_files,
-                 engine.git_access, engine.push_deploy
+                 engine.git_access, engine.push_deploy, engine.registry_credentials
              IN SHARE ROW EXCLUSIVE MODE",
         )
         .await

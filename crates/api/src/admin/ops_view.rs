@@ -28,6 +28,8 @@ pub enum Tab {
     Backups,
     Service,
     Git,
+    Parts,
+    Volumes,
     Logs,
     Traffic,
     History,
@@ -43,6 +45,8 @@ impl Tab {
             (Some("tasks"), _) => Tab::Tasks,
             (Some("backups"), _) => Tab::Backups,
             (Some("service"), _) => Tab::Service,
+            (Some("parts"), _) => Tab::Parts,
+            (Some("volumes"), _) => Tab::Volumes,
             (Some("traffic"), _) => Tab::Traffic,
             (None, Some(code)) if code.starts_with("maintenance_") || code.starts_with("rule_") => {
                 Tab::Traffic
@@ -59,6 +63,7 @@ impl Tab {
                 ),
             ) => Tab::Environment,
             (None, Some("deploy" | "restart" | "rollback")) => Tab::Deployments,
+            (None, Some(code)) if code.starts_with("part_") => Tab::Parts,
             (None, Some(code)) if code.starts_with("task_") => Tab::Tasks,
             (None, Some(code)) if code.starts_with("backup_") => Tab::Backups,
             (None, Some(code)) if code.starts_with("git_") => Tab::Git,
@@ -133,11 +138,15 @@ pub(super) fn shell(
     if w.spec.compose_text().is_some() {
         top.insert(1, (at("service"), "Servis", tab == Tab::Service));
     }
+    if w.spec.compose.is_some() {
+        top.insert(1, (at("parts"), "Parçalar", tab == Tab::Parts));
+    }
     if matches!(w.source, Some(Source::Git { .. })) {
         top.push((at("git"), "Git", tab == Tab::Git));
     }
-    if w.spec.compose.is_none() {
-        top.push((at("tasks"), "Zamanlanmış görevler", tab == Tab::Tasks));
+    top.push((at("tasks"), "Görevler ve komutlar", tab == Tab::Tasks));
+    if w.spec.compose.is_some() || !w.spec.volumes.is_empty() {
+        top.push((at("volumes"), "Diskler", tab == Tab::Volumes));
     }
     if w.spec.database.is_some() || contract::backups::backs_up_volumes(&w.spec) {
         top.push((at("backups"), "Yedekler", tab == Tab::Backups));
@@ -584,7 +593,13 @@ pub fn workload_page(
         Tab::Environment => environment(csrf, can, w, env) + section,
         Tab::Danger => danger(csrf, can, w),
         Tab::Deployments => deployments(csrf, can, w, releases, commits, now),
-        Tab::Tasks | Tab::Backups | Tab::Service | Tab::Git | Tab::Traffic => section.to_owned(),
+        Tab::Tasks
+        | Tab::Backups
+        | Tab::Service
+        | Tab::Git
+        | Tab::Traffic
+        | Tab::Parts
+        | Tab::Volumes => section.to_owned(),
         Tab::General | Tab::Logs | Tab::History => general(can, w) + section,
     };
     let explained = matches!(tab, Tab::General | Tab::Deployments);
@@ -601,13 +616,35 @@ pub fn run_log_page(csrf: &str, can: Can, w: &Workload, run_log: &str) -> String
     shell(csrf, can, w, Tab::Logs, "", &builds)
 }
 
+/// Links to the log of each part of a Compose workload. No choice yet: the first one is shown,
+/// or everything where the log is collected.
+pub fn log_parts(w: &Workload, services: &[String], chosen: Option<&str>) -> String {
+    if services.is_empty() {
+        return String::new();
+    }
+    let base = format!("/workloads/{}/logs", w.id);
+    let entries: Vec<(String, &str, bool)> = services
+        .iter()
+        .map(|name| (format!("{base}?service={name}"), name.as_str(), chosen == Some(name)))
+        .collect();
+    links("pager", "Parçalar", &entries)
+}
+
 /// The log page: the server-rendered tail, and the live stream when the script is allowed to run.
-pub fn logs_page(csrf: &str, can: Can, w: &Workload, tail: &str, note: Option<&str>) -> String {
+pub fn logs_page(
+    csrf: &str,
+    can: Can,
+    w: &Workload,
+    tail: &str,
+    note: Option<&str>,
+    parts: &str,
+    stream: &str,
+) -> String {
     let note = note.map(|text| format!("<p class=\"bad\">{}</p>", esc(text))).unwrap_or_default();
     let content = format!(
-        "{note}<p class=\"hint\" id=\"logstate\">Son satırlar. Yenisi için sayfayı yenile.</p>\
+        "{parts}{note}<p class=\"hint\" id=\"logstate\">Son satırlar. Yenisi için sayfayı yenile.</p>\
          {}",
-        log_box(&format!("data-stream=\"/workloads/{}/logs/stream\"", esc(&w.id)), tail)
+        log_box(&format!("data-stream=\"/workloads/{}/logs/stream{stream}\"", esc(&w.id)), tail)
     );
     shell(csrf, can, w, Tab::Logs, "", &content)
 }
@@ -689,6 +726,7 @@ mod tests {
     fn a_finished_action_opens_the_tab_it_belongs_to() {
         assert!(Tab::parse(None, Some("env_set")) == Tab::Environment);
         assert!(Tab::parse(None, Some("task_run")) == Tab::Tasks);
+        assert!(Tab::parse(None, Some("part_stop")) == Tab::Parts);
         assert!(Tab::parse(None, Some("stop")) == Tab::General);
         assert!(Tab::parse(Some("danger"), Some("deploy")) == Tab::Danger);
     }

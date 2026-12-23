@@ -704,7 +704,8 @@ in: GlitchTip and Uptime Kuma. Saving does not deploy: add the files, then press
 
 Such a workload has a "Servis" tab with the text, the addresses and the files. Everyone who can sign
 in reads the text and the names and sizes of the files; changes need `admin`. Changing the addresses
-or deleting a file asks for the workload's name. The content of a file is never shown, only replaced.
+or deleting a file asks for the workload's name. "Aç ve düzenle" (`/workloads/{id}/files/open`) shows
+one file's content in a form, to `admin` only; every opening is an audit row.
 When the live release runs another text (after an edit or a rollback), the tab shows that one too.
 Its general tab has no "Ayarları düzenle"; limits and other fields of the spec are changed through
 `PATCH /v1/workloads/{id}`. The handlers are those of [management-api.md](management-api.md), and
@@ -727,6 +728,23 @@ functions behind [`/v1/workloads/{id}/git`](management-api.md#private-repositori
   installation is missing and draws no button that would fail.
 - "Dalları getir" in the deploy dialog and in the source form fills the branch field's suggestions
   (`POST /git/branches`, `static/git.js`). Without JavaScript the branch is typed.
+
+## Parçalar, Komutlar, Diskler and İmaj depoları (contract 32)
+
+- **Parçalar** (`/workloads/{id}?tab=parts`, Compose workloads): state, image, uptime and restart count
+  of each service, a link to its log, and Başlat, Durdur, Yeniden başlat (`deploy` scope). Each dialog
+  says what will happen. Stopping a part with an address asks for the workload's name. The page asks
+  the controller once when it opens, at most 6 s, and does not refresh itself.
+- **Çalışma kaydı** of a Compose workload has one link per part (`/workloads/{id}/logs?service=web`).
+- **Görevler ve komutlar** (`?tab=tasks`): "Komutlar" are saved commands with a "Şimdi çalıştır" button,
+  "Zamanlanmış görevler" also have a time. In a Compose workload the form asks which part runs it.
+  A name belongs to one of the two lists: saving a command cannot replace a task's schedule.
+- **Diskler** (`?tab=volumes`): place, size and last backup of each volume. "Dosyalara bak"
+  (`/workloads/{id}/volumes/{volume}`, `admin`) lists directories and downloads one file at a time.
+- **İmaj depoları** (`/settings/registries`, `admin`): add, test and delete registry logins. Without
+  `ENGINE_SECRET_KEY_FILE` there is no form, only the reason.
+
+There is no terminal. [security-review.md](security-review.md) says what one would need.
 
 ## Licence note
 

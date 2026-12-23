@@ -336,3 +336,8 @@ button,.btn{min-height:40px}
 .charts .chart svg{display:block;width:100%;height:72px;margin-top:4px;border-bottom:1px solid var(--line2)}
 .charts .chart polyline{fill:none;stroke:var(--ok);stroke-width:1.5;vector-effect:non-scaling-stroke}
 .charts .chart line{stroke:var(--warn);stroke-width:1;stroke-dasharray:4 4;vector-effect:non-scaling-stroke}
+/* d6servis: parts, the look inside a volume, an open file. */
+.trail{margin:0 0 10px;overflow-wrap:anywhere}.trail a{text-decoration:underline;text-decoration-color:var(--line2);text-underline-offset:3px}
+.sec .fileedit form.act{flex-direction:column;align-items:stretch}.sec .fileedit form.act label{flex:none}.fileedit button{align-self:flex-start}
+.pager a.on{color:var(--text);font-weight:600;text-decoration:underline;text-underline-offset:4px}
+@media (max-width:860px){.parts .grow{flex-basis:100%}}
