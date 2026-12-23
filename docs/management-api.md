@@ -23,7 +23,8 @@ console should cover at least these, each backed by an endpoint below:
 | Restart, stop, start | lifecycle endpoints |
 | Live logs, terminal | `GET .../logs` (SSE), `GET .../exec` (WebSocket) |
 | Rolling-update drain seconds, stop grace period, max restart count | `spec.rollout`, `spec.restart` |
-| Scheduled tasks, webhooks, preview deployments, tags | later (contract v3): not needed for the first console |
+| Webhooks, private repositories | `.../git...`, see [Private repositories and deploy on push](#private-repositories-and-deploy-on-push) |
+| Preview deployments, tags | later (contract v3): not needed for the first console |
 | Notifications, teams, cloud-provider tokens, GitHub/GitLab apps | out of scope for the engine; the control panel on top owns them |
 
 Deliberately different from Coolify: the screen shows **observed** state next to the desired
@@ -60,7 +61,7 @@ private network or behind the edge).
 | `GET /v1/info` | API and schema version. |
 | `GET /v1/status` | Read scope. "Is the engine healthy": 200 when every check passes, 503 otherwise, same body either way. Checks: `database`, `schema` (at least the version this build needs), `docker`, `controller` and `edge` (each writes a heartbeat in `engine.heartbeats` on every pass; `docker` is not asked by the API, which runs without Docker access: it is the controller's last report of its own ping, and unknown, so not ok, while the controller's heartbeat is missing or stale; silent for more than 120 s / 180 s counts as down, and a component that never reported is down). `summary` adds workload count and release queue facts under `releases`: `queued`, `running`, `oldest_queued_seconds` and `failed_last_day` count **normal releases only** (shadow builds never make the platform look busy or unhealthy), and `shadow_queued` is the number of queued shadow builds (additive field). It is meant for a monitor or a person; `/healthz` stays the plain liveness answer of the API process. |
 | `GET/POST /v1/workloads`, `GET/PATCH/DELETE /v1/workloads/{id}` | Validation: id, port, hosts (lowercased, a host belongs to exactly one workload or route, otherwise 409), replicas 0 or 1, spec, git URL and ref, image reference. `PATCH` replaces `spec` as a whole. See "Spec fields for git apps" below. |
-| `POST .../deploy` | Optional `{"no_cache": true}` (builds only, 400 on image sources): `docker buildx build --no-cache` for this one release, so every step runs again (cache mounts keep their content). Optional `{"ref": ...}` and `{"git_token": ...}` (git) or `{"image": ...}` (image sources), and `{"client_request_id": ...}`: a key of 1 to 128 printable ASCII characters (400 otherwise). A repeated deploy of the same workload with the same key answers 202 with the release the first one created and queues, admits and changes nothing (the key is unique per workload; another workload may use it again). Answers 202 with the queued release; when the Docker root has less free space than `ENGINE_MIN_FREE_GB` (default 15 GiB) the release ends `failed` with that reason instead of building; a newer queued release cancels older queued ones. `git_token` is a read token for a private repository (slice 1): https URL only (400 otherwise, and 400 on image sources), 1 to 512 printable characters, kept for an hour in `engine.release_credentials` (the shadow-build mechanism, no schema change), given to git through a credential helper that reads an environment variable (never on a command line or in a file), masked in git's output, **deleted as soon as the clone has finished** (success or failure) and when the release is cancelled, replaced or failed; never on the release row, never returned, logged or audited. The user name that goes with it follows the host of the URL: GitHub and unknown hosts `x-access-token`, GitLab (host contains `gitlab`) `oauth2`, Gitea, Forgejo and Codeberg `token`. ssh URLs stay refused. |
+| `POST .../deploy` | Optional `{"no_cache": true}` (builds only, 400 on image sources): `docker buildx build --no-cache` for this one release, so every step runs again (cache mounts keep their content). Optional `{"ref": ...}` and `{"git_token": ...}` (git) or `{"image": ...}` (image sources), and `{"client_request_id": ...}`: a key of 1 to 128 printable ASCII characters (400 otherwise). A repeated deploy of the same workload with the same key answers 202 with the release the first one created and queues, admits and changes nothing (the key is unique per workload; another workload may use it again). Answers 202 with the queued release; when the Docker root has less free space than `ENGINE_MIN_FREE_GB` (default 15 GiB) the release ends `failed` with that reason instead of building; a newer queued release cancels older queued ones. `git_token` is a read token for a private repository (slice 1): https URL only (400 otherwise, and 400 on image sources), 1 to 512 printable characters, kept for an hour in `engine.release_credentials` (the shadow-build mechanism, no schema change), given to git through a credential helper that reads an environment variable (never on a command line or in a file), masked in git's output, **deleted as soon as the clone has finished** (success or failure) and when the release is cancelled, replaced or failed; never on the release row, never returned, logged or audited. The user name that goes with it follows the host of the URL: GitHub and unknown hosts `x-access-token`, GitLab (host contains `gitlab`) `oauth2`, Gitea, Forgejo and Codeberg `token`. It wins over access stored for the workload (see [below](#private-repositories-and-deploy-on-push)). |
 | `POST .../releases/{release}/cancel` | Deploy scope. Stops a `queued` or `building` normal release: the status becomes `cancelled` (error `cancelled by request`), its token is deleted, and the controller (which polls once a second) kills the build's whole process group, so the build slot is free within seconds. A release waiting for a build slot never starts. Calling it again on a cancelled release answers 200 with the same release (idempotent); 404 for an unknown release or another workload's; 409 for a release that is already `built`, `deploying`, `live`, `superseded` or `failed`, and for shadow builds (they yield to customer builds by themselves). |
 | `POST .../restart`, `.../rollback` | A new release of the live image, or of an earlier release (`{"release": id}`, default the last superseded one). They go through the same health-gated swap as a deploy. A release whose image the cleanup removed from the node to free disk (`image_purged_at` is set) is never the target: the default skips it, and asking for it, or having no other, answers 409 with a message that says to deploy that commit again. |
 | `POST .../stop`, `.../start` | Set desired replicas to 0 or 1; the controller removes or recreates the container and the route. |
@@ -300,6 +301,58 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
 - `spec.databases`: `[{"id": "<database workload>", "env": "POSTGRES_URL"}]` gives a workload a
   private path to managed databases; `env` (optional) receives the connection URL at deploy.
 
+### Private repositories and deploy on push
+
+A git source is an `https://` URL or an ssh one, `ssh://git@host[:port]/owner/repo.git`. The short form
+`git@host:owner/repo.git` is accepted and stored as the `ssh://` address. An ssh URL has no password and
+no character that a shell or ssh could read as an option.
+
+All calls are under `/v1/workloads/{id}/git`: `read` scope for `GET`, `write` for the rest. They
+answer 409 for a workload without a git source. Whatever stores a secret answers 409 while
+`ENGINE_SECRET_KEY_FILE` is not set.
+
+| Call | Behaviour |
+|---|---|
+| `GET .../git` | `access` (`key` for ssh, `token` for https), `host`, `ready`, `can_store`, `key` (`public_key`, `host_known`, `host_fingerprint`), `token` (`host` only) and `push` (`url`, `enabled`, `paused_at`, `watch_paths`, `last_refused_at`, the last 20 `deliveries`). Never a private key, token or hook secret. |
+| `PUT .../git/key` | Makes a new ed25519 key and answers `{"public_key"}`. An earlier key is replaced. |
+| `PUT .../git/token` | `{"token"}`, 204. https source only. Kept for the host and port of the current address: after a change to another host it is not used. |
+| `DELETE .../git/key`, `.../git/token` | 204, or 404 when there is none. |
+| `POST .../git/scan` | Asks the ssh server for its key: `{"host_key", "fingerprint"}`. Stores nothing. |
+| `PUT .../git/host-key` | `{"host_key"}`: accept this key and no other from the current host. 409 for github.com, gitlab.com and bitbucket.org, whose keys are built in. Without a confirmed key a build over ssh is refused. |
+| `POST .../git/test` | `git ls-remote` with the stored access: `{"default", "branches"}`, at most 500 names. 20 seconds at most; two such questions at a time engine-wide (503). 409 with the reason when the server refuses. |
+| `PUT .../git/push` | `{"enabled"?, "watch_paths"?, "paused"?}`, answers `{"secret", "url"}`. `secret` is filled only by the first `enabled: true`. |
+| `POST .../git/push/rotate` | A new hook secret, `{"secret", "url"}`. The old one stops working at once. |
+
+The one-off `git_token` of a deploy still works and wins over stored access.
+
+**The hook.** `POST /hooks/{workload}` is served only on `ENGINE_HOOK_LISTEN` (a private address, off when
+unset; `ENGINE_HOOK_URL` must be set with it). It accepts `X-Hub-Signature-256` (GitHub, Gitea,
+Forgejo), `X-Gitea-Signature`, `X-Forgejo-Signature`, or GitLab's `X-Gitlab-Token` ("Secret token"; the
+"signing token" GitLab makes itself is not supported). An unknown workload, one that is switched off
+and a wrong signature all get 401 `refused`. Limits: 1 MiB body (413), 5 seconds to send it, 8
+requests at once, 30 calls a minute per address and 600 in all, 30 accepted pushes a minute per
+workload (429). A push with a payload above 1 MiB has to be deployed by hand.
+
+The answer is `{"result"}`, 202 for `deployed` and 200 otherwise (400 for `not_json`):
+
+| `result` | Meaning |
+|---|---|
+| `deployed` | A build of the branch's newest commit is queued; an older queued release is replaced as with any deploy. |
+| `duplicate` | The delivery id or the same body was seen before. |
+| `other_branch`, `tag`, `deleted`, `ping`, `other_event` | Not a push to the workload's branch (`source.ref`, or the default branch the payload names). |
+| `skip_marker` | The newest commit's message has `[skip ci]` or `[ci skip]`. |
+| `watch_paths` | No changed file matches `watch_paths`. |
+| `paused`, `stopped`, `no_git` | A rollback holds pushes back; the workload has 0 replicas; it no longer has a git source. |
+
+`watch_paths` holds at most 20 patterns of 100 characters, relative to the repository root. `*` and `?` stay
+inside a name, `**` crosses directories, and a directory covers what is in it. When the payload may not
+name every changed file (new branch, force push, more commits than listed, more than 2000 files) the push
+is deployed. GitLab and Gitea do not mark a force push, so there only the files of the listed commits
+count.
+
+A rollback sets `paused_at`; `{"paused": false}` ends it, and so does switching deploy on push off and on.
+The last 200 deliveries per workload are kept. Deployed pushes are in the audit log as `push-hook`.
+
 ### Scheduled tasks and the post-deploy command
 
 **Post-deploy.** `spec.post_deploy` is `{"command": "...", "timeout_seconds": 300}` (command 1 to
@@ -453,8 +506,9 @@ metrics, domains and volumes as separate resources, move, backups, exec, OpenAPI
 | Terminal | `GET /v1/workloads/{id}/exec` (WebSocket) | Shell in an instance; admin scope only, always audited |
 | Meta | `GET /v1/info`, `GET /v1/openapi.json` | Versions, capabilities, schema version |
 
-Webhooks for Git pushes are a separate, minimal endpoint (`POST /v1/hooks/{workload}/{secret}`)
-that only creates a release; it has no read access.
+Webhooks for Git pushes are a separate, minimal endpoint on a listener of its own
+([Private repositories and deploy on push](#private-repositories-and-deploy-on-push)); it only creates
+a release and has no read access.
 
 ## Screens (operator console)
 

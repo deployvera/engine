@@ -4,6 +4,7 @@
 //! This module only turns text fields into that JSON (and refuses what is not even a number), and
 //! draws the forms.
 
+use super::git_view::branch_input;
 use super::pages::{csrf_field, esc, source_line, without_userinfo};
 use super::ui::crumbs;
 use contract::model::{
@@ -12,6 +13,7 @@ use contract::model::{
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use std::fmt::Write;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -406,6 +408,7 @@ impl WorkloadForm {
             step.as_ref().map(|step| step.command.clone()).unwrap_or_default()
         };
         let mut form = Self {
+            id: workload.id.clone(),
             strategy: own(&spec.strategy),
             publish_directory: own(&spec.publish_directory),
             spa: on(spec.spa),
@@ -665,13 +668,17 @@ fn source_fields(form: &WorkloadForm) -> String {
     let mut out = choice("kind", "Kaynak", &form.kind, &kinds);
     // A refused form is shown again: a password typed inside an address is not written back.
     let (url, image) = (without_userinfo(&form.url), without_userinfo(&form.image));
-    out.push_str(&field("Git adresi (https)", "url", &url, "https://github.com/org/app.git"));
     out.push_str(&field(
-        "Dal, etiket veya commit (isteğe bağlı)",
-        "git_ref",
-        &form.git_ref,
-        "main",
+        "Git adresi (https://... veya git@...)",
+        "url",
+        &url,
+        "https://github.com/org/app.git",
     ));
+    let _ = write!(
+        out,
+        "<div class=\"d5git-ref\">{}</div>",
+        branch_input(&form.id, "branches", "Dal, etiket veya commit (isteğe bağlı)", &form.git_ref)
+    );
     out.push_str(&field("İmaj (imaj kaynağı için)", "image", &image, "ghcr.io/org/app:1.2"));
     out
 }

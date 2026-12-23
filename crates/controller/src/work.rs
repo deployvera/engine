@@ -13,6 +13,7 @@ use crate::stateful;
 use crate::swap::{Plan, Probe, pre_deploy, retire, start_and_wait};
 use crate::watch::watched;
 use builder::{Build, BuildOptions, Log, Strategy};
+use contract::git::{self, Credential, Kind};
 use contract::model::{Source, Workload, volume_name};
 use contract::notify;
 use contract::store;
@@ -489,6 +490,23 @@ async fn build_phase<R: Runtime>(
     }
 }
 
+/// What the clone of a release may use: the short-lived token sent with the deploy (then `true`),
+/// else the workload's stored access for this repository host. Never logged: the builder masks a
+/// token in git's output.
+pub(crate) async fn git_access(
+    client: &Client,
+    workload: &str,
+    release: i64,
+    url: &str,
+) -> Result<(Option<Credential>, bool), String> {
+    if let Some(token) = store::git_token(client, release).await.map_err(text)? {
+        return Ok((Some(Credential::Token(token)), true));
+    }
+    let Some(host) = builder::repository_host(url) else { return Ok((None, false)) };
+    let stored = git::credential(client, workload, Kind::of_url(url), &host).await;
+    Ok((stored.map_err(text)?, false))
+}
+
 async fn build<R: Runtime>(
     ctx: &Ctx<'_, R>,
     workload: &Workload,
@@ -513,21 +531,19 @@ async fn build<R: Runtime>(
     tokio::fs::create_dir_all(&scratch).await.map_err(text)?;
 
     let requested = pending.source_ref.as_deref().or(git_ref.as_deref());
-    // A release of a private repository carries a short-lived read token (never logged: the
-    // builder masks it in git's output).
-    let token = store::git_token(ctx.client, pending.id).await.map_err(text)?;
-    let fetched = builder::fetch_git_with_token(
+    let (access, one_off) = git_access(ctx.client, &workload.id, pending.id, url).await?;
+    let fetched = builder::fetch_git_with_access(
         url,
         requested,
         &source,
-        token.as_deref(),
+        access.as_ref(),
         &ctx.config.tools,
         log,
     )
     .await;
     // A customer build needs the token for the clone only. A shadow build may be stopped and
     // queued again before it ends, so its token stays until the release is over.
-    if token.is_some() && pending.kind != "shadow" {
+    if one_off && pending.kind != "shadow" {
         store::drop_git_token(ctx.client, pending.id).await.map_err(text)?;
     }
     let commit = fetched?;
@@ -1135,6 +1151,62 @@ async fn converge<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &str) -> Result<(),
 
 #[cfg(test)]
 mod tests {
+    use contract::git::Credential;
+
+    /// Needs `ENGINE_TEST_DATABASE_URL`. The encryption key is read once per process, so the test
+    /// runs itself again in a child that has one.
+    #[tokio::test]
+    async fn a_one_off_token_wins_over_the_stored_one_which_stays_with_its_workload_and_host() {
+        const TEST: &str = "work::tests::a_one_off_token_wins_over_the_stored_one_which_stays_with_its_workload_and_host";
+        let Ok(url) = std::env::var("ENGINE_TEST_DATABASE_URL") else { return };
+        if std::env::var_os("ENGINE_SECRET_KEY_FILE").is_none() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("key");
+            std::fs::write(&file, "5c".repeat(32)).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env("ENGINE_SECRET_KEY_FILE", file)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let mut client = contract::connect(&url).await.unwrap();
+        contract::migrate(&mut client).await.unwrap();
+        let (own, other) = ("git-access-own", "git-access-other");
+        for id in [own, other] {
+            client.execute("DELETE FROM engine.workloads WHERE id = $1", &[&id]).await.unwrap();
+            let sql = "INSERT INTO engine.workloads (id, image) VALUES ($1, '')";
+            client.execute(sql, &[&id]).await.unwrap();
+        }
+        contract::git::set_token(&client, own, "github.com:443", "stored-token").await.unwrap();
+        let repo = "https://github.com/o/a.git";
+        let access = async |id: &str, release, url: &str| {
+            let (access, one_off) = super::git_access(&client, id, release, url).await.unwrap();
+            let token = access.map(|access| match access {
+                Credential::Token(token) => token,
+                Credential::Ssh { .. } => panic!("no key was made"),
+            });
+            (token, one_off)
+        };
+        let plain = contract::store::enqueue_build(&client, own, None).await.unwrap().id;
+        assert_eq!(access(own, plain, repo).await, (Some("stored-token".into()), false));
+        assert_eq!(access(own, plain, "https://evil.example/a.git").await, (None, false));
+        assert_eq!(access(own, plain, "https://github.com:8443/a.git").await, (None, false));
+        assert_eq!(access(other, plain, repo).await, (None, false));
+        let with =
+            contract::store::enqueue_build_with_token(&client, own, None, Some("once"), None, false)
+                .await
+                .unwrap()
+                .id;
+        assert_eq!(access(own, with, repo).await, (Some("once".into()), true));
+        for id in [own, other] {
+            client.execute("DELETE FROM engine.workloads WHERE id = $1", &[&id]).await.unwrap();
+        }
+    }
+
     #[test]
     fn a_start_command_is_one_argument_of_the_containers_shell() {
         let command = r#"echo 'a b' "$(id)"; exec x"#;

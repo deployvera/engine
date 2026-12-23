@@ -29,13 +29,11 @@ fn hint(text: &str) -> String {
 }
 
 /// The deploy form of a workload that builds: the ref, and with or without the cache.
-fn build_form(csrf: &str, action: &str, git: bool, has_live: bool) -> String {
+fn build_form(csrf: &str, action: &str, id: &str, git: bool, has_live: bool) -> String {
     let mut inner = String::new();
     if git {
-        inner.push_str(
-            "<label>Dal, etiket veya commit (boş bırakılırsa ayarlardaki dal)\
-             <input name=\"git_ref\" maxlength=\"200\" autocomplete=\"off\"></label>",
-        );
+        let label = "Dal, etiket veya commit (boş bırakılırsa ayarlardaki dal)";
+        inner.push_str(&super::git_view::branch_input(id, "deploy-branches", label, ""));
     }
     inner.push_str("<button class=\"primary\">Yayınla</button>");
     inner

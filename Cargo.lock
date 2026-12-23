@@ -209,6 +209,7 @@ dependencies = [
 name = "builder"
 version = "0.1.0"
 dependencies = [
+ "contract",
  "hmac",
  "serde_json",
  "sha2",

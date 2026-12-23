@@ -26,6 +26,7 @@ const FORBIDDEN_MODE: u32 = 0o027;
 /// Names of the sealed values that are not environment variables (a variable has no dot).
 pub(crate) const COMPOSE_FILE: &str = "releases.compose";
 pub(crate) const GIT_TOKEN: &str = "release_credentials.git_token";
+pub(crate) const PUSH_SECRET: &str = "push_deploy.secret";
 
 pub(crate) struct Key {
     /// Derived from the key and stored with every value, so a value names the key it needs.
@@ -97,6 +98,12 @@ pub fn enabled() -> bool {
 /// Fails when `ENGINE_SECRET_KEY_FILE` is set but cannot be used. For the start of a daemon.
 pub fn check() -> Result<(), String> {
     configured().map(|_| ())
+}
+
+/// True when a key is configured. What must never be stored in clear text (repository access, hook
+/// secrets) is refused without one.
+pub fn enabled() -> bool {
+    matches!(configured(), Ok(Some(_)))
 }
 
 fn aad(workload: &str, name: &str) -> Aad<Vec<u8>> {
@@ -184,7 +191,7 @@ fn digest_with(key: Option<&Key>, uid: &str, name: &str, value: &str) -> String 
 
 /// Every place a sealed value is stored: how to read (workload, name, stored text, row address)
 /// and how to write it back, encrypted and in clear text.
-const PLACES: [(&str, &str, &str); 7] = [
+const PLACES: [(&str, &str, &str); 9] = [
     (
         "SELECT workload_id, key, value, ctid::text FROM engine.workload_env",
         "UPDATE engine.workload_env SET value = $1 WHERE ctid = $2::text::tid",
@@ -225,6 +232,16 @@ const PLACES: [(&str, &str, &str); 7] = [
         "UPDATE engine.service_files SET content = $1 WHERE ctid = $2::text::tid",
         "UPDATE engine.service_files SET content = $1 WHERE ctid = $2::text::tid",
     ),
+    (
+        "SELECT workload_id, 'git_access.' || kind, secret, ctid::text FROM engine.git_access",
+        "UPDATE engine.git_access SET secret = $1 WHERE ctid = $2::text::tid",
+        "UPDATE engine.git_access SET secret = $1 WHERE ctid = $2::text::tid",
+    ),
+    (
+        "SELECT workload_id, 'push_deploy.secret', secret, ctid::text FROM engine.push_deploy",
+        "UPDATE engine.push_deploy SET secret = $1 WHERE ctid = $2::text::tid",
+        "UPDATE engine.push_deploy SET secret = $1 WHERE ctid = $2::text::tid",
+    ),
 ];
 
 /// Encrypts every clear value (`encrypt`), or brings every encrypted one back to clear text, in
@@ -238,7 +255,8 @@ pub async fn convert(client: &mut Client, encrypt: bool) -> Result<u64, String> 
     transaction
         .batch_execute(
             "LOCK TABLE engine.workload_env, engine.releases, engine.release_credentials,
-                 engine.env_set_vars, engine.notify_channels, engine.service_files
+                 engine.env_set_vars, engine.notify_channels, engine.service_files,
+                 engine.git_access, engine.push_deploy
              IN SHARE ROW EXCLUSIVE MODE",
         )
         .await

@@ -164,12 +164,14 @@ pub fn required_scope(method: &Method, path: &str) -> Scope {
     }
 }
 
-/// The workload a path is about, for the audit log. Admin UI paths (`/workloads/{id}/...`) count
-/// too, so one query finds what the API and the console did to a workload.
+/// The workload a path is about, for the audit log. Admin UI paths (`/workloads/{id}/...`) and the
+/// push hook (`/hooks/{id}`) count too, so one query finds what the API and the console did to a workload.
 fn workload_of(path: &str) -> Option<&str> {
     let mut segments = path.trim_matches('/').split('/');
     match (segments.next(), segments.next(), segments.next()) {
-        (Some("v1"), Some("workloads"), Some(id)) | (Some("workloads"), Some(id), _) => Some(id),
+        (Some("v1"), Some("workloads"), Some(id))
+        | (Some("workloads"), Some(id), _)
+        | (Some("hooks"), Some(id), None) => Some(id),
         _ => None,
     }
 }
@@ -321,6 +323,9 @@ mod tests {
         assert_eq!(required_scope(&get, "/v1/workloads/a/files"), Scope::Read);
         assert_eq!(required_scope(&Method::PUT, "/v1/workloads/a/files"), Scope::Admin);
         assert_eq!(required_scope(&Method::DELETE, "/v1/workloads/a/files"), Scope::Admin);
+        assert_eq!(required_scope(&get, "/v1/workloads/a/git"), Scope::Read);
+        assert_eq!(required_scope(&Method::PUT, "/v1/workloads/a/git/token"), Scope::Write);
+        assert_eq!(required_scope(&post, "/v1/workloads/a/git/push/rotate"), Scope::Write);
         assert_eq!(required_scope(&get, "/v1/shadow/report"), Scope::Read);
         assert_eq!(required_scope(&post, "/v1/shadow/report"), Scope::Admin);
         assert_eq!(required_scope(&post, "/v1/workloads/a/shadow-builds/1"), Scope::Write);
@@ -392,6 +397,7 @@ mod tests {
         assert_eq!(workload_of("/v1/tokens/4"), None);
         assert_eq!(workload_of("/workloads/app-1/actions/stop"), Some("app-1"));
         assert_eq!(workload_of("/workloads"), None);
+        assert_eq!(workload_of("/hooks/app-1"), Some("app-1"));
     }
 
     #[test]

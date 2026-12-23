@@ -321,3 +321,9 @@ button,.btn{min-height:40px}
 .chart rect.ok{fill:var(--lime)}.chart rect.warn{fill:var(--warn)}.chart rect.bad{fill:var(--bad)}
 /* d5vt: database tools */
 .d5vt-copy{display:flex;gap:8px;margin:5px 0 12px}.d5vt-copy input{flex:1;min-width:0;margin:0;font:12px var(--mono)}
+/* d5git: the Git tab of a workload and its answer pages. */
+.d5git-copy{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 10px;align-items:start;margin:14px 0}.d5git-copy label{grid-column:1/-1;color:var(--mute)}.d5git-copy textarea{width:100%;box-sizing:border-box;resize:vertical;overflow-wrap:anywhere}
+.d5git-steps{margin:8px 0}.d5git-steps summary{cursor:pointer;color:var(--mute)}.d5git-steps ol{margin:8px 0 14px;padding-left:22px;display:grid;gap:6px}
+.d5git-test{margin-top:16px}.sec h3{margin:20px 0 8px;font-size:14px}
+.d5git-paused{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;color:var(--warn);border-color:var(--warn)}.d5git-paused p{margin:0;flex:1 1 320px;color:var(--text)}.d5git-paused form.act{margin:0}
+@media (max-width:560px){.d5git-copy{grid-template-columns:minmax(0,1fr)}}

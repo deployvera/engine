@@ -5,7 +5,7 @@
 
 use super::pages::{self, csrf_field, esc, log_box};
 use super::ui::{card, crumbs, dialog, dot, empty, facts, icon, links};
-use super::{appinfo, customers, host, inventory, ops, publish};
+use super::{appinfo, customers, git_view, host, inventory, ops, publish};
 use contract::host::Snapshot;
 use contract::model::{EnvScope, Release, Source, Workload, WwwRedirect};
 use std::collections::HashMap;
@@ -27,6 +27,7 @@ pub enum Tab {
     Tasks,
     Backups,
     Service,
+    Git,
     Logs,
     Traffic,
 }
@@ -45,6 +46,7 @@ impl Tab {
             (None, Some(code)) if code.starts_with("maintenance_") || code.starts_with("rule_") => {
                 Tab::Traffic
             }
+            (Some("git"), _) => Tab::Git,
             (None, Some("service_created" | "service_saved" | "file_saved" | "file_removed")) => {
                 Tab::Service
             }
@@ -58,6 +60,7 @@ impl Tab {
             (None, Some("deploy" | "restart" | "rollback")) => Tab::Deployments,
             (None, Some(code)) if code.starts_with("task_") => Tab::Tasks,
             (None, Some(code)) if code.starts_with("backup_") => Tab::Backups,
+            (None, Some(code)) if code.starts_with("git_") => Tab::Git,
             _ => Tab::General,
         }
     }
@@ -120,6 +123,9 @@ fn shell(csrf: &str, can: Can, w: &Workload, tab: Tab, notes: &str, content: &st
     ];
     if w.spec.compose_text().is_some() {
         top.insert(1, (at("service"), "Servis", tab == Tab::Service));
+    }
+    if matches!(w.source, Some(Source::Git { .. })) {
+        top.push((at("git"), "Git", tab == Tab::Git));
     }
     if w.spec.compose.is_none() {
         top.push((at("tasks"), "Zamanlanmış görevler", tab == Tab::Tasks));
@@ -569,7 +575,7 @@ pub fn workload_page(
         Tab::Environment => environment(csrf, can, w, env) + section,
         Tab::Danger => danger(csrf, can, w),
         Tab::Deployments => deployments(csrf, can, w, releases, commits, now),
-        Tab::Tasks | Tab::Backups | Tab::Service | Tab::Traffic => section.to_owned(),
+        Tab::Tasks | Tab::Backups | Tab::Service | Tab::Git | Tab::Traffic => section.to_owned(),
         Tab::General | Tab::Logs => general(can, w) + section,
     };
     let banner = publish::banner(csrf, can, w, releases, notes, now);
