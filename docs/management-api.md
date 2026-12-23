@@ -310,7 +310,8 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
 
 A git source is an `https://` URL or an ssh one, `ssh://git@host[:port]/owner/repo.git`. The short form
 `git@host:owner/repo.git` is accepted and stored as the `ssh://` address. An ssh URL has no password and
-no character that a shell or ssh could read as an option.
+no character that a shell or ssh could read as an option. Files in Git LFS are not downloaded: the build
+sees their pointer files.
 
 All calls are under `/v1/workloads/{id}/git`: `read` scope for `GET`, `write` for the rest. They
 answer 409 for a workload without a git source. Whatever stores a secret answers 409 while
@@ -324,7 +325,7 @@ answer 409 for a workload without a git source. Whatever stores a secret answers
 | `DELETE .../git/key`, `.../git/token` | 204, or 404 when there is none. |
 | `POST .../git/scan` | Asks the ssh server for its key: `{"host_key", "fingerprint"}`. Stores nothing. |
 | `PUT .../git/host-key` | `{"host_key"}`: accept this key and no other from the current host. 409 for github.com, gitlab.com and bitbucket.org, whose keys are built in. Without a confirmed key a build over ssh is refused. |
-| `POST .../git/test` | `git ls-remote` with the stored access: `{"default", "branches"}`, at most 500 names. 20 seconds at most; two such questions at a time engine-wide (503). 409 with the reason when the server refuses. |
+| `POST .../git/test` | `git ls-remote` with the stored access: `{"default", "branches"}`, at most 500 names. 20 seconds at most; one question to a git server at a time engine-wide, `scan` included (503). git may use 16 MiB per process for it, because it runs inside the memory limit of `engine-api`: a repository with a very long list of branches, tags and pull requests (rust-lang/rust, for example) gets 409 here and still builds. 409 with the reason when the server refuses. |
 | `PUT .../git/push` | `{"enabled"?, "watch_paths"?, "paused"?}`, answers `{"secret", "url"}`. `secret` is filled only by the first `enabled: true`. |
 | `POST .../git/push/rotate` | A new hook secret, `{"secret", "url"}`. The old one stops working at once. |
 
@@ -334,16 +335,28 @@ The one-off `git_token` of a deploy still works and wins over stored access.
 unset; `ENGINE_HOOK_URL` must be set with it). It accepts `X-Hub-Signature-256` (GitHub, Gitea,
 Forgejo), `X-Gitea-Signature`, `X-Forgejo-Signature`, or GitLab's `X-Gitlab-Token` ("Secret token"; the
 "signing token" GitLab makes itself is not supported). An unknown workload, one that is switched off
-and a wrong signature all get 401 `refused`. Limits: 1 MiB body (413), 5 seconds to send it, 8
-requests at once, 30 calls a minute per address and 600 in all, 30 accepted pushes a minute per
-workload (429). A push with a payload above 1 MiB has to be deployed by hand.
+and a wrong signature all get 401 `refused`, and so does a workload whose stored secret does not open
+(the reason is in the log of `engine-api`). Limits:
+
+- 1 MiB body (413) and 5 seconds to send it (408); 12 MiB of bodies in memory at once (429).
+- Two calls of one address in progress; more of them wait up to 5 seconds, then get 429.
+- 30 calls a minute per address without a right signature, 3000 for all addresses together (429). A right
+  signature does not count. An address that signed rightly in the last 24 hours (a forge's) has its own
+  limit of 300 and its own places, so calls from other addresses cannot use them up. The engine forgets
+  these addresses at a restart. A whole IPv6 `/64` counts as one address.
+- 30 accepted pushes a minute per workload (429).
+- A call without any signature header gets its 401 before the body is read and counts nowhere.
+
+"Address" is what the edge reports. Behind another proxy that is the proxy itself until
+`ENGINE_TRUSTED_PROXIES` is set, and then everyone shares one limit
+([prod-install.md](prod-install.md), step 23). A push with a payload above 1 MiB has to be deployed by hand.
 
 The answer is `{"result"}`, 202 for `deployed` and 200 otherwise (400 for `not_json`):
 
 | `result` | Meaning |
 |---|---|
 | `deployed` | A build of the branch's newest commit is queued; an older queued release is replaced as with any deploy. |
-| `duplicate` | The delivery id or the same body was seen before. |
+| `duplicate` | A delivery with this id or the same body was deployed before. One that deployed nothing (`paused`, `stopped`, ...) is judged again when the forge sends it again. |
 | `other_branch`, `tag`, `deleted`, `ping`, `other_event` | Not a push to the workload's branch (`source.ref`, or the default branch the payload names). |
 | `skip_marker` | The newest commit's message has `[skip ci]` or `[ci skip]`. |
 | `watch_paths` | No changed file matches `watch_paths`. |

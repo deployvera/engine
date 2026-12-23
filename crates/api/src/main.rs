@@ -111,6 +111,7 @@ async fn serve() -> Result<(), String> {
     let allow_local = std::env::var("ENGINE_ALLOW_LOCAL_SOURCES").as_deref() == Ok("true");
 
     contract::secret::check()?;
+    builder::sweep_leftovers();
     let protected = contract::host::protected_from_env()?;
 
     // Checked before anything is opened, so a bad address stops the daemon at start-up.

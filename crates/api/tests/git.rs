@@ -479,14 +479,87 @@ async fn a_rollback_holds_pushes_back_until_someone_resumes() {
     let (status, text) = env.call("POST", &path, json!({ "release": first })).await;
     assert!(status.is_success(), "{status} {text}");
 
-    assert_eq!(env.push(&id, &secret, "p1", &pushed("refs/heads/main")).await, "paused");
+    let held = pushed("refs/heads/main");
+    assert_eq!(env.push(&id, &secret, "p1", &held).await, "paused");
+    assert_eq!(env.push(&id, &secret, "p1", &held).await, "paused");
     let page = env.page(&format!("/workloads/{id}?tab=deployments"), &session.0).await;
     assert!(page.contains("Otomatik yayın duraklatıldı") && page.contains("/git/resume"));
     let (status, _) = env.press(&format!("/workloads/{id}/git/resume"), &session, "").await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert!(!env.page(&tab, &session.0).await.contains("Otomatik yayın duraklatıldı"));
     assert_eq!(env.push(&id, &secret, "p2", &pushed("refs/heads/main")).await, "deployed");
+    // The held one, sent again by the forge, is deployed now, and only once.
+    assert_eq!(env.push(&id, &secret, "p1", &held).await, "deployed");
+    assert_eq!(env.push(&id, &secret, "p1", &held).await, "duplicate");
+    assert_eq!(env.push(&id, &secret, "p3", &held).await, "duplicate");
+    // A held one does not open the way for a deployed one that shares its id or its body.
+    let path = format!("/v1/workloads/{id}");
+    env.call("PATCH", &path, json!({"replicas": 0})).await;
+    assert_eq!(env.push(&id, &secret, "s1", &pushed("refs/heads/main")).await, "stopped");
+    env.call("PATCH", &path, json!({"replicas": 1})).await;
+    assert_eq!(env.push(&id, &secret, "s1", &held).await, "duplicate");
+    let rows = "SELECT string_agg(delivery || '=' || result, ' ' ORDER BY delivery)
+                FROM engine.push_deliveries WHERE workload_id = $1";
+    let rows: String = env.db.query_one(rows, &[&id]).await.unwrap().get(0);
+    assert_eq!(rows, "p1=deployed p2=deployed s1=stopped");
     env.call("DELETE", &format!("/v1/workloads/{id}"), Value::Null).await;
+}
+
+#[tokio::test]
+async fn a_secret_that_does_not_open_answers_like_an_unknown_workload() {
+    if !with_key("a_secret_that_does_not_open_answers_like_an_unknown_workload") {
+        return;
+    }
+    let env = setup().await.unwrap();
+    let (id, other) = (env.make(PUBLIC).await, env.make(PUBLIC).await);
+    let secret = env.push_on(&id).await;
+    env.push_on(&other).await;
+    // Sealed for another workload, as good as sealed with another key.
+    let swap = "UPDATE engine.push_deploy SET secret = (SELECT secret FROM engine.push_deploy
+                WHERE workload_id = $2) WHERE workload_id = $1";
+    env.db.execute(swap, &[&id, &other]).await.unwrap();
+    let body = pushed("refs/heads/main").to_string();
+    let signature = format!("sha256={}", sign(&secret, &body));
+    let headers = [("X-GitHub-Event", "push"), ("X-Hub-Signature-256", signature.as_str())];
+    let unknown = env.hook("no-such-workload", &headers, &body).await;
+    assert_eq!(unknown, (StatusCode::UNAUTHORIZED, "refused".into()));
+    assert_eq!(env.hook(&id, &headers, &body).await, unknown);
+    for id in [id, other] {
+        env.call("DELETE", &format!("/v1/workloads/{id}"), Value::Null).await;
+    }
+}
+
+/// Bodies that never end: the connection is open and the headers are sent, nothing follows.
+#[tokio::test]
+async fn unfinished_calls_of_one_address_do_not_hold_up_another() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Some(env) = setup().await else { return };
+    let address = env.hooks.trim_start_matches("http://").to_owned();
+    let open = async |from: &str, signature: &str| {
+        let mut stream = tokio::net::TcpStream::connect(&address).await.unwrap();
+        let head = format!(
+            "POST /hooks/a HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: {from}\r\n{signature}\
+             Content-Length: 900000\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream
+    };
+    // Without a signature the answer comes although the body does not.
+    let mut unsigned = open("203.0.113.1", "").await;
+    let mut answer = [0; 12];
+    let read = unsigned.read_exact(&mut answer);
+    tokio::time::timeout(std::time::Duration::from_secs(3), read).await.unwrap().unwrap();
+    assert_eq!(&answer, b"HTTP/1.1 401");
+
+    let mut waiting = Vec::new();
+    for _ in 0..25 {
+        waiting.push(open("203.0.113.2", "X-Hub-Signature-256: sha256=00\r\n").await);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let started = std::time::Instant::now();
+    let other = env.hook("a", &[("X-Hub-Signature-256", "sha256=00")], "{}").await;
+    assert_eq!(other.0, StatusCode::UNAUTHORIZED);
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
 }
 
 #[tokio::test]
@@ -499,13 +572,30 @@ async fn the_hook_listener_serves_nothing_else_and_limits_what_it_reads() {
     let get = env.http.get(format!("{}/hooks/a", env.hooks)).send().await.unwrap();
     assert_eq!(get.status(), StatusCode::METHOD_NOT_ALLOWED);
     let large = "x".repeat((1 << 20) + 1);
-    assert_eq!(env.hook("a", &[], &large).await.0, StatusCode::PAYLOAD_TOO_LARGE);
-    let mut last = StatusCode::OK;
-    for _ in 0..31 {
-        let request = env.http.post(format!("{}/hooks/a", env.hooks)).body("{}");
-        last = request.send().await.unwrap().status();
+    let wrong = [("X-Hub-Signature-256", "sha256=00")];
+    assert_eq!(env.hook("a", &wrong, &large).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+    let call = async |from: String, signature: Option<&str>| {
+        let mut request = env.http.post(format!("{}/hooks/a", env.hooks)).body("{}");
+        request = request.header("X-Forwarded-For", from);
+        if let Some(signature) = signature {
+            request = request.header("X-Hub-Signature-256", signature);
+        }
+        request.send().await.unwrap().status()
+    };
+    // Any number of calls without a signature uses nothing up; wrong ones end at 30 a minute, also
+    // from many addresses of one IPv6 line, and another line is not affected.
+    let line = |n: u32| format!("2001:db8:0:1::{n:x}");
+    for n in 0..40 {
+        assert_eq!(call(line(n), None).await, StatusCode::UNAUTHORIZED);
     }
-    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    let mut answers = Vec::new();
+    for n in 0..31 {
+        answers.push(call(line(n), Some("sha256=00")).await);
+    }
+    assert!(answers[..30].iter().all(|status| *status == StatusCode::UNAUTHORIZED));
+    assert_eq!(answers[30], StatusCode::TOO_MANY_REQUESTS);
+    let other = call("2001:db8:0:2::1".into(), Some("sha256=00")).await;
+    assert_eq!(other, StatusCode::UNAUTHORIZED);
     // The hook path is not served by the API listener.
     let api = env.http.post(format!("{}/hooks/a", env.api)).bearer_auth(TOKEN).send().await;
     assert_eq!(api.unwrap().status(), StatusCode::NOT_FOUND);

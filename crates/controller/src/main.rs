@@ -68,6 +68,7 @@ async fn main() {
         eprintln!("{error}");
         std::process::exit(2);
     }
+    builder::sweep_leftovers();
     let protected = match contract::host::protected_from_env() {
         Ok(protected) => protected,
         Err(error) => {

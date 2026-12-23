@@ -218,18 +218,25 @@ records request details of failed requests.
 | A stored key or token leaks through the database, an answer, a log or the image | Sealed and bound to the workload; refused while there is no encryption key. git gets a token through a credential helper that reads an environment variable of the git process, and a key as a file in a `0700` directory that exists only while git runs. Neither is in an argument, in `.git/config`, or in the build's environment. git's output is masked | `api/tests/git.rs`, `contract/tests/secrets.rs`, `builder` lib tests |
 | A row copied to another workload | It does not open: the workload is part of the sealing | `access_belongs_to_one_workload_and_one_host_and_never_comes_back` |
 | The source address is changed to a server of the attacker, to receive the token | A token is given only to the `host:port` it was stored for | the same test |
+| git asks for the token for another address during a fetch (an LFS server named in the repository) | The credential helper is configured for the token's `https://host:port` only; LFS files are not downloaded | `a_git_token_is_given_to_the_host_of_the_repository_only`, `no_git_command_downloads_lfs_files` |
+| A killed process leaves a deploy key in the temporary directory | `engine-api` and `engine-controller` remove such directories at start: own name, own user, process gone | `key_directories_of_dead_processes_are_removed_and_nothing_else` |
+| A git server answers the branch list with endless names | git runs with 16 MiB of data per process, 512 KiB of output, 20 seconds, one question at a time | `a_question_cannot_use_up_the_memory_of_the_api` |
 | An ssh address smuggles an option (`-oProxyCommand`) or a shell command | Strict characters for user, host, port and path; no part starts with `-`; ssh runs with the engine's own config file and none of the user's or the system's | `an_ssh_address_carries_no_option_and_the_short_form_is_accepted`, `builder` lib tests |
 | ssh is used to reach inner services | The same address check as for https, and ssh connects to the address that was checked | `builder/src/guard.rs`, the same API test |
 | Someone in the middle poses as the git server | The keys of github.com, gitlab.com and bitbucket.org are built in; for other hosts a person confirms the fingerprint, and a build refuses any other key | `builder/tests/ssh.rs` |
 | A forged push | HMAC over the body, or GitLab's token, compared in constant time | `only_a_signed_new_push_to_the_branch_is_built` |
-| Finding out which workloads exist | One answer for unknown, switched off and wrongly signed; the signature is computed in every case. The database query itself is not constant in time | the same test |
-| A captured push sent again | The delivery id and the body hash are unique per workload. Only the branch's newest commit is ever built, so a repeat cannot bring an old one back. Once a delivery is older than the last 200, a repeat queues one build of the newest commit | the same test |
-| Flooding | Limits on size, time, simultaneous requests, calls and accepted pushes; the listener has no other path | `the_hook_listener_serves_nothing_else_and_limits_what_it_reads` |
+| Finding out which workloads exist | One answer for unknown, switched off, wrongly signed and a stored secret that does not open; the signature is computed in every case. The database query itself is not constant in time | the same test, `a_secret_that_does_not_open_answers_like_an_unknown_workload` |
+| A captured push sent again | The delivery id and the body hash of a deployed push are refused for good. One that deployed nothing can be sent again and then deploys once. Only the branch's newest commit is ever built, so a repeat cannot bring an old one back. Once a delivery is older than the last 200, a repeat queues one build of the newest commit | the same test |
+| Flooding | Limits on size, time, simultaneous requests, calls and accepted pushes; the listener has no other path. Bodies are kept in memory only for a workload that has deploy on push | `the_hook_listener_serves_nothing_else_and_limits_what_it_reads`, `a_body_takes_memory_only_when_it_can_be_of_use` |
+| Someone uses the limits up so that real pushes are refused | Calls without a signature count nowhere; wrong ones count per address (IPv6: per `/64`); an address that signed rightly in the last day has its own limit and places. Needs `ENGINE_TRUSTED_PROXIES` behind another proxy (prod-install.md, step 23) | `a_flood_does_not_shut_a_forge_out`, `unfinished_calls_of_one_address_do_not_hold_up_another` |
+| A signed payload that grows in memory (hundreds of thousands of empty commits) | Reading stops storing at 2048 commits and 2000 files; the file list then counts as incomplete | `a_payload_cannot_grow_in_memory` |
 
 Accepted: root on the host can read the key while git runs. GitLab's header carries the secret itself, so
 anything that ends TLS in front of the engine sees it. Whoever may push to the branch may deploy it:
 that is the purpose. A deploy key made for one workload can be added to several GitLab projects by its
-owner; the engine cannot see that.
+owner; the engine cannot see that. More than 100 addresses sending wrong signatures at full speed can
+still keep out a forge's address that has not signed rightly in the last day; the forge's "Redeliver"
+or a deploy by hand makes up for it.
 
 ## Parts, volumes and registry logins (contract 32)
 

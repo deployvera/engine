@@ -632,7 +632,17 @@ encryption key nothing can be stored. ssh needs the client on the host:
 apt-get install -y openssh-client; command -v ssh
 ```
 
-Deploy on push is off until both lines below are set. The listener stays on the loopback; the edge
+Deploy on push limits wrong calls per visitor's address, so the engine must see that address. While
+Traefik is the first hop, **`ENGINE_TRUSTED_PROXIES` is required here**: set it as step 16 describes and
+restart `engine-edge`. Without it everyone, the forge included, arrives as Traefik's address, and
+31 wrong calls a minute from anyone stop all pushes. Only with `ENGINE_HOP` on (step 19) does it stay
+empty; the hop hands the address over itself. Do not go on until this prints a line:
+
+```sh
+grep -E '^(ENGINE_TRUSTED_PROXIES=.+|ENGINE_HOP=true)' /etc/engine/engine.env || echo "STOP: set it first"
+```
+
+The hook itself is off until both lines below are set. The listener stays on the loopback; the edge
 reaches it because Caddy runs in the host network (step 10). Pick a host name for it, for example
 `hooks.<your domain>`, and point its DNS record at the server.
 
@@ -656,6 +666,21 @@ have (step 16): the same file with `$HOOK_HOST`, placed with `place-route`. Then
 ```sh
 curl -s -o /dev/null -w '%{http_code}\n' -X POST https://$HOOK_HOST/hooks/none            # 401
 ```
+
+Then check that visitors are told apart. Send 31 wrong signatures from your own machine, and within the
+same minute one from the server, whose address is another one:
+
+```sh
+# your machine: the last line is 429
+for i in $(seq 31); do curl -s -o /dev/null -w '%{http_code}\n' -X POST \
+  -H 'X-Hub-Signature-256: sha256=00' https://$HOOK_HOST/hooks/none; done | tail -n 1
+# the server, at once: must be 401
+curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'X-Hub-Signature-256: sha256=00' \
+  https://$HOOK_HOST/hooks/none
+```
+
+429 on the server means both arrive as one address: the range in `ENGINE_TRUSTED_PROXIES` is wrong.
+Delete the route row again until it is right. Repeat this check whenever the proxy's network changes.
 
 Turn it on per application in the admin UI: the application, "Git", "Otomatik yayını aç". Undo: delete
 the route row and the two lines, restart `engine-api`. Not run on a server yet.

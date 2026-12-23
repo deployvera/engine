@@ -18,7 +18,7 @@ mod static_site;
 
 pub use prune::{BUILDER_PREFIX, prune_cache};
 pub use remote::{Branches, RemoteError, host_key, ls_remote, repository_host};
-pub use ssh::normalize_git_url;
+pub use ssh::{normalize_git_url, sweep_leftovers};
 
 pub mod compose;
 
@@ -463,14 +463,21 @@ impl Drop for GroupKill {
 
 fn git(args: &[&str]) -> Command {
     let mut command = Command::new("git");
-    command.args(args).env("GIT_TERMINAL_PROMPT", "0");
+    // LFS files stay pointers: the address they are fetched from is written in the repository, so
+    // it could be any host, also an inner one.
+    command.args(args).env("GIT_TERMINAL_PROMPT", "0").env("GIT_LFS_SKIP_SMUDGE", "1");
     command
 }
 
 /// How one git command proves who it is.
 enum Auth<'a> {
     None,
-    Token { user: &'a str, token: &'a str },
+    /// `host` is `host:port`: the only place the token may go.
+    Token {
+        host: &'a str,
+        user: &'a str,
+        token: &'a str,
+    },
     Ssh(&'a ssh::Session),
 }
 
@@ -479,12 +486,11 @@ enum Auth<'a> {
 /// connection pinned to the addresses that were checked.
 ///
 /// A token reaches git only through the environment: a credential helper that echoes
-/// `$ENGINE_GIT_TOKEN`, so it is on no command line, in no URL and in no file git writes. git asks
-/// the helper only after the server answers 401, and redirects are off, so it goes to the one host
-/// of the URL. ssh is allowed only together with a deploy key and its own configuration.
+/// `$ENGINE_GIT_TOKEN`, so it is on no command line, in no URL and in no file git writes. The helper
+/// is configured for `https://` and the token's host only: whatever else git might contact gets
+/// nothing. ssh is allowed only together with a deploy key and its own configuration.
 fn git_fetch(pins: &[String], allow_local: bool, auth: &Auth<'_>, args: &[&str]) -> Command {
-    let mut command = Command::new("git");
-    command.arg("-c").arg("protocol.allow=never");
+    let mut command = git(&["-c", "protocol.allow=never"]);
     let transports: &[&str] = match auth {
         Auth::Ssh(_) => &["ssh"],
         _ if allow_local => &["https", "http", "file"],
@@ -496,15 +502,15 @@ fn git_fetch(pins: &[String], allow_local: bool, auth: &Auth<'_>, args: &[&str])
     command.arg("-c").arg("http.followRedirects=false");
     match auth {
         Auth::None => {}
-        Auth::Token { user, token } => {
+        Auth::Token { host, user, token } => {
             // The first, empty helper clears any helper from the system or global git config.
             command.arg("-c").arg("credential.helper=");
-            command.arg("-c").arg(TOKEN_HELPER);
+            command.arg("-c").arg(format!("credential.https://{host}.helper={TOKEN_HELPER}"));
             command.env(TOKEN_USER_ENV, user).env(TOKEN_ENV, token);
         }
         Auth::Ssh(session) => session.apply(&mut command),
     }
-    command.args(pins).args(args).env("GIT_TERMINAL_PROMPT", "0");
+    command.args(pins).args(args);
     command
 }
 
@@ -512,7 +518,8 @@ fn git_fetch(pins: &[String], allow_local: bool, auth: &Auth<'_>, args: &[&str])
 struct Remote<'a> {
     pins: Vec<String>,
     allow_local: bool,
-    token: Option<(&'static str, &'a str)>,
+    /// `host:port`, user name and token.
+    token: Option<(String, &'static str, &'a str)>,
     session: Option<ssh::Session>,
 }
 
@@ -555,7 +562,8 @@ impl<'a> Remote<'a> {
             }
             Some(Credential::Token(token)) => {
                 remote.pins = guard::clone_pins(url, &addresses);
-                remote.token = Some((git_token_user(url), token));
+                let host = token_host(url).ok_or("the repository address has no host")?;
+                remote.token = Some((host, git_token_user(url), token));
             }
             None => remote.pins = guard::clone_pins(url, &addresses),
         }
@@ -563,22 +571,29 @@ impl<'a> Remote<'a> {
     }
 
     fn git(&self, args: &[&str]) -> Command {
-        let auth = match (&self.session, self.token) {
+        let auth = match (&self.session, &self.token) {
             (Some(session), _) => Auth::Ssh(session),
-            (None, Some((user, token))) => Auth::Token { user, token },
+            (None, Some((host, user, token))) => Auth::Token { host, user, token },
             (None, None) => Auth::None,
         };
         git_fetch(&self.pins, self.allow_local, &auth, args)
     }
 
     fn masks(&self) -> Vec<String> {
-        self.token.map(|(_, token)| token.to_owned()).into_iter().collect()
+        self.token.iter().map(|(_, _, token)| (*token).to_owned()).collect()
     }
 }
 
 const TOKEN_ENV: &str = "ENGINE_GIT_TOKEN";
 const TOKEN_USER_ENV: &str = "ENGINE_GIT_USER";
-const TOKEN_HELPER: &str = "credential.helper=!f() { echo \"username=$ENGINE_GIT_USER\"; echo \"password=$ENGINE_GIT_TOKEN\"; }; f";
+const TOKEN_HELPER: &str =
+    "!f() { echo \"username=$ENGINE_GIT_USER\"; echo \"password=$ENGINE_GIT_TOKEN\"; }; f";
+
+/// `host:port` as git writes it in the address of a credential.
+fn token_host(url: &str) -> Option<String> {
+    let (host, port) = guard::host_and_port(url)?;
+    Some(if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") })
+}
 
 /// The user name a forge expects next to an access token, by the host of the https URL: GitHub
 /// `x-access-token` (installation and user tokens), GitLab `oauth2`, Gitea, Forgejo and Codeberg
@@ -1243,7 +1258,7 @@ mod tests {
         let with = git_fetch(
             &[],
             false,
-            &Auth::Token { user: "x-access-token", token: SECRET },
+            &Auth::Token { host: "example.com:443", user: "x-access-token", token: SECRET },
             &["clone", "--", "https://example.com/a.git"],
         );
         let std = with.as_std();
@@ -1257,10 +1272,59 @@ mod tests {
         let args: Vec<String> =
             std.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
         assert!(args.iter().any(|arg| arg == "credential.helper="));
-        assert!(args.iter().any(|arg| arg == TOKEN_HELPER && arg.contains("$ENGINE_GIT_TOKEN")));
+        assert!(args.iter().any(|arg| arg.starts_with("credential.https://example.com:443.")
+            && arg.contains("$ENGINE_GIT_TOKEN")));
         let without = git_fetch(&[], false, &Auth::None, &["clone"]);
         assert!(without.as_std().get_envs().all(|(key, _)| key != TOKEN_ENV));
         assert!(args.iter().all(|arg| !arg.starts_with("protocol.ssh")));
+    }
+
+    /// Asks git itself: what `git credential fill` prints for `host` while `url` is fetched.
+    fn credential_for(url: &str, asked: &str) -> String {
+        use std::io::Write;
+        let host = token_host(url).unwrap();
+        let auth = Auth::Token { host: &host, user: "u", token: SECRET };
+        let mut command = git_fetch(&[], false, &auth, &["credential", "fill"]);
+        let mut child = command
+            .as_std_mut()
+            .current_dir("/")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        write!(child.stdin.take().unwrap(), "{asked}\n\n").unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+    }
+
+    #[test]
+    fn a_git_token_is_given_to_the_host_of_the_repository_only() {
+        for (url, asked) in [
+            ("https://git.example.com/a.git", "protocol=https\nhost=git.example.com"),
+            ("https://Git.Example.com/a.git", "protocol=https\nhost=Git.Example.com"),
+            ("https://git.example.com:8443/a", "protocol=https\nhost=git.example.com:8443"),
+            ("https://[2001:db8::1]/a", "protocol=https\nhost=[2001:db8::1]"),
+        ] {
+            assert!(credential_for(url, asked).contains(SECRET), "{url}");
+        }
+        let url = "https://git.example.com/a.git";
+        for asked in [
+            "protocol=https\nhost=evil.example.com",
+            "protocol=https\nhost=git.example.com.evil.example",
+            "protocol=https\nhost=x.git.example.com",
+            "protocol=https\nhost=git.example.com:8443",
+            "protocol=http\nhost=git.example.com",
+        ] {
+            assert!(!credential_for(url, asked).contains(SECRET), "{asked}");
+        }
+    }
+
+    #[test]
+    fn no_git_command_downloads_lfs_files() {
+        for command in [git(&["checkout"]), git_fetch(&[], false, &Auth::None, &["clone"])] {
+            assert!(command.as_std().get_envs().any(|(key, value)| key == "GIT_LFS_SKIP_SMUDGE"
+                && value.is_some_and(|value| value == "1")));
+        }
     }
 
     #[tokio::test]
