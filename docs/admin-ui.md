@@ -140,6 +140,9 @@ the JSON those functions take and refuse what is not even a number.
 | Delete | `workloads::remove`; **type the workload id**. | `write` |
 | Environment | Names and scopes are listed, **values are never rendered**. "Save variable" adds or replaces one (write-only password input), "Remove variable" drops one (**type the id**). Both read the stored variables inside the handler, change one, and call `env_replace`, so the others are kept; values live only in that request's memory. "Toplu yapıştır" (`/workloads/{id}/env/bulk`, at most 64 KB) takes `.env` text and adds or replaces those variables with one `env_change`: a replaced one keeps its scope, a new one is `runtime`, an empty value is refused, and an error names only the line and the variable. | `write` |
 | `/audit` ("Kayıt defteri") | `engine.audit_log` newest first (the query behind `GET /v1/audit`): time (UTC), who, method, path, result; 100 per page with a link to older rows; a text filter. Read only. | `admin` |
+| `/tokens` ("API anahtarları") | The tokens of `GET /v1/tokens`: name, scopes, created, last used, revoked. "İptal et" (`POST /tokens/{id}/revoke`, **type the token's name**) calls the `/v1` revoke; the token of the current session is refused. No creation here, and neither a token nor its hash is rendered. Refusals and successes are audit rows. | `admin` |
+| Release history and release page | The git commit (7 characters, the whole one on hover): the release's own `source_ref`, or for a restart or rollback that of the build its image came from. | `read` |
+| "Alan adları" (tab "Genel") | Per stored host (own and Compose-routed; at most 10, together, 2 s each, cached 60 s) the addresses this server's resolver returns, or "bilinmiyor"; wildcard names are not looked up. Nothing is sent to the host. The engine records neither its public address nor certificate state (Caddy keeps the certificates), so neither is shown. | `read` |
 | Scheduled tasks (workload page) | List with cron, command, timeout and state; a form that creates or replaces a task by name (a replaced one stays enabled or disabled); enable, disable, remove (**type the workload id**); the last 10 runs with exit code and output. Not shown for Compose workloads. The post-deploy command is shown with the workload's details and set through the API. | `write` |
 | Run now | Queues one run of a task. | `deploy` |
 | Backups (page of a managed database, or of a single-container workload with volumes) | The schedule, "back up now", the list with state, size, duration and error, and the restores. Restoring into a new database, or into a stopped workload's empty volumes, and moving an application's link **need the source's id typed**. For volumes the tab says that a copy of a running application is not one moment in time. Problems also show on `/status` and `/verify`. | `write` |
@@ -593,6 +596,22 @@ status, last deployment and traffic 24 h / 7 d. **Search**: the top-bar box (`/s
 domains, engine workloads (id, host, tag; customer for an imported `cf-` one), Coolify resources and containers; the Host search also matches domains and the Coolify name (joined
 by the container's resource uuid), and Host cards show the Coolify name as the title with the container name as
 the small line and the first domain underneath.
+
+## Veritabanları
+
+- **Yeni veritabanı** (`/workloads/new/database`, `write`): id, engine and version (from
+  `DatabaseEngine` in the contract), memory and CPU limit. It calls `workloads::create` without a
+  password, so the engine generates one. The spec has no backup settings: the schedule is set on the
+  database's "Yedekler" tab. The database runs after "Yayınla".
+- **Veritabanı bağlantıları**, on an application's environment tab (`POST /workloads/{id}/databases`,
+  `write`): adds an entry to `spec.databases` through `workloads::update`; the engine composes the
+  URL at deploy (docs/databases.md). The default name is `DATABASE_URL`, `REDIS_URL` or
+  `MONGODB_URL`. If the name is already a stored, linked or shared variable, the workload id must be
+  typed. "Bağlantıyı kaldır" (`POST /workloads/{id}/databases/{database}/unlink`, `write`, the
+  application's id typed) removes the entry and nothing from the database. The network closes at
+  once; the variable goes with the next deploy or restart.
+- **Bağlantı bilgileri**, on a database's page: host, port, database name, user and the linked
+  applications. No password and no URL.
 
 ## Mutating actions
 

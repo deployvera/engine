@@ -1112,3 +1112,174 @@ async fn the_form_sets_the_rest_of_the_spec_and_comes_back_filled_when_refused()
     assert!(body.contains("Kaydedilmedi") && body.contains("value=\"9999\""));
     env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
 }
+
+#[tokio::test]
+async fn a_database_is_created_and_linked_without_a_password_ever_being_shown() {
+    let Some(env) = setup("127.0.0.60").await else { return };
+    let (app, db) = (format!("l{:x}", nonce()), format!("d{:x}", nonce()));
+    env.make(&app, json!({})).await;
+    let set = [("key", "DATABASE_URL"), ("value", SECRET), ("scope", "runtime")];
+    let (name, cookie, csrf) = env.session("dbw", json!(["read", "write"])).await;
+    let stored =
+        env.ui.post(&format!("/workloads/{app}/env/set"), &cookie, Some(&csrf), &set).await;
+    assert_eq!(stored.status(), StatusCode::SEE_OTHER);
+    let new = "/workloads/new/database";
+    let link = format!("/workloads/{app}/databases");
+    let fields = [("id", db.as_str()), ("engine", "postgres:18"), ("memory_mb", "256")];
+    let to_db = [("database", db.as_str()), ("env", "")];
+
+    let (_, reader, token) = env.session("dbr", json!(["read"])).await;
+    assert_eq!(env.ui.get(new, &reader).await.status(), StatusCode::FORBIDDEN);
+    for (path, fields) in [(new, &fields[..]), (link.as_str(), &to_db[..])] {
+        let refused = env.ui.post(path, &reader, Some(&token), fields).await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{path}");
+        let refused = env.ui.post(path, &cookie, None, fields).await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN, "no CSRF: {path}");
+    }
+    assert_eq!(env.workload(&db).await.0, StatusCode::NOT_FOUND);
+
+    let mut seen_pages = Vec::new();
+    let (_, form) = seen(env.ui.get(new, &cookie).await).await;
+    assert!(form.contains("value=\"mongodb:8.0\"") && !form.contains("type=\"password\""));
+    let made = env.ui.post(new, &cookie, Some(&csrf), &fields).await;
+    assert_eq!(location(&made), format!("/workloads/{db}?done=database_created"));
+    assert_eq!(env.audit(&name, &format!("/workloads/{db}/create"), 303).await, 1);
+    let sql = "SELECT value FROM engine.workload_env WHERE workload_id = $1 AND key = 'POSTGRES_PASSWORD'";
+    let password: String = env.db.query_one(sql, &[&db]).await.unwrap().get(0);
+    assert_eq!(password.len(), 48);
+    let (status, body) = seen(env.ui.post(new, &cookie, Some(&csrf), &fields).await).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    seen_pages.push(body);
+
+    // DATABASE_URL is stored: without the typed id nothing changes.
+    let (status, body) = seen(env.ui.post(&link, &cookie, Some(&csrf), &to_db).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("zaten var"), "{body}");
+    assert!(env.workload(&app).await.1["spec"]["databases"].as_array().is_none_or(Vec::is_empty));
+    seen_pages.push(body);
+    let sure = [("database", db.as_str()), ("env", ""), ("confirm", app.as_str())];
+    let linked = env.ui.post(&link, &cookie, Some(&csrf), &sure).await;
+    assert_eq!(location(&linked), format!("/workloads/{app}?done=database_linked"));
+    assert_eq!(
+        env.workload(&app).await.1["spec"]["databases"],
+        json!([{"id": db, "env": "DATABASE_URL"}])
+    );
+    assert_eq!(env.audit(&name, &link, 303).await, 1);
+    let missing = [("database", "no-such-db"), ("env", "OTHER_URL")];
+    let (status, body) = seen(env.ui.post(&link, &cookie, Some(&csrf), &missing).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    seen_pages.push(body);
+    let gone = env.ui.post("/workloads/nope/databases", &cookie, Some(&csrf), &to_db).await;
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+
+    for path in [
+        format!("/workloads/{app}?tab=environment&done=database_linked"),
+        format!("/workloads/{db}"),
+        format!("/workloads/{db}?tab=environment"),
+    ] {
+        let (status, body) = seen(env.ui.get(&path, &cookie).await).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        seen_pages.push(body);
+    }
+    let [.., app_page, db_page, _] = &seen_pages[..] else { panic!("pages") };
+    assert!(app_page.contains(&format!("action=\"{link}\"")) && app_page.contains(&db));
+    assert!(app_page.contains(&format!("/databases/{db}/unlink")));
+    assert!(db_page.contains("Bağlantı bilgileri") && db_page.contains(&app));
+    for body in &seen_pages {
+        assert!(!body.contains(&password) && !body.contains("postgresql://"));
+        assert!(!body.contains(SECRET));
+    }
+
+    let unlink = format!("/workloads/{app}/databases/{db}/unlink");
+    let confirmed = [("confirm", app.as_str())];
+    let refused = env.ui.post(&unlink, &reader, Some(&token), &confirmed).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let refused = env.ui.post(&unlink, &cookie, None, &confirmed).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let (status, _) = seen(env.ui.post(&unlink, &cookie, Some(&csrf), &[]).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(env.workload(&app).await.1["spec"]["databases"][0]["id"], db.as_str());
+    let done = env.ui.post(&unlink, &cookie, Some(&csrf), &confirmed).await;
+    assert_eq!(location(&done), format!("/workloads/{app}?done=database_unlinked"));
+    assert!(env.workload(&app).await.1["spec"]["databases"].as_array().is_none_or(Vec::is_empty));
+    assert_eq!(env.workload(&db).await.0, StatusCode::OK);
+    assert_eq!(env.audit(&name, &unlink, 303).await, 1);
+    let (status, body) = seen(env.ui.post(&unlink, &cookie, Some(&csrf), &confirmed).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("bağlantısı yok"), "{body}");
+    env.call("DELETE", &format!("/v1/workloads/{app}"), None).await;
+    env.call("DELETE", &format!("/v1/workloads/{db}"), None).await;
+}
+
+#[tokio::test]
+async fn tokens_are_listed_and_revoked_by_an_admin_but_never_the_sessions_own() {
+    let Some(env) = setup("127.0.0.61").await else { return };
+    let (admin, cookie, csrf) = env.session("tka", json!(["admin"])).await;
+    let victim = format!("tkv{:x}", nonce());
+    let (_, made) =
+        env.call("POST", "/v1/tokens", Some(json!({"name": victim, "scopes": ["read"]}))).await;
+    let token = made["token"].as_str().unwrap().to_owned();
+    let id_of = async |name: &str| -> i64 {
+        let sql = "SELECT id FROM engine.api_tokens WHERE name = $1";
+        env.db.query_one(sql, &[&name]).await.unwrap().get(0)
+    };
+    let path = format!("/tokens/{}/revoke", id_of(&victim).await);
+    let own = format!("/tokens/{}/revoke", id_of(&admin).await);
+    let revoked = async || -> i64 {
+        let sql = "SELECT count(*) FROM engine.api_tokens
+                   WHERE name = ANY($1) AND revoked_at IS NOT NULL";
+        env.db.query_one(sql, &[&vec![&victim, &admin]]).await.unwrap().get(0)
+    };
+
+    let (status, page) = seen(env.ui.get("/tokens", &cookie).await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains(&victim) && page.contains(&path) && !page.contains(&own));
+    let hashes = env.db.query("SELECT token_hash FROM engine.api_tokens", &[]).await.unwrap();
+    assert!(hashes.iter().all(|row| !page.contains(row.get::<_, &str>(0))));
+    assert!(!page.contains("enk_"));
+
+    let fields = [("confirm", victim.as_str())];
+    let (_, writer, writer_csrf) = env.session("tkw", json!(["read", "write"])).await;
+    assert_eq!(env.ui.get("/tokens", &writer).await.status(), StatusCode::FORBIDDEN);
+    let refused = env.ui.post(&path, &writer, Some(&writer_csrf), &fields).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let refused = env.ui.post(&path, &cookie, None, &fields).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let wrong = env.ui.post(&path, &cookie, Some(&csrf), &[("confirm", "x")]).await;
+    assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+    let mine = env.ui.post(&own, &cookie, Some(&csrf), &[("confirm", admin.as_str())]).await;
+    assert_eq!(mine.status(), StatusCode::CONFLICT);
+    assert_eq!(env.audit(&admin, &own, 409).await, 1);
+    assert_eq!(revoked().await, 0);
+
+    let done = env.ui.post(&path, &cookie, Some(&csrf), &fields).await;
+    assert_eq!(location(&done), "/tokens?done=token_revoked");
+    assert_eq!(revoked().await, 1);
+    assert_eq!(env.audit(&admin, &path, 303).await, 1);
+    let gone = env.api.get(format!("{}/v1/workloads", env.public)).bearer_auth(&token);
+    assert_eq!(gone.send().await.unwrap().status(), reqwest::StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_workload_shows_its_hosts_and_the_commit_of_its_releases() {
+    let Some(env) = setup("127.0.0.62").await else { return };
+    let id = format!("d{:x}", nonce());
+    let host = format!("{id}.invalid");
+    env.make(&id, json!({"hosts": [host]})).await;
+    let (_, cookie, _) = env.session("dns", json!(["read"])).await;
+    let page = env.ui.get(&format!("/workloads/{id}"), &cookie).await.text().await.unwrap();
+    assert!(page.contains("<h2>Alan adları</h2>") && page.contains("bilinmiyor"));
+
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let sql = "INSERT INTO engine.releases (workload_id, status, source_ref, image)
+               VALUES ($1, 'superseded', $2, 'engine/c:1'),
+                      ($1, 'superseded', 'restart', 'engine/c:1') RETURNING id";
+    let rows = env.db.query(sql, &[&id, &sha]).await.unwrap();
+    let history = format!("/workloads/{id}?tab=deployments");
+    let restarted = format!("/workloads/{id}/releases/{}", rows[1].get::<_, i64>(0));
+    for path in [history, restarted] {
+        let page = env.ui.get(&path, &cookie).await.text().await.unwrap();
+        assert!(page.contains(&format!("title=\"{sha}\">0123456</span>")), "{path}");
+    }
+    env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
+}

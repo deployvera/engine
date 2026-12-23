@@ -110,7 +110,10 @@ pub async fn workloads(
     let shown = inventory::apply(rows, &filter);
     let mut body = loading_body(&notes, matches!(found, super::coolify::Fetched::Loading));
     if me.actor.allows(crate::access::Scope::Write) {
-        body.push_str("<p><a class=\"btn primary\" href=\"/workloads/new\">Yeni uygulama</a></p>");
+        body.push_str(
+            "<p><a class=\"btn primary\" href=\"/workloads/new\">Yeni uygulama</a> \
+             <a class=\"btn\" href=\"/workloads/new/database\">Yeni veritabanı</a></p>",
+        );
     }
     body.push_str(&inventory::workloads_page(
         &shown,

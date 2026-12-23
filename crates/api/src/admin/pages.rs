@@ -3,7 +3,7 @@
 //! literal in this file goes through [`esc`] on its way into the page; there is no other way text
 //! gets in. Environment values are never passed to this module at all (only names and scopes).
 
-use super::ops_view::release_look;
+use super::ops_view::{release_look, short_commit};
 use super::ui::{self, card, crumbs, dot, empty, facts};
 use contract::model::{Release, Source, Workload};
 use serde_json::Value;
@@ -324,7 +324,7 @@ pub fn shadow_section(rows: &[Release]) -> String {
     card(TITLE, "", &out)
 }
 
-pub fn release(release: &Release, actions: &str) -> String {
+pub fn release(release: &Release, commit: Option<&str>, actions: &str) -> String {
     let (log, cut) = log_tail(release.log.as_deref().unwrap_or(""));
     let note = if cut { "Kaydın yalnız son 200 KB'ı gösteriliyor." } else { "" };
     let running = matches!(release.status.as_str(), "queued" | "building" | "deploying");
@@ -338,6 +338,9 @@ pub fn release(release: &Release, actions: &str) -> String {
         ("Oluşturulma", esc(&release.created_at)),
         ("Bitiş", esc(release.finished_at.as_deref().unwrap_or("-"))),
     ];
+    if let Some(commit) = commit {
+        rows.push(("Commit", short_commit(commit)));
+    }
     if let Some(error) = release.error.as_deref() {
         rows.push(("Hata", esc(error)));
     }

@@ -114,6 +114,13 @@ pub fn check(id: &str, allowed: bool, needed: Scope, confirm: Confirm) -> Result
 pub fn notice(code: &str) -> Option<&'static str> {
     Some(match code {
         "created" => "Uygulama oluşturuldu. Çalışması için yayınla.",
+        "database_created" => "Veritabanı oluşturuldu. Çalışması için yayınla.",
+        "database_linked" => {
+            "Veritabanı bağlandı. Değişken, uygulamanın bir sonraki yayınında veya yeniden başlatmasında eklenir."
+        }
+        "database_unlinked" => {
+            "Bağlantı kaldırıldı. Değişken, bir sonraki yayında veya yeniden başlatmada kalkar."
+        }
         "service_created" => "Servis oluşturuldu. Dosya gerekiyorsa ekle, sonra yayınla.",
         "service_saved" | "file_saved" => "Kaydedildi. Bir sonraki yayında geçerli olur.",
         "file_removed" => "Dosya silindi. Bir sonraki yayında geçerli olur.",
@@ -134,6 +141,7 @@ pub fn notice(code: &str) -> Option<&'static str> {
         "env_removed" => {
             "Değişken silindi. Bir sonraki yayında veya yeniden başlatmada geçerli olur."
         }
+        "token_revoked" => "Anahtar iptal edildi.",
         "task_saved" => "Görev kaydedildi.",
         "task_enabled" => "Görev açıldı.",
         "task_disabled" => "Görev kapatıldı.",
