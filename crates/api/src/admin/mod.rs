@@ -895,7 +895,8 @@ async fn workload(
     }
     if tab == ops_view::Tab::General {
         let (snapshot, age) = host_routes::current(&admin).await?;
-        section = admin.dns.card(&found, &me.csrf, inventory_routes::now()).await + &ops_view::containers(&found, &snapshot, age);
+        section = admin.dns.card(&found, &me.csrf, inventory_routes::now()).await
+            + &ops_view::containers(&found, &snapshot, age);
         section = dbtools::general(&admin, &me, &client, &found).await.map_err(failed)? + &section;
     }
     let notice = done.done.as_deref().and_then(ops::notice);
