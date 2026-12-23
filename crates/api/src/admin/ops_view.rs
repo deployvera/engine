@@ -24,6 +24,7 @@ pub enum Tab {
     Deployments,
     Tasks,
     Backups,
+    Service,
     Logs,
 }
 
@@ -36,6 +37,10 @@ impl Tab {
             (Some("deployments"), _) => Tab::Deployments,
             (Some("tasks"), _) => Tab::Tasks,
             (Some("backups"), _) => Tab::Backups,
+            (Some("service"), _) => Tab::Service,
+            (None, Some("service_created" | "service_saved" | "file_saved" | "file_removed")) => {
+                Tab::Service
+            }
             (None, Some("env_set" | "env_removed")) => Tab::Environment,
             (None, Some("deploy" | "restart" | "rollback")) => Tab::Deployments,
             (None, Some(code)) if code.starts_with("task_") => Tab::Tasks,
@@ -102,8 +107,13 @@ fn shell(csrf: &str, can: Can, w: &Workload, tab: Tab, content: &str) -> String 
     let mut out =
         crumbs(&[(Some("/projects".to_owned()), "Projeler".to_owned()), (None, w.id.clone())]);
     let (class, word) = pages::state_look(w);
-    let hosts: String =
-        w.hosts.iter().map(|h| customers::domain_link(&format!("https://{h}"))).collect();
+    let routed = w.spec.compose.as_ref().map(|compose| compose.hosts()).unwrap_or_default();
+    let hosts: String = w
+        .hosts
+        .iter()
+        .chain(&routed)
+        .map(|h| customers::domain_link(&format!("https://{h}")))
+        .collect();
     let buttons =
         if can.deploy && !ops::is_automation(&w.id) { actions(csrf, w) } else { String::new() };
     let _ = write!(
@@ -124,6 +134,9 @@ fn shell(csrf: &str, can: Can, w: &Workload, tab: Tab, content: &str) -> String 
         (at("deployments"), "Yayınlar", tab == Tab::Deployments),
         (format!("/workloads/{}/logs", w.id), "Çalışma kaydı", tab == Tab::Logs),
     ];
+    if w.spec.compose_text().is_some() {
+        top.insert(1, (at("service"), "Servis", tab == Tab::Service));
+    }
     if w.spec.compose.is_none() {
         top.push((at("tasks"), "Zamanlanmış görevler", tab == Tab::Tasks));
     }
@@ -154,6 +167,7 @@ fn general(can: Can, w: &Workload) -> String {
     let spec = &w.spec;
     let mono = |text: &str| format!("<span class=\"mono\">{}</span>", esc(text));
     let source = match &w.source {
+        None if spec.compose_text().is_some() => "Compose metni".to_owned(),
         None => "Yok".to_owned(),
         Some(Source::Git { url, git_ref, .. }) => format!(
             "{} {}",
@@ -212,7 +226,7 @@ fn general(can: Can, w: &Workload) -> String {
             format!("{} (en çok {} saniye)", mono(&step.command), step.timeout_seconds),
         ));
     }
-    let edit = if can.write && !ops::is_automation(&w.id) {
+    let edit = if can.write && spec.compose_text().is_none() && !ops::is_automation(&w.id) {
         format!(
             "<div class=\"acts\"><a class=\"btn\" href=\"/workloads/{}/edit\">Ayarları düzenle</a></div>",
             esc(&w.id)
@@ -447,8 +461,8 @@ fn danger(csrf: &str, can: Can, w: &Workload) -> String {
     )
 }
 
-/// The page of one workload. `section` is the tasks or the backups tab, drawn by
-/// `tasks_view` and `backups_view`.
+/// The page of one workload. `section` is the tasks, the backups or the service tab,
+/// drawn by `tasks_view`, `backups_view` and `services`.
 #[allow(clippy::too_many_arguments)]
 pub fn workload_page(
     csrf: &str,
@@ -464,7 +478,7 @@ pub fn workload_page(
         Tab::Environment => environment(csrf, can, w, env) + section,
         Tab::Danger => danger(csrf, can, w),
         Tab::Deployments => deployments(csrf, can, w, releases, now),
-        Tab::Tasks | Tab::Backups => section.to_owned(),
+        Tab::Tasks | Tab::Backups | Tab::Service => section.to_owned(),
         Tab::General | Tab::Logs => general(can, w),
     };
     shell(csrf, can, w, tab, &content)

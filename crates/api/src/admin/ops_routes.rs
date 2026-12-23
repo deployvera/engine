@@ -84,7 +84,7 @@ pub(super) async fn finish(
 
 /// A body for a `/v1` handler, built from JSON this module made itself; the message never carries
 /// the offending value.
-fn typed<T: DeserializeOwned>(value: Value) -> Result<T, ApiError> {
+pub(super) fn typed<T: DeserializeOwned>(value: Value) -> Result<T, ApiError> {
     serde_json::from_value(value).map_err(|_| ApiError::bad_request("form geçersiz"))
 }
 
@@ -224,6 +224,9 @@ pub async fn edit_page(
     if ops::is_automation(&id) {
         let body = "<p>Bu uygulama deneme derlemesi otomasyonuna ait, burada salt okunur.</p>";
         return Ok(with_status(StatusCode::FORBIDDEN, page(&me, "workloads", "Düzenle", body)));
+    }
+    if found.spec.compose_text().is_some() {
+        return Ok(Redirect::to(&format!("/workloads/{id}?tab=service")).into_response());
     }
     if let Some(response) = needs_write(&me, "Düzenle") {
         return Ok(response);
