@@ -85,7 +85,8 @@ async fn a_preview_build_gives_way_to_a_deploy() {
     let preview = format!("pull-preview-{}", nonce % 1_000_000_000_000);
     let repo = tempfile::tempdir().unwrap();
     git(repo.path(), &["init", "--quiet", "-b", "main"]);
-    commit(repo.path(), SLOW_BUILD);
+    // Its own step each time: a cached one would not be slow.
+    commit(repo.path(), &SLOW_BUILD.replace("echo slow", &format!("echo {nonce}")));
     let spec = Spec {
         health: Health {
             path: "/".into(),
