@@ -120,6 +120,7 @@ async fn a_two_service_stack_routes_only_web_refuses_privileged_stops_starts_and
         strategy: Some("compose".into()),
         compose: Some(ComposeSpec {
             file: "docker-compose.yml".into(),
+            text: None,
             routes: vec![ComposeRoute {
                 service: "web".into(),
                 port: 8080,

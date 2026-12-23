@@ -737,6 +737,17 @@ pub async fn release_compose(
     Ok(Some(compose))
 }
 
+/// The Compose text a release was built from (`spec.compose.text` at that time).
+pub async fn release_compose_text(
+    client: &Client,
+    release_id: i64,
+) -> Result<Option<String>, Error> {
+    let row = client
+        .query_opt("SELECT compose->>'text' FROM engine.releases WHERE id = $1", &[&release_id])
+        .await?;
+    Ok(row.and_then(|row| row.get(0)))
+}
+
 /// `compose.file` holds the workload's variables, so it alone is encrypted (as a JSON string);
 /// cleanup reads the rest without a key.
 pub async fn set_release_compose(

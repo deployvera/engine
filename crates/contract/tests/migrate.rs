@@ -50,6 +50,7 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
             "routes",
             "scheduled_tasks",
             "schema_version",
+            "service_files",
             "task_runs",
             "workload_env",
             "workload_env_sets",
