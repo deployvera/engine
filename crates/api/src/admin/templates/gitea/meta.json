@@ -1,0 +1,43 @@
+{
+  "name": "Gitea",
+  "category": "Yazılım",
+  "summary": "Kodlarını kendi sunucunda tutan, GitHub benzeri bir depo.",
+  "site": "https://about.gitea.com",
+  "service": "gitea",
+  "port": 3000,
+  "vars": [
+    {
+      "name": "SECRET_KEY",
+      "kind": "generated"
+    },
+    {
+      "name": "DOMAIN",
+      "kind": "fixed",
+      "value": "{domain}"
+    },
+    {
+      "name": "URL",
+      "kind": "fixed",
+      "value": "https://{domain}/"
+    },
+    {
+      "name": "DISABLE_REGISTRATION",
+      "kind": "fixed",
+      "value": "false"
+    }
+  ],
+  "notes": [
+    "Hemen https://{domain} adresinde kayıt ol: ilk kaydolan kişi yönetici olur.",
+    "Sonra Ortam değişkenleri sekmesinde DISABLE_REGISTRATION değerini true yap ve Yayınla. Yoksa herkes hesap açabilir.",
+    "Kod indirme ve gönderme yalnız https ile çalışır; SSH kapalı.",
+    "Yedekle: data ve config diskleri."
+  ],
+  "sources": [
+    "https://raw.githubusercontent.com/go-gitea/gitea/v28.5.0/Dockerfile.rootless",
+    "https://raw.githubusercontent.com/go-gitea/gitea/v28.5.0/docker/rootless/usr/local/bin/docker-setup.sh",
+    "https://raw.githubusercontent.com/go-gitea/gitea/v28.5.0/routers/web/auth/auth.go",
+    "https://docs.gitea.com/installation/install-with-docker-rootless",
+    "https://hub.docker.com/r/gitea/gitea/tags?name=28.5.0-rootless"
+  ],
+  "checked": "2026-12-23"
+}

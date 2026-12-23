@@ -449,6 +449,41 @@ async fn the_copy_resumes_repeats_cheaply_keeps_no_secret_and_draws_the_pages_al
         .unwrap()
         .get(0);
     assert_eq!(log, "imported\nAPI_KEY=***");
+
+    // The live feed: a running build is there with its log so far, then ends; the pages read the
+    // copy only while the feed is alive.
+    let history_page = format!("/workloads/coolify/{A}?tab=deployments");
+    let now = |status: &str, output: &str| {
+        let logs = json!([{ "output": output, "hidden": false }]).to_string();
+        json!({ "application": A, "names": ["LIVE_NAME"], "logs": logs, "deployment": {
+            "deployment_uuid": "deplive", "status": status, "commit": "abc1234def",
+            "commit_message": "canli yayin", "created_at": "2030-01-01T00:00:00.000000Z",
+            "finished_at": null, "is_webhook": true, "pull_request_id": 0 } })
+        .to_string()
+    };
+    let running = now("in_progress", "step 1\nLIVE_NAME=hunter-two");
+    let input = format!("{running}\n{running}\n{}\n", json!({ "beat": true }));
+    let done = api::admin::import_logs::import(&db, input.as_bytes()).await.unwrap();
+    assert_eq!((done.stored, done.skipped), (1, 1));
+    let page = ui.get(&history_page).await;
+    assert!(page.contains("canli yayin") && page.contains("Derleniyor"), "{page}");
+    assert!(page.contains("data-busy data-every"), "{page}");
+    let log = format!("/workloads/coolify/{A}/deployments/deplive");
+    let text = ui.get(&log).await;
+    assert!(text.contains("step 1") && text.contains("data-refresh"), "{text}");
+    assert!(!text.contains("hunter-two"), "{text}");
+    let input = now("finished", "step 1\nstep 2");
+    api::admin::import_logs::import(&db, input.as_bytes()).await.unwrap();
+    let text = ui.get(&log).await;
+    assert!(text.contains("step 2") && !text.contains("data-refresh"), "{text}");
+    db.batch_execute(
+        "UPDATE engine.admin_copy SET copied_at = now() - interval '5 minutes'
+         WHERE kind = 'run' AND id = 'deployments'",
+    )
+    .await
+    .unwrap();
+    assert!(!ui.get(&history_page).await.contains("canli yayin"));
+
     let error = api::admin::import_logs::import(&db, "SECRET-1".as_bytes()).await.unwrap_err();
     assert!(!error.contains("SECRET-1"), "{error}");
     db.batch_execute(CLEAR).await.unwrap();

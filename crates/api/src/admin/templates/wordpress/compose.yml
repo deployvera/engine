@@ -1,0 +1,39 @@
+services:
+  wordpress:
+    image: wordpress:7.2.0-php8.4-apache
+    mem_limit: 512m
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      WORDPRESS_DB_HOST: "db"
+      WORDPRESS_DB_USER: "wordpress"
+      WORDPRESS_DB_NAME: "wordpress"
+      WORDPRESS_DB_PASSWORD: "${DB_PASSWORD:?}"
+    volumes:
+      - site:/var/www/html
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1/wp-login.php"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+  db:
+    image: mariadb:11.8.10
+    mem_limit: 512m
+    environment:
+      MARIADB_DATABASE: "wordpress"
+      MARIADB_USER: "wordpress"
+      MARIADB_PASSWORD: "${DB_PASSWORD:?}"
+      MARIADB_RANDOM_ROOT_PASSWORD: "1"
+    volumes:
+      - db-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+volumes:
+  site:
+  db-data:

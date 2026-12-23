@@ -1,0 +1,23 @@
+services:
+  gitea:
+    image: gitea/gitea:28.5.0-rootless
+    mem_limit: 1g
+    environment:
+      GITEA__security__INSTALL_LOCK: "true"
+      GITEA__security__SECRET_KEY: "${SECRET_KEY:?}"
+      GITEA__server__DOMAIN: "${DOMAIN:?}"
+      GITEA__server__ROOT_URL: "${URL:?}"
+      GITEA__server__DISABLE_SSH: "true"
+      GITEA__service__DISABLE_REGISTRATION: "${DISABLE_REGISTRATION:?}"
+    volumes:
+      - data:/var/lib/gitea
+      - config:/etc/gitea
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:3000/api/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+volumes:
+  data:
+  config:

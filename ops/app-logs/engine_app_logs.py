@@ -3,9 +3,9 @@
 """Read access to the collected container logs for engine-api (docs/admin-ui.md, "Çalışma kaydı").
 
 Listens on /run/engine-app-logs.sock, which systemd opens and hands over with the first connection:
-one JSON line in, one JSON document out, each connection in a process of its own. Ends after
-IDLE_SECS without one. (A unit per connection cost 1.8 s of CPU each: systemd sets the sandbox up
-again, over every mount of the Docker host.) The installed collector (app_logs.py) owns the files; this only reads through it.
+one JSON line in, one JSON document out, each connection in a process of its own. Stays running
+(6 MB): starting costs 1.8 s of CPU, almost 4 s of waiting, because systemd sets the sandbox up
+over every mount of the Docker host. The installed collector (app_logs.py) owns the files; this only reads through it.
 Log text is never written to stderr (the journal): a failure is a short code.
 
   {"action": "days", "app": KEY, "before"?: DAY}
@@ -19,7 +19,7 @@ MODULE = os.environ.get('APP_LOG_MODULE', '/usr/local/lib/deployvera/app_logs.py
 EPOCH = '1970-01-01T00:00:00Z'
 REQUEST_BYTES = 4096
 REQUEST_SECS, WORK_SECS = 5, 60
-AT_ONCE, IDLE_SECS = 4, 300
+AT_ONCE = 4
 TAIL_LINES, TAIL_BYTES = 1000, 512 * 1024
 BLOCK = 64 * 1024
 LINE_BYTES = 256 * 1024  # Docker cuts lines at 16 KiB; anything longer than this is skipped
@@ -231,13 +231,9 @@ def main():
 
 
 def serve(listener):
-    listener.settimeout(IDLE_SECS)
     children = set()
     while True:
-        try:
-            connection, _ = listener.accept()
-        except TimeoutError:
-            break
+        connection, _ = listener.accept()
         while children:  # collect the finished ones; wait for one only when all places are taken
             done, _ = os.waitpid(-1, 0 if len(children) >= AT_ONCE else os.WNOHANG)
             if not done:
@@ -255,8 +251,6 @@ def serve(listener):
                 os._exit(0)
         connection.close()
         children.add(child)
-    for child in children:
-        os.waitpid(child, 0)
 
 
 if __name__ == '__main__':

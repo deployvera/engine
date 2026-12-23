@@ -872,8 +872,12 @@ async fn figures_and_a_new_password(
              \"root\"@\"%\" IDENTIFIED BY \"{lost}\""
         ),
     };
-    let container = containers(runtime, id).await[0].id.clone();
-    assert!(succeeds(&container, &self::client(database, password, &change)), "{change}");
+    // The rotation also replaces the container: the one that let us in may be gone by now.
+    eventually("a password nobody knows", 300, || async {
+        let container = containers(runtime, id).await.first()?.id.clone();
+        succeeds(&container, &self::client(database, password, &change)).then_some(())
+    })
+    .await;
     // A connection of its own, so that the controller only ever sees the job as failed.
     let url = std::env::var("ENGINE_TEST_DATABASE_URL").unwrap();
     let plant = contract::connect(&url).await.unwrap();

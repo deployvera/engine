@@ -1,0 +1,21 @@
+services:
+  n8n:
+    image: n8nio/n8n:3.7.5
+    mem_limit: 1g
+    environment:
+      N8N_ENCRYPTION_KEY: "${N8N_ENCRYPTION_KEY:?}"
+      N8N_HOST: "${DOMAIN:?}"
+      N8N_PROTOCOL: "https"
+      N8N_WEBHOOK_URL: "${URL:?}"
+      N8N_EDITOR_BASE_URL: "${URL:?}"
+      N8N_PROXY_HOPS: "1"
+    volumes:
+      - data:/home/node/.n8n
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5678/healthz',{redirect:'manual'}).then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+volumes:
+  data:

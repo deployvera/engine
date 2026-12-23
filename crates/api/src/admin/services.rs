@@ -4,6 +4,7 @@
 //! only place that validates. A file's content is drawn on its own page only, for an administrator,
 //! and every such look is an audit row.
 
+use super::gallery;
 use super::ops::{self, Confirm};
 use super::ops_routes::{audit, finish, gate, refusal, typed};
 use super::ops_view::{confirm_input, form};
@@ -28,44 +29,6 @@ use std::fmt::Write;
 
 /// The largest text or file, urlencoded: at worst every byte becomes three.
 pub const SERVICE_FORM_LIMIT: usize = 256 * 1024;
-
-/// A ready Compose text; the operator can change everything before saving.
-struct Template {
-    key: &'static str,
-    name: &'static str,
-    text: &'static str,
-    route: &'static str,
-    env: &'static str,
-}
-
-impl Template {
-    fn form(&self) -> ServiceForm {
-        ServiceForm {
-            id: self.key.into(),
-            text: self.text.into(),
-            routes: self.route.into(),
-            env: self.env.into(),
-            confirm: String::new(),
-        }
-    }
-}
-
-const TEMPLATES: [Template; 2] = [
-    Template {
-        key: "glitchtip",
-        name: "GlitchTip",
-        text: include_str!("templates/glitchtip.yml"),
-        route: "web:8000 ",
-        env: "SECRET_KEY=\nPOSTGRES_PASSWORD=\nGLITCHTIP_DOMAIN=https://",
-    },
-    Template {
-        key: "uptime-kuma",
-        name: "Uptime Kuma",
-        text: include_str!("templates/uptime-kuma.yml"),
-        route: "uptime-kuma:3001 ",
-        env: "",
-    },
-];
 
 /// No `Debug`: the variables hold secrets.
 #[derive(Default, Deserialize)]
@@ -150,17 +113,10 @@ fn create_view(csrf: &str, filled: &ServiceForm, wrong: Option<&str>) -> String 
     if let Some(why) = wrong {
         out.push_str(&super::pages::alert(&format!("Servis oluşturulmadı: {why}")));
     }
-    out.push_str("<p>Hazır metin:");
-    for ready in &TEMPLATES {
-        let _ = write!(
-            out,
-            " <a class=\"btn\" href=\"/workloads/new/service?template={}\">{}</a>",
-            ready.key, ready.name
-        );
-    }
+    out.push_str("<p><a href=\"/workloads/new/service\">&larr; Hazır servisler</a></p>");
     let _ = write!(
         out,
-        "</p><form method=\"post\" action=\"/workloads/new/service\" class=\"ops-form wide\">{}\
+        "<form method=\"post\" action=\"/workloads/new/service\" class=\"ops-form wide\">{}\
          <p><label>Kimlik (küçük harf, rakam, tire)<input name=\"id\" value=\"{}\" required \
          maxlength=\"40\" autocomplete=\"off\"></label></p>{}{}\
          <p class=\"hint\">Değerler kaydedildikten sonra bir daha gösterilmez.</p>\
@@ -199,9 +155,13 @@ fn again(me: &Signed, form: ServiceForm, status: StatusCode, why: &str) -> Respo
 #[derive(Deserialize)]
 pub struct Chosen {
     template: Option<String>,
+    metin: Option<String>,
+    q: Option<String>,
+    kat: Option<String>,
 }
 
-/// `GET /workloads/new/service`.
+/// `GET /workloads/new/service`: the gallery; `?template=id` its short form; `&metin=1` or
+/// `?template=bos` the raw text.
 pub async fn create_page(
     Extension(me): Extension<Signed>,
     Query(chosen): Query<Chosen>,
@@ -212,8 +172,20 @@ pub async fn create_page(
         *response.status_mut() = StatusCode::FORBIDDEN;
         return response;
     }
-    let template = TEMPLATES.iter().find(|t| Some(t.key) == chosen.template.as_deref());
-    let filled = template.map_or_else(ServiceForm::default, Template::form);
+    let template = chosen.template.as_deref().and_then(gallery::find);
+    let filled = match template {
+        Some(t) if chosen.metin.is_none() => return gallery::install_page(&me, t),
+        Some(t) => {
+            let (text, routes, env) = t.raw();
+            let id = chosen.template.clone().unwrap_or_default();
+            ServiceForm { id, text, routes, env, confirm: String::new() }
+        }
+        None if chosen.template.is_some() => ServiceForm::default(),
+        None => {
+            let (q, kat) = (chosen.q.unwrap_or_default(), chosen.kat.unwrap_or_default());
+            return page(&me, "workloads", "Hazır servisler", &gallery::list(&q, &kat));
+        }
+    };
     page(&me, "workloads", "Yeni servis", &create_view(&me.csrf, &filled, None))
 }
 
@@ -511,11 +483,13 @@ pub fn section(
             esc(live)
         );
     }
-    card(
-        "Compose metni",
-        "Kaydedilen metin bir sonraki yayında çalışır. Eski sürüme dönünce o sürümün metni ve dosyaları çalışır.",
-        &inner,
-    ) + &files_card(csrf, can, &w.id, list)
+    gallery::after_install(text, &compose.routes)
+        + &card(
+            "Compose metni",
+            "Kaydedilen metin bir sonraki yayında çalışır. Eski sürüme dönünce o sürümün metni ve dosyaları çalışır.",
+            &inner,
+        )
+        + &files_card(csrf, can, &w.id, list)
 }
 
 #[cfg(test)]
@@ -545,17 +519,5 @@ mod tests {
         assert_eq!(vars, [("A".into(), "1=2".into()), ("B".to_owned(), "x y".to_owned())]);
         let error = env_of("A=1\nhunter2").unwrap_err();
         assert!(error.contains("2. satır") && !error.contains("hunter2"));
-    }
-
-    #[test]
-    fn a_ready_text_fits_the_limits_and_asks_for_its_secrets() {
-        for t in &TEMPLATES {
-            assert!(t.text.len() < MAX_COMPOSE_TEXT_BYTES && !t.text.contains("ports:"));
-            assert!(routes_of(&format!("{}x.example.com", t.route)).is_ok());
-            for (name, _) in env_of(t.env).unwrap() {
-                assert!(t.text.contains(&format!("${{{name}:?}}")), "{name}");
-            }
-            assert!(create_view("tok", &t.form(), None).contains(t.route));
-        }
     }
 }

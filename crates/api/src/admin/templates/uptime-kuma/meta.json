@@ -1,0 +1,20 @@
+{
+  "name": "Uptime Kuma",
+  "category": "İzleme",
+  "summary": "Sitelerin ayakta mı diye bakar, düşünce haber verir.",
+  "site": "https://uptime.kuma.pet",
+  "service": "uptime-kuma",
+  "port": 3001,
+  "vars": [],
+  "notes": [
+    "ÖNEMLİ: hemen https://{domain} adresini aç ve yönetici hesabını oluştur. Siteyi ilk açan kişi yönetici olur.",
+    "Yedekle: data diski."
+  ],
+  "sources": [
+    "https://raw.githubusercontent.com/louislam/uptime-kuma/2.5.13/compose.yaml",
+    "https://raw.githubusercontent.com/louislam/uptime-kuma/2.5.13/docker/dockerfile",
+    "https://raw.githubusercontent.com/louislam/uptime-kuma/2.5.13/server/server.js",
+    "https://hub.docker.com/r/louislam/uptime-kuma/tags?name=2.5.13"
+  ],
+  "checked": "2026-12-23"
+}

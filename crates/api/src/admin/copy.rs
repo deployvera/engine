@@ -41,6 +41,8 @@ const SETTINGS_SECS: f64 = 3600.0;
 /// What a deployment never leaves again (Coolify's `ApplicationDeploymentStatus`).
 const FINAL: [&str; 3] = ["finished", "failed", "cancelled-by-user"];
 const MIN_INTERVAL: u64 = 15;
+/// Without a sign of life for this long, the live copy of the deployments counts as stopped.
+const FOLLOWER_SECS: f64 = 60.0;
 
 /// `COOLIFY_COPY_INTERVAL_MINUTES`: 0 is off.
 pub fn parse_interval(value: &str) -> Result<Option<Duration>, String> {
@@ -417,6 +419,11 @@ impl Copier {
         (count > 0).then(|| History { count: count.unsigned_abs(), deployments })
     }
 
+    /// The stored history follows Coolify within seconds (`import_logs.rs`).
+    pub async fn following(&self) -> bool {
+        self.document("run", db::FOLLOWER).await.is_some_and(|(_, age)| age < FOLLOWER_SECS)
+    }
+
     pub async fn stored_auto_deploy(&self, uuid: &str) -> Option<Option<bool>> {
         self.document("settings", uuid).await.map(|(raw, _)| raw["auto_deploy"].as_bool())
     }
@@ -550,7 +557,7 @@ pub async fn log_page(
         return Err(not_found(&me));
     }
     let client = admin.app.pool.get().await.map_err(failed)?;
-    let Some(log) = db::log(&client, &uuid, &deployment).await.map_err(failed)? else {
+    let Some((log, status)) = db::log(&client, &uuid, &deployment).await.map_err(failed)? else {
         return Err(not_found(&me));
     };
     let body = format!(
@@ -558,7 +565,7 @@ pub async fn log_page(
          <p class=\"note\">Coolify'dan kopyalanan kayıt. Parola ve anahtar gibi görünen yerler *** ile gizlendi.</p>\
          {}",
         esc(&uuid),
-        log_box("", &log)
+        log_box(if FINAL.contains(&status.as_str()) { "" } else { "data-refresh" }, &log)
     );
     Ok(page(&me, "projects", "Derleme kaydı", &body))
 }

@@ -1,0 +1,44 @@
+services:
+  listmonk:
+    image: listmonk/listmonk:v6.2.0
+    mem_limit: 256m
+    command: ["sh", "-c", "./listmonk --install --idempotent --yes --config '' && ./listmonk --upgrade --yes --config '' && ./listmonk --config ''"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      LISTMONK_app__address: "0.0.0.0:9000"
+      LISTMONK_db__host: "db"
+      LISTMONK_db__port: "5432"
+      LISTMONK_db__user: "listmonk"
+      LISTMONK_db__password: "${POSTGRES_PASSWORD:?}"
+      LISTMONK_db__database: "listmonk"
+      LISTMONK_db__ssl_mode: "disable"
+      LISTMONK_ADMIN_USER: "${ADMIN_USER:?}"
+      LISTMONK_ADMIN_PASSWORD: "${ADMIN_PASSWORD:?}"
+    volumes:
+      - uploads:/listmonk/uploads
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+  db:
+    image: postgres:17.12-alpine
+    mem_limit: 512m
+    environment:
+      POSTGRES_USER: listmonk
+      POSTGRES_DB: listmonk
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "listmonk", "-d", "listmonk"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+volumes:
+  uploads:
+  db-data:
