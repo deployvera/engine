@@ -88,8 +88,9 @@ pub fn layout(title: &str, viewer: Option<Viewer>, body: &str) -> String {
     let heading = if body.contains("<h1>") { String::new() } else { format!("<h1>{title}</h1>") };
     format!(
         "{head}<body><div class=\"shell\"><aside class=\"side\"><a class=\"brand\" href=\"/projects\">\
-         <span class=\"logo\"></span>DeployVera motoru</a>{}<div id=\"now\" class=\"now\" hidden></div></aside><div class=\"col\"><header class=\"top\">\
+         <span class=\"logo\"></span>DeployVera motoru</a>{}</aside><div class=\"col\"><header class=\"top\">\
          <form method=\"get\" action=\"/search\" class=\"gsearch\"><input name=\"q\" type=\"search\" maxlength=\"80\" placeholder=\"Müşteri, alan adı veya uygulama ara\" aria-label=\"Her yerde ara\"></form>\
+         <div id=\"now\" class=\"now\" hidden></div>\
          <span class=\"who\">{}</span><form method=\"post\" action=\"/logout\">{}\
          <button class=\"quiet\">{} Çıkış</button></form></header><main>{heading}{body}</main></div></div><script src=\"/static/now.js\" defer></script></body></html>",
         ui::nav(viewer.active),

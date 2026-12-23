@@ -1,4 +1,4 @@
-// The corner of every page: the host's load and the running builds, from /now.json. The last
+// The top bar of every page: the host's load and the running builds, from /now.json. The last
 // answer is kept for the tab, so moving between pages does not blink. Text only, never HTML.
 (function () {
   var box = document.getElementById('now');
@@ -10,6 +10,11 @@
     if (text != null) node.textContent = text;
     return node;
   }
+  var menu = el('details', 'nd'), menuHead = el('summary'), list = el('div', 'nb');
+  menu.append(menuHead, list);
+  box.replaceChildren(menu);
+  document.addEventListener('click', function (e) { if (!menu.contains(e.target)) menu.open = false; });
+  menu.addEventListener('keydown', function (e) { if (e.key === 'Escape') { menu.open = false; menuHead.focus(); } });
   function gb(bytes) { return (bytes / 1073741824).toFixed(bytes > 1e11 ? 0 : 1) + ' GB'; }
   function meter(label, percent, title) {
     var row = el('a', 'nm' + (percent >= 90 ? ' bad' : percent >= 75 ? ' warn' : ''));
@@ -28,11 +33,12 @@
   function draw() {
     if (!last) return;
     var parts = [], builds = last.builds || [];
-    var head = el('p', 'nh', builds.length ? 'Derlemeler (' + builds.length + ')' : last.coolify_down ? 'Derlemeler' : 'Süren derleme yok');
-    parts.push(head);
     if (last.coolify_down) parts.push(el('p', 'nh warn', 'Coolify yanıt vermiyor'));
+    else if (!builds.length) parts.push(el('p', 'nh', 'Süren derleme yok'));
+    menu.hidden = !builds.length;
     if (builds.length) {
-      var list = el('div', 'nb');
+      menuHead.textContent = 'Derlemeler (' + builds.length + ')';
+      list.replaceChildren();
       builds.forEach(function (b) {
         var row = el(b.href ? 'a' : 'span', b.waiting ? 'wait' : 'run');
         if (b.href) row.href = b.href;
@@ -40,14 +46,15 @@
         row.append(el('span', 'nn', b.name), el('small', '', (b.waiting ? 'sırada ' : '') + age(b.since)));
         list.append(row);
       });
-      parts.push(list);
     }
     if (last.load) parts.push(meter('İşlemci', last.load.percent, 'Son 1 dakikanın yükü ' + last.load.one + ', ' + last.load.cpus + ' çekirdek'));
     if (last.memory) parts.push(meter('Bellek', last.memory.percent, gb(last.memory.used) + ' / ' + gb(last.memory.total)));
     (last.disks || []).forEach(function (d) {
       parts.push(meter(d.mount === '/' ? 'Disk' : 'Docker diski', d.percent, d.mount + ': ' + gb(d.used) + ' / ' + gb(d.total)));
     });
-    box.replaceChildren.apply(box, parts);
+    // The menu itself stays in place: rebuilding it would close it every second.
+    while (menu.nextSibling) menu.nextSibling.remove();
+    box.append.apply(box, parts);
     box.hidden = false;
   }
   function ask() {

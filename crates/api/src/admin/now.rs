@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
-//! `/now.json`: what the corner of every page shows, the host's load and the builds that are
+//! `/now.json`: what the top bar of every page shows, the host's load and the builds that are
 //! running or waiting (the engine's and Coolify's). Asked again every few seconds by
 //! `/static/now.js`; all open tabs share one answer of at most `FRESH` seconds.
 
