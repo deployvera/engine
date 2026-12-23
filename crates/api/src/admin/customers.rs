@@ -338,10 +338,11 @@ pub fn search_page(
         "Uygulama, veritabanı ve servisler",
         rows.iter()
             .filter(|r| {
-                r.kind != "engine"
-                    && format!("{} {} {}", r.name, r.uuid, r.source)
-                        .to_lowercase()
-                        .contains(&needle)
+                let mut text = format!("{} {} {}", r.name, r.uuid, r.source);
+                if r.kind == "engine" {
+                    let _ = write!(text, " {} {} {}", r.customer, r.email, r.tags.join(" "));
+                }
+                text.to_lowercase().contains(&needle)
             })
             .take(50)
             .map(|r| {

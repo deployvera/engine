@@ -28,6 +28,18 @@ pub fn zoomable(board: &str) -> String {
     )
 }
 
+/// The one script of every log box.
+pub const LOG_SCRIPT: &str = "<script src=\"/static/logview.js\" defer></script>";
+
+/// A log as plain text; `/static/logview.js` turns it into the log box (search, colours, full
+/// screen). `attrs` tells the script how it goes on: `data-stream="<address>"` or `data-refresh`.
+pub fn log_box(attrs: &str, text: &str) -> String {
+    format!(
+        "<div class=\"lb\" data-log {attrs}><div class=\"lb-box\" tabindex=\"0\" aria-label=\"Kayıt\"><pre>{}</pre></div></div>{LOG_SCRIPT}",
+        esc(text)
+    )
+}
+
 /// HTML-escapes text for element content and quoted attribute values.
 pub fn esc(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -76,10 +88,10 @@ pub fn layout(title: &str, viewer: Option<Viewer>, body: &str) -> String {
     let heading = if body.contains("<h1>") { String::new() } else { format!("<h1>{title}</h1>") };
     format!(
         "{head}<body><div class=\"shell\"><aside class=\"side\"><a class=\"brand\" href=\"/projects\">\
-         <span class=\"logo\"></span>DeployVera motoru</a>{}</aside><div class=\"col\"><header class=\"top\">\
+         <span class=\"logo\"></span>DeployVera motoru</a>{}<div id=\"now\" class=\"now\" hidden></div></aside><div class=\"col\"><header class=\"top\">\
          <form method=\"get\" action=\"/search\" class=\"gsearch\"><input name=\"q\" type=\"search\" maxlength=\"80\" placeholder=\"Müşteri, alan adı veya uygulama ara\" aria-label=\"Her yerde ara\"></form>\
          <span class=\"who\">{}</span><form method=\"post\" action=\"/logout\">{}\
-         <button class=\"quiet\">{} Çıkış</button></form></header><main>{heading}{body}</main></div></div></body></html>",
+         <button class=\"quiet\">{} Çıkış</button></form></header><main>{heading}{body}</main></div></div><script src=\"/static/now.js\" defer></script></body></html>",
         ui::nav(viewer.active),
         esc(viewer.name),
         csrf_field(viewer.csrf),
@@ -312,9 +324,11 @@ pub fn shadow_section(rows: &[Release]) -> String {
     card(TITLE, "", &out)
 }
 
-pub fn release(release: &Release) -> String {
+pub fn release(release: &Release, actions: &str) -> String {
     let (log, cut) = log_tail(release.log.as_deref().unwrap_or(""));
     let note = if cut { "Kaydın yalnız son 200 KB'ı gösteriliyor." } else { "" };
+    let running = matches!(release.status.as_str(), "queued" | "building" | "deploying");
+    let follow = if running { "data-refresh" } else { "" };
     let id = &release.workload_id;
     let title = format!("Sürüm {}", release.id);
     let mut rows = vec![
@@ -328,7 +342,7 @@ pub fn release(release: &Release) -> String {
         rows.push(("Hata", esc(error)));
     }
     format!(
-        "{}<h1>{}</h1>{}{}",
+        "{}<h1>{}</h1>{actions}{}{}",
         crumbs(&[
             (Some("/projects".to_owned()), "Projeler".to_owned()),
             (Some(format!("/workloads/{id}?tab=deployments")), id.clone()),
@@ -336,7 +350,7 @@ pub fn release(release: &Release) -> String {
         ]),
         esc(&title),
         card("Bilgiler", "", &facts(&rows)),
-        card("Derleme kaydı", note, &format!("<pre>{}</pre>", esc(log))),
+        card("Derleme kaydı", note, &log_box(follow, log)),
     )
 }
 

@@ -700,7 +700,8 @@ async fn host_pages_show_the_snapshot_and_actions_are_checked_queued_and_audited
         "customer is the default"
     );
     assert!(page.contains("data-z=\"fit\"") && page.contains("class=\"zoomctl\" hidden"));
-    assert_eq!(page.matches("<script").count(), 1, "only the same-origin file, nothing inline");
+    let own = page.matches("<script src=\"/static/").count();
+    assert_eq!(page.matches("<script").count(), own, "only same-origin files, nothing inline");
     let by_network = ui.get("/host?group=network", Some(&cookie)).await.text().await.unwrap();
     assert!(
         by_network.contains("class=\"on\" href=\"/host?group=network")

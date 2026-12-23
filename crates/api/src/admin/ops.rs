@@ -15,6 +15,8 @@ pub enum Action {
     Stop,
     Start,
     Rollback,
+    /// Stops a queued or building release; nothing live is touched, so nothing is typed.
+    Cancel,
     Delete,
 }
 
@@ -26,6 +28,7 @@ impl Action {
             Action::Stop,
             Action::Start,
             Action::Rollback,
+            Action::Cancel,
             Action::Delete,
         ]
         .into_iter()
@@ -39,6 +42,7 @@ impl Action {
             Action::Stop => "stop",
             Action::Start => "start",
             Action::Rollback => "rollback",
+            Action::Cancel => "cancel",
             Action::Delete => "delete",
         }
     }
@@ -120,8 +124,12 @@ pub fn notice(code: &str) -> Option<&'static str> {
         "stop" => "Durduruldu.",
         "start" => "Başlatıldı.",
         "rollback" => "Eski sürüme dönüş sıraya alındı.",
+        "cancel" => "Yayın iptal edildi.",
         "env_set" => {
             "Değişken kaydedildi. Bir sonraki yayında veya yeniden başlatmada geçerli olur."
+        }
+        "env_bulk" => {
+            "Değişkenler kaydedildi. Bir sonraki yayında veya yeniden başlatmada geçerli olur."
         }
         "env_removed" => {
             "Değişken silindi. Bir sonraki yayında veya yeniden başlatmada geçerli olur."
@@ -166,6 +174,8 @@ mod tests {
             let path = format!("/v1/workloads/a/{}", action.name());
             assert_eq!(action.scope(), required_scope(&Method::POST, &path), "{action:?}");
         }
+        let cancel = "/v1/workloads/a/releases/1/cancel";
+        assert_eq!(Action::Cancel.scope(), required_scope(&Method::POST, cancel));
         assert_eq!(Action::Delete.scope(), required_scope(&Method::DELETE, "/v1/workloads/a"));
         assert_eq!(Action::parse("rollback"), Some(Action::Rollback));
         assert_eq!(Action::parse("shadow-builds"), None);
@@ -176,7 +186,7 @@ mod tests {
         assert!(Action::Stop.destructive() && Action::Delete.destructive());
         assert!(Action::Rollback.destructive());
         assert!(!Action::Deploy.destructive() && !Action::Restart.destructive());
-        assert!(!Action::Start.destructive());
+        assert!(!Action::Start.destructive() && !Action::Cancel.destructive());
     }
 
     #[test]

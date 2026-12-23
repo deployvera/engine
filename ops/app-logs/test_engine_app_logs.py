@@ -67,6 +67,21 @@ class Reader(unittest.TestCase):
         first = self.ask({'action': 'tail', 'app': APP, 'day': '2026-12-01'})
         self.assertEqual([entry['text'] for entry in first['lines']], ['yesterday'])
 
+    def test_scrolling_back_goes_on_into_the_day_before_without_a_gap(self):
+        self.put('2026-12-01', OLD, '.jsonl', line(1, 'yesterday').replace('2026-12-02T', '2026-12-01T'))
+        texts, until = [], None
+        for _ in range(12):
+            ask = {'action': 'tail', 'app': APP, 'count': 200, **({'until': until} if until else {})}
+            lines = self.ask(ask)['lines']
+            if not lines:
+                break
+            texts[:0] = [entry['text'] for entry in lines]
+            until = lines[0]['time']
+        else:
+            self.fail('no end')
+        self.assertEqual(texts, ['yesterday', *(f'old {n}' for n in range(1500)),
+                                 *(f'new {n} ğ' for n in range(1500, 1503))])
+
     def test_the_byte_cap_and_backwards_reading_across_blocks(self):
         self.put('2026-12-03', NEW, '.jsonl', ''.join(line(n, f'{n:04} ' + 'x' * 2000) for n in range(600)))
         self.put('2026-12-03', NEW, '.meta.json', json.dumps({'container': NEW}))
@@ -89,7 +104,9 @@ class Reader(unittest.TestCase):
     def test_bad_requests_are_a_code(self):
         for request in (b'not json\n', b'[]\n', b'x' * 9000, {'action': 'rm', 'app': APP},
                         {'action': 'tail', 'app': '../../etc'}, {'action': 'tail', 'app': APP, 'day': '..'},
-                        {'action': 'read', 'app': APP}, {'action': 'tail', 'app': APP, 'container': 'a/b'}):
+                        {'action': 'read', 'app': APP}, {'action': 'tail', 'app': APP, 'count': 0},
+                        {'action': 'tail', 'app': APP, 'count': 5000}, {'action': 'tail', 'app': APP, 'until': '2026-12-02'},
+                        {'action': 'tail', 'app': APP, 'container': 'a/b'}):
             self.assertEqual(self.ask(request), {'error': 'bad_request'}, request)
 
     def test_one_process_serves_connection_after_connection(self):

@@ -621,12 +621,21 @@ async fn the_log_page_works_without_a_script_and_the_stream_is_served_same_origi
     assert!(csp.contains("script-src 'self'") && csp.contains("connect-src 'self'"));
     let html = page.text().await.unwrap();
     assert!(
-        html.contains("<script src=\"/static/logs.js\"></script>")
-            && html.matches("<script").count() == 1
+        html.contains("<script src=\"/static/logview.js\" defer></script>")
+            && html.matches("<script").count() == html.matches("<script src=\"/static/").count()
     );
     assert!(html.contains(&format!("data-stream=\"/workloads/{id}/logs/stream\"")));
-    let script = env.ui.get("/static/logs.js", &cookie).await;
+    let script = env.ui.get("/static/logview.js", &cookie).await;
     assert!(script.headers()["content-type"].to_str().unwrap().starts_with("text/javascript"));
+    // The corner of every page: this host's load, and the builds that wait or run.
+    assert!(html.contains("<script src=\"/static/now.js\" defer></script>"));
+    let sql =
+        "INSERT INTO engine.releases (workload_id, status) VALUES ($1, 'queued') RETURNING id";
+    let release: i64 = env.db.query_one(sql, &[&id]).await.unwrap().get(0);
+    let now: Value = env.ui.get("/now.json", &cookie).await.json().await.unwrap();
+    let href = format!("/workloads/{id}/releases/{release}");
+    assert!(now["builds"].as_array().unwrap().iter().any(|b| b["href"] == href), "{now}");
+    assert!(now["load"]["percent"].is_number() && now["coolify_down"] == false, "{now}");
     // No running container here (and possibly no Docker): an error status, never a hang or a 500.
     let stream = env.ui.get(&format!("/workloads/{id}/logs/stream"), &cookie).await;
     assert!(matches!(stream.status(), StatusCode::NOT_FOUND | StatusCode::SERVICE_UNAVAILABLE));
@@ -884,4 +893,222 @@ async fn volumes_are_backed_up_and_restored_through_the_api_and_the_page() {
     for id in [&id, &copy, &plain] {
         env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
     }
+}
+
+#[tokio::test]
+async fn a_workload_page_lists_its_own_containers_and_search_finds_it() {
+    let Some(env) = setup("127.0.0.52").await else { return };
+    let id = format!("c{:x}", nonce());
+    let host = format!("{id}.example.com");
+    env.make(&id, json!({"hosts": [host]})).await;
+    let (_, cookie, _) = env.session("cont", json!(["read"])).await;
+    let container = |hex: &str, name: String, network: String| contract::host::Container {
+        id: hex.into(),
+        name,
+        image: "app:1".into(),
+        kind: contract::host::Kind::Engine,
+        resource_uuid: None,
+        networks: vec![network],
+        ports: vec![],
+        state: "running".into(),
+        health: Some("healthy".into()),
+        restarts: 7,
+        status: "Up 3 days (healthy)".into(),
+        started_at: None,
+        cpu_percent: Some(1.5),
+        mem_bytes: Some(100 << 20),
+        mem_limit: Some(512 << 20),
+        uses: vec![],
+    };
+    let engine = || "engine".to_owned();
+    let snapshot = contract::host::Snapshot {
+        containers: vec![
+            container("111111111111", format!("engine-{id}-r12"), engine()),
+            container("222222222222", format!("dv-{id}-web-1"), format!("dv-{id}_default")),
+            // Neighbours whose names only start like this one.
+            container("333333333333", format!("engine-{id}-r1-r2"), engine()),
+            container("444444444444", format!("dv-{id}-b-web-1"), format!("dv-{id}-b_default")),
+        ],
+        facts: None,
+        detail_age_secs: None,
+    };
+    contract::host::snapshot_put(&env.db, &snapshot).await.unwrap();
+    let (_, page) = seen(env.ui.get(&format!("/workloads/{id}"), &cookie).await).await;
+    for shown in ["/host/c/111111111111", "/host/c/222222222222", "100 MB / sınır 512 MB"] {
+        assert!(page.contains(shown), "{shown}");
+    }
+    assert!(page.contains("<dd>7</dd>") && page.contains("Up 3 days (healthy)"));
+    assert!(!page.contains("333333333333") && !page.contains("444444444444"));
+    for q in [id.as_str(), host.as_str()] {
+        let (_, found) = seen(env.ui.get(&format!("/search?q={q}"), &cookie).await).await;
+        assert!(found.contains(&format!("href=\"/workloads/{id}\"")), "{q}");
+    }
+    env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
+}
+
+#[tokio::test]
+async fn a_pasted_env_file_adds_and_replaces_and_keeps_the_rest_without_echoing_values() {
+    let Some(env) = setup("127.0.0.53").await else { return };
+    let id = format!("b{:x}", nonce());
+    env.make(&id, json!({})).await;
+    let (name, cookie, csrf) = env.session("bulk", json!(["read", "write"])).await;
+    let set = format!("/workloads/{id}/env/set");
+    for (key, scope) in [("KEPT", "runtime"), ("REPLACED", "build")] {
+        let fields = [("key", key), ("value", "old"), ("scope", scope)];
+        env.ui.post(&set, &cookie, Some(&csrf), &fields).await;
+    }
+    let path = format!("/workloads/{id}/env/bulk");
+    // Larger than the common form limit.
+    let long = "x".repeat(6000);
+    let text = format!("# c\r\nexport REPLACED={SECRET}\r\nADDED=\"a=b #c\"\r\nLONG={long}\r\n");
+    let done = env.ui.post(&path, &cookie, Some(&csrf), &[("value", &text)]).await;
+    assert_eq!(location(&done), format!("/workloads/{id}?done=env_bulk"));
+    let rows = env
+        .db
+        .query(
+            "SELECT key, value, scope FROM engine.workload_env WHERE workload_id = $1 ORDER BY key",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    let stored: Vec<(String, String, String)> =
+        rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect();
+    let row = |k: &str, v: &str, s: &str| (k.to_owned(), v.to_owned(), s.to_owned());
+    assert_eq!(
+        stored,
+        [
+            row("ADDED", "a=b #c", "runtime"),
+            row("KEPT", "old", "runtime"),
+            row("LONG", &long, "runtime"),
+            row("REPLACED", SECRET, "build"),
+        ]
+    );
+    assert_eq!(env.audit(&name, &path, 303).await, 1);
+    // One bad line: nothing changes, and neither the answer nor the audit repeats a value.
+    for bad in [format!("NEW={SECRET}\n{SECRET}"), format!("NEW=1\nPATH=\"{SECRET}\"x")] {
+        let (status, body) =
+            seen(env.ui.post(&path, &cookie, Some(&csrf), &[("value", &bad)]).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("2. satır") && !body.contains(SECRET), "{body}");
+    }
+    let (_, listed) = env.call("GET", &format!("/v1/workloads/{id}/env"), None).await;
+    assert_eq!(listed["keys"], json!(["ADDED", "KEPT", "LONG", "REPLACED"]));
+    let (_, page) =
+        seen(env.ui.get(&format!("/workloads/{id}?tab=environment"), &cookie).await).await;
+    assert!(page.contains("/env/bulk") && !page.contains(SECRET));
+    // A read session is refused.
+    let (_, reader, token) = env.session("bulkread", json!(["read"])).await;
+    let refused = env.ui.post(&path, &reader, Some(&token), &[("value", "NEW=1")]).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
+}
+
+#[tokio::test]
+async fn the_audit_page_is_for_admins_and_filters() {
+    let Some(env) = setup("127.0.0.54").await else { return };
+    let id = format!("a{:x}", nonce());
+    env.make(&id, json!({})).await;
+    let (_, writer, _) = env.session("audw", json!(["read", "write"])).await;
+    assert_eq!(env.ui.get("/audit", &writer).await.status(), StatusCode::FORBIDDEN);
+    env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
+    let (_, admin, _) = env.session("auda", json!(["admin"])).await;
+    let (status, page) = seen(env.ui.get(&format!("/audit?q={id}"), &admin).await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains(&format!("/v1/workloads/{id}</td>")) && page.contains("DELETE"));
+    assert!(!page.contains("/v1/tokens</td>"), "the filter narrows");
+    let (_, none) = seen(env.ui.get("/audit?q=no-such-row%25", &admin).await).await;
+    assert!(none.contains("Kayıt yok"));
+}
+
+#[tokio::test]
+async fn a_waiting_release_can_be_cancelled_and_a_finished_or_shadow_one_cannot() {
+    let Some(mut env) = setup("127.0.0.58").await else { return };
+    let id = format!("k{:x}", nonce());
+    env.make(&id, json!({})).await;
+    let (name, cookie, csrf) = env.session("cn", json!(["read", "deploy"])).await;
+    let (_, queued) = env.call("POST", &format!("/v1/workloads/{id}/deploy"), None).await;
+    let release = queued["id"].as_i64().unwrap_or_else(|| panic!("{queued}"));
+    let number = release.to_string();
+    let path = format!("/workloads/{id}/actions/cancel");
+    let pages =
+        [format!("/workloads/{id}?tab=deployments"), format!("/workloads/{id}/releases/{release}")];
+    for page in &pages {
+        let body = env.ui.get(page, &cookie).await.text().await.unwrap();
+        assert!(body.contains(&format!("action=\"{path}\"")), "{page}");
+    }
+    let (_, reader, _) = env.session("cr", json!(["read"])).await;
+    for page in &pages {
+        assert!(!env.ui.get(page, &reader).await.text().await.unwrap().contains(&path), "{page}");
+    }
+    let shadow = contract::store::enqueue_shadow(&mut env.db, &id, None, None, 1_000_000)
+        .await
+        .unwrap()
+        .unwrap();
+    let shadow_page = format!("/workloads/{id}/releases/{}", shadow.id);
+    assert!(!env.ui.get(&shadow_page, &cookie).await.text().await.unwrap().contains(&path));
+
+    let fields = [("release", number.as_str())];
+    let done = env.ui.post(&path, &cookie, Some(&csrf), &fields).await;
+    assert_eq!(location(&done), format!("/workloads/{id}?done=cancel"));
+    let (_, now) = env.call("GET", &format!("/v1/workloads/{id}/releases/{release}"), None).await;
+    assert_eq!(now["status"], "cancelled");
+    assert_eq!(env.audit(&name, &path, 303).await, 1);
+
+    let sql = "UPDATE engine.releases SET status = 'failed' WHERE id = $1";
+    env.db.execute(sql, &[&release]).await.unwrap();
+    let (status, body) = seen(env.ui.post(&path, &cookie, Some(&csrf), &fields).await).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body.contains("artık iptal edilemez"), "{body}");
+    assert_eq!(env.audit(&name, &path, 409).await, 1);
+    env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
+}
+
+#[tokio::test]
+async fn the_form_sets_the_rest_of_the_spec_and_comes_back_filled_when_refused() {
+    let Some(env) = setup("127.0.0.59").await else { return };
+    let id = format!("f{:x}", nonce());
+    let (name, cookie, csrf) = env.session("fm", json!(["read", "write"])).await;
+    let hash = "$2y$10$abcdefghijklmnopqrstuuabcdefghijklmnopqrstuvwxyz01234";
+    let mut fields = vec![
+        ("id", id.as_str()),
+        ("kind", "git"),
+        ("url", "https://example.com/o/app.git"),
+        ("base_directory", "apps/web"),
+        ("port", "3000"),
+        ("replicas", "0"),
+        ("health_path", "/up"),
+        ("memory_mb", "8"),
+        ("volumes", "data:/var/data"),
+        ("auth_user", "ali"),
+        ("auth_hash", hash),
+    ];
+    let (status, body) =
+        seen(env.ui.post("/workloads/new", &cookie, Some(&csrf), &fields).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("limits.memory_mb") && body.contains("data:/var/data</textarea>"));
+    assert!(body.contains("value=\"apps/web\"") && !body.contains(hash));
+    assert_eq!(env.audit(&name, &format!("/workloads/{id}/create"), 400).await, 1);
+    fields[7] = ("memory_mb", "256");
+    let made = env.ui.post("/workloads/new", &cookie, Some(&csrf), &fields).await;
+    assert_eq!(location(&made), format!("/workloads/{id}?done=created"));
+    let (_, found) = env.workload(&id).await;
+    assert_eq!(found["source"]["base_directory"], "apps/web");
+    assert_eq!(found["spec"]["health"]["path"], "/up");
+    assert_eq!(found["spec"]["limits"]["memory_mb"], 256);
+    assert_eq!(found["spec"]["volumes"], json!([{"name": "data", "path": "/var/data"}]));
+    assert_eq!(found["spec"]["edge"]["basic_auth"]["password_hash"], hash);
+
+    let edit = format!("/workloads/{id}/edit");
+    let page = env.ui.get(&edit, &cookie).await.text().await.unwrap();
+    assert!(page.contains("value=\"ali\"") && !page.contains(hash));
+    let mut same = fields.clone();
+    same.retain(|(key, _)| !["id", "replicas", "auth_hash"].contains(key));
+    let response = env.ui.post(&edit, &cookie, Some(&csrf), &same).await;
+    assert_eq!(location(&response), format!("/workloads/{id}?done=unchanged"));
+    let mut wrong = same;
+    wrong.push(("health_timeout", "9999"));
+    let (status, body) = seen(env.ui.post(&edit, &cookie, Some(&csrf), &wrong).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("Kaydedilmedi") && body.contains("value=\"9999\""));
+    env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
 }

@@ -14,6 +14,7 @@
 mod access;
 mod app_logs;
 mod appinfo;
+mod audit_view;
 mod backups_routes;
 mod backups_view;
 mod canvas;
@@ -22,6 +23,7 @@ mod coolify;
 mod coolify_view;
 mod copy;
 mod customers;
+mod dotenv;
 mod geomap;
 mod host;
 mod host_routes;
@@ -30,6 +32,7 @@ pub mod import_logs;
 mod import_routes;
 mod inventory;
 mod inventory_routes;
+mod now;
 mod ops;
 mod ops_routes;
 mod ops_view;
@@ -81,6 +84,8 @@ const CLEAR_COOKIE: &str = "engine_admin=; HttpOnly; SameSite=Strict; Path=/; Ma
 const FORM_LIMIT: usize = 4096;
 /// A task's command (up to 2048 bytes) grows when it is urlencoded.
 const TASK_FORM_LIMIT: usize = 8 * 1024;
+/// A pasted `.env` file.
+const BULK_ENV_LIMIT: usize = 64 * 1024;
 /// The settings form holds five commands of that size.
 const WORKLOAD_FORM_LIMIT: usize = 48 * 1024;
 
@@ -98,8 +103,8 @@ const COOLIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 const CANVAS_JS: &str = include_str!("canvas.js");
 const TOPOLOGY_JS: &str = include_str!("topology.js");
 const TOPOLOGY_LAYOUT_JS: &str = include_str!("topology-layout.js");
-const LOGS_JS: &str = include_str!("logs.js");
-const RUNLOG_JS: &str = include_str!("runlog.js");
+const LOGVIEW_JS: &str = include_str!("logview.js");
+const NOW_JS: &str = include_str!("now.js");
 /// The DeployVera mark, the same file the panel serves; reachable without a session.
 const FAVICON: &str = include_str!("favicon.svg");
 
@@ -245,6 +250,7 @@ struct Admin {
     server_location: Option<geomap::Location>,
     notices: crate::notify::Config,
     app_logs: Arc<app_logs::AppLogs>,
+    now: Arc<now::Now>,
 }
 
 /// A std mutex, never held across an await point.
@@ -315,6 +321,7 @@ pub fn router(
         server_location: settings.server_location,
         notices: settings.notices.clone(),
         app_logs: Arc::new(app_logs::AppLogs::new(settings.app_logs.clone())),
+        now: Arc::default(),
     };
     // Refresh now (the first click after a start is instant) and then every few minutes, so the
     // stored copy stays recent.
@@ -340,6 +347,7 @@ pub fn router(
     let signed_in = Router::new()
         .route("/", get(canvas_page))
         .route("/status", get(index))
+        .route("/audit", get(audit_view::page))
         .route("/static/canvas.js", get(canvas_js))
         .route("/static/topology.js", get(topology_js))
         .route("/static/topology-layout.js", get(topology_layout_js))
@@ -404,6 +412,10 @@ pub fn router(
         .route("/workloads/{id}/backups/{verb}", post(backups_routes::verb))
         .route("/workloads/{id}/backups/{backup}/restore", post(backups_routes::restore))
         .route("/workloads/{id}/env/set", post(ops_routes::env_set))
+        .route(
+            "/workloads/{id}/env/bulk",
+            post(ops_routes::env_bulk).layer(DefaultBodyLimit::max(BULK_ENV_LIMIT)),
+        )
         .route("/workloads/{id}/env/remove", post(ops_routes::env_remove))
         .route("/workloads/{id}/env/shared/{verb}", post(settings_routes::attach))
         .route(
@@ -415,8 +427,9 @@ pub fn router(
         .route("/settings/shared/{set}/{verb}", post(settings_routes::set_verb))
         .route("/workloads/{id}/logs", get(ops_routes::logs_page))
         .route("/workloads/{id}/logs/stream", get(ops_routes::logs_stream))
-        .route("/static/logs.js", get(logs_js))
-        .route("/static/runlog.js", get(runlog_js))
+        .route("/static/logview.js", get(logview_js))
+        .route("/static/now.js", get(now_js))
+        .route("/now.json", get(now::json))
         .route("/workloads/{id}/releases/{release}", get(release))
         .route("/logout", post(logout))
         .route_layer(middleware::from_fn(require_csrf))
@@ -559,6 +572,8 @@ async fn require_csrf(request: Request, next: Next) -> Response {
         services::SERVICE_FORM_LIMIT
     } else if path.starts_with("/workloads/") && path.ends_with("/tasks") {
         TASK_FORM_LIMIT
+    } else if path.starts_with("/workloads/") && path.ends_with("/env/bulk") {
+        BULK_ENV_LIMIT
     } else {
         FORM_LIMIT
     };
@@ -755,12 +770,12 @@ async fn topology_layout_js() -> Response {
     ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], TOPOLOGY_LAYOUT_JS).into_response()
 }
 
-async fn logs_js() -> Response {
-    ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], LOGS_JS).into_response()
+async fn logview_js() -> Response {
+    ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], LOGVIEW_JS).into_response()
 }
 
-async fn runlog_js() -> Response {
-    ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], RUNLOG_JS).into_response()
+async fn now_js() -> Response {
+    ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], NOW_JS).into_response()
 }
 
 #[derive(Deserialize)]
@@ -819,6 +834,10 @@ async fn workload(
         let admin_scope = me.actor.allows(Scope::Admin) && !ops::is_automation(&found.id);
         section = settings_routes::inherited(&me.csrf, admin_scope, &id, &env, &sets);
     }
+    if tab == ops_view::Tab::General {
+        let (snapshot, age) = host_routes::current(&admin).await?;
+        section = ops_view::containers(&found, &snapshot, age);
+    }
     let notice = done.done.as_deref().and_then(ops::notice);
     let mut body = notice
         .map(|text| format!("<p class=\"flash good\" role=\"status\">{text}</p>"))
@@ -839,7 +858,8 @@ async fn release(
     let Some(found) = store::get_release(&client, &id, number).await.map_err(failed)? else {
         return Ok(not_found(&me));
     };
-    Ok(page(&me, "projects", &format!("Sürüm {number}"), &pages::release(&found)))
+    let cancel = ops_view::cancel_button(&me.csrf, ops_routes::can(&me), &found);
+    Ok(page(&me, "projects", &format!("Sürüm {number}"), &pages::release(&found, &cancel)))
 }
 
 #[cfg(test)]

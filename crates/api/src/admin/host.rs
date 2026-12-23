@@ -108,6 +108,39 @@ pub fn usage(container: &Container) -> String {
     parts.join(" \u{b7} ")
 }
 
+/// The containers of an engine workload, matched on whole names: `engine-<id>-r<release>`, or for a
+/// Compose workload its project network `dv-<id>_default` (an id has no `_`).
+// shortcut: a Compose service with `network_mode` (none, service:x) is on no project network and is
+// not listed; match on the workload label once the snapshot carries it.
+pub fn of_workload<'a>(containers: &'a [Container], id: &str) -> Vec<&'a Container> {
+    let single = format!("engine-{id}-r");
+    let project = format!("dv-{id}_default");
+    let numbered = |rest: &str| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    containers
+        .iter()
+        .filter(|c| {
+            c.name.strip_prefix(&single).is_some_and(numbered) || c.networks.contains(&project)
+        })
+        .collect()
+}
+
+/// State, processor, memory with its limit, restarts, image and Docker's own text.
+pub fn container_facts(container: &Container) -> String {
+    let (class, label) = state_look(container);
+    let cpu = container.cpu_percent.map_or_else(|| "-".to_owned(), |cpu| format!("%{cpu:.1}"));
+    let used = container.mem_bytes.map_or_else(|| "-".to_owned(), megabytes);
+    let limit = container.mem_limit.filter(|bytes| *bytes > 0);
+    let memory = limit.map_or_else(|| used.clone(), |l| format!("{used} / sınır {}", megabytes(l)));
+    facts(&[
+        ("Durum", dot(class, &label)),
+        ("İşlemci", cpu),
+        ("Bellek", memory),
+        ("Yeniden başlatma", container.restarts.to_string()),
+        ("İmaj", format!("<span class=\"mono\">{}</span>", esc(&container.image))),
+        ("Docker", esc(&container.status)),
+    ])
+}
+
 /// `Kind::label` in Turkish.
 fn kind_word(kind: Kind) -> &'static str {
     match kind {
@@ -412,7 +445,7 @@ pub fn host_page(
 }
 
 /// Percent-encoding for the query value of a link.
-fn url_encode(text: &str) -> String {
+pub(super) fn url_encode(text: &str) -> String {
     let mut out = String::new();
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {

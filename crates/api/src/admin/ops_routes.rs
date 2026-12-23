@@ -5,6 +5,7 @@
 //! calls the same internal function the `/v1` endpoint calls, so validation lives in one place.
 //! Nothing here runs by itself: every action starts with an operator's click.
 
+use super::dotenv;
 use super::ops::{self, Action, Confirm};
 use super::ops_view::{self, Can};
 use super::runlog::{self, RunQuery};
@@ -125,6 +126,22 @@ async fn run(
             };
             lifecycle::rollback(State(app), id, Some(Json(typed(release)?))).await.map(|_| ())
         }
+        Action::Cancel => {
+            let release = form
+                .release
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| ApiError::bad_request("sürüm numarası sayı olmalı"))?;
+            releases::cancel(State(app), Path((id.0, release))).await.map(|_| ()).map_err(|error| {
+                if error.status() != StatusCode::CONFLICT {
+                    return error;
+                }
+                ApiError::conflict(
+                    "bu yayın artık iptal edilemez: bitmiş ya da yayına geçmiş. Yalnız sırada \
+                     bekleyen veya derlenen yayın iptal edilir",
+                )
+            })
+        }
         Action::Delete => workloads::remove(
             State(app),
             id,
@@ -184,7 +201,8 @@ pub async fn create_page(Extension(me): Extension<Signed>) -> Response {
     if let Some(response) = needs_write(&me, "Yeni uygulama") {
         return response;
     }
-    page(&me, "workloads", "Yeni uygulama", &workload_form::create_form(&me.csrf))
+    let form = workload_form::create_form(&me.csrf, &workload_form::blank(), None);
+    page(&me, "workloads", "Yeni uygulama", &form)
 }
 
 /// `POST /workloads/new`.
@@ -208,6 +226,11 @@ pub async fn create(
         Ok::<_, ApiError>("created")
     }
     .await;
+    if let Err(error) = &outcome {
+        audit(&admin, &me, &path, error.status().as_u16()).await;
+        let body = workload_form::create_form(&me.csrf, &form, Some(error.detail()));
+        return with_status(error.status(), page(&me, "workloads", "Yeni uygulama", &body));
+    }
     finish(&admin, &me, &id, &path, outcome).await
 }
 
@@ -235,7 +258,7 @@ pub async fn edit_page(
         &me,
         "workloads",
         &format!("{}: düzenle", found.id),
-        &workload_form::edit_form(&me.csrf, &found),
+        &workload_form::edit_form(&me.csrf, &found, None),
     ))
 }
 
@@ -253,10 +276,16 @@ pub async fn edit(
     if let Err(response) = gate(&admin, &me, &id, Scope::Write, Confirm::NotNeeded, &path).await {
         return response;
     }
-    let outcome = async {
+    let current = async {
         let client = admin.app.pool.get().await?;
-        let current = workloads::load(&client, &id).await?;
-        drop(client);
+        workloads::load(&client, &id).await
+    }
+    .await;
+    let current = match current {
+        Ok(current) => current,
+        Err(error) => return finish(&admin, &me, &id, &path, Err(error)).await,
+    };
+    let outcome = async {
         let edit = workload_form::edit_body(&form, &current).map_err(ApiError::bad_request)?;
         if edit.changes_hosts {
             let typed_id = Confirm::Typed(&form.confirm);
@@ -279,6 +308,11 @@ pub async fn edit(
         Ok("edited")
     }
     .await;
+    if let Err(error) = &outcome {
+        audit(&admin, &me, &path, error.status().as_u16()).await;
+        let body = workload_form::edit_form(&me.csrf, &current, Some((&form, error.detail())));
+        return with_status(error.status(), page(&me, "workloads", "Düzenle", &body));
+    }
     finish(&admin, &me, &id, &path, outcome).await
 }
 
@@ -322,6 +356,47 @@ pub async fn env_set(
         let value = form.value.replace("\r\n", "\n");
         releases::env_set_one(&admin.app, &id, key.clone(), value, scope).await?;
         Ok::<_, ApiError>("env_set")
+    }
+    .await;
+    finish(&admin, &me, &id, &path, outcome).await
+}
+
+/// `POST /workloads/{id}/env/bulk`: the `.env` text in `value` adds or replaces its variables and
+/// keeps the others. A replaced one keeps its scope. Errors never carry the text.
+pub async fn env_bulk(
+    State(admin): State<Admin>,
+    Extension(me): Extension<Signed>,
+    Path(id): Path<String>,
+    Form(form): Form<EnvForm>,
+) -> Response {
+    if !valid_workload_id(&id) {
+        return not_found(&me);
+    }
+    let path = format!("/workloads/{id}/env/bulk");
+    if let Err(response) = gate(&admin, &me, &id, Scope::Write, Confirm::NotNeeded, &path).await {
+        return response;
+    }
+    let outcome = async {
+        let parsed = dotenv::parse(&form.value).map_err(ApiError::bad_request)?;
+        if parsed.is_empty() {
+            return Err(ApiError::bad_request("metinde değişken yok"));
+        }
+        let client = admin.app.pool.get().await?;
+        let known = store::env_entries(&client, &id).await?;
+        drop(client);
+        let mut set = serde_json::Map::new();
+        for (key, (line, value)) in parsed {
+            let scope = known.iter().find(|(name, _)| *name == key);
+            let scope = scope.map_or(EnvScope::Runtime, |(_, scope)| *scope);
+            if let Err(error) = releases::checked(key.clone(), value.clone(), scope) {
+                let why = format!("{line}. satır ({key}): {}", error.detail());
+                return Err(ApiError::bad_request(why));
+            }
+            set.insert(key, json!({ "value": value, "scope": scope.as_str() }));
+        }
+        let body = Json(typed(json!({ "set": set }))?);
+        let _ = releases::env_change(State(admin.app.clone()), Path(id.clone()), body).await?;
+        Ok("env_bulk")
     }
     .await;
     finish(&admin, &me, &id, &path, outcome).await
@@ -454,7 +529,7 @@ fn logs_query(follow: bool) -> Result<Query<logs::LogsQuery>, ApiError> {
     typed(json!({ "tail": LOG_TAIL_LINES, "follow": follow })).map(Query)
 }
 
-/// `GET /workloads/{id}/logs`: the last lines as text; `/static/logs.js` follows the stream.
+/// `GET /workloads/{id}/logs`: the last lines as text; `/static/logview.js` follows the stream.
 pub async fn logs_page(
     State(admin): State<Admin>,
     Extension(me): Extension<Signed>,

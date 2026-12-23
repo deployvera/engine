@@ -4,7 +4,7 @@
 //! (`scrub.rs`). The scrub cannot catch everything, so callers require the `admin` scope.
 
 use super::app_logs::{AppLogs, Container, Reply};
-use super::pages::esc;
+use super::pages::{LOG_SCRIPT, esc};
 use super::scrub::Scrubber;
 use super::ui::empty;
 use serde::Deserialize;
@@ -13,6 +13,9 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 const COLOURS: usize = 6;
+/// Lines of a first page, and of a page fetched by scrolling up.
+const FIRST_LINES: usize = 200;
+const MORE_LINES: usize = 500;
 /// `cursor=start` reads a day from its beginning.
 const START: &str = "start";
 
@@ -22,7 +25,15 @@ pub struct RunQuery {
     container: Option<String>,
     cursor: Option<String>,
     before: Option<String>,
-    live: Option<String>,
+    /// The newest lines older than this time stamp.
+    until: Option<String>,
+}
+
+impl RunQuery {
+    /// Follows the newest day: nothing older was asked for.
+    fn live(&self) -> bool {
+        [&self.day, &self.before, &self.cursor, &self.until].iter().all(|v| plain(v).is_none())
+    }
 }
 
 /// The reader validates what it gets; this only keeps anything odd out of the page's links.
@@ -32,16 +43,17 @@ fn plain(value: &Option<String>) -> Option<&str> {
 }
 
 fn request(key: &str, query: &RunQuery) -> serde_json::Value {
-    let live = query.live.is_some();
-    // Live follows the newest day.
-    let day = plain(&query.day).filter(|_| !live);
-    let cursor = plain(&query.cursor).filter(|_| !live && day.is_some());
+    let day = plain(&query.day);
+    let until = plain(&query.until);
+    let cursor = plain(&query.cursor).filter(|_| day.is_some());
     let mut body = json!({
         "action": if cursor.is_some() { "read" } else { "tail" },
         "app": key,
         "day": day,
         "container": plain(&query.container),
-        "before": plain(&query.before).filter(|_| !live),
+        "before": plain(&query.before),
+        "until": until,
+        "count": if until.is_some() { MORE_LINES } else { FIRST_LINES },
     });
     if let Some(cursor) = cursor.filter(|c| *c != START) {
         body["cursor"] = json!(cursor);
@@ -93,9 +105,9 @@ fn render(
     keep: &[(&str, &str)],
     query: &RunQuery,
 ) -> String {
-    let live = query.live.is_some();
+    let live = query.live();
     let container = plain(&query.container);
-    let before = plain(&query.before).filter(|_| !live);
+    let before = plain(&query.before);
     let day = reply.day.as_deref();
     let mut out = String::from(
         "<p class=\"note\">Uygulamanın ekrana yazdıkları. Saatler UTC. Parola ve anahtar gibi \
@@ -105,7 +117,7 @@ fn render(
         out.push_str(&empty("Henüz çalışma kaydı yok."));
         return out;
     }
-    out.push_str("<form method=\"get\" class=\"find\">");
+    out.push_str("<div class=\"lb-nav\"><form method=\"get\">");
     for (name, value) in keep.iter().copied().chain(before.map(|b| ("before", b))) {
         let _ = write!(out, "<input type=\"hidden\" name=\"{name}\" value=\"{}\">", esc(value));
     }
@@ -114,27 +126,21 @@ fn render(
         let on = if Some(one.day.as_str()) == day { " selected" } else { "" };
         let _ = write!(out, "<option{on}>{}</option>", esc(&one.day));
     }
-    out.push_str("</select> <button>Günü göster</button></form><div class=\"acts\">");
+    out.push_str("</select> <button>Günü göster</button></form>");
     let mut link = |add: &[(&str, Option<&str>)], text: &str| {
         let _ = write!(out, "<a class=\"btn\" href=\"{}\">{text}</a>", href(keep, add));
     };
     let shown = [("day", day), ("container", container), ("before", before)];
-    if live {
-        link(&[("container", container)], "Canlıyı durdur");
-    } else {
-        link(&[("container", container), ("live", Some("1"))], "Canlı");
-        link(&shown, "Son satırlar");
-        link(&[shown[0], shown[1], shown[2], ("cursor", Some(START))], "Günün başından");
-        if before.is_some() {
-            link(&[], "En yeni günler");
-        }
-        if let Some(older) = plain(&reply.before) {
-            link(&[("before", Some(older))], "Daha eski günler");
-        }
+    if !live {
+        link(&[("container", container)], "Canlıya dön");
+        link(&shown, "Günün sonu");
     }
-    out.push_str("<a class=\"btn\" href=\"#son\">En alta git</a></div>");
+    link(&[shown[0], shown[1], shown[2], ("cursor", Some(START))], "Günün başı");
+    if let Some(older) = plain(&reply.before) {
+        link(&[("before", Some(older))], "Daha eski günler");
+    }
+    out.push_str("</div>");
 
-    out.push_str(if live { "<div id=\"runlog\" data-live>" } else { "<div id=\"runlog\">" });
     let none: Vec<Container> = Vec::new();
     let containers = reply.days.iter().find(|d| Some(d.day.as_str()) == day);
     let containers = containers.map_or(&none, |d| &d.containers);
@@ -142,10 +148,7 @@ fn render(
         containers.iter().enumerate().map(|(i, c)| (c.name.as_str(), i % COLOURS)).collect();
     let pick = |name: Option<&str>| {
         let day = day.filter(|_| !live);
-        href(
-            keep,
-            &[("day", day), ("container", name), ("before", before), ("live", live.then_some("1"))],
-        )
+        href(keep, &[("day", day), ("container", name), ("before", before)])
     };
     let on = |yes: bool| if yes { " aria-current=\"true\"" } else { "" };
     let _ = write!(
@@ -174,15 +177,26 @@ fn render(
         );
     }
     out.push_str("</p>");
-    if reply.cut {
-        out.push_str(
-            "<p class=\"note\">Yalnız son satırlar; öncesi için \u{201c}Günün başından\u{201d}.</p>",
-        );
-    }
+    out.push_str(if live {
+        "<div class=\"lb\" data-log data-live>"
+    } else {
+        "<div class=\"lb\" data-log>"
+    });
+    out.push_str("<div class=\"lb-box\" tabindex=\"0\" aria-label=\"Çalışma kaydı\">");
     if reply.lines.is_empty() {
         out.push_str(&empty("Bu seçimde satır yok."));
     } else {
-        out.push_str("<ol class=\"rl\">");
+        // A forward page starts where the one before it ended; every other one can go further back.
+        let first = plain(&query.cursor).is_none().then(|| reply.lines[0].time.clone());
+        if let Some(until) = plain(&first) {
+            let add = [("container", container), ("until", Some(until))];
+            let _ = write!(
+                out,
+                "<a class=\"lb-older\" href=\"{}\">Daha eski satırlar</a>",
+                href(keep, &add)
+            );
+        }
+        let _ = write!(out, "<ol class=\"rl\"><li class=\"day\">{}</li>", esc(day.unwrap_or("")));
         let mut scrubbers: HashMap<&str, Scrubber> = HashMap::new();
         for line in &reply.lines {
             let scrubber = scrubbers.entry(line.container.as_str()).or_default();
@@ -195,7 +209,8 @@ fn render(
             };
             let _ = write!(
                 out,
-                "<li class=\"c{colour}{class}\"><time>{}</time> <b title=\"{}\">{}</b> {mark}{}</li>",
+                "<li class=\"c{colour}{class}\"><time datetime=\"{}\">{}</time> <b title=\"{}\">{}</b> {mark}<span class=\"t\">{}</span></li>",
+                esc(&line.time),
                 esc(clock(&line.time)),
                 esc(&line.container),
                 esc(&short(&line.container, key)),
@@ -204,6 +219,7 @@ fn render(
         }
         out.push_str("</ol>");
     }
+    out.push_str("</div></div>");
     if let (Some(next), Some(day)) = (plain(&reply.cursor), day) {
         let add = [
             ("day", Some(day)),
@@ -213,12 +229,7 @@ fn render(
         ];
         let _ = write!(out, "<a class=\"btn\" href=\"{}\">Sonraki satırlar</a>", href(keep, &add));
     }
-    out.push_str("</div><p class=\"hint\" id=\"son\">");
-    out.push_str(if live {
-        "Canlı: birkaç saniyede bir yenilenir; yukarı kaydırınca durur.</p><script src=\"/static/runlog.js\"></script>"
-    } else {
-        "</p>"
-    });
+    out.push_str(LOG_SCRIPT);
     out
 }
 
@@ -280,10 +291,13 @@ mod tests {
         let html = page(&RunQuery::default());
         assert!(html.contains("&lt;script&gt;") && !html.contains("<script>x"), "{html}");
         assert!(!html.contains("hunter2") && !html.contains("c2VjcmV0"), "{html}");
-        assert!(html.contains("<li class=\"c0\"><time>10:00:01</time>"));
+        assert!(html.contains(
+            "<li class=\"c0\"><time datetime=\"2026-12-02T10:00:01.5Z\">10:00:01</time>"
+        ));
         assert!(html.contains("<li class=\"c1 err\">") && html.contains(">200</b>"));
         assert!(html.contains("<option selected>2026-12-02</option><option>2026-12-01</option>"));
-        assert!(!html.contains("data-live") && !html.contains("runlog.js"));
+        assert!(html.contains("data-live"), "without a choice the page follows the newest day");
+        assert!(html.contains("href=\"?tab=logs&amp;until=2026-12-02T10:00:01.5Z\""), "{html}");
     }
 
     #[test]
@@ -298,9 +312,13 @@ mod tests {
         );
         assert!(html.contains(&next), "{html}");
         assert!(html.contains("cursor=start") && html.contains("?tab=logs&amp;before=2026-11-01"));
-        assert!(html.contains(&format!("?tab=logs&amp;container={name}&amp;live=1")));
-        let live = page(&query(|q| q.live = Some("1".into())));
-        assert!(live.contains("data-live") && live.contains("/static/runlog.js"));
+        assert!(!html.contains("data-live"), "a chosen day stands still");
+        assert!(html.contains(&format!("?tab=logs&amp;container={name}\">Canlıya dön")));
+        let forward = page(&query(|q| {
+            q.day = Some("2026-12-02".into());
+            q.cursor = Some(START.into());
+        }));
+        assert!(!forward.contains("until="), "a forward page is not scrolled back");
         let odd = page(&query(|q| q.container = Some("\"><b>".into())));
         assert!(!odd.contains("\"><b>"));
     }
@@ -315,11 +333,12 @@ mod tests {
         assert_eq!((body["action"].as_str(), body.get("cursor")), (Some("read"), None));
         let q = query(|q| {
             q.day = Some("2026-12-02".into());
-            q.cursor = Some("a:0:1".into());
-            q.live = Some("1".into());
+            q.until = Some("2026-12-02T10:00:00.5Z".into());
         });
         let body = request(KEY, &q);
-        assert_eq!((body["action"].as_str(), body["day"].as_str()), (Some("tail"), None));
+        assert_eq!((body["action"].as_str(), body["count"].as_u64()), (Some("tail"), Some(500)));
+        assert_eq!(body["until"], "2026-12-02T10:00:00.5Z");
+        assert_eq!(request(KEY, &RunQuery::default())["count"], 200);
     }
 
     #[tokio::test]

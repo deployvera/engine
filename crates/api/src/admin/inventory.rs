@@ -98,20 +98,24 @@ pub fn rows(
             || if w.image.is_empty() { "-".to_owned() } else { w.image.clone() },
             |s| source_line(Some(s)),
         );
+        // An imported workload is `cf-<coolify uuid>`: its customer is the resource's.
+        let found = w.id.strip_prefix("cf-").and_then(|uuid| owners.get(uuid));
+        let (owner, customer, email) = owner_text(found);
+        let routed = w.spec.compose.as_ref().map(|compose| compose.hosts()).unwrap_or_default();
         out.push(Row {
             uuid: String::new(),
             name: w.id.clone(),
             tags: w.spec.tags.clone(),
             kind: "engine",
-            customer: String::new(),
-            email: String::new(),
-            owner: "-".to_owned(),
+            customer,
+            email,
+            owner,
             status_html: {
                 let (class, word) = state_look(w);
                 dot(class, &word)
             },
             state: state_of(&state(w)),
-            domains: w.hosts.clone(),
+            domains: w.hosts.iter().cloned().chain(routed).collect(),
             source,
             deploy: w.current_release.map(|n| Deploy {
                 status: "release".to_owned(),
