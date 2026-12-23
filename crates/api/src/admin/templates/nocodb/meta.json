@@ -1,0 +1,50 @@
+{
+  "name": "NocoDB",
+  "category": "Ekip çalışması",
+  "summary": "Tablo gibi kullanılan veritabanı (Airtable benzeri).",
+  "site": "https://nocodb.com",
+  "service": "nocodb",
+  "port": 8080,
+  "vars": [
+    {
+      "name": "POSTGRES_PASSWORD",
+      "kind": "generated"
+    },
+    {
+      "name": "NC_AUTH_JWT_SECRET",
+      "kind": "generated"
+    },
+    {
+      "name": "ADMIN_EMAIL",
+      "kind": "asked",
+      "label": "Yönetici e-postan",
+      "input": "email",
+      "min": 3
+    },
+    {
+      "name": "ADMIN_PASSWORD",
+      "kind": "asked",
+      "label": "Yönetici parolan (büyük harf, rakam ve işaret içersin)",
+      "input": "password",
+      "min": 8
+    },
+    {
+      "name": "URL",
+      "kind": "fixed",
+      "value": "https://{domain}"
+    }
+  ],
+  "notes": [
+    "https://{domain} adresine yazdığın e-posta ve parolayla gir.",
+    "Başkaları kayıt olmasın istiyorsan yönetim ayarlarından yalnız davetle kayıt seçeneğini aç.",
+    "Yedekle: db-data ve data diskleri."
+  ],
+  "licence": "Sustainable Use License: yalnız kendi iç işin veya ticari olmayan kullanım için. Müşterine ücretli hizmet olarak sunamazsın.",
+  "sources": [
+    "https://raw.githubusercontent.com/nocodb/nocodb/2026.12.0/docker-compose/examples/quickstart-demo/docker-compose.yml",
+    "https://docs.nocodb.com/getting-started/self-hosted/environment-variables",
+    "https://raw.githubusercontent.com/nocodb/nocodb/2026.12.0/LICENSE.md",
+    "https://hub.docker.com/r/nocodb/nocodb/tags?name=2026.12.0"
+  ],
+  "checked": "2026-12-23"
+}

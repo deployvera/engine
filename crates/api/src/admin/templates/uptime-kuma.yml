@@ -1,8 +1,0 @@
-# Uptime Kuma: https://github.com/louislam/uptime-kuma/blob/master/compose.yaml
-services:
-  uptime-kuma:
-    image: louislam/uptime-kuma:2
-    volumes:
-      - data:/app/data
-volumes:
-  data:

@@ -364,3 +364,7 @@ input[data-filter]{margin:0 0 8px;width:100%;max-width:320px}
 /* d7proje */
 .acts.bulk{flex-wrap:wrap;align-items:center;margin-bottom:4px}
 td input[type=checkbox],.rows input[type=checkbox]{width:18px;height:18px;margin:0;flex:none}
+/* d7sablon: the gallery of ready services. */
+.gallery{list-style:none;padding:0}.gallery .tile strong{white-space:normal}.gallery .tile p{margin:4px 0;flex:0 0 auto}
+.gallery .tile .tf{margin:auto 0 8px}.gallery .tile .btn{align-self:flex-start}.gallery li[hidden]{display:none}
+.tabs.cats{flex-wrap:wrap}.warn-note{margin:4px 0;font-size:13px;color:var(--warn)}

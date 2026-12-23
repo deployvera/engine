@@ -1,0 +1,28 @@
+{
+  "name": "Meilisearch",
+  "category": "Yazılım",
+  "summary": "Uygulamana hızlı ve yazım hatasına dayanıklı arama ekler.",
+  "site": "https://www.meilisearch.com",
+  "service": "meilisearch",
+  "port": 7700,
+  "vars": [
+    {
+      "name": "MEILI_MASTER_KEY",
+      "kind": "asked",
+      "label": "Ana anahtar (uygulaman bununla bağlanır)",
+      "input": "password",
+      "min": 16
+    }
+  ],
+  "notes": [
+    "Adres: https://{domain}. İstekleri yazdığın ana anahtarla yap; anahtarı bir yere not et, bir daha gösterilmez.",
+    "Yedekle: data diski."
+  ],
+  "sources": [
+    "https://www.meilisearch.com/docs/resources/self_hosting/configuration/reference",
+    "https://raw.githubusercontent.com/meilisearch/documentation/main/resources/self_hosting/getting_started/docker.mdx",
+    "https://raw.githubusercontent.com/meilisearch/meilisearch/v1.60.2/Dockerfile",
+    "https://hub.docker.com/r/getmeili/meilisearch/tags?name=v1.60.2"
+  ],
+  "checked": "2026-12-23"
+}

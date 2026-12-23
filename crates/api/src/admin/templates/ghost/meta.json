@@ -1,0 +1,35 @@
+{
+  "name": "Ghost",
+  "category": "Web sitesi",
+  "summary": "Yazı yayınlamak ve e-posta bülteni göndermek için sade bir yayın sistemi.",
+  "site": "https://ghost.org",
+  "service": "ghost",
+  "port": 2368,
+  "vars": [
+    {
+      "name": "DB_PASSWORD",
+      "kind": "generated"
+    },
+    {
+      "name": "DB_ROOT_PASSWORD",
+      "kind": "generated"
+    },
+    {
+      "name": "URL",
+      "kind": "fixed",
+      "value": "https://{domain}"
+    }
+  ],
+  "notes": [
+    "ÖNEMLİ: hemen https://{domain}/ghost adresini aç ve hesabını oluştur. Bunu ilk yapan kişi sitenin sahibi olur.",
+    "Bülten göndermek için ayrıca e-posta sunucusu ayarlaman gerekir.",
+    "Yedekle: content ve db-data diskleri."
+  ],
+  "sources": [
+    "https://raw.githubusercontent.com/TryGhost/ghost-docker/main/compose.yml",
+    "https://docs.ghost.org/faq/supported-databases",
+    "https://hub.docker.com/_/ghost/tags?name=6.85.0-alpine",
+    "https://hub.docker.com/_/mysql/tags?name=8.0.46"
+  ],
+  "checked": "2026-12-23"
+}

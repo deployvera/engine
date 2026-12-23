@@ -34,6 +34,7 @@ mod domains;
 mod dotenv;
 mod envedit;
 mod explain;
+mod gallery;
 mod geomap;
 mod git_routes;
 mod git_view;
@@ -439,6 +440,7 @@ pub fn router(
                 .post(services::create)
                 .layer(DefaultBodyLimit::max(services::SERVICE_FORM_LIMIT)),
         )
+        .route("/workloads/new/service/{template}", post(gallery::install))
         .route("/workloads/new/database", get(databases::create_page).post(databases::create))
         .route("/workloads/{id}/databases", post(databases::link))
         .route("/workloads/{id}/databases/{database}/unlink", post(databases::unlink))

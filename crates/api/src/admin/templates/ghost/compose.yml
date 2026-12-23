@@ -1,0 +1,42 @@
+services:
+  ghost:
+    image: ghost:6.85.0-alpine
+    mem_limit: 768m
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      NODE_ENV: "production"
+      url: "${URL:?}"
+      database__client: "mysql"
+      database__connection__host: "db"
+      database__connection__user: "ghost"
+      database__connection__password: "${DB_PASSWORD:?}"
+      database__connection__database: "ghost"
+    volumes:
+      - content:/var/lib/ghost/content
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:2368/',{redirect:'manual'}).then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 180s
+  db:
+    image: mysql:8.0.46
+    mem_limit: 1g
+    environment:
+      MYSQL_DATABASE: "ghost"
+      MYSQL_USER: "ghost"
+      MYSQL_PASSWORD: "${DB_PASSWORD:?}"
+      MYSQL_ROOT_PASSWORD: "${DB_ROOT_PASSWORD:?}"
+    volumes:
+      - db-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -p\"$$MYSQL_ROOT_PASSWORD\""]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+volumes:
+  content:
+  db-data:
