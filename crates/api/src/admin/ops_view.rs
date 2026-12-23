@@ -127,7 +127,7 @@ fn shell(csrf: &str, can: Can, w: &Workload, tab: Tab, content: &str) -> String 
     if w.spec.compose.is_none() {
         top.push((at("tasks"), "Zamanlanmış görevler", tab == Tab::Tasks));
     }
-    if w.spec.database.is_some() {
+    if w.spec.database.is_some() || contract::backups::backs_up_volumes(&w.spec) {
         top.push((at("backups"), "Yedekler", tab == Tab::Backups));
     }
     out.push_str(&links("tabbar", "Bölümler", &top));

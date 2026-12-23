@@ -131,9 +131,7 @@ pub fn notice(code: &str) -> Option<&'static str> {
         "backup_run" => "Yedek sıraya alındı. Sonucu görmek için sayfayı yenile.",
         "backup_scheduled" => "Otomatik yedek kaydedildi.",
         "backup_unscheduled" => "Otomatik yedek kaldırıldı. Alınmış yedekler duruyor.",
-        "backup_restored" => {
-            "Yeni veritabanı açılıyor, yedek ardından yüklenecek. Sonuç bu sayfada görünür."
-        }
+        "backup_restored" => "Geri yükleme sıraya alındı. Sonuç bu sayfada görünür.",
         "backup_moved" => "Bağlantı taşındı. Uygulamayı yeniden başlatınca geçerli olur.",
         "channel_added" => "Kanal eklendi. Test gönder ile dene.",
         "channel_saved" => "Kanal kaydedildi.",

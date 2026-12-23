@@ -20,7 +20,7 @@ use serde::Deserialize;
 pub struct BackupForm {
     cron: String,
     keep: String,
-    /// The new database: to create (restore) or to link (move).
+    /// The new database: to create (restore) or to link (move). For volumes, the stopped workload.
     target: String,
     app: String,
     confirm: String,
@@ -78,7 +78,9 @@ pub async fn restore(
     Path((id, backup)): Path<(String, i64)>,
     Form(form): Form<BackupForm>,
 ) -> Response {
-    if !valid_workload_id(&id) {
+    let target = form.target.trim().to_owned();
+    // A volume restore writes into an existing workload.
+    if !valid_workload_id(&id) || super::ops::is_automation(&target) {
         return not_found(&me);
     }
     let path = format!("/workloads/{id}/backups/{backup}/restore");
@@ -86,7 +88,7 @@ pub async fn restore(
     if let Err(response) = gate(&admin, &me, &id, Scope::Write, confirm, &path).await {
         return response;
     }
-    let body = Json(RestoreBody { id: form.target.trim().to_owned() });
+    let body = Json(RestoreBody { id: target });
     let (app, actor) = (State(admin.app.clone()), Extension(me.actor.clone()));
     let outcome = backups::restore(app, actor, None, Path((id.clone(), backup)), body)
         .await
