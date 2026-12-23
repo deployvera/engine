@@ -667,7 +667,7 @@ fn check_mount(ctx: &ServiceCtx, mount: &Value) -> Result<Value, String> {
         }
         _ => {
             sub("tmpfs", &["size", "mode"])?;
-            let size = object["tmpfs"].get("size").and_then(Value::as_u64);
+            let size = object.get("tmpfs").and_then(|options| options["size"].as_u64());
             if size.is_some_and(|size| size > MAX_TMPFS_BYTES) {
                 return Err("tmpfs size is capped at 256 MiB".into());
             }
