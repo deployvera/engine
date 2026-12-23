@@ -44,10 +44,25 @@
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    if let Err(error) = serve().await {
+    let result = match std::env::args().nth(1).as_deref() {
+        None => serve().await,
+        Some("import-coolify-logs") => import_logs().await,
+        Some(_) => Err("usage: engine-api [import-coolify-logs]".to_owned()),
+    };
+    if let Err(error) = result {
         eprintln!("{error}");
         std::process::exit(1);
     }
+}
+
+/// Build logs of Coolify from stdin into the copy (`admin::import_logs`).
+async fn import_logs() -> Result<(), String> {
+    let url = std::env::var("ENGINE_DATABASE_URL").map_err(|_| "ENGINE_DATABASE_URL is not set")?;
+    let client = contract::connect(&url).await.map_err(|error| error.to_string())?;
+    let input = std::io::BufReader::new(std::io::stdin());
+    let done = api::admin::import_logs::import(&client, input).await?;
+    println!("{} build logs stored, {} skipped", done.stored, done.skipped);
+    Ok(())
 }
 
 async fn serve() -> Result<(), String> {

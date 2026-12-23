@@ -25,6 +25,7 @@ mod geomap;
 mod host;
 mod host_routes;
 mod import;
+pub mod import_logs;
 mod import_routes;
 mod inventory;
 mod inventory_routes;

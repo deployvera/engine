@@ -270,7 +270,7 @@ outbound destination of `engine-api`, so if the unit restricts outbound traffic
 **Coolify** (`/coolify`) is a read-only view of Coolify's REST API v1, to check Coolify's own data
 from here. `COOLIFY_API_URL` (for example `http://10.0.1.1:8000/api/v1`; plain `http://` on a
 private address, the engine's HTTP client has no TLS) and `COOLIFY_READ_TOKEN` (create it in
-Coolify with the **`read`** permission only; "The copy" below has the one exception, build logs) are set together or not at
+Coolify with the **`read`** permission only) are set together or not at
 all; unset, the page and Doğrulama say Coolify is not configured. It is fetched when a page is
 opened (or `?refresh=1`, honoured at most every 5 s), and every 5 minutes by engine-api on its own
 (the first time at start), one fetch at a time, 20 s timeout (Coolify's `/databases` alone takes
@@ -369,12 +369,12 @@ application, plus the settings and variable names when they are over an hour old
 and backups when they are over ten minutes old. Rows are keyed by Coolify's own ids, so a run can be repeated or
 cut off anywhere. Five failures in a row end a run; the next one carries on.
 
-- **Build logs need another token.** Coolify leaves `logs` out of its answer unless the token has
-  `read:sensitive` (read in the source of v4.7.13). With a `read` token the history is copied
-  without logs. To get them, set a `read:sensitive` token, run the copy, then put the `read` token
-  back and delete the other one: the history already copied is walked again and its logs are added.
-  While it is set, Coolify also sends variable values and passwords to engine-api, over plain HTTP
-  on the private network; the allow-lists drop them.
+- **Build logs come from Coolify's database.** Its API leaves `logs` out unless the token has
+  `read:sensitive`, and such a token also reads variable values and passwords. So
+  `ops/coolify-logs/import.sh [days]` (0 is all) reads them from `coolify-db` on the server and pipes
+  them to `engine-api import-coolify-logs`, which scrubs and stores them. It only fills copied
+  deployments that ended and have no log, so it can be repeated; `engine-coolify-logs.timer` runs it
+  hourly. Both go away with Coolify.
 - A log is stored without the entries Coolify marks as hidden, capped at 2 MiB (its first part and
   its last 256 KB), and scrubbed (`admin/scrub.rs`): private keys, passwords in URLs, the values of
   `UPPER_CASE=` assignments and of the application's own variables by name, `Bearer` values, known

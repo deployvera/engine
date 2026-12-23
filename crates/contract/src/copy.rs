@@ -129,6 +129,25 @@ pub async fn log(
     Ok(row.map(|row| row.get(0)))
 }
 
+/// The application of a copied deployment that ended and has no log yet.
+pub async fn without_log(client: &Client, deployment: &str) -> Result<Option<String>, Error> {
+    let row = client
+        .query_opt(
+            "SELECT parent FROM engine.admin_copy
+             WHERE kind = 'deployment' AND id = $1 AND log IS NULL
+               AND data ->> 'status' IN ('finished', 'failed', 'cancelled-by-user')",
+            &[&deployment],
+        )
+        .await?;
+    Ok(row.map(|row| row.get(0)))
+}
+
+pub async fn put_log(client: &Client, deployment: &str, log: &str) -> Result<(), Error> {
+    let sql = "UPDATE engine.admin_copy SET log = $2 WHERE kind = 'deployment' AND id = $1";
+    client.execute(sql, &[&deployment, &log]).await?;
+    Ok(())
+}
+
 /// The kind and fields of a resource Coolify no longer has.
 pub async fn gone_resource(client: &Client, uuid: &str) -> Result<Option<(String, Value)>, Error> {
     let row = client
