@@ -447,6 +447,7 @@ mod tests {
 
     fn workload() -> Workload {
         Workload {
+            last_deploy_failed: false,
             id: "app".into(),
             uid: String::new(),
             image: "engine/x:1".into(),
