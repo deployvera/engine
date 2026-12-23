@@ -15,6 +15,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 use tokio::task::{LocalSet, spawn_local};
 
+/// One controller at a time: with two on one database, each takes the other test's jobs.
+static CONTROLLER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn dockerfile(version: u32) -> String {
     format!(
         "FROM busybox\nRUN mkdir /www && echo version-{version} > /www/index.html\n\
@@ -105,6 +108,7 @@ async fn a_two_service_stack_routes_only_web_refuses_privileged_stops_starts_and
         eprintln!("ENGINE_TEST_DATABASE_URL or DOCKER_TESTS not set, skipped");
         return;
     };
+    let _alone = CONTROLLER.lock().await;
     let mut client = contract::connect(&url).await.unwrap();
     contract::migrate(&mut client).await.unwrap();
     let nonce =
@@ -271,6 +275,7 @@ async fn a_stored_text_runs_with_its_files_and_a_rollback_restores_both() {
         eprintln!("ENGINE_TEST_DATABASE_URL or DOCKER_TESTS not set, skipped");
         return;
     };
+    let _alone = CONTROLLER.lock().await;
     let mut client = contract::connect(&url).await.unwrap();
     contract::migrate(&mut client).await.unwrap();
     let nonce =
@@ -309,7 +314,9 @@ async fn a_stored_text_runs_with_its_files_and_a_rollback_restores_both() {
     };
     contract::files::put(&client, &id, &file("content-1")).await.unwrap();
 
-    let work_dir = tempfile::tempdir().unwrap();
+    // Docker mounts files from here, so its daemon must see the same path.
+    let shared = std::env::var_os("ENGINE_TEST_SHARED_DIR").map(std::path::PathBuf::from);
+    let work_dir = tempfile::tempdir_in(shared.unwrap_or_else(std::env::temp_dir)).unwrap();
     let config = Config {
         database_url: url.clone(),
         work_dir: work_dir.path().to_path_buf(),
