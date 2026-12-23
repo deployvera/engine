@@ -616,6 +616,21 @@ a reload does not repeat it.
 - **Shared variables:** server-wide sets, attached per workload on its "Ortam değişkenleri" tab
   (engine workloads belong to no project). Applied at the next deploy or restart.
 
+## Yeni servis and the Servis tab (contract 25)
+
+`/workloads/new/service`, linked from Projeler, makes a Compose workload from a text instead of a
+repository; it needs the `admin` scope. The form has a name, the text, the addresses (one
+`service:port host host` per line) and the variables (`NAME=value` per line). Two ready texts fill it
+in: GlitchTip and Uptime Kuma. Saving does not deploy: add the files, then press Yayınla.
+
+Such a workload has a "Servis" tab with the text, the addresses and the files. Everyone who can sign
+in reads the text and the names and sizes of the files; changes need `admin`. Changing the addresses
+or deleting a file asks for the workload's name. The content of a file is never shown, only replaced.
+When the live release runs another text (after an edit or a rollback), the tab shows that one too.
+Its general tab has no "Ayarları düzenle"; limits and other fields of the spec are changed through
+`PATCH /v1/workloads/{id}`. The handlers are those of [management-api.md](management-api.md), and
+every attempt is in the audit log.
+
 ## Licence note
 
 Coolify is Apache-2.0 (checked against its `LICENSE` file on 2026-12-20; it has no `NOTICE` file). Apache-2.0
