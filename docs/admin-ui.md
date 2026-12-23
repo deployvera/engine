@@ -140,7 +140,7 @@ the JSON those functions take and refuse what is not even a number.
 | Scheduled tasks (workload page) | List with cron, command, timeout and state; a form that creates or replaces a task by name (a replaced one stays enabled or disabled); enable, disable, remove (**type the workload id**); the last 10 runs with exit code and output. Not shown for Compose workloads. The post-deploy command is shown with the workload's details and set through the API. | `write` |
 | Run now | Queues one run of a task. | `deploy` |
 | Backups (page of a managed database) | The schedule, "back up now", the list with state, size, duration and error, and the restores. Restoring into a new database and moving an application's link **need the database's id typed**. Problems also show on `/status` and `/verify`. | `write` |
-| `/workloads/{id}/logs` | The last 200 lines as text; `/static/logs.js` replaces them with the server-sent event stream `/workloads/{id}/logs/stream` (the `/v1` follow path, same origin). Without a script the page still shows the tail. | `read` |
+| `/workloads/{id}/logs` (tab "Çalışma kaydı") | With Docker access: the last 200 lines as text; `/static/logs.js` replaces them with the server-sent event stream `/workloads/{id}/logs/stream` (the `/v1` follow path, same origin). Without a script the page still shows the tail. Without Docker (production) a `dv-` workload shows the collected log instead ([below](#çalışma-kaydı-runtime-logs)). | `read` (collected log: `admin`) |
 
 **Rules, enforced by the server (`admin/ops.rs::check`), not by what a page shows:**
 
@@ -221,7 +221,7 @@ the owner and the actions. `/host/actions` lists the last 50 requests and their 
   usual `audit_log`). An accepted one is `pending`; the controller claims it (`running`), inspects the
   container **again** and checks the protected list against what Docker says now, executes it
   (stop and restart wait 10 s) and records `done`, `failed` or `refused`. A request nobody finished
-  in 5 minutes is marked failed. Logs of containers are not offered (kept out to stay small).
+  in 5 minutes is marked failed. Logs of containers are not part of this page; see [Çalışma kaydı](#çalışma-kaydı-runtime-logs).
 
 **Protected list** (cannot be started, stopped or restarted from here; shown disabled with the
 reason, enforced by the API and again by the controller, by container name first so a wrong
@@ -428,8 +428,8 @@ and for an application Deployments and Environment (below). The bar is the Host 
 `/host/actions`, so every rule of [Host](#host-live-topology-and-container-actions-contract-9)
 applies unchanged; Stop and Restart open a field for the typed container name (`<details>`, no
 script). It is drawn for an `admin` session only, protected containers get disabled buttons, and a
-resource with several containers has one bar per container on the Containers tab. There is no Logs
-tab: the engine's log path finds containers by its own labels, and the API has no other.
+resource with several containers has one bar per container on the Containers tab. An `admin` session
+also has the "Çalışma kaydı" tab ([below](#çalışma-kaydı-runtime-logs)).
 
 **Asked on demand** (`admin/appinfo.rs`, applications only, read token, nothing cached; a failure is
 a short note in the tab). Checked against Coolify's v4.7.13 source, not against a live server:
@@ -476,6 +476,38 @@ newer one can be fetched, cached in memory for 5 minutes per range, 5 s timeout 
 at a time. None of these pages ever waits for Coolify or the traffic endpoint: a cold cache shows
 a loading note with a 3 s reload while the fetch runs in the background, and an old answer is
 shown while a new one is fetched.
+
+## Çalışma kaydı (runtime logs)
+
+Two logs, two names: **Derleme kaydı** is what a build printed (tab "Yayınlar"), **Çalışma kaydı**
+is what the running containers print. Each page links to the other.
+
+`engine-api` has no Docker access and Coolify's API refuses logs for its token, so the source is the
+log collector that already runs on the server (`app_logs.py`, installed by the platform; about 2 s
+behind live, kept while the project exists, old days fetched from remote storage). It is read
+through `ops/app-logs/`: `engine-app-logs.socket` (`/run/engine-app-logs.sock`, `root:engine` 0660,
+at most 4 connections) starts one hardened root process per request. One JSON line goes in (at most
+4 KB, 5 s), one JSON document comes out (`days`, `tail`, forward `read`); log text never goes to the
+journal. `tail` is the newest 1000 lines or 512 KB of a day over all containers, read from the end
+of the files; a sealed `.gz` part has no end to seek to and is streamed once with only those lines
+held. The API takes at most 2 MB per answer, 2 at a time, and gives up after 30 s.
+`ENGINE_APP_LOGS_SOCKET` unset: the tab says the feature is off
+([prod-install.md](prod-install.md), step 23).
+
+- **Who:** the `admin` scope, like build logs. The resource must be one the inventory, the copy or
+  the engine knows. Keys are the Coolify uuid or the engine id `dv-<12 hex>`; other engine ids are
+  not collected.
+- **Shown:** newest lines at the bottom with UTC time, short container name (one colour per
+  container, so the old and the new one of a redeploy differ) and a mark on stderr. Day selector,
+  container filter, "Günün başından" with forward pages of 500 lines (by container, then time), and
+  "Canlı": `/static/runlog.js` asks for the same page again about every 4 s and waits while the
+  reader has scrolled up or the tab is hidden.
+- **Scrubbing** is the build log's (`admin/scrub.rs`), with the application's variable names. It is
+  applied to what one page shows: a private key block whose first line is on an earlier page is not
+  recognised as a block.
+
+Reader test: `APP_LOG_MODULE=/path/to/app_logs.py python3 ops/app-logs/test_engine_app_logs.py`; the
+same variable makes `cargo test -p api --lib` drive the real reader from the Rust client.
 
 ## Canvas, Customers and search
 

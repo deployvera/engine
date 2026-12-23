@@ -598,6 +598,25 @@ sed -i '/^ENGINE_SECRET_KEY_FILE=/d' /etc/engine/engine.env
 systemctl start engine-controller engine-api
 ```
 
+**23. Runtime logs in the admin UI (optional)** ([admin-ui.md](admin-ui.md#çalışma-kaydı-runtime-logs)).
+Needs the platform's log collector (`/usr/local/lib/deployvera/app_logs.py`, `python3`, its rclone
+settings for old days). Copy `ops/app-logs/` of the engine's repository to
+`/root/engine-install/app-logs/`, then as root:
+
+```sh
+bash /root/engine-install/app-logs/install.sh install     # the reader, engine-app-logs.socket and @.service
+ls -l /run/engine-app-logs.sock                            # srw-rw---- root engine
+echo '{"action":"days","app":"000000000000000000000000"}' | sudo -u engine python3 -c \
+  'import socket,sys;s=socket.socket(socket.AF_UNIX);s.connect("/run/engine-app-logs.sock");s.sendall(sys.stdin.buffer.read());print(s.recv(200))'
+# b'{"days": [], "before": null}'
+echo 'ENGINE_APP_LOGS_SOCKET=/run/engine-app-logs.sock' >> /etc/engine/engine.env
+systemctl restart engine-api
+```
+
+Then open "Çalışma kaydı" of one resource. Undo: delete the line from `engine.env`, restart
+`engine-api`, `install.sh uninstall` (the log data belongs to the collector and stays).
+`engine-remove` does not know these files. Not run on a server yet.
+
 ## Expected changes on the server
 
 | Kind | What |

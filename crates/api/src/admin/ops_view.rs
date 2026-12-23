@@ -122,7 +122,7 @@ fn shell(csrf: &str, can: Can, w: &Workload, tab: Tab, content: &str) -> String 
     let mut top = vec![
         (at("general"), "Ayarlar", tab.is_setting()),
         (at("deployments"), "Yayınlar", tab == Tab::Deployments),
-        (format!("/workloads/{}/logs", w.id), "Loglar", tab == Tab::Logs),
+        (format!("/workloads/{}/logs", w.id), "Çalışma kaydı", tab == Tab::Logs),
     ];
     if w.spec.compose.is_none() {
         top.push((at("tasks"), "Zamanlanmış görevler", tab == Tab::Tasks));
@@ -468,6 +468,15 @@ pub fn workload_page(
         Tab::General | Tab::Logs => general(can, w),
     };
     shell(csrf, can, w, tab, &content)
+}
+
+/// The log tab drawn by `runlog` (the collected log), for when the API cannot reach Docker.
+pub fn run_log_page(csrf: &str, can: Can, w: &Workload, run_log: &str) -> String {
+    let builds = format!(
+        "<p><a href=\"/workloads/{}?tab=deployments\">Derleme kayıtları &rarr;</a></p>{run_log}",
+        esc(&w.id)
+    );
+    shell(csrf, can, w, Tab::Logs, &builds)
 }
 
 /// The log page: the server-rendered tail, and the live stream when the script is allowed to run.

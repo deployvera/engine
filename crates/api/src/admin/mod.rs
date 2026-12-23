@@ -12,6 +12,7 @@
 //! Design: `docs/admin-ui.md`.
 
 mod access;
+mod app_logs;
 mod appinfo;
 mod backups_routes;
 mod backups_view;
@@ -36,6 +37,7 @@ mod owners;
 mod pages;
 mod projects;
 mod resource;
+mod runlog;
 mod scrub;
 mod server;
 mod session;
@@ -95,6 +97,7 @@ const CANVAS_JS: &str = include_str!("canvas.js");
 const TOPOLOGY_JS: &str = include_str!("topology.js");
 const TOPOLOGY_LAYOUT_JS: &str = include_str!("topology-layout.js");
 const LOGS_JS: &str = include_str!("logs.js");
+const RUNLOG_JS: &str = include_str!("runlog.js");
 /// The DeployVera mark, the same file the panel serves; reachable without a session.
 const FAVICON: &str = include_str!("favicon.svg");
 
@@ -108,6 +111,7 @@ pub struct Settings {
     server_location: Option<geomap::Location>,
     protected: Vec<String>,
     actions: Option<control::Config>,
+    app_logs: Option<std::path::PathBuf>,
 }
 
 impl Settings {
@@ -145,6 +149,13 @@ impl Settings {
     pub fn with_admin_actions(mut self, token: &str, no_unlock: bool) -> Result<Self, String> {
         self.actions = Some(control::Config::new(self.owners.as_ref(), token, no_unlock)?);
         Ok(self)
+    }
+
+    /// The socket of the log reader (`ENGINE_APP_LOGS_SOCKET`, `ops/app-logs/`); without it
+    /// "Çalışma kaydı" says it is off.
+    pub fn with_app_logs(mut self, socket: &str) -> Self {
+        self.app_logs = Some(socket.into());
+        self
     }
 
     /// Turns the on-demand owner lookup on (`DEPLOYVERA_OWNER_LOOKUP_URL` and `_TOKEN`); without
@@ -199,6 +210,7 @@ pub fn settings(listen: &str, allowed_hosts: Option<&str>) -> Result<Settings, S
         server_location: None,
         protected: Vec::new(),
         actions: None,
+        app_logs: None,
     })
 }
 
@@ -215,6 +227,7 @@ struct Admin {
     traffic: Arc<traffic::Traffic>,
     copier: Arc<copy::Copier>,
     server_location: Option<geomap::Location>,
+    app_logs: Arc<app_logs::AppLogs>,
 }
 
 /// A std mutex, never held across an await point.
@@ -283,6 +296,7 @@ pub fn router(
         traffic,
         copier,
         server_location: settings.server_location,
+        app_logs: Arc::new(app_logs::AppLogs::new(settings.app_logs.clone())),
     };
     // Refresh now (the first click after a start is instant) and then every few minutes, so the
     // stored copy stays recent.
@@ -362,6 +376,7 @@ pub fn router(
         .route("/workloads/{id}/logs", get(ops_routes::logs_page))
         .route("/workloads/{id}/logs/stream", get(ops_routes::logs_stream))
         .route("/static/logs.js", get(logs_js))
+        .route("/static/runlog.js", get(runlog_js))
         .route("/workloads/{id}/releases/{release}", get(release))
         .route("/logout", post(logout))
         .route_layer(middleware::from_fn(require_csrf))
@@ -673,6 +688,10 @@ async fn topology_layout_js() -> Response {
 
 async fn logs_js() -> Response {
     ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], LOGS_JS).into_response()
+}
+
+async fn runlog_js() -> Response {
+    ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], RUNLOG_JS).into_response()
 }
 
 #[derive(Deserialize)]
