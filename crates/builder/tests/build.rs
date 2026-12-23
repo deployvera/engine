@@ -231,7 +231,10 @@ async fn custom_commands_run_as_written_in_a_railpack_build() {
         scratch: scratch.path(),
         secrets: &[],
         options: BuildOptions {
-            install_command: Some("echo 'in  stall' \"$(echo a,b)\" > install.txt; true"),
+            // Railpack copies node_modules into the image and fails without the directory.
+            install_command: Some(
+                "echo 'in  stall' \"$(echo a,b)\" > install.txt; mkdir -p node_modules",
+            ),
             build_command: Some("printf '%s\\n' \"it's built\" > build.txt"),
             start_command: Some(start),
             ..BuildOptions::default()
