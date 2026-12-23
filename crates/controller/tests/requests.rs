@@ -5,6 +5,7 @@
 //! (`DOCKER_TESTS`) and reads a real volume.
 
 use contract::model::{Spec, volume_name};
+use contract::registries::Login;
 use contract::requests::{self, Answer, Ask, DEPLOYING, LINK, Listing, NOT_FOUND, Part};
 use contract::requests::{NO_CONTAINER, NOT_A_FILE, PartAction, STOPPED};
 use contract::store::{self, NewWorkload};
@@ -18,7 +19,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tokio_postgres::Client;
 
-/// Two stacks with a "web" each; notes what is done to which container.
+/// The image "ghcr.io/o/app:1" is here, no registry answers. Two stacks with a "web" each; notes what is done to which container.
 #[derive(Default)]
 struct Fake {
     done: Mutex<Vec<String>>,
@@ -67,6 +68,13 @@ impl Runtime for Fake {
     async fn part(&self, container: &ComposeContainer) -> Result<Part, String> {
         Ok(Part { service: container.service.clone(), ..Part::default() })
     }
+    async fn image_id(&self, _image: &str) -> Result<String, String> {
+        Ok("sha256:here".into())
+    }
+    async fn fetch(&self, _image: &str, login: Option<&Login>) -> Result<(), String> {
+        assert!(login.is_none());
+        Err("the registry is down".into())
+    }
     async fn act(&self, id: &str, action: PartAction) -> Result<(), String> {
         self.done.lock().unwrap().push(format!("{action:?} {id}"));
         Ok(())
@@ -87,6 +95,17 @@ async fn database(name: &str) -> Option<(Client, String)> {
     let mut client = contract::connect(&url).await.unwrap();
     contract::migrate(&mut client).await.unwrap();
     Some((client, url))
+}
+
+fn config(database_url: String) -> controller::config::Config {
+    controller::config::Config {
+        database_url,
+        work_dir: std::env::temp_dir(),
+        build_concurrency: 1,
+        resync: Duration::from_secs(1),
+        tools: Default::default(),
+        policy: Default::default(),
+    }
 }
 
 async fn workload(client: &Client, id: &str, spec: serde_json::Value) {
@@ -174,14 +193,7 @@ async fn a_saved_command_runs_by_hand_only_and_in_its_own_part() {
     assert!(pass.runs.is_empty() && pass.next_minute.is_none(), "it has no time");
 
     let runtime = Fake::default();
-    let config = controller::config::Config {
-        database_url: url,
-        work_dir: std::env::temp_dir(),
-        build_concurrency: 1,
-        resync: Duration::from_secs(1),
-        tools: Default::default(),
-        policy: Default::default(),
-    };
+    let config = config(url);
     let builds = tokio::sync::Semaphore::new(1);
     let (client, runtime) = (&client, &runtime);
     let ctx = controller::work::Ctx { client, runtime, config: &config, builds: &builds };
@@ -192,6 +204,61 @@ async fn a_saved_command_runs_by_hand_only_and_in_its_own_part() {
     let runs = tasks::runs(client, "app", None, 5).await.unwrap();
     assert_eq!(runs[0].status, "succeeded", "{runs:?}");
     assert_eq!(*runtime.done.lock().unwrap(), ["clear in app-db"]);
+}
+
+#[tokio::test]
+async fn a_customer_gets_an_image_of_a_former_login_only_when_it_is_the_live_one() {
+    let Some((client, url)) = database("images").await else { return };
+    for id in ["dv-app", "own"] {
+        workload(&client, id, json!({})).await;
+    }
+    let (runtime, builds) = (Fake::default(), tokio::sync::Semaphore::new(1));
+    let config = config(url);
+    let ctx = controller::work::Ctx {
+        client: &client,
+        runtime: &runtime,
+        config: &config,
+        builds: &builds,
+    };
+    let fetch = |workload| controller::registries::fetch(&ctx, workload, "ghcr.io/o/app:1");
+    assert!(fetch("dv-app").await.is_ok(), "there never was a login");
+    // One that was deleted, and one that cannot be opened: neither stops the operator's own.
+    let sql = "INSERT INTO engine.registry_credentials (host, username, password)
+               VALUES ('ghcr.io', '', NULL), ('x.io', 'u', 'engine-sealed:v1:0:AAAA')";
+    client.execute(sql, &[]).await.unwrap();
+    assert!(fetch("own").await.is_ok());
+    assert_eq!(fetch("dv-app").await.unwrap_err(), "the registry is down");
+
+    let release = store::enqueue_build(&client, "dv-app", None).await.unwrap().id;
+    let live = "UPDATE engine.workloads SET current_release = $1 WHERE id = 'dv-app'";
+    client.execute(live, &[&release]).await.unwrap();
+    assert!(fetch("dv-app").await.is_err(), "nobody knows which image that release runs");
+    controller::registries::remember(&ctx, release, "x", Some("sha256:other".into())).await;
+    assert!(fetch("dv-app").await.is_err(), "the tag was moved");
+    client.execute("UPDATE engine.releases SET image_digest = NULL", &[]).await.unwrap();
+    controller::registries::remember(&ctx, release, "x", None).await;
+    assert!(fetch("dv-app").await.is_ok());
+}
+
+#[tokio::test]
+async fn one_volume_request_is_claimed_at_a_time_and_none_that_was_given_up() {
+    let Some((client, _)) = database("claims").await else { return };
+    workload(&client, "app", json!({})).await;
+    let mut ids = Vec::new();
+    for one in [Ask::Sizes, Ask::Sizes, Ask::Sizes, Ask::Parts, Ask::Parts] {
+        ids.push(requests::send(&client, Some("app"), &one).await.unwrap().unwrap());
+    }
+    let claim = |limit, volumes| {
+        let claimed = requests::claim(&client, limit, volumes);
+        async { claimed.await.unwrap().iter().map(|one| one.id).collect::<Vec<_>>() }
+    };
+    assert_eq!(claim(1, false).await, [ids[3]], "the others pass a reader");
+    let mut both = claim(4, true).await;
+    both.sort();
+    assert_eq!(both, [ids[0], ids[4]]);
+    assert!(claim(4, false).await.is_empty());
+    assert!(requests::give_up(&client, ids[1]).await.unwrap());
+    assert_eq!(claim(4, true).await, [ids[2]]);
 }
 
 fn docker(args: &[&str]) {

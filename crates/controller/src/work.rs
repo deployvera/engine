@@ -844,6 +844,7 @@ async fn deploy_phase<R: Runtime>(
     {
         return fail_release(ctx.client, pending.id, &reason).await;
     }
+    let image_id = ctx.runtime.image_id(&image).await.ok();
     let publish_at = vpn_binding(ctx.runtime, workload).await;
     if database.is_some() {
         contract::dbjobs::record_vpn(ctx.client, pending.id, publish_at.map(|(_, port)| port))
@@ -891,17 +892,18 @@ async fn deploy_phase<R: Runtime>(
     };
     let drain = Duration::from_secs(workload.spec.drain_seconds);
 
+    let image = &image;
     let outcome = logged(ctx.client, pending.id, |log| async move {
         // Before anything stops or moves: a failure leaves the old release as it is.
         pre_deploy(ctx.runtime, &plan, &log).await?;
         if !plan.spec.volumes.is_empty() {
-            return stateful::deploy(ctx, workload, pending.id, &image, &plan, &log).await;
+            return stateful::deploy(ctx, workload, pending.id, image, &plan, &log).await;
         }
         let started = start_and_wait(ctx.runtime, &plan, &log).await?;
         let upstream = started
             .route_upstream(workload.spec.client_ip_mode)
             .ok_or("the container has no published port")?;
-        if let Err(error) = go_live(ctx.client, &workload.id, pending.id, &image, &upstream).await {
+        if let Err(error) = go_live(ctx.client, &workload.id, pending.id, image, &upstream).await {
             let _ = ctx.runtime.stop(&started.id, Duration::ZERO).await;
             return Err(error);
         }
@@ -917,6 +919,9 @@ async fn deploy_phase<R: Runtime>(
     .await;
     match outcome {
         Ok(()) => {
+            if !contract::model::is_engine_image(image) {
+                crate::registries::remember(ctx, pending.id, image, image_id).await;
+            }
             prune_images(ctx).await;
             Ok(())
         }

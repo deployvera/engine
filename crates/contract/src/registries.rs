@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 //! Logins for private image registries (contract 32), one per host. The password is always
 //! encrypted: without a secret key none is stored. Images of workloads and the `FROM` lines of
-//! Dockerfiles are pulled with them. Customers write Dockerfiles, so a login is used for `dv-*`
-//! workloads only when the operator said so.
+//! Dockerfiles are pulled with them. Customers write Dockerfiles, so a login is used for their
+//! workloads ([`is_customer`]) only when the operator said so.
 
+use crate::model::is_customer;
 use crate::secret;
 use crate::store::Error;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -14,7 +15,6 @@ pub const MAX_REGISTRIES: i64 = 20;
 pub const DOCKER_HUB: &str = "docker.io";
 /// The key of Docker Hub in Docker's configuration.
 const DOCKER_HUB_KEY: &str = "https://index.docker.io/v1/";
-const CUSTOMER_PREFIX: &str = "dv-";
 const PASSWORD: &str = "registry.password";
 const MAX_BYTES: usize = 8 * 1024;
 
@@ -38,7 +38,7 @@ pub struct Login {
 
 impl Login {
     pub fn serves(&self, workload: &str) -> bool {
-        self.for_customers || !workload.starts_with(CUSTOMER_PREFIX)
+        self.for_customers || !is_customer(workload)
     }
 
     /// The registry as Docker's configuration names it.
@@ -95,7 +95,7 @@ pub async fn list(client: &Client) -> Result<Vec<Registry>, Error> {
         .query(
             "SELECT host, username, for_customers,
                     to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
-             FROM engine.registry_credentials ORDER BY host",
+             FROM engine.registry_credentials WHERE password IS NOT NULL ORDER BY host",
             &[],
         )
         .await?;
@@ -121,7 +121,8 @@ pub async fn put(client: &Client, login: &Login) -> Result<bool, Error> {
         .execute(
             "INSERT INTO engine.registry_credentials (host, username, password, for_customers)
              SELECT $1::text, $2::text, $3::text, $4::boolean
-             WHERE (SELECT count(*) FROM engine.registry_credentials WHERE host <> $1) < $5
+             WHERE (SELECT count(*) FROM engine.registry_credentials
+                    WHERE host <> $1 AND password IS NOT NULL) < $5
              ON CONFLICT (host) DO UPDATE
                  SET username = EXCLUDED.username, password = EXCLUDED.password,
                      for_customers = EXCLUDED.for_customers, updated_at = now()",
@@ -131,23 +132,34 @@ pub async fn put(client: &Client, login: &Login) -> Result<bool, Error> {
     Ok(made > 0)
 }
 
+/// Forgets the user name and the password. The host stays [`known`].
 pub async fn delete(client: &Client, host: &str) -> Result<bool, Error> {
-    let sql = "DELETE FROM engine.registry_credentials WHERE host = $1";
+    let sql = "UPDATE engine.registry_credentials
+               SET username = '', password = NULL, for_customers = false, updated_at = now()
+               WHERE host = $1 AND password IS NOT NULL";
     Ok(client.execute(sql, &[&host]).await? > 0)
 }
 
-/// Every login, opened. For the controller only: never expose one through an API.
+/// Whether there is or was a login for this host: an image of it that is on the node may be private.
+pub async fn known(client: &Client, host: &str) -> Result<bool, Error> {
+    let sql = "SELECT EXISTS (SELECT FROM engine.registry_credentials WHERE host = $1)";
+    Ok(client.query_one(sql, &[&host]).await?.get(0))
+}
+
+/// Every login that can be opened; one that cannot must not stop the deploys of all others. For
+/// the controller only: never expose one through an API.
 pub async fn logins(client: &Client) -> Result<Vec<Login>, Error> {
-    let sql = "SELECT host, username, password, for_customers FROM engine.registry_credentials";
+    let sql = "SELECT host, username, password, for_customers FROM engine.registry_credentials
+               WHERE password IS NOT NULL";
     let rows = client.query(sql, &[]).await?;
-    rows.iter()
-        .map(|row| {
-            let host: String = row.get(0);
-            let password =
-                secret::open(&sealed_as(&host), PASSWORD, row.get(2)).map_err(Error::Data)?;
-            Ok(Login { host, username: row.get(1), password, for_customers: row.get(3) })
-        })
-        .collect()
+    let open = |row: &tokio_postgres::Row| {
+        let host: String = row.get(0);
+        let password = secret::open(&sealed_as(&host), PASSWORD, row.get(2))
+            .inspect_err(|error| eprintln!("the registry login of {host} is left out: {error}"))
+            .ok()?;
+        Some(Login { host, username: row.get(1), password, for_customers: row.get(3) })
+    };
+    Ok(rows.iter().filter_map(open).collect())
 }
 
 /// The registry an image reference names; without one it is Docker Hub.
@@ -211,8 +223,10 @@ mod tests {
             for_customers,
         };
         assert!(login("ghcr.io", false).serves("shop"));
-        assert!(!login("ghcr.io", false).serves("dv-shop"));
-        assert!(login("ghcr.io", true).serves("dv-shop"));
+        for customer in ["dv-shop", "cf-0a1b", "shadow-0a1b"] {
+            assert!(!login("ghcr.io", false).serves(customer), "{customer}");
+            assert!(login("ghcr.io", true).serves(customer), "{customer}");
+        }
         let all = [login("ghcr.io", true), login(DOCKER_HUB, true)];
         let text = auth_config(all.iter()).unwrap();
         assert_eq!(

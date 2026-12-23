@@ -244,6 +244,16 @@ async fn with_a_key(client: &mut Client) {
         store::enqueue_shadow_with_token(client, "app", None, None, Some(TOKEN), 9).await.unwrap();
     assert!(registries::put(client, &login()).await.unwrap());
     assert!(registries::logins(client).await.unwrap()[0].password == PASSWORD);
+    // A deleted login leaves its host, and `convert` passes over it.
+    let old = registries::Login { host: "old.example.com".into(), ..login() };
+    assert!(registries::put(client, &old).await.unwrap());
+    assert!(registries::delete(client, &old.host).await.unwrap());
+    assert!(!registries::delete(client, &old.host).await.unwrap());
+    assert!(registries::known(client, &old.host).await.unwrap());
+    assert!(!registries::known(client, "other.example.com").await.unwrap());
+    assert_eq!(registries::list(client).await.unwrap().len(), 1);
+    assert_eq!(registries::logins(client).await.unwrap().len(), 1);
+    secret::convert(client, true).await.unwrap();
     let text = stored(client).await;
     assert!(!text.contains(PASSWORD) && !text.contains(TOKEN));
     all_readable(client, compose, build).await;
@@ -257,6 +267,8 @@ async fn with_another_key(client: &mut Client) {
     let error = store::env_pairs(client, "app").await.unwrap_err().to_string();
     assert!(error.contains("another key") && !error.contains(PASSWORD), "{error}");
     assert!(secret::convert(client, true).await.is_err());
+    // One bad login does not stop every build.
+    assert!(registries::logins(client).await.unwrap().is_empty());
 }
 
 #[tokio::test]

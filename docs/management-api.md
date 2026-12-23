@@ -433,11 +433,17 @@ goes the same way when the API cannot reach Docker (the last lines only; `follow
 replaces the login of one host (`ghcr.io`, `registry.example.com:5000`, `docker.io` for Docker Hub).
 At most 20. The password is stored only encrypted: 409 without `ENGINE_SECRET_KEY_FILE`. It is
 never returned. `POST .../test` signs in with the stored login: 204, or 409 with the registry's answer.
+The host may be `localhost` or a private address, for a registry of your own, so the test tells an
+`admin` token whether something answers there. No other scope can store or test a login.
 
 The controller uses the login for the images of workloads, for the images of a Compose file and for
 `FROM` lines. A change counts from the next deploy. **`for_customers` is off by default**, because
-whoever writes a `dv-*` workload's Dockerfile could use every private image the login opens. For such
-a workload the registry is asked again without a login, even when the image is already on the node.
+whoever writes a customer's Dockerfile could use every private image the login opens. Workloads of
+customers are those whose id starts with `dv-` (the platform), `cf-` (copied from Coolify) or
+`shadow-` (trial builds). For them the registry is asked again without a login, even when the image
+is already on the node, unless it is the image their live release runs. That goes on after the login
+is deleted: its host is remembered, the user name and password are not. A login that cannot be
+decrypted is logged and left out.
 
 ### Volumes
 
@@ -451,7 +457,7 @@ whose two labels do not match.
   Compose workload are listed too, as `dv-<id>_<name>` in Docker; they have no backups. With `admin`,
   `.../volumes/{volume}/files?path=` lists at most 500 entries of one directory (`more` says there
   were more) and `.../file?path=` returns one file of at most 5 MiB as an attachment, with an audit
-  row. `path` is relative, without `.` or `..`; links are never followed (409), and nothing can be
+  row; two downloads run at once, a third gets 503. `path` is relative, without `.` or `..`; links are never followed (409), and nothing can be
   written. One volume is read at a time.
 - **The name is the data.** Changing `path` keeps it. Renaming a volume mounts a new, empty one;
   the old one stays on the node. Because `PATCH` replaces `spec`, a `spec` without `volumes`

@@ -27,7 +27,7 @@ use bollard::query_parameters::{
 };
 use contract::model::{ClientIpMode, VOLUME_PREFIX, is_engine_image, within};
 use contract::registries::Login;
-use contract::requests::{Part, PartAction};
+use contract::requests::{MAX_LOG_BYTES, Part, PartAction};
 use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1174,6 +1174,10 @@ impl Runtime for DockerRuntime {
         let mut text = String::new();
         while let Some(Ok(output)) = stream.next().await {
             text.push_str(&output.to_string());
+            // A few lines can be huge. Cut at twice the limit, not at every line.
+            if text.len() > 2 * MAX_LOG_BYTES {
+                text = log_tail(&text, MAX_LOG_BYTES).to_owned();
+            }
         }
         text
     }

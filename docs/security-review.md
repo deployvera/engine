@@ -256,7 +256,10 @@ fixed list of questions. The controller checks each one again.
 | Stored HTML runs in the admin UI | downloads are `application/octet-stream`, `attachment`, `nosniff`; names are escaped | `parts_disks_files_commands_and_registries` |
 | Reading customers' data unseen | contents need `admin`; each downloaded or opened file is an audit row with its path | same test |
 | Registry password leaks | encrypted at rest or refused; pulls get it through the Docker API, builds and the login test in `DOCKER_AUTH_CONFIG`, so not in an argument or a file of ours; never returned | `contract` secrets tests, same test |
-| A customer's Dockerfile pulls the operator's private images | a login serves `dv-*` only with `for_customers`; without it the registry is asked anonymously even for a local image | `contract::registries` tests |
+| A customer's Dockerfile pulls the operator's private images | a login serves `dv-*`, `cf-*` and `shadow-*` only with `for_customers`; without it, and after it is deleted, the registry is asked anonymously even for a local image, except the one that is live | `contract::registries` tests, `a_customer_gets_an_image_of_a_former_login_only_when_it_is_the_live_one` |
+
+Accepted: a login may name `localhost` or a private host, so its test can probe the internal network.
+Only `admin` can store or test one.
 
 Open: directory listings are not audited, only file contents. Layers of a private base image stay in
 the shared build cache. A downloaded file passes through the database, in an unlogged table, in clear

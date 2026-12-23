@@ -29,7 +29,7 @@ pub const PLATFORM_PROJECT: &str = "DeployVera";
 pub const MAX_PER_IMPORT: usize = 100;
 
 pub fn workload_id(uuid: &str) -> String {
-    format!("cf-{uuid}")
+    format!("{}{uuid}", contract::model::IMPORT_PREFIX)
 }
 
 /// What the import would write for one application.

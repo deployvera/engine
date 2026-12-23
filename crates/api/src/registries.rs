@@ -17,7 +17,7 @@ use serde::Deserialize;
 pub struct LoginInput {
     pub username: String,
     pub password: String,
-    /// Also for `dv-*` workloads, whose owners write the Dockerfile.
+    /// Also for workloads of customers (`contract::model::is_customer`), who write the Dockerfile.
     #[serde(default)]
     pub for_customers: bool,
 }

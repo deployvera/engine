@@ -15,7 +15,6 @@ use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use std::io::{Read, Seek};
 use std::time::Duration;
-use tokio::sync::Mutex;
 use tokio_postgres::Client;
 
 /// Answered at the same time.
@@ -27,8 +26,8 @@ const MAX_LOG_LINES: usize = 5000;
 const READ_TIMEOUT: Duration = Duration::from_secs(12);
 /// Of `du` per volume (seconds): a volume with millions of files stays unmeasured.
 const SIZE_SECONDS: u32 = 8;
-/// The container that reads volumes. shortcut: one volume is read at a time, give each request a
-/// name of its own when several people browse at once.
+/// The container that reads volumes. shortcut: one volume is read at a time ([`requests::claim`]),
+/// give each request a name of its own when several people browse at once.
 const READER: &str = "engine-look";
 
 fn text(error: impl std::fmt::Display) -> String {
@@ -39,7 +38,6 @@ struct Desk<'a, R> {
     client: &'a Client,
     runtime: &'a R,
     tools: &'a Tools,
-    reader: Mutex<()>,
 }
 
 /// Never ends; a lost connection is opened again.
@@ -58,17 +56,19 @@ async fn session<R: Runtime>(url: &str, runtime: &R, tools: &Tools) -> Result<()
     client.batch_execute(&format!("LISTEN {}", requests::REQUESTS_CHANNEL)).await.map_err(text)?;
     // Left by a controller that was killed while it read.
     runtime.remove_helper(READER).await;
-    let desk = Desk { client: &client, runtime, tools, reader: Mutex::new(()) };
+    let desk = Desk { client: &client, runtime, tools };
     let mut open = FuturesUnordered::new();
+    let mut reading = false;
     loop {
         let room = AT_ONCE - open.len();
         if room > 0 {
-            for one in requests::claim(&client, room as i64).await.map_err(text)? {
+            for one in requests::claim(&client, room as i64, !reading).await.map_err(text)? {
+                reading |= one.ask.reads_a_volume();
                 open.push(settle(&desk, one));
             }
         }
         tokio::select! {
-            Some(()) = open.next(), if !open.is_empty() => {}
+            Some(read) = open.next(), if !open.is_empty() => reading &= !read,
             woken = notified.recv() => {
                 if woken.is_none() {
                     return Err("database connection closed".into());
@@ -79,11 +79,13 @@ async fn session<R: Runtime>(url: &str, runtime: &R, tools: &Tools) -> Result<()
     }
 }
 
-async fn settle<R: Runtime>(desk: &Desk<'_, R>, one: Claimed) {
+/// `true` when it read a volume.
+async fn settle<R: Runtime>(desk: &Desk<'_, R>, one: Claimed) -> bool {
     let done = answer(desk, &one).await;
     if let Err(error) = requests::answer(desk.client, one.id, done).await {
         eprintln!("cannot answer request {}: {error}", one.id);
     }
+    one.ask.reads_a_volume()
 }
 
 fn value(of: impl serde::Serialize) -> Result<Answer, String> {
@@ -173,7 +175,10 @@ async fn act<R: Runtime>(
 
 async fn sign_in<R: Runtime>(desk: &Desk<'_, R>, host: &str) -> Result<Answer, String> {
     let logins = registries::logins(desk.client).await.map_err(text)?;
-    let login = logins.iter().find(|login| login.host == host).ok_or("no login for this host")?;
+    let login = logins
+        .iter()
+        .find(|login| login.host == host)
+        .ok_or("the stored login cannot be read: save it again")?;
     let auth = registries::auth_config(std::iter::once(login)).unwrap_or_default();
     // The Docker client writes a login that worked into its configuration: into this directory.
     let home = tempfile::tempdir().map_err(text)?;
@@ -203,7 +208,6 @@ async fn look<R: Runtime>(
     disks: &[Disk],
     script: &str,
 ) -> Result<Vec<u8>, String> {
-    let _alone = desk.reader.lock().await;
     let helper = Helper {
         name: READER.into(),
         workload: workload.to_owned(),
