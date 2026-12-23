@@ -372,6 +372,11 @@ pub trait Runtime {
         Ok(Vec::new())
     }
     /// Attaches a container to a link network under `alias`; succeeds when it already is.
+    /// Takes the container off every network: nothing reaches it and it publishes nothing, while
+    /// commands still run in it. [`Runtime::join`] puts it back.
+    async fn cut_off(&self, _container: &str) -> Result<(), String> {
+        Err("this runtime cannot disconnect containers".into())
+    }
     async fn join(&self, _container: &str, _network: &str, _alias: &str) -> Result<(), String> {
         Err("this runtime has no link networks".into())
     }
@@ -1330,6 +1335,25 @@ impl Runtime for DockerRuntime {
             .filter(|n| n.labels.as_ref().is_some_and(|labels| labels.contains_key(LABEL_LINK)))
             .filter_map(|n| n.name)
             .collect())
+    }
+
+    async fn cut_off(&self, container: &str) -> Result<(), String> {
+        let info = self
+            .docker
+            .inspect_container(container, None::<InspectContainerOptions>)
+            .await
+            .map_err(describe)?;
+        let networks = info.network_settings.and_then(|settings| settings.networks);
+        for name in networks.unwrap_or_default().into_keys() {
+            let request =
+                NetworkDisconnectRequest { container: container.into(), force: Some(true) };
+            match self.docker.disconnect_network(&name, request).await {
+                Ok(()) => {}
+                Err(error) if is_not_found(&error) => {}
+                Err(error) => return Err(format!("leaving the network {name}: {error}")),
+            }
+        }
+        Ok(())
     }
 
     async fn join(&self, container: &str, network: &str, alias: &str) -> Result<(), String> {

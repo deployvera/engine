@@ -200,9 +200,13 @@ records request details of failed requests.
 
 - **Reveal** shows a stored database password to an `admin` session. A stolen admin session now
   reads database passwords; before, it could not.
-- **VPN port:** published on one private address. Other containers on the host can very likely
-  connect to a port bound to a private host address (not verified), so the database password is what
-  protects it. Firewall the VPN interface to the operator's devices.
+- **VPN port:** published on one private address. An address inside a Docker network is refused.
+  Other containers on the host can very likely still connect to a port bound to a private host
+  address (not verified), so the database password protects it, plus the `DOCKER-USER` rule in
+  [prod-install.md](prod-install.md#vpn-access-to-databases) (not run anywhere). Firewall the VPN
+  interface to the operator's devices.
+- **Kept passwords:** a rotation that may have changed the server's password keeps the new one,
+  encrypted, on its failed job until a later rotation succeeds.
 - **Uploaded dumps** are loaded by the database's superuser inside its container: a crafted SQL dump
   can run whatever that user can there, `COPY ... TO PROGRAM` included. Upload only trusted files.
   The container has the usual hardening and no other customer's network.

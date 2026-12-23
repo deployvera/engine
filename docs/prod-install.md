@@ -685,6 +685,41 @@ Delete the route row again until it is right. Repeat this check whenever the pro
 Turn it on per application in the admin UI: the application, "Git", "Otomatik yayını aç". Undo: delete
 the route row and the two lines, restart `engine-api`. Not run on a server yet.
 
+## VPN access to databases
+
+Only needed with `ENGINE_DATABASE_VPN_ADDRESS` ([databases.md](databases.md)). **Nothing in this
+section has been run or tested on any machine.**
+
+**Firewall.** A published Docker port does not pass the host's `INPUT` rules, and other containers on
+the host can very likely reach it. This rule, in the chain Docker leaves to the operator, is meant to
+drop every connection to the VPN ports that did not arrive on the VPN interface (replace the address
+and `tailscale0`):
+
+```sh
+iptables -I DOCKER-USER -p tcp -m conntrack --ctorigdst 100.64.0.10 --ctorigdstport 20000:20999 \
+  ! -i tailscale0 -j DROP
+```
+
+Check it from a container (`nc -z -w 3 100.64.0.10 20000` must fail) and from your own computer over
+the VPN (it must work). Traffic that Docker hands to its userland proxy would not pass this chain,
+which the first check shows. The rule is gone after a reboot unless the server's firewall saves it.
+
+**Reboots.** Docker starts the database containers again by itself. When the VPN address is not there
+yet, a container with a VPN port fails to start and stays down. Order Docker after the VPN service and
+give the address up to a minute, in `/etc/systemd/system/docker.service.d/10-vpn.conf`:
+
+```ini
+[Unit]
+After=tailscaled.service
+Wants=tailscaled.service
+
+[Service]
+ExecStartPre=/bin/sh -c 'for i in $$(seq 60); do ip -o addr | grep -qF " 100.64.0.10/" && break; sleep 1; done'
+```
+
+A deploy or restart by the engine does not have this problem: without the address it starts the
+database without the VPN port and writes a warning to the controller's log.
+
 ## Expected changes on the server
 
 | Kind | What |

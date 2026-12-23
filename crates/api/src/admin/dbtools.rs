@@ -37,6 +37,10 @@ const DEFAULT_UPLOAD_MB: u64 = 2048;
 const DEFAULT_MIN_FREE_GB: u64 = 15;
 /// How long the database page waits for the database's figures.
 const STATS_WAIT: Duration = Duration::from_secs(6);
+/// A text field of the upload form.
+const FIELD_MAX: usize = 1024;
+/// The free space is looked at again after this much of an upload.
+const DISK_EVERY: u64 = 64 << 20;
 /// One upload at a time, so two of them cannot fill the disk between the space check and the end.
 static ONE_UPLOAD: Semaphore = Semaphore::const_new(1);
 
@@ -142,6 +146,7 @@ pub(super) async fn general(
     let apps = store::linked_by(client, &found.id).await.map_err(text)?;
     let stale = dbjobs::stale_apps(client, found).await.map_err(text)?;
     let rotation = dbjobs::last_rotation(client, found).await.map_err(text)?;
+    let published = dbjobs::published_vpn(client, &found.id).await.map_err(text)?;
     let figures = match running(found) {
         Ok(()) => Some(dbjobs::stats(client, found, STATS_WAIT).await.map_err(text)?),
         Err(_) => None,
@@ -154,6 +159,7 @@ pub(super) async fn general(
         rotation: rotation.as_ref().map(|(status, error)| (status.as_str(), error.as_deref())),
         vpn: admin.database.vpn,
         vpn_port: found.spec.vpn_port,
+        published,
         figures: figures.as_ref(),
         admin: me.actor.allows(Scope::Admin),
         deploy: me.actor.allows(Scope::Deploy),
@@ -181,7 +187,7 @@ async fn reveal(
             .find(|(key, _)| key == database.password_key())
             .ok_or_else(|| ApiError::not_found("bu veritabanının kayıtlı parolası yok"))?
             .1;
-        let vpn = admin.database.vpn.zip(workload.spec.vpn_port);
+        let vpn = admin.database.vpn.zip(dbjobs::published_vpn(&client, &id).await?);
         Ok::<_, ApiError>(view::revealed(&id, &database, &password, vpn))
     }
     .await;
@@ -255,9 +261,12 @@ async fn vpn(
         let client = admin.app.pool.get().await?;
         let (workload, _) = database(&client, &id).await?;
         running(&workload)?;
+        // The same lock as every other change of a workload's spec and replicas.
+        let room = admin.app.admission_lock.lock().await;
+        let published = dbjobs::published_vpn(&client, &id).await?;
         let changed = if on {
             match dbjobs::open_vpn(&client, &id).await {
-                Ok(Some(port)) => workload.spec.vpn_port != Some(port),
+                Ok(Some(port)) => published != Some(port),
                 Ok(None) => return Err(ApiError::conflict("boş VPN portu kalmadı")),
                 Err(error) if error.is_unique_violation() => {
                     return Err(ApiError::conflict("port aynı anda alındı: tekrar dene"));
@@ -265,8 +274,9 @@ async fn vpn(
                 Err(error) => return Err(error.into()),
             }
         } else {
-            dbjobs::close_vpn(&client, &id).await?
+            dbjobs::close_vpn(&client, &id).await? || published.is_some()
         };
+        drop(room);
         if !changed {
             return Ok("unchanged");
         }
@@ -276,6 +286,7 @@ async fn vpn(
             // Nothing was recreated: the page must not claim otherwise.
             let client = admin.app.pool.get().await?;
             if on {
+                let _room = admin.app.admission_lock.lock().await;
                 dbjobs::close_vpn(&client, &id).await?;
             }
             return Err(error);
@@ -521,11 +532,11 @@ async fn upload(
     if outcome.is_err() {
         // A browser shows the answer only when its file was read to the end.
         let mut left = admin.database.upload_max_bytes;
-        while let Ok(Some(mut field)) = form.next_field().await {
+        'drain: while let Ok(Some(mut field)) = form.next_field().await {
             while let Ok(Some(chunk)) = field.chunk().await {
                 left = left.saturating_sub(chunk.len() as u64);
                 if left == 0 {
-                    break;
+                    break 'drain;
                 }
             }
         }
@@ -561,7 +572,15 @@ async fn take(
             Some("confirm") => &mut confirm,
             _ => continue,
         };
-        *slot = field.text().await.map_err(broken)?.trim().to_owned();
+        let mut field = field;
+        let mut value = Vec::new();
+        while let Some(chunk) = field.chunk().await.map_err(broken)? {
+            if value.len() + chunk.len() > FIELD_MAX {
+                return Err(ApiError::bad_request("form alanı çok uzun"));
+            }
+            value.extend_from_slice(&chunk);
+        }
+        *slot = String::from_utf8_lossy(&value).trim().to_owned();
     };
     let upload = match target.as_str() {
         "new" => {
@@ -619,11 +638,19 @@ async fn take(
         .map_err(ApiError::internal)?;
 
     let mut file = file;
+    let mut looked = 0;
     let (mut size, mut digest, mut head) = (0u64, Sha256::new(), Vec::new());
     while let Some(chunk) = file.chunk().await.map_err(broken)? {
         size += chunk.len() as u64;
         if size > max {
             return Err(too_big());
+        }
+        // Others write to the same disk meanwhile.
+        if size - looked >= DISK_EVERY {
+            looked = size;
+            if free_bytes(dir).await.is_none_or(|free| free < floor) {
+                return Err(ApiError::conflict("yedek diskinde yer kalmadı"));
+            }
         }
         if head.len() < 16 {
             head.extend_from_slice(&chunk[..chunk.len().min(16 - head.len())]);
@@ -644,10 +671,12 @@ async fn take(
     tokio::fs::rename(&temporary.0, &stored).await.map_err(ApiError::internal)?;
     let sha256: String = digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
     let bytes = i64::try_from(size).map_err(ApiError::internal)?;
-    if let Err(error) = backups::record_upload(&client, backup, &workload, bytes, &sha256).await {
-        let _unrecorded = Temporary(stored);
-        return Err(error.into());
+    // Removed again unless its row is written.
+    let unrecorded = Temporary(stored);
+    if !backups::record_upload(&client, backup, &workload, bytes, &sha256).await? {
+        return Err(ApiError::conflict("veritabanı yükleme sırasında silindi"));
     }
+    std::mem::forget(unrecorded);
     match upload.new {
         Some(name) => {
             drop(client);

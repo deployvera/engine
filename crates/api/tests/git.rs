@@ -37,8 +37,13 @@ fn with_key(test: &str) -> bool {
     false
 }
 
+/// Unique across the tests of this process and the copies of itself that `with_key` starts: a clock
+/// that counts in microseconds gives two of them the same time.
 fn nonce() -> u128 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 256;
+    (now.as_micros() << 32) | (u128::from(std::process::id() % (1 << 24)) << 8) | u128::from(count)
 }
 
 struct Env {

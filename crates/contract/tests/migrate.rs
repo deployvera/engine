@@ -61,6 +61,7 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
             "task_runs",
             "traffic",
             "usage_samples",
+            "vpn_releases",
             "workload_env",
             "workload_env_sets",
             "workload_events",
