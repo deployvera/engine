@@ -141,6 +141,7 @@ pub fn notice(code: &str) -> Option<&'static str> {
         "env_removed" => {
             "Değişken silindi. Bir sonraki yayında veya yeniden başlatmada geçerli olur."
         }
+        "token_revoked" => "Anahtar iptal edildi.",
         "task_saved" => "Görev kaydedildi.",
         "task_enabled" => "Görev açıldı.",
         "task_disabled" => "Görev kapatıldı.",

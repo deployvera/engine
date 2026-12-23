@@ -8,6 +8,7 @@ use super::ui::{card, crumbs, dialog, dot, empty, facts, icon, links};
 use super::{appinfo, customers, host, inventory, ops};
 use contract::host::Snapshot;
 use contract::model::{EnvScope, Release, Source, Workload, WwwRedirect};
+use std::collections::HashMap;
 use std::fmt::Write;
 
 /// What the session's token may do.
@@ -441,7 +442,46 @@ pub(super) fn cancel_button(csrf: &str, can: Can, r: &Release) -> String {
     form(csrf, &format!("/workloads/{}/actions/cancel", esc(&r.workload_id)), &inner)
 }
 
-fn deployments(csrf: &str, can: Can, w: &Workload, releases: &[Release], now: i64) -> String {
+/// The commit a release runs: its own, or that of the build its image came from (a restart or a
+/// rollback). `commits` maps image to commit.
+pub(super) fn commit_of<'a>(
+    r: &'a Release,
+    commits: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    let sha = |text: &&str| {
+        (40..=64).contains(&text.len())
+            && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    r.source_ref
+        .as_deref()
+        .filter(sha)
+        .or_else(|| r.image.as_ref().and_then(|image| commits.get(image)).map(String::as_str))
+}
+
+/// Seven characters, the whole commit on hover.
+pub(super) fn short_commit(commit: &str) -> String {
+    let short = commit.get(..7).unwrap_or(commit);
+    format!("<span class=\"mono\" title=\"{}\">{}</span>", esc(commit), esc(short))
+}
+
+/// What a history row is about: the commit, after what started it when that says more.
+fn origin(r: &Release, commits: &HashMap<String, String>) -> String {
+    let text = r.source_ref.as_deref().or(r.image.as_deref()).unwrap_or("");
+    match commit_of(r, commits) {
+        Some(commit) if commit == text => short_commit(commit),
+        Some(commit) => format!("{} \u{b7} {}", esc(text), short_commit(commit)),
+        None => esc(text),
+    }
+}
+
+fn deployments(
+    csrf: &str,
+    can: Can,
+    w: &Workload,
+    releases: &[Release],
+    commits: &HashMap<String, String>,
+    now: i64,
+) -> String {
     if releases.is_empty() {
         return empty("Henüz yayın yok.");
     }
@@ -488,7 +528,7 @@ fn deployments(csrf: &str, can: Can, w: &Workload, releases: &[Release], now: i6
              <a class=\"line\" href=\"/workloads/{id}/releases/{n}\">Derleme logu</a></div>\
              <small title=\"{} UTC\">#{n} \u{b7} {} önce{took}</small>{error}</li>",
             dot(class, &word),
-            esc(r.source_ref.as_deref().or(r.image.as_deref()).unwrap_or("")),
+            origin(r, commits),
             appinfo::when(&r.created_at),
             esc(&inventory::age(&r.created_at, now)),
             n = r.id,
@@ -526,6 +566,7 @@ pub fn workload_page(
     w: &Workload,
     env: &[(String, EnvScope)],
     releases: &[Release],
+    commits: &HashMap<String, String>,
     section: &str,
     tab: Tab,
     now: i64,
@@ -533,7 +574,7 @@ pub fn workload_page(
     let content = match tab {
         Tab::Environment => environment(csrf, can, w, env) + section,
         Tab::Danger => danger(csrf, can, w),
-        Tab::Deployments => deployments(csrf, can, w, releases, now),
+        Tab::Deployments => deployments(csrf, can, w, releases, commits, now),
         Tab::Tasks | Tab::Backups | Tab::Service => section.to_owned(),
         Tab::General | Tab::Logs => general(can, w) + section,
     };
@@ -583,7 +624,7 @@ mod tests {
     }
 
     fn draw(can: Can, id: &str, env: &[(String, EnvScope)], tab: Tab) -> String {
-        workload_page("tok", can, &workload(id), env, &[], "", tab, 0)
+        workload_page("tok", can, &workload(id), env, &[], &HashMap::new(), "", tab, 0)
     }
 
     const ALL: Can = Can { deploy: true, write: true };
@@ -612,7 +653,9 @@ mod tests {
     fn the_overview_names_the_resource_pool() {
         let mut app = workload("app");
         let slice = "deployvera-dv0123456789abcdef0123456789abcdef.slice";
-        let page = |app: &Workload| workload_page("tok", ALL, app, &[], &[], "", Tab::General, 0);
+        let page = |app: &Workload| {
+            workload_page("tok", ALL, app, &[], &[], &HashMap::new(), "", Tab::General, 0)
+        };
         assert!(!page(&app).contains("Ortak kaynak havuzu"));
         app.spec.cgroup_parent = Some(slice.into());
         assert!(page(&app).contains("Ortak kaynak havuzu") && page(&app).contains(slice));
@@ -633,6 +676,23 @@ mod tests {
         assert!(Tab::parse(None, Some("task_run")) == Tab::Tasks);
         assert!(Tab::parse(None, Some("stop")) == Tab::General);
         assert!(Tab::parse(Some("danger"), Some("deploy")) == Tab::Danger);
+    }
+
+    #[test]
+    fn a_release_shows_the_commit_of_its_own_build_or_of_its_image() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let commits = HashMap::from([("engine/x:1".to_owned(), sha.to_owned())]);
+        let release = |source: &str, image: &str| Release {
+            source_ref: Some(source.into()),
+            image: Some(image.into()),
+            ..Release::default()
+        };
+        assert_eq!(commit_of(&release(sha, "other"), &commits), Some(sha));
+        let restart = origin(&release("restart", "engine/x:1"), &commits);
+        assert!(restart.starts_with("restart") && restart.contains(">0123456<"), "{restart}");
+        assert!(restart.contains(sha), "the whole commit is in the title");
+        assert_eq!(commit_of(&release("main", "engine/x:2"), &commits), None);
+        assert_eq!(origin(&release("<b>", "i"), &commits), "&lt;b&gt;");
     }
 
     #[test]
