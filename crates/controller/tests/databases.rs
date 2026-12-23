@@ -17,6 +17,7 @@ use controller::config::{Config, Policy};
 use controller::link::network_name;
 use controller::runtime::{DockerRuntime, Instance, Runtime};
 use controller::watch::Watched;
+use futures_util::stream::{self, StreamExt};
 use std::future::Future;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -777,6 +778,10 @@ fn databases_go_live_keep_their_data_and_keep_their_password_to_themselves() {
     std::thread::Builder::new().stack_size(8 << 20).spawn(test).unwrap().join().unwrap();
 }
 
+/// Databases tried at the same time under the one controller; more would not fit the memory of a
+/// small Docker VM (MySQL and MongoDB).
+const AT_ONCE: usize = 3;
+
 async fn every_database() {
     let (Ok(url), Ok(_)) =
         (std::env::var("ENGINE_TEST_DATABASE_URL"), std::env::var("DOCKER_TESTS"))
@@ -811,7 +816,7 @@ async fn every_database() {
                 }
             });
             build_app_image();
-            for (index, (engine, version)) in [
+            let round_trips = [
                 (DatabaseEngine::Postgres, "18"),
                 (DatabaseEngine::Redis, "8"),
                 (DatabaseEngine::Postgres, "16"),
@@ -825,13 +830,17 @@ async fn every_database() {
                 (DatabaseEngine::Mongodb, "8.0"),
             ]
             .into_iter()
-            .enumerate()
-            {
+            .enumerate();
+            let (client, runtime, backups) = (&client, &runtime, backup_dir.path());
+            let round_trip = |(index, (engine, version)): (usize, (_, &str))| {
                 let database = Database { engine, version: version.into() };
                 let nonce = now.as_nanos() + index as u128;
-                Box::pin(round_trip(&client, &runtime, &database, nonce, backup_dir.path())).await;
-            }
-            for (engine, version, short) in [
+                Box::pin(async move {
+                    round_trip(client, runtime, &database, nonce, backups).await;
+                })
+            };
+            stream::iter(round_trips).for_each_concurrent(AT_ONCE, round_trip).await;
+            let lives = [
                 (DatabaseEngine::Postgres, "16", "p16"),
                 (DatabaseEngine::Postgres, "18", "p18"),
                 (DatabaseEngine::Redis, "7", "r7"),
@@ -843,21 +852,25 @@ async fn every_database() {
                 (DatabaseEngine::Mariadb, "11.8", "ma118"),
                 (DatabaseEngine::Mariadb, "12.3", "ma123"),
                 (DatabaseEngine::Mongodb, "8.0", "mo80"),
-            ] {
+            ];
+            let life = |(engine, version, short): (_, &str, &str)| {
                 let database = Database { engine, version: version.into() };
                 let id = format!("{short}-{:x}", now.as_nanos());
-                Box::pin(exercise(&client, &runtime, &database, &id)).await;
-                if engine == DatabaseEngine::Redis {
-                    a_quoted_configuration_line_is_blanked(&client, &id).await;
-                }
-                assert!(store::delete_workload(&client, &id).await.unwrap());
-                eventually("the orphan to go", 120, || async {
-                    containers(&runtime, &id).await.is_empty().then_some(())
+                Box::pin(async move {
+                    exercise(client, runtime, &database, &id).await;
+                    if engine == DatabaseEngine::Redis {
+                        a_quoted_configuration_line_is_blanked(client, &id).await;
+                    }
+                    assert!(store::delete_workload(client, &id).await.unwrap());
+                    eventually("the orphan to go", 120, || async {
+                        containers(runtime, &id).await.is_empty().then_some(())
+                    })
+                    .await;
+                    remove_volumes(&id);
                 })
-                .await;
-                remove_volumes(&id);
-            }
-            Box::pin(links(&client, &runtime, now.as_nanos())).await;
+            };
+            stream::iter(lives).for_each_concurrent(AT_ONCE, life).await;
+            Box::pin(links(client, runtime, now.as_nanos())).await;
             controller.abort();
         })
         .await;
