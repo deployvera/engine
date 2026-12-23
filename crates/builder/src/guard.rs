@@ -2,7 +2,7 @@
 //! What a tenant-chosen repository must not be able to reach or read through the host-side
 //! build tools (docs/security-review.md, findings 4, 7 and 8).
 //!
-//! - [`clone_pins`]: `git clone` of a tenant-chosen URL runs on the host network. The host name is
+//! - [`checked_addresses`]: `git clone` of a tenant-chosen URL runs on the host network. The host name is
 //!   resolved here, refused when any address is loopback, private, link-local (cloud metadata),
 //!   shared (CGNAT, which includes the tailnet) or otherwise reserved, and the checked addresses
 //!   are handed to git (`http.curloptResolve`) so a second DNS answer cannot change them.
@@ -122,10 +122,9 @@ fn numeric_looking(host: &str) -> bool {
     })
 }
 
-/// Resolves the repository host, refuses private and reserved addresses, and returns the git
-/// options that pin the connection to the addresses that were checked. With `allow_local` (tests
-/// and local trials) nothing is checked or pinned.
-pub async fn clone_pins(url: &str, allow_local: bool) -> Result<Vec<String>, String> {
+/// Resolves the repository host and refuses private and reserved addresses. Empty with
+/// `allow_local` (tests and local trials) and for `file://`: nothing is checked then.
+pub async fn checked_addresses(url: &str, allow_local: bool) -> Result<Vec<IpAddr>, String> {
     if allow_local || url.starts_with("file://") {
         return Ok(Vec::new());
     }
@@ -146,9 +145,15 @@ pub async fn clone_pins(url: &str, allow_local: bool) -> Result<Vec<String>, Str
     if addresses.iter().any(|address| blocked(*address)) {
         return Err("the repository host is on a private or reserved address".into());
     }
-    if url.starts_with("ssh://") {
-        return Ok(Vec::new()); // checked above; ssh cannot be pinned this way
-    }
+    Ok(addresses)
+}
+
+/// The git options that pin an http(s) connection to `addresses` ([`checked_addresses`]); ssh is
+/// pinned by its own configuration.
+pub fn clone_pins(url: &str, addresses: &[IpAddr]) -> Vec<String> {
+    let Some((host, port)) = host_and_port(url).filter(|_| !addresses.is_empty()) else {
+        return Vec::new();
+    };
     let list: Vec<String> = addresses
         .iter()
         .map(|address| match address {
@@ -156,7 +161,7 @@ pub async fn clone_pins(url: &str, allow_local: bool) -> Result<Vec<String>, Str
             IpAddr::V6(v6) => format!("[{v6}]"),
         })
         .collect();
-    Ok(vec!["-c".into(), format!("http.curloptResolve={host}:{port}:{}", list.join(","))])
+    vec!["-c".into(), format!("http.curloptResolve={host}:{port}:{}", list.join(","))]
 }
 
 /// Refuses a source tree with a symbolic link that leaves the tree (an absolute target, or `..`
@@ -396,19 +401,20 @@ mod tests {
             "ssh://git@192.168.1.10/x.git",
             "https://2130706433/x.git",
         ] {
-            assert!(clone_pins(url, false).await.is_err(), "{url}");
+            assert!(checked_addresses(url, false).await.is_err(), "{url}");
         }
-        assert_eq!(clone_pins("http://127.0.0.1/x.git", true).await, Ok(Vec::new()));
-        assert_eq!(clone_pins("file:///srv/repo", false).await, Ok(Vec::new()));
+        assert_eq!(checked_addresses("http://127.0.0.1/x.git", true).await, Ok(Vec::new()));
+        assert_eq!(checked_addresses("file:///srv/repo", false).await, Ok(Vec::new()));
     }
 
     #[tokio::test]
     async fn a_public_address_is_pinned_for_git() {
-        let pins = clone_pins("https://1.1.1.1/x.git", false).await.unwrap();
-        assert_eq!(pins, ["-c", "http.curloptResolve=1.1.1.1:443:1.1.1.1"]);
-        let pins = clone_pins("http://[2606:4700:4700::1111]:81/x.git", false).await.unwrap();
+        let pins = async |url| clone_pins(url, &checked_addresses(url, false).await.unwrap());
+        let found = pins("https://1.1.1.1/x.git").await;
+        assert_eq!(found, ["-c", "http.curloptResolve=1.1.1.1:443:1.1.1.1"]);
+        let found = pins("http://[2606:4700:4700::1111]:81/x.git").await;
         assert_eq!(
-            pins,
+            found,
             ["-c", "http.curloptResolve=2606:4700:4700::1111:81:[2606:4700:4700::1111]"]
         );
     }

@@ -27,6 +27,8 @@ mod databases;
 mod domains;
 mod dotenv;
 mod geomap;
+mod git_routes;
+mod git_view;
 mod host;
 mod host_routes;
 mod import;
@@ -70,6 +72,7 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
+use contract::model::Source;
 use contract::store;
 use serde::Deserialize;
 use session::{SESSION_LIFETIME, Sessions};
@@ -420,6 +423,9 @@ pub fn router(
             post(ops_routes::task_save).layer(DefaultBodyLimit::max(TASK_FORM_LIMIT)),
         )
         .route("/workloads/{id}/tasks/{name}/{verb}", post(ops_routes::task_verb))
+        .route("/workloads/{id}/git/{verb}", post(git_routes::verb))
+        .route("/git/branches", post(git_routes::branches))
+        .route("/static/git.js", get(git_routes::script))
         .route("/workloads/{id}/backups/{verb}", post(backups_routes::verb))
         .route("/workloads/{id}/backups/{backup}/restore", post(backups_routes::restore))
         .route("/workloads/{id}/env/set", post(ops_routes::env_set))
@@ -581,7 +587,9 @@ async fn require_csrf(request: Request, next: Next) -> Response {
             && (path.ends_with("/compose") || path.ends_with("/files/save")))
     {
         services::SERVICE_FORM_LIMIT
-    } else if path.starts_with("/workloads/") && path.ends_with("/tasks") {
+    } else if path.starts_with("/workloads/")
+        && (path.ends_with("/tasks") || path.ends_with("/git/paths"))
+    {
         TASK_FORM_LIMIT
     } else if path.starts_with("/workloads/") && path.ends_with("/env/bulk") {
         BULK_ENV_LIMIT
@@ -858,10 +866,17 @@ async fn workload(
             section = databases::connection(&id, database, &apps) + &section;
         }
     }
+    let writer = ops_view::Can { write: can.write && !ops::is_automation(&id), ..can };
+    if let (ops_view::Tab::Git, Some(Source::Git { git_ref, .. })) = (tab, &found.source) {
+        let view = crate::git::view(&admin.app, &id).await.map_err(|e| failed(e.detail()))?;
+        section = git_view::section(&me.csrf, writer, &id, git_ref.as_deref(), &view);
+    }
     let notice = done.done.as_deref().and_then(ops::notice);
     let mut body = notice
         .map(|text| format!("<p class=\"flash good\" role=\"status\">{text}</p>"))
         .unwrap_or_default();
+    let push = contract::push::settings(&client, &id).await.map_err(failed)?;
+    body.push_str(&git_view::banner(&me.csrf, writer, &id, push.as_ref()));
     let commits = commits(&client, &id).await.map_err(failed)?;
     let now = inventory_routes::now();
     body.push_str(&ops_view::workload_page(

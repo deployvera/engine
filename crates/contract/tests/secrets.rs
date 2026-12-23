@@ -3,8 +3,9 @@
 //! once per process from the environment, so the test runs itself again with a key file; it works
 //! in its own database because the conversion touches every row.
 
+use contract::git::{self, Credential, Kind};
 use contract::model::{EnvScope, EnvVar};
-use contract::{files, notify, secret, shared, store};
+use contract::{files, notify, push, secret, shared, store};
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use tokio_postgres::Client;
@@ -29,7 +30,9 @@ async fn stored(client: &Client) -> String {
                            (SELECT string_agg(value, ' ') FROM engine.env_set_vars),
                            (SELECT string_agg(target || ' ' || extra, ' ')
                             FROM engine.notify_channels),
-                           (SELECT string_agg(content, ' ') FROM engine.service_files))",
+                           (SELECT string_agg(content, ' ') FROM engine.service_files),
+                           (SELECT string_agg(secret, ' ') FROM engine.git_access),
+                           (SELECT string_agg(secret, ' ') FROM engine.push_deploy))",
             &[],
         )
         .await
@@ -96,6 +99,71 @@ async fn without_a_key(client: &mut Client) {
     let text = stored(client).await;
     assert_eq!((text.matches(PASSWORD).count(), text.matches(TOKEN).count()), (6, 2));
     assert!(secret::convert(client, true).await.unwrap_err().contains("is not set"));
+
+    // Repository access and hook secrets are never stored in clear text.
+    assert!(git::create_key(client, "app").await.is_err());
+    assert!(git::set_token(client, "app", "example.com:443", TOKEN).await.is_err());
+    assert!(push::set_secret(client, "app", PASSWORD).await.is_err());
+    assert!(push::settings(client, "app").await.unwrap().is_none());
+}
+
+const HOST: &str = "git.example.com:443";
+
+/// Repository access and the hook secret: sealed for their workload, a token for its host only.
+async fn git_access(client: &Client) {
+    let public = git::create_key(client, "app").await.unwrap();
+    git::set_token(client, "app", HOST, TOKEN).await.unwrap();
+    push::set_secret(client, "app", PASSWORD).await.unwrap();
+    let text = stored(client).await;
+    assert!(!text.contains(PASSWORD) && !text.contains(TOKEN) && !text.contains("PRIVATE KEY"));
+    assert_eq!(push::active_secret(client, "app").await.unwrap().as_deref(), Some(PASSWORD));
+    assert_eq!(push::active_secret(client, "b").await.unwrap(), None);
+
+    let get = async |id: &str, kind, host: &str| git::credential(client, id, kind, host).await;
+    let token = get("app", Kind::Token, HOST).await.unwrap();
+    assert!(matches!(token, Some(Credential::Token(token)) if token == TOKEN));
+    for (id, host) in [("app", "evil.example:443"), ("app", "git.example.com:8443"), ("b", HOST)] {
+        assert!(get(id, Kind::Token, host).await.unwrap().is_none(), "{id} {host}");
+    }
+
+    let keys = |found: Option<Credential>| match found {
+        Some(Credential::Ssh { private_key, host_keys }) => {
+            assert!(private_key.contains("PRIVATE KEY"));
+            host_keys
+        }
+        _ => panic!("no key"),
+    };
+    assert_eq!(keys(get("app", Kind::Ssh, "github.com:22").await.unwrap()).len(), 2);
+    let (host, host_key) = ("git.example.com:22", git::known_host_keys("gitlab.com:22")[0]);
+    assert!(keys(get("app", Kind::Ssh, host).await.unwrap()).is_empty(), "not confirmed");
+    assert!(git::trust_host(client, "app", host, host_key).await.unwrap());
+    assert!(!git::trust_host(client, "b", host, host_key).await.unwrap());
+    assert_eq!(keys(get("app", Kind::Ssh, host).await.unwrap()), [host_key]);
+    assert!(keys(get("app", Kind::Ssh, "other.example:22").await.unwrap()).is_empty());
+    let shown = git::stored(client, "app").await.unwrap();
+    assert_eq!(shown.public_key, Some(public));
+    assert_eq!(shown.token_host.as_deref(), Some(HOST));
+
+    // Rows copied to another workload do not open.
+    client
+        .batch_execute(
+            "INSERT INTO engine.git_access (workload_id, kind, secret, public_key, host)
+             SELECT 'b', kind, secret, public_key, host FROM engine.git_access;
+             INSERT INTO engine.push_deploy (workload_id, secret)
+             SELECT 'b', secret FROM engine.push_deploy;",
+        )
+        .await
+        .unwrap();
+    assert!(get("b", Kind::Token, HOST).await.is_err());
+    assert!(get("b", Kind::Ssh, "github.com:22").await.is_err());
+    assert!(push::active_secret(client, "b").await.is_err());
+    client
+        .batch_execute(
+            "DELETE FROM engine.git_access WHERE workload_id = 'b';
+             DELETE FROM engine.push_deploy WHERE workload_id = 'b'",
+        )
+        .await
+        .unwrap();
 }
 
 /// Second pass, in a process with the key.
@@ -162,6 +230,7 @@ async fn with_a_key(client: &mut Client) {
     all_readable(client, compose, build).await;
     let token = store::git_token(client, shadow.unwrap().id).await.unwrap();
     assert_eq!(token.as_deref(), Some(TOKEN));
+    git_access(client).await;
 }
 
 /// Third pass, in a process with a key that is not the one of the rows.
@@ -224,8 +293,8 @@ async fn secrets_are_encrypted_in_the_database_and_opened_by_the_store() {
     assert_eq!(step("encrypt-secrets", None).0, Some(1));
     assert_eq!(step("decrypt-secrets", Some(2)).0, Some(1));
     assert_eq!(step("no-such-step", Some(1)).0, Some(2));
-    assert_eq!(step("decrypt-secrets", Some(1)), (Some(0), "decrypted 6 value(s)\n".into()));
-    assert_eq!(step("encrypt-secrets", Some(1)), (Some(0), "encrypted 6 value(s)\n".into()));
+    assert_eq!(step("decrypt-secrets", Some(1)), (Some(0), "decrypted 9 value(s)\n".into()));
+    assert_eq!(step("encrypt-secrets", Some(1)), (Some(0), "encrypted 9 value(s)\n".into()));
 
     for n in [1, 2] {
         std::fs::remove_file(file(n)).unwrap();

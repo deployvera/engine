@@ -14,6 +14,10 @@
 //!   the Docker bridge gateway `10.0.1.1:18080`) that accepts `shadow`-scoped tokens and runtime
 //!   tokens (`read`/`deploy`/`write` without `admin`, confined to `dv-*` workloads). Needs a
 //!   host firewall rule (`docs/operations.md`, section 12). Unset: no such listener.
+//! - `ENGINE_HOOK_LISTEN`: optional listener on a private address for `POST /hooks/{workload}` and
+//!   nothing else: what GitHub, GitLab and Gitea call after a push. Unset: deploy on push is off.
+//!   Needs `ENGINE_HOOK_URL`, the public `https://` address the edge serves it under
+//!   (`docs/prod-install.md`, step 23).
 //! - `ENGINE_NODE_MEMORY_MB` (default: host memory minus `ENGINE_NODE_MEMORY_RESERVE_MB`, 1024),
 //!   `ENGINE_NODE_CPUS` (default: this machine's CPUs) times `ENGINE_NODE_CPU_OVERCOMMIT` (4):
 //!   what the running workloads' limits may add up to; a change beyond it answers 409.
@@ -92,6 +96,18 @@ async fn serve() -> Result<(), String> {
         )?),
         Err(_) => None,
     };
+    let hooks = match (std::env::var("ENGINE_HOOK_LISTEN"), std::env::var("ENGINE_HOOK_URL")) {
+        (Ok(listen), Ok(url)) => Some((
+            contract::bind::checked_listen(
+                "ENGINE_HOOK_LISTEN",
+                &listen,
+                contract::bind::Reach::Private,
+            )?,
+            url,
+        )),
+        (Err(_), Err(_)) => None,
+        _ => return Err("set ENGINE_HOOK_LISTEN and ENGINE_HOOK_URL together or not at all".into()),
+    };
     let allow_local = std::env::var("ENGINE_ALLOW_LOCAL_SOURCES").as_deref() == Ok("true");
 
     contract::secret::check()?;
@@ -151,7 +167,10 @@ async fn serve() -> Result<(), String> {
         Err(_) => None,
     };
 
-    let state = api::AppState::new(&database_url, &token, allow_local)?;
+    let mut state = api::AppState::new(&database_url, &token, allow_local)?;
+    if let Some((_, url)) = &hooks {
+        state = state.with_hook_url(url)?;
+    }
     state.check_schema().await?;
     // Sends the operator's notifications (channels are added in the admin UI).
     let notices = api::notify::Config {
@@ -171,6 +190,18 @@ async fn serve() -> Result<(), String> {
         tokio::spawn(async move {
             if let Err(error) = axum::serve(listener, router).await {
                 eprintln!("admin UI stopped: {error}");
+            }
+        });
+    }
+    if let Some((address, _)) = hooks {
+        let listener = tokio::net::TcpListener::bind(address)
+            .await
+            .map_err(|error| format!("cannot listen on {address} (push hooks): {error}"))?;
+        eprintln!("push hooks listening on {address}");
+        let router = api::hooks::router(state.clone())?;
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, router).await {
+                eprintln!("push hooks stopped: {error}");
             }
         });
     }

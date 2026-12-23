@@ -7,7 +7,9 @@ use crate::compose::{desired_routes, pick_subnet, pool_range, project_name};
 use crate::compose_policy::{self, FileMount, Policy};
 use crate::plan::WorkloadView;
 use crate::runtime::Runtime;
-use crate::work::{Ctx, fail_release, logged, prune_images, set_status, sync_route_table, text};
+use crate::work::{
+    self, Ctx, fail_release, logged, prune_images, set_status, sync_route_table, text,
+};
 use builder::compose as dc;
 use builder::{Build, BuildOptions, Log, Strategy};
 use contract::model::{ComposeSpec, DEFAULT_COMPOSE_FILE, Source, Workload, valid_build_key};
@@ -73,23 +75,24 @@ pub async fn build<R: Runtime>(
 /// Clones the commit into `source` and records it on the release.
 async fn clone<R: Runtime>(
     ctx: &Ctx<'_, R>,
+    workload: &str,
     url: &str,
     requested: Option<&str>,
     source: &Path,
     release: i64,
     log: &Log,
 ) -> Result<(), String> {
-    let token = store::git_token(ctx.client, release).await.map_err(text)?;
-    let fetched = builder::fetch_git_with_token(
+    let (access, one_off) = work::git_access(ctx.client, workload, release, url).await?;
+    let fetched = builder::fetch_git_with_access(
         url,
         requested,
         source,
-        token.as_deref(),
+        access.as_ref(),
         &ctx.config.tools,
         log,
     )
     .await;
-    if token.is_some() {
+    if one_off {
         store::drop_git_token(ctx.client, release).await.map_err(text)?;
     }
     let commit = fetched?;
@@ -166,7 +169,7 @@ async fn build_in<R: Runtime>(
     tokio::fs::create_dir_all(dir).await.map_err(text)?;
     match origin {
         Origin::Git { url, requested } => {
-            clone(ctx, url, requested, &source, release, log).await?;
+            clone(ctx, &workload.id, url, requested, &source, release, log).await?;
         }
         Origin::Text(text_of) => {
             tokio::fs::create_dir_all(&source).await.map_err(text)?;

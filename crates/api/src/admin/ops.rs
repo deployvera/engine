@@ -147,6 +147,17 @@ pub fn notice(code: &str) -> Option<&'static str> {
         "task_disabled" => "Görev kapatıldı.",
         "task_removed" => "Görev silindi. Şu an çalışan varsa durmaz.",
         "task_run" => "Görev sıraya alındı. Sonucu görmek için sayfayı yenile.",
+        "git_key" => "Anahtar oluşturuldu. Şimdi aşağıdaki anahtarı depoya ekle.",
+        "git_key_removed" => {
+            "Anahtar silindi. Depo ayarlarındaki açık yarısını da kaldırabilirsin."
+        }
+        "git_token" => "Erişim anahtarı kaydedildi. Bağlantıyı deneyebilirsin.",
+        "git_token_removed" => "Erişim anahtarı silindi.",
+        "git_host" => "Sunucu onaylandı. Bağlantıyı deneyebilirsin.",
+        "git_push_on" => "Otomatik yayın açıldı. Depodaki webhook aynı gizli anahtarla çalışır.",
+        "git_push_off" => "Otomatik yayın kapatıldı. Gönderilen kodu elle yayınlaman gerekir.",
+        "git_resumed" => "Otomatik yayın devam ediyor. Bir sonraki gönderim yayınlanır.",
+        "git_paths" => "İzlenen yollar kaydedildi.",
         "backup_run" => "Yedek sıraya alındı. Sonucu görmek için sayfayı yenile.",
         "backup_scheduled" => "Otomatik yedek kaydedildi.",
         "backup_unscheduled" => "Otomatik yedek kaldırıldı. Alınmış yedekler duruyor.",

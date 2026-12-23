@@ -12,12 +12,17 @@
 mod dockerfile;
 mod guard;
 mod prune;
+mod remote;
+mod ssh;
 mod static_site;
 
 pub use prune::{BUILDER_PREFIX, prune_cache};
+pub use remote::{Branches, RemoteError, host_key, ls_remote, repository_host};
+pub use ssh::normalize_git_url;
 
 pub mod compose;
 
+use contract::git::Credential;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -125,15 +130,20 @@ pub fn validate_git_url(url: &str, allow_local: bool) -> Result<(), String> {
     {
         return Err("repository URL is empty, too long or contains whitespace".into());
     }
+    if url.starts_with("ssh://") {
+        // Only with a deploy key of the workload, never the controller's own keys (`ssh.rs`).
+        ssh::check_url(url)?;
+        return guard::host_and_port(url)
+            .map(|_| ())
+            .ok_or_else(|| "the repository host is not written in a form we can check".into());
+    }
     let allowed = url.starts_with("https://")
         || url.starts_with("http://")
         || (allow_local && url.starts_with("file://"));
     if allowed {
         Ok(())
     } else {
-        // `ssh://` is not accepted: ssh would run with the controller's `HOME` and keys, and the
-        // connection cannot be pinned to the addresses that were checked (security review, 12).
-        Err("repository URL must start with https:// or http://".into())
+        Err("repository URL must start with https://, http:// or ssh://".into())
     }
 }
 
@@ -427,6 +437,13 @@ fn git(args: &[&str]) -> Command {
     command
 }
 
+/// How one git command proves who it is.
+enum Auth<'a> {
+    None,
+    Token { user: &'a str, token: &'a str },
+    Ssh(&'a ssh::Session),
+}
+
 /// `git` for a network fetch: only the transports a repository URL may use, no redirects (a
 /// redirect from a public host to an internal one would skip the address check), and the
 /// connection pinned to the addresses that were checked.
@@ -434,30 +451,99 @@ fn git(args: &[&str]) -> Command {
 /// A token reaches git only through the environment: a credential helper that echoes
 /// `$ENGINE_GIT_TOKEN`, so it is on no command line, in no URL and in no file git writes. git asks
 /// the helper only after the server answers 401, and redirects are off, so it goes to the one host
-/// of the URL.
-fn git_fetch(
-    pins: &[String],
-    allow_local: bool,
-    token: Option<(&str, &str)>,
-    args: &[&str],
-) -> Command {
+/// of the URL. ssh is allowed only together with a deploy key and its own configuration.
+fn git_fetch(pins: &[String], allow_local: bool, auth: &Auth<'_>, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     command.arg("-c").arg("protocol.allow=never");
-    for transport in ["https", "http"] {
+    let transports: &[&str] = match auth {
+        Auth::Ssh(_) => &["ssh"],
+        _ if allow_local => &["https", "http", "file"],
+        _ => &["https", "http"],
+    };
+    for transport in transports {
         command.arg("-c").arg(format!("protocol.{transport}.allow=always"));
     }
-    if allow_local {
-        command.arg("-c").arg("protocol.file.allow=always");
-    }
     command.arg("-c").arg("http.followRedirects=false");
-    if let Some((user, token)) = token {
-        // The first, empty helper clears any helper from the system or global git config.
-        command.arg("-c").arg("credential.helper=");
-        command.arg("-c").arg(TOKEN_HELPER);
-        command.env(TOKEN_USER_ENV, user).env(TOKEN_ENV, token);
+    match auth {
+        Auth::None => {}
+        Auth::Token { user, token } => {
+            // The first, empty helper clears any helper from the system or global git config.
+            command.arg("-c").arg("credential.helper=");
+            command.arg("-c").arg(TOKEN_HELPER);
+            command.env(TOKEN_USER_ENV, user).env(TOKEN_ENV, token);
+        }
+        Auth::Ssh(session) => session.apply(&mut command),
     }
     command.args(pins).args(args).env("GIT_TERMINAL_PROMPT", "0");
     command
+}
+
+/// A checked repository address with everything a git command needs to reach it.
+struct Remote<'a> {
+    pins: Vec<String>,
+    allow_local: bool,
+    token: Option<(&'static str, &'a str)>,
+    session: Option<ssh::Session>,
+}
+
+impl<'a> Remote<'a> {
+    async fn open(
+        url: &str,
+        access: Option<&'a Credential>,
+        allow_local: bool,
+    ) -> Result<Self, String> {
+        validate_git_url(url, allow_local)?;
+        let over_ssh = url.starts_with("ssh://");
+        match access {
+            Some(Credential::Token(token)) => {
+                validate_git_token(token)?;
+                if !url.starts_with("https://") {
+                    return Err("a git token is only sent over https".into());
+                }
+            }
+            Some(Credential::Ssh { host_keys, .. }) if over_ssh && host_keys.is_empty() => {
+                return Err("the key of the git server is not confirmed yet: compare its \
+                            fingerprint and confirm it first"
+                    .into());
+            }
+            Some(Credential::Ssh { .. }) if !over_ssh => {
+                return Err("a deploy key is only used for ssh:// addresses".into());
+            }
+            None if over_ssh => {
+                return Err("this git repository is reached over ssh and the workload has no \
+                            deploy key"
+                    .into());
+            }
+            _ => {}
+        }
+        let addresses = guard::checked_addresses(url, allow_local).await?;
+        let mut remote = Self { pins: Vec::new(), allow_local, token: None, session: None };
+        match access {
+            Some(Credential::Ssh { private_key, host_keys }) => {
+                let purpose = ssh::Purpose::Fetch { private_key, host_keys };
+                remote.session = Some(ssh::Session::new(&purpose, addresses.first().copied())?);
+            }
+            Some(Credential::Token(token)) => {
+                remote.pins = guard::clone_pins(url, &addresses);
+                remote.token = Some((git_token_user(url), token));
+            }
+            None => remote.pins = guard::clone_pins(url, &addresses),
+        }
+        Ok(remote)
+    }
+
+    fn git(&self, args: &[&str]) -> Command {
+        let auth = match (&self.session, self.token) {
+            (Some(session), _) => Auth::Ssh(session),
+            (None, Some((user, token))) => Auth::Token { user, token },
+            (None, None) => Auth::None,
+        };
+        git_fetch(&self.pins, self.allow_local, &auth, args)
+    }
+
+    fn masks(&self) -> Vec<String> {
+        self.token.map(|(_, token)| token.to_owned()).into_iter().collect()
+    }
 }
 
 const TOKEN_ENV: &str = "ENGINE_GIT_TOKEN";
@@ -496,63 +582,42 @@ pub async fn fetch_git(
     tools: &Tools,
     log: &Log,
 ) -> Result<String, String> {
-    fetch_git_with_token(url, git_ref, dest, None, tools, log).await
+    fetch_git_with_access(url, git_ref, dest, None, tools, log).await
 }
 
-/// [`fetch_git`] with a read token for a private repository (https URLs only). The token is
-/// masked in everything git prints and never stored.
-pub async fn fetch_git_with_token(
+/// [`fetch_git`] for a private repository. A token is masked in everything git prints; neither it
+/// nor a deploy key is written below `dest`.
+pub async fn fetch_git_with_access(
     url: &str,
     git_ref: Option<&str>,
     dest: &Path,
-    token: Option<&str>,
+    access: Option<&Credential>,
     tools: &Tools,
     log: &Log,
 ) -> Result<String, String> {
-    validate_git_url(url, tools.allow_local_sources)?;
-    if let Some(token) = token {
-        validate_git_token(token)?;
-        if !url.starts_with("https://") {
-            return Err("a git token is only sent over https".into());
-        }
-    }
-    let masks: Vec<String> = token.map(str::to_owned).into_iter().collect();
     if let Some(git_ref) = git_ref {
         validate_ref(git_ref)?;
     }
+    let remote = Remote::open(url, access, tools.allow_local_sources).await?;
+    let masks = remote.masks();
     let dest_arg = dest.to_str().ok_or("source directory is not valid UTF-8")?;
-    let pins = guard::clone_pins(url, tools.allow_local_sources).await?;
-    let (pins, local) = (pins.as_slice(), tools.allow_local_sources);
-    let token = token.map(|token| (git_token_user(url), token));
     match git_ref {
         Some(commit) if looks_like_commit(commit) => {
             run(git(&["init", "--quiet", dest_arg]), "git init", log, tools).await?;
-            let fetch = git_fetch(
-                pins,
-                local,
-                token,
-                &["-C", dest_arg, "fetch", "--quiet", "--depth", "1", "--", url, commit],
-            );
+            let fetch = remote
+                .git(&["-C", dest_arg, "fetch", "--quiet", "--depth", "1", "--", url, commit]);
             run_masked(fetch, "git fetch", log, tools, &masks).await?;
             let checkout = git(&["-C", dest_arg, "checkout", "--quiet", "FETCH_HEAD"]);
             run(checkout, "git checkout", log, tools).await?;
         }
         Some(branch) => {
-            let clone = git_fetch(
-                pins,
-                local,
-                token,
-                &["clone", "--quiet", "--depth", "1", "--branch", branch, "--", url, dest_arg],
-            );
+            let clone = remote.git(&[
+                "clone", "--quiet", "--depth", "1", "--branch", branch, "--", url, dest_arg,
+            ]);
             run_masked(clone, "git clone", log, tools, &masks).await?;
         }
         None => {
-            let clone = git_fetch(
-                pins,
-                local,
-                token,
-                &["clone", "--quiet", "--depth", "1", "--", url, dest_arg],
-            );
+            let clone = remote.git(&["clone", "--quiet", "--depth", "1", "--", url, dest_arg]);
             run_masked(clone, "git clone", log, tools, &masks).await?;
         }
     }
@@ -944,7 +1009,10 @@ mod tests {
     #[test]
     fn git_urls_are_restricted_to_network_protocols() {
         assert!(validate_git_url("https://example.com/a/b.git", false).is_ok());
-        assert!(validate_git_url("ssh://git@example.com/a.git", false).is_err());
+        assert!(validate_git_url("ssh://git@example.com/a.git", false).is_ok());
+        assert!(validate_git_url("ssh://git@-oProxyCommand=id/a.git", false).is_err());
+        assert!(validate_git_url("ssh://git@2130706433/a.git", false).is_err());
+        assert!(validate_git_url("git@example.com:o/a.git", false).is_err());
         assert!(validate_git_url("file:///srv/repo", false).is_err());
         assert!(validate_git_url("file:///srv/repo", true).is_ok());
         assert!(validate_git_url("--upload-pack=touch /tmp/x", false).is_err());
@@ -1126,7 +1194,7 @@ mod tests {
         let with = git_fetch(
             &[],
             false,
-            Some(("x-access-token", SECRET)),
+            &Auth::Token { user: "x-access-token", token: SECRET },
             &["clone", "--", "https://example.com/a.git"],
         );
         let std = with.as_std();
@@ -1141,7 +1209,7 @@ mod tests {
             std.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
         assert!(args.iter().any(|arg| arg == "credential.helper="));
         assert!(args.iter().any(|arg| arg == TOKEN_HELPER && arg.contains("$ENGINE_GIT_TOKEN")));
-        let without = git_fetch(&[], false, None, &["clone"]);
+        let without = git_fetch(&[], false, &Auth::None, &["clone"]);
         assert!(without.as_std().get_envs().all(|(key, _)| key != TOKEN_ENV));
         assert!(args.iter().all(|arg| !arg.starts_with("protocol.ssh")));
     }
@@ -1168,9 +1236,10 @@ mod tests {
     async fn a_git_token_is_refused_for_anything_but_https() {
         let (log, _lines) = tokio::sync::mpsc::unbounded_channel();
         let dest = tempfile::tempdir().unwrap();
-        for url in ["http://example.com/a.git", "file:///srv/repo"] {
+        let token = Credential::Token(SECRET.into());
+        for url in ["http://example.com/a.git", "file:///srv/repo", "ssh://git@example.com/a"] {
             let tools = Tools { allow_local_sources: true, ..Tools::default() };
-            let error = fetch_git_with_token(url, None, dest.path(), Some(SECRET), &tools, &log)
+            let error = fetch_git_with_access(url, None, dest.path(), Some(&token), &tools, &log)
                 .await
                 .unwrap_err();
             assert!(error.contains("only sent over https"), "{error}");

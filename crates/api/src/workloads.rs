@@ -180,6 +180,13 @@ fn check_noindex_hosts(spec: &Spec, hosts: &[String]) -> Result<(), ApiError> {
     }
 }
 
+/// `git@host:owner/repo.git` is stored as the `ssh://` address it stands for.
+fn normalize_source(source: &mut Option<Source>) {
+    if let Some(Source::Git { url, .. }) = source {
+        *url = builder::normalize_git_url(url);
+    }
+}
+
 fn check_source(source: &Source, allow_local: bool) -> Result<(), ApiError> {
     match source {
         Source::Git { url, git_ref, base_directory, dockerfile } => {
@@ -471,6 +478,7 @@ pub async fn create(
     }
     check_port(body.port)?;
     check_replicas(Some(body.replicas))?;
+    normalize_source(&mut body.source);
     body.spec.apply_database();
     body.spec.validate().map_err(ApiError::bad_request)?;
     if let Some(source) = &body.source {
@@ -543,6 +551,7 @@ pub async fn update(
     }
     check_port(body.port)?;
     check_replicas(body.replicas)?;
+    normalize_source(&mut body.source);
     if let Some(spec) = &mut body.spec {
         spec.apply_database();
         spec.validate().map_err(ApiError::bad_request)?;

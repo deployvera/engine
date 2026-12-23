@@ -223,12 +223,17 @@ pub fn state_look(workload: &Workload) -> (&'static str, String) {
     }
 }
 
-/// A URL or image reference without credentials (`user:password@` in front of the host).
+/// A URL or image reference without credentials (`user:password@` in front of the host). The login
+/// name of an ssh address (`git@`) is part of the address, and stays.
 pub fn without_userinfo(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else { return url.to_owned() };
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(end);
-    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = match authority.rsplit_once('@') {
+        Some((user, _)) if scheme == "ssh" && !user.contains(':') => authority,
+        Some((_, host)) => host,
+        None => authority,
+    };
     format!("{scheme}://{host}{tail}")
 }
 
@@ -463,8 +468,9 @@ mod tests {
         );
         assert_eq!(
             without_userinfo("ssh://git@example.com:22/a.git"),
-            "ssh://example.com:22/a.git"
+            "ssh://git@example.com:22/a.git"
         );
+        assert_eq!(without_userinfo("ssh://git:pw@example.com/a.git"), "ssh://example.com/a.git");
         assert_eq!(without_userinfo("https://example.com/a.git"), "https://example.com/a.git");
         assert_eq!(without_userinfo("busybox:1"), "busybox:1");
     }

@@ -617,6 +617,41 @@ Then open "Çalışma kaydı" of one resource. Undo: delete the line from `engin
 `engine-api`, `install.sh uninstall` (the log data belongs to the collector and stays).
 `engine-remove` does not know these files. Not run on a server yet.
 
+**23. Private repositories over ssh, and deploy on push (optional).** Both need step 21: without the
+encryption key nothing can be stored. ssh needs the client on the host:
+
+```sh
+apt-get install -y openssh-client; command -v ssh
+```
+
+Deploy on push is off until both lines below are set. The listener stays on the loopback; the edge
+reaches it because Caddy runs in the host network (step 10). Pick a host name for it, for example
+`hooks.<your domain>`, and point its DNS record at the server.
+
+```sh
+HOOK_HOST=hooks.example.com            # yours
+ss -ltn | grep ':19290 ' || echo free
+cat >> /etc/engine/engine.env <<EOF
+ENGINE_HOOK_LISTEN=127.0.0.1:19290
+ENGINE_HOOK_URL=https://$HOOK_HOST
+EOF
+systemctl restart engine-api
+curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:19290/hooks/none      # 401
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:19290/v1/workloads            # 404
+docker exec engine-postgres psql -U engine -d engine -c \
+  "INSERT INTO engine.routes (host, upstreams) VALUES ('$HOOK_HOST', ARRAY['127.0.0.1:19290'])"
+```
+
+While the platform's Traefik is the first hop, the host also needs a route there, as the demo hosts
+have (step 16): the same file with `$HOOK_HOST`, placed with `place-route`. Then from outside:
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' -X POST https://$HOOK_HOST/hooks/none            # 401
+```
+
+Turn it on per application in the admin UI: the application, "Git", "Otomatik yayını aç". Undo: delete
+the route row and the two lines, restart `engine-api`. Not run on a server yet.
+
 ## Expected changes on the server
 
 | Kind | What |
@@ -629,6 +664,7 @@ Then open "Çalışma kaydı" of one resource. Undo: delete the line from `engin
 | Firewall and routing | chain `DV_ENGINE_EDGE_IN` and one jump to it at position 1 of INPUT (iptables); step 19 only: chain `ENGINE_HOP_DIVERT` with one jump at position 1 of `mangle/PREROUTING`, `ip rule` preference 5110 (fwmark `0x10000000`) and routing table 1530; nothing else in the firewall changes, no sysctl is written |
 | Transparent client IP (step 19, optional) | `/usr/local/sbin/engine-hop-apply`, `engine-hop-apply.{service,timer}`, `engine-hop.service`, `engine-hop-reload.{path,service}`, `/etc/engine/hop.env`, `/etc/systemd/networkd.conf.d/90-engine-foreign.conf`, `/var/lib/engine/hop/`, `/run/engine-hop/ready`; two lines in `engine.env`; container `engine-hop` (HAProxy, host network, loopback ports 19280/19281); ip rule 5110, table 1530, mangle chain `ENGINE_HOP_DIVERT` |
 | Moving one project (step 20, optional) | `/usr/local/sbin/engine-cutover`, `/etc/engine/cutover.env` (0600), `/var/lib/engine-cutover/<workload>.json` (0600); while a project is moved: one file `engine-cutover-<workload>.yaml` in the proxy's dynamic directory, and on the engine workload `hosts` and `replicas` set. Nothing of the old copy changes |
+| Deploy on push (step 23, optional) | two lines in `engine.env`, `127.0.0.1:19290`, one row in `engine.routes`, one host in the front proxy; package `openssh-client` |
 | Encrypted values (step 21) | `/etc/engine/secret.key` (0640, `root:engine`) and one line in `engine.env` |
 | Not changed | the platform's database, Coolify, Traefik's own configuration, the rest of the firewall, sysctl, cron, other timers, the proxy's networks |
 

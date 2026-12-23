@@ -5,7 +5,7 @@
 
 use super::pages::{self, csrf_field, esc, log_box};
 use super::ui::{card, crumbs, dialog, dot, empty, facts, icon, links};
-use super::{appinfo, customers, host, inventory, ops};
+use super::{appinfo, customers, git_view, host, inventory, ops};
 use contract::host::Snapshot;
 use contract::model::{EnvScope, Release, Source, Workload, WwwRedirect};
 use std::collections::HashMap;
@@ -27,6 +27,7 @@ pub enum Tab {
     Tasks,
     Backups,
     Service,
+    Git,
     Logs,
 }
 
@@ -40,6 +41,7 @@ impl Tab {
             (Some("tasks"), _) => Tab::Tasks,
             (Some("backups"), _) => Tab::Backups,
             (Some("service"), _) => Tab::Service,
+            (Some("git"), _) => Tab::Git,
             (None, Some("service_created" | "service_saved" | "file_saved" | "file_removed")) => {
                 Tab::Service
             }
@@ -53,6 +55,7 @@ impl Tab {
             (None, Some("deploy" | "restart" | "rollback")) => Tab::Deployments,
             (None, Some(code)) if code.starts_with("task_") => Tab::Tasks,
             (None, Some(code)) if code.starts_with("backup_") => Tab::Backups,
+            (None, Some(code)) if code.starts_with("git_") => Tab::Git,
             _ => Tab::General,
         }
     }
@@ -98,10 +101,10 @@ fn actions(csrf: &str, w: &Workload) -> String {
     }
     let face = format!("{} Yayınla", icon("deploy"));
     if matches!(w.source, Some(Source::Git { .. })) {
-        let inner = "<label>Dal, etiket veya commit (boş bırakılırsa ayarlardaki dal)\
-             <input name=\"git_ref\" maxlength=\"200\" autocomplete=\"off\"></label>\
-             <button class=\"primary\">Yayınla</button>";
-        out.push_str(&dialog("deploy", "primary", &face, "Yayınla", &post("deploy", inner)));
+        let label = "Dal, etiket veya commit (boş bırakılırsa ayarlardaki dal)";
+        let inner = git_view::branch_input(&w.id, "deploy-branches", label, "")
+            + "<button class=\"primary\">Yayınla</button>";
+        out.push_str(&dialog("deploy", "primary", &face, "Yayınla", &post("deploy", &inner)));
     } else {
         out.push_str(&post("deploy", &format!("<button class=\"primary\">{face}</button>")));
     }
@@ -144,6 +147,9 @@ fn shell(csrf: &str, can: Can, w: &Workload, tab: Tab, content: &str) -> String 
     ];
     if w.spec.compose_text().is_some() {
         top.insert(1, (at("service"), "Servis", tab == Tab::Service));
+    }
+    if matches!(w.source, Some(Source::Git { .. })) {
+        top.push((at("git"), "Git", tab == Tab::Git));
     }
     if w.spec.compose.is_none() {
         top.push((at("tasks"), "Zamanlanmış görevler", tab == Tab::Tasks));
@@ -575,7 +581,7 @@ pub fn workload_page(
         Tab::Environment => environment(csrf, can, w, env) + section,
         Tab::Danger => danger(csrf, can, w),
         Tab::Deployments => deployments(csrf, can, w, releases, commits, now),
-        Tab::Tasks | Tab::Backups | Tab::Service => section.to_owned(),
+        Tab::Tasks | Tab::Backups | Tab::Service | Tab::Git => section.to_owned(),
         Tab::General | Tab::Logs => general(can, w) + section,
     };
     shell(csrf, can, w, tab, &content)

@@ -11,6 +11,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use contract::model::{Release, Source, Workload};
+use contract::push;
 use contract::store::{self, WorkloadPatch};
 use serde::Deserialize;
 use tokio_postgres::Client;
@@ -236,6 +237,8 @@ pub async fn rollback(
     let image = target.image.ok_or_else(|| ApiError::conflict("that release has no image"))?;
     let _room = app.admission_lock.lock().await;
     admit_start(&app, &client, &workload).await?;
+    // Before the release is queued: a push that arrives now must not replace the old version again.
+    push::pause(&client, &id).await?;
     let origin = format!("rollback to release {}", target.id);
     let release = if workload.spec.compose.is_some() {
         store::enqueue_compose_copy(&client, &id, target.id, &origin)

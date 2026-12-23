@@ -169,6 +169,19 @@ these workloads, `text`: what the release was built from. The table is additive,
 version 24 cannot read a workload whose spec has `compose.text`, so create the first one after the
 controller and the API are both updated. Rollback notes are in the header of `0025_service_files.sql`.
 
+## Repository access and deploy on push (contract 28)
+
+| Table | Written by | What |
+|---|---|---|
+| `git_access` | API | per workload and kind (`ssh`, `token`): the sealed private key or token, the public key, the `host:port` it is for, the confirmed host key |
+| `push_deploy` | API | the sealed hook secret, on or off, watch paths, `paused_at` (set by a rollback) and `last_refused_at` |
+| `push_deliveries` | API | accepted deliveries: id, body hash, branch, commit, result, release; the newest 200 per workload. Both the id and the hash are unique per workload |
+
+The rows go with the workload. The controller reads `git_access` when a build has no one-off token.
+Unlike the older sealed places, nothing is written here without `ENGINE_SECRET_KEY_FILE`. The tables are
+additive: an older binary ignores them, so private repositories fail to clone and pushes do nothing.
+Rollback notes are in the header of `0028_git_access.sql`.
+
 ## Deploying (contract 2)
 
 A workload has a `source` (a git repository, or an image) and a `spec` (health check, limits,
@@ -254,7 +267,8 @@ you change a workload's spec. For a static setup, write `engine.routes` directly
 - Within version 1, changes are additive. Removing or repurposing a column needs a new major
   version of the contract and a migration period where both are supported.
 - `spec` carries references to secrets, never values. The values are in `workload_env.value`,
-  `service_files.content`, `releases.compose` (its `file`) and `release_credentials.git_token`. With `ENGINE_SECRET_KEY_FILE`
+  `service_files.content`, `releases.compose` (its `file`), `release_credentials.git_token`, `git_access.secret` and
+  `push_deploy.secret` (the last two are never stored in clear text). With `ENGINE_SECRET_KEY_FILE`
   set they are stored as `engine-sealed:v1:<key id>:<base64>`, without it in clear text. The columns
   and the schema version are the same in both cases. Read and write them through `contract::store`;
   a binary older than this format hands the encrypted text on as if it were the value, so run

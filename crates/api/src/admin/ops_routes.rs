@@ -269,6 +269,7 @@ pub async fn edit(
     Path(id): Path<String>,
     Form(form): Form<WorkloadForm>,
 ) -> Response {
+    let form = WorkloadForm { id: id.clone(), ..form };
     if !valid_workload_id(&id) {
         return not_found(&me);
     }

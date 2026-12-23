@@ -337,7 +337,8 @@ scheduled: nothing happens unless the operator posts the form.
   `dockerimage` (an image workload would need registry credentials), an unknown build pack,
   `unsupported_path` (a base directory or Dockerfile location that `builder::clean_relative_path`
   refuses; its message is shown), `git_url` (not an `https://` URL;
-  ssh deploy keys are not supported; an `owner/repo` value is read as github.com and noted), `git_ref`,
+  an ssh one is refused here, because the import has no key yet: create the application by hand and
+  use its Git tab; an `owner/repo` value is read as github.com and noted), `git_ref`,
   `id`. The port is the first of `ports_exposes` (several or none are noted). A base directory other
   than `/` becomes `Source::Git.base_directory`; for `dockerfile`, a location other than
   `/Dockerfile` becomes `Source::Git.dockerfile` (both are part of the hash).
@@ -663,6 +664,24 @@ When the live release runs another text (after an edit or a rollback), the tab s
 Its general tab has no "Ayarları düzenle"; limits and other fields of the spec are changed through
 `PATCH /v1/workloads/{id}`. The handlers are those of [management-api.md](management-api.md), and
 every attempt is in the audit log.
+
+## The Git tab (contract 28)
+
+`/workloads/{id}?tab=git`, for every workload with a git source. Reading needs `read`, the buttons
+need `write`. Handlers are in `admin/git_routes.rs`, drawing in `admin/git_view.rs`; both use the
+functions behind [`/v1/workloads/{id}/git`](management-api.md#private-repositories-and-deploy-on-push).
+
+- **"Depo erişimi".** For an https address, a field for an access token. For an ssh address, "Anahtar
+  oluştur", then the public key with a copy button and the steps for GitHub, GitLab and Gitea; for
+  a server the engine does not know, reading and confirming its fingerprint comes last. "Bağlantıyı dene" opens
+  a page with the branches or with what went wrong.
+- **"Otomatik yayın".** On and off, the address to paste, the secret (on the page right after switching on or
+  renewing, and never again), watch paths, and the last 20 deliveries with their result.
+- After a rollback every tab of the workload shows that deploy on push is paused, with "Devam ettir".
+- Without `ENGINE_SECRET_KEY_FILE`, or without the hook listener, the card says which step of the
+  installation is missing and draws no button that would fail.
+- "Dalları getir" in the deploy dialog and in the source form fills the branch field's suggestions
+  (`POST /git/branches`, `static/git.js`). Without JavaScript the branch is typed.
 
 ## Licence note
 
