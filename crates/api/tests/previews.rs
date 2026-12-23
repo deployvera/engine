@@ -242,7 +242,7 @@ fn sign(secret: &str, body: &str) -> String {
 fn event(action: &str, number: i64, at: u32) -> Value {
     json!({"action": action, "number": number, "pull_request": {
         "title": "<b>Yeni sayfa</b>", "updated_at": format!("2026-01-02T03:04:{at:02}Z"),
-        "head": {"sha": format!("{:040x}", nonce()), "repo": {"id": 5}},
+        "head": {"sha": format!("{:040x}", nonce()), "ref": "yeni", "repo": {"id": 5}},
         "base": {"repo": {"id": 5}}}})
 }
 
@@ -331,6 +331,9 @@ async fn forks_wrong_signatures_and_events_without_the_switch_make_nothing() {
     assert_eq!(env.pull(&app, "fork", &fork).await, "preview_fork");
     fork["pull_request"]["head"]["repo"] = Value::Null;
     assert_eq!(env.pull(&app, "gone", &fork).await, "preview_fork");
+    let mut agit = event("opened", 1, 1);
+    agit["pull_request"]["head"]["ref"] = json!("refs/pull/1/head");
+    assert_eq!(env.pull(&app, "agit", &agit).await, "preview_fork");
 
     let text = event("opened", 1, 1).to_string();
     let signature = format!("sha256={}", sign("another-secret", &text));
@@ -424,6 +427,16 @@ async fn a_preview_too_many_is_refused_with_a_reason_and_comes_with_the_next_pus
     env.ok("PATCH", &format!("/v1/workloads/{}", apps[2].0), taken).await;
     assert_eq!(env.pull(last, "h", &event("opened", 9, 1)).await, "preview_refused");
     assert_eq!(env.previews(&last.0).await[0].2, "host_taken");
+    // Nor by an open one, whose name changes when the domain does.
+    assert_eq!(env.pull(first, "u", &event("closed", 2, 4)).await, "preview_closed");
+    assert_eq!(env.pull(last, "o", &event("opened", 10, 1)).await, "preview");
+    let open = env.previews(&last.0).await[1].3.clone();
+    let sql = "UPDATE engine.workloads SET hosts = $2 WHERE id = $1";
+    let wanted = format!("10-{}.{DOMAIN}", last.0);
+    env.db.execute(sql, &[&open, &vec!["old.example.com".to_owned()]]).await.unwrap();
+    env.db.execute(sql, &[&apps[2].0, &vec![wanted]]).await.unwrap();
+    assert_eq!(env.pull(last, "p", &event("synchronize", 10, 2)).await, "preview_refused");
+    assert!(!env.exists(&open).await);
     for app in &apps {
         env.delete(&app.0).await;
     }
@@ -457,12 +470,29 @@ async fn nobody_makes_or_changes_a_preview_by_its_name() {
         }
     }
     let session = env.session().await;
-    for path in ["delete", "deploy", "stop", "git/key", "previews/on"] {
+    for path in ["actions/delete", "actions/deploy", "actions/stop", "previews/on", "tags", "clone"]
+    {
         let path = format!("/workloads/{preview}/{path}");
         let (status, _) = env.press(&path, &session, &format!("&confirm={preview}")).await;
-        assert!(status.is_client_error(), "{path}: {status}");
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
     }
-    assert!(env.exists(&preview).await);
+    // Neither by copying, a gallery service, a project, a restore or many at once.
+    let new = "&new_id=pull-preview-9&id=pull-preview-9&domain=x.example.com";
+    for (path, fields) in [
+        (format!("/workloads/{id}/clone"), new),
+        ("/workloads/new/service/directus".to_owned(), new),
+        (format!("/workloads/{preview}/project"), "&project=0"),
+        (format!("/workloads/{preview}/trash/1/restore"), ""),
+    ] {
+        let (status, text) = env.press(&path, &session, fields).await;
+        let wanted = [StatusCode::FORBIDDEN, StatusCode::BAD_REQUEST];
+        assert!(wanted.contains(&status), "{path}: {status} {text}");
+    }
+    assert!(!env.exists("pull-preview-9").await);
+    let fields = format!("&w_{preview}=1&verb=stop&nonce=0123456789abcdef&confirm=durdur");
+    env.press("/bulk/run", &session, &fields).await;
+    let made = env.ok("GET", &format!("/v1/workloads/{preview}"), Value::Null).await;
+    assert_eq!(made["replicas"], 1);
 
     // The panel's token reaches neither the preview nor the switch of an application.
     let body = json!({"name": format!("t{:x}", nonce()), "scopes": ["read", "deploy", "write"]});
@@ -473,7 +503,17 @@ async fn nobody_makes_or_changes_a_preview_by_its_name() {
         let response = env.http.get(url).bearer_auth(token).send().await.unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
     }
-    env.delete(id).await;
+    // A delete that can be undone keeps the application, not its previews.
+    let (status, _) = env
+        .press(&format!("/workloads/{id}/actions/delete"), &session, &format!("&confirm={id}"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "the page that offers the undo");
+    assert!(!env.exists(id).await && !env.exists(&preview).await);
+    let sql = "SELECT count(*) FROM engine.trash WHERE workload_id = $1";
+    for (name, kept) in [(id, 1), (&preview, 0)] {
+        let count: i64 = env.db.query_one(sql, &[&name]).await.unwrap().get(0);
+        assert_eq!(count, kept, "{name}");
+    }
 }
 
 #[tokio::test]

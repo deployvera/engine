@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: FSL-1.1-ALv2
--- Engine schema contract, version 36: previews of pull requests. (34, 35 and 37 are other changes;
--- the order does not matter.) Additive: older binaries ignore it and see a preview as one more
+-- Engine schema contract, version 36: previews of pull requests. (37 is another change; the
+-- order does not matter.) Additive: older binaries ignore it and see a preview as one more
 -- workload.
 --
 -- `preview_env.value` is always an `engine-sealed:...` text, like `git_access.secret`.

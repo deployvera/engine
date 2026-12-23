@@ -41,12 +41,17 @@ machine, not for a shared server). CI creates such a builder and checks that its
 carries the limits (`a_build_on_a_resource_limited_builder_...`). The build cache lives in that
 builder's volume; the cache cap in `ENGINE_BUILD_CACHE_MB` is applied to it.
 
+**Previews of pull requests never use these builders.** Their code is not reviewed, so they are built on
+`engine-build-preview-<MiB>m-<millicpu>c`, one for all previews with the same limits: the workload's `build`
+limits, else the engine's defaults, else 2048 MB and one CPU. It is made at the first preview.
+
 **The cap is one total over every engine builder.** A build with its own limits (the workload's
 `build` limits or `ENGINE_BUILD_MEMORY_MB` / `ENGINE_BUILD_CPUS`) runs on a builder of its own,
 `engine-build-<MiB>m-<millicpu>c`, and each builder has its own cache. After every build and every
 hour the controller lists the builders (`docker buildx ls`), takes those whose name starts with
 `engine-build` plus the configured `ENGINE_BUILDER`, and prunes each to `ENGINE_BUILD_CACHE_MB`
-divided by their number, so the total stays under the cap whatever each one holds. A builder that
+divided by their number (all `engine-build-preview-...` builders together get an eighth of the cap and
+share that), so the total stays under the cap whatever each one holds. A builder that
 cannot be pruned is logged and the others are still pruned. Check it with
 `docker buildx du --builder <name>` per builder.
 

@@ -30,6 +30,8 @@ ids=$(docker ps -aq --filter label=engine.managed=true)
 [ -z "$ids" ] || docker rm -f $ids
 docker stop engine-caddy engine-postgres 2>/dev/null || true
 # The builder belongs to the engine user's Docker configuration, not root's.
-sudo -u engine -g docker -H docker buildx stop engine-build 2>/dev/null || true
+for builder in $(sudo -u engine -g docker -H docker buildx ls 2>/dev/null | awk '/^engine-build/ { sub(/\*$/, "", $1); print $1 }'); do
+  sudo -u engine -g docker -H docker buildx stop "$builder" 2>/dev/null || true
+done
 if [ "${1:-}" = --remove-route ]; then rm -f "${PROXY_DIR:?set PROXY_DIR to remove the route file}/engine-demo.yaml"; fi
 echo "engine stopped; data volumes kept"

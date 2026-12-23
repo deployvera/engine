@@ -607,6 +607,7 @@ async fn build<R: Runtime>(
             target: workload.spec.dockerfile_target.as_deref(),
             memory_mb: build_limits.memory_mb,
             cpus: build_limits.cpus,
+            untrusted: is_preview(&workload.id),
             no_cache,
             registry_auth: registry_auth.as_deref(),
             ..BuildOptions::default()

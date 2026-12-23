@@ -123,8 +123,9 @@ pub async fn attach(client: &Client, row: i64, preview: &str) -> Result<(), Erro
 }
 
 /// Ends previews of `workload` (the one of `number`, or all) and deletes their workloads, in one
-/// statement. Returns how many there were.
-pub async fn end(
+/// statement. Returns how many there were. The caller holds the row of `engine.push_deploy`: the
+/// statement would not see the workload of an event that commits while it waits.
+async fn end(
     client: &Client,
     workload: &str,
     number: Option<i64>,
@@ -143,6 +144,16 @@ pub async fn end(
         )
         .await?;
     Ok(row.get(0))
+}
+
+/// Ends one preview by hand. `false`: there is none.
+pub async fn remove(client: &mut Client, workload: &str, number: i64) -> Result<bool, Error> {
+    let transaction = client.transaction().await?;
+    let sql = "SELECT 1 FROM engine.push_deploy WHERE workload_id = $1 FOR UPDATE";
+    transaction.execute(sql, &[&workload]).await?;
+    let ended = end(transaction.client(), workload, Some(number), "removed").await?;
+    transaction.commit().await?;
+    Ok(ended > 0)
 }
 
 /// Ends previews nobody has pushed to for [`MAX_IDLE_DAYS`] and forgets pull requests that ended

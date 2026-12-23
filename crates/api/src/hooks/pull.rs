@@ -18,7 +18,9 @@ pub struct Pull {
     pub title: String,
     /// 40 lowercase hex digits.
     pub commit: String,
-    /// The code is in the workload's own repository, not in a fork.
+    /// The code is on a branch of the workload's own repository, so its author can write there. Not
+    /// a fork, and not Gitea's AGit flow (`git push origin HEAD:refs/for/main`), which needs read
+    /// access only and still names the base repository as the head's.
     pub same_repository: bool,
     /// Seconds since the epoch.
     pub at: i64,
@@ -33,6 +35,9 @@ struct Repository {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Side {
+    /// A branch; `refs/pull/<n>/head` in Gitea and Forgejo when there is none.
+    #[serde(rename = "ref")]
+    name: Option<String>,
     sha: Option<String>,
     /// Null when the fork is gone.
     repo: Option<Repository>,
@@ -45,6 +50,8 @@ struct PullRequest {
     updated_at: Option<String>,
     head: Side,
     base: Side,
+    /// Forgejo: 0 for a branch, 1 for AGit.
+    flow: Option<serde_json::Value>,
 }
 
 #[derive(Default, Deserialize)]
@@ -62,6 +69,7 @@ struct MergeRequest {
     updated_at: Option<String>,
     /// Only of an `update` that brought new commits.
     oldrev: Option<String>,
+    source_branch: Option<String>,
     source_project_id: Option<i64>,
     target_project_id: Option<i64>,
     last_commit: LastCommit,
@@ -98,9 +106,11 @@ fn pull_request(payload: Payload) -> Option<Pull> {
         "closed" => Action::Closed,
         _ => return None,
     };
-    let PullRequest { title, updated_at, head, base } = payload.pull_request;
+    let PullRequest { title, updated_at, head, base, flow } = payload.pull_request;
     let id = |side: &Side| side.repo.as_ref().and_then(|repo| repo.id);
-    finish(action, payload.number, title, updated_at, head.sha.clone(), id(&head), id(&base))
+    let own = same(id(&head), id(&base))
+        && (action == Action::Closed || (on_branch(head.name.as_deref()) && no_flow(flow)));
+    finish(action, payload.number, title, updated_at, head.sha, own)
 }
 
 fn merge_request(payload: Payload) -> Option<Pull> {
@@ -112,9 +122,22 @@ fn merge_request(payload: Payload) -> Option<Pull> {
         "close" | "merge" => Action::Closed,
         _ => return None,
     };
-    let (source, target) = (request.source_project_id, request.target_project_id);
-    let commit = request.last_commit.id;
-    finish(action, request.iid, request.title, request.updated_at, commit, source, target)
+    let own = same(request.source_project_id, request.target_project_id)
+        && (action == Action::Closed || on_branch(request.source_branch.as_deref()));
+    finish(action, request.iid, request.title, request.updated_at, request.last_commit.id, own)
+}
+
+fn same(head: Option<i64>, base: Option<i64>) -> bool {
+    head.is_some_and(|id| id > 0) && head == base
+}
+
+/// A closed one may have lost its branch, so this is not asked then.
+fn on_branch(name: Option<&str>) -> bool {
+    name.is_some_and(|name| !name.is_empty() && !name.starts_with("refs/pull/"))
+}
+
+fn no_flow(flow: Option<serde_json::Value>) -> bool {
+    flow.is_none_or(|flow| flow.as_i64() == Some(0))
 }
 
 fn finish(
@@ -123,8 +146,7 @@ fn finish(
     title: Option<String>,
     updated_at: Option<String>,
     commit: Option<String>,
-    head: Option<i64>,
-    base: Option<i64>,
+    same_repository: bool,
 ) -> Option<Pull> {
     let commit = commit.filter(|id| {
         id.len() == 40 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -139,7 +161,7 @@ fn finish(
             .take(MAX_TITLE)
             .collect(),
         commit,
-        same_repository: head.is_some_and(|id| id > 0) && head == base,
+        same_repository,
         at: seconds(&updated_at?)?,
     })
 }
@@ -200,6 +222,7 @@ mod tests {
 
         let gitlab = |action: &str, oldrev: Value, source: i64| {
             json!({"object_attributes": {"action": action, "iid": 3, "title": "t", "oldrev": oldrev,
+                "source_branch": "yeni",
                 "source_project_id": source, "target_project_id": 14, "last_commit": {"id": sha()},
                 "updated_at": "2015-05-17 18:21:36 UTC"}})
         };
@@ -216,6 +239,36 @@ mod tests {
     fn a_fork_or_an_unknown_origin_is_not_the_same_repository() {
         for head in [json!({"id": 6}), json!(null), json!({})] {
             assert!(!parsed("pull_request", &github("opened", head)).unwrap().same_repository);
+        }
+    }
+
+    /// `services/convert/pull.go` of Gitea and Forgejo: an AGit pull request has the base
+    /// repository as its head's and `refs/pull/<n>/head` as its ref.
+    #[test]
+    fn code_that_is_on_no_branch_of_the_repository_counts_as_a_fork() {
+        let nowhere = [json!("refs/pull/7/head"), json!(""), json!(null)];
+        for action in ["opened", "synchronize", "synchronized", "reopened", "closed"] {
+            for name in &nowhere {
+                let mut body = github(action, json!({"id": 5}));
+                body["pull_request"]["head"]["ref"] = name.clone();
+                let pull = parsed("pull_request", &body).unwrap();
+                assert_eq!(pull.same_repository, action == "closed", "{action} {name}");
+            }
+            for (flow, own) in [(json!(0), true), (json!(1), false), (json!("agit"), false)] {
+                let mut body = github(action, json!({"id": 5}));
+                body["pull_request"]["flow"] = flow.clone();
+                let pull = parsed("pull_request", &body).unwrap();
+                assert_eq!(pull.same_repository, own || action == "closed", "{action} {flow}");
+            }
+        }
+        for (action, own) in [("open", false), ("reopen", false), ("merge", true)] {
+            for name in &nowhere {
+                let body = json!({"object_attributes": {"action": action, "iid": 3,
+                    "source_branch": name, "source_project_id": 14, "target_project_id": 14,
+                    "last_commit": {"id": sha()}, "updated_at": "2015-05-17 18:21:36 UTC"}});
+                let pull = parsed("Merge Request Hook", &body).unwrap();
+                assert_eq!(pull.same_repository, own, "{action} {name}");
+            }
         }
     }
 

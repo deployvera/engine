@@ -342,7 +342,9 @@ preview variables, always sealed. `engine.previews` has one row per pull request
 (the forge's clock, epoch seconds), `pushed_at` and `preview_id`, the workload made for it. A row outlives its
 preview by 90 days, so that a late event is known as one. A trigger deletes the workload with the row;
 deleting the parent cascades to both. The controller ends previews without a push for 7 days. An older binary
-lists previews as ordinary workloads and keeps serving them. 34, 35 and 37 belong to other branches.
+lists previews as ordinary workloads and keeps serving them. In the trash (version 34) a deleted workload keeps
+its switch and its preview variables; its previews are gone and come back with the next push. 37 belongs
+to another branch.
 
 ## Version 33: locks, mutes, e-mail channels, token expiry
 

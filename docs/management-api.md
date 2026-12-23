@@ -401,9 +401,9 @@ The events come to the same address with the same signature, limits and delivery
 |---|---|
 | `preview` | A build of the event's exact commit is queued for the preview. |
 | `preview_closed` | The pull request is closed or merged; its preview is deleted. |
-| `preview_fork` | The code is in another repository, or in one that no longer exists. Never built. |
+| `preview_fork` | The code is in another repository or in one that no longer exists, or on no branch (a Gitea or Forgejo pull request made with `refs/for/`). Never built. |
 | `preview_off` | The switch is off, or the workload cannot have previews. |
-| `preview_refused` | No room or no address; `reason` of the preview: `limit_workload` (3 open), `limit_total` (10 open on the engine), `node_full`, `host_taken`. The next push asks again. |
+| `preview_refused` | No room or no address; `reason` of the preview: `limit_workload` (3 open), `limit_total` (10 open on the engine), `node_full`, `host_taken` (this also ends an open preview whose new name is taken). The next push asks again. |
 | `preview_stale` | Older than what is known (the forge's `updated_at`), or about a closed or removed one. |
 
 A preview is a workload named `pull-preview-<n>`. Nobody can create such a name, and every call that would

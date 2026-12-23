@@ -36,7 +36,9 @@ rm -rf /etc/systemd/system/engine.slice /etc/systemd/system/engine.target \
   /usr/local/sbin/engine-backup-run /usr/local/libexec/engine
 systemctl daemon-reload
 docker rm -f engine-caddy engine-postgres 2>/dev/null || true
-sudo -u engine -g docker -H docker buildx rm engine-build 2>/dev/null || true
+for builder in $(sudo -u engine -g docker -H docker buildx ls 2>/dev/null | awk '/^engine-build/ { sub(/\*$/, "", $1); print $1 }'); do
+  sudo -u engine -g docker -H docker buildx rm "$builder" 2>/dev/null || true
+done
 images=$(docker image ls --format '{{.Repository}}:{{.Tag}}' 'engine/*')
 [ -z "$images" ] || docker image rm $images 2>/dev/null || true
 rm -rf /opt/engine /var/lib/engine

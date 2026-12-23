@@ -143,8 +143,8 @@ pub async fn remove(
     State(app): State<AppState>,
     Path((id, number)): Path<(String, i64)>,
 ) -> Result<StatusCode, ApiError> {
-    let client = app.pool.get().await?;
-    if previews::end(&client, &id, Some(number), "removed").await? == 0 {
+    let mut client = app.pool.get().await?;
+    if !previews::remove(&mut client, &id, number).await? {
         return Err(ApiError::not_found(format!("no preview of pull request {number}")));
     }
     Ok(StatusCode::NO_CONTENT)
@@ -286,9 +286,16 @@ async fn build(
     let hosts = vec![host_of(event.number, &parent.id, domain)];
     let spec = spec_of(&parent.spec, &app.node);
     let running = known.filter(|known| known.state == "open").and_then(|known| known.preview_id);
-    if running.is_none()
-        && let Some(reason) = no_room(app, client, &parent.id, &hosts, &spec).await?
-    {
+    // Asked for a running one too: its name changes with ENGINE_PREVIEW_DOMAIN.
+    let own = running.as_deref().unwrap_or("");
+    let mut refusal = full(ensure_hosts_free(client, own, &hosts).await, "host_taken")?;
+    if refusal.is_none() && running.is_none() {
+        refusal = no_room(app, client, &parent.id, &spec).await?;
+    }
+    if let Some(reason) = refusal {
+        if let Some(preview) = running {
+            store::delete_workload(client, &preview).await?;
+        }
         previews::save(client, &parent.id, event, "refused", Some(reason)).await?;
         return Ok(("preview_refused", None));
     }
@@ -328,12 +335,22 @@ async fn build(
     Ok(("preview", Some(release.id)))
 }
 
+/// A refusal of the API as the reason the operator sees.
+fn full(
+    checked: Result<(), ApiError>,
+    reason: &'static str,
+) -> Result<Option<&'static str>, ApiError> {
+    match checked {
+        Err(error) if error.status() == StatusCode::CONFLICT => Ok(Some(reason)),
+        checked => checked.map(|()| None),
+    }
+}
+
 /// Why there can be no further preview now; the operator sees it, and the next push asks again.
 async fn no_room(
     app: &AppState,
     client: &Client,
     parent: &str,
-    hosts: &[String],
     spec: &Spec,
 ) -> Result<Option<&'static str>, ApiError> {
     let (own, all) = previews::count_open(client, parent).await?;
@@ -342,13 +359,6 @@ async fn no_room(
     }
     if all >= MAX_OPEN {
         return Ok(Some("limit_total"));
-    }
-    let full = |checked: Result<(), ApiError>, reason| match checked {
-        Err(error) if error.status() == StatusCode::CONFLICT => Ok(Some(reason)),
-        checked => checked.map(|()| None),
-    };
-    if let Some(reason) = full(ensure_hosts_free(client, "", hosts).await, "host_taken")? {
-        return Ok(Some(reason));
     }
     let after = app.node.footprint(spec);
     full(app.node.admit(client, "", None, Footprint::default(), after).await, "node_full")
