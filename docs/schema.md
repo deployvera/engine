@@ -15,7 +15,9 @@ version are additive (new tables, new nullable or defaulted columns).
 |---|---|---|---|
 | `engine.nodes` | Desired: the servers, their private address, `draining` flag; roles, capacity and `last_seen_at` (contract 14). The `local` row is the one node of a single-server install | client / operator | scheduler |
 | `engine.workloads` | Desired: image, replicas, port, hosts, spec, `generation` | client | scheduler |
-| `engine.instances` | Observed: containers per node (state, exit code, health) | agent | client, scheduler |
+| `engine.instances` | Observed: the engine's containers on the node (state, health; `updated_at` is when either last changed; `exit_code` stays empty). Rewritten once a minute | controller | API, scheduler |
+| `engine.workload_events` | Crashes and out-of-memory kills from Docker's event stream, one row per burst with a `count`; 30 days, 200 rows per workload (contract 31) | controller | API |
+| `engine.usage_samples` | CPU and memory in 5-minute buckets per workload, and for the server (`subject` empty); 7 days (contract 31) | controller | API |
 | `engine.routes` | Routing: host to ready upstreams (`address:port`); `workload_id` is set on routes the controller wrote | controller, or a client for static setups | edge |
 | `engine.releases` | One row per deploy attempt: status, image, log, error (contract 2); `kind`, `external`, `build_stats` for shadow builds (contract 6); claim, image and idempotency columns (contract 14) | client (queues), controller (progress) | client |
 | `engine.api_tokens` | Management API tokens: SHA-256 of the token, scopes, usage, revocation (contract 3) | API | API |
@@ -282,3 +284,12 @@ the release that built the image (a Compose release keeps all of them). Settings
 at once (hosts, `edge`, `www_redirect`, `tags`, `client_ip_mode`) are left out. Releases made
 before this version have no snapshot and are not compared. Migrate before starting the new
 controller and API; older binaries ignore both columns.
+
+## Version 31: container events and usage history
+
+Two new tables, `engine.workload_events` and `engine.usage_samples` (see the table list), and the
+controller starts to fill `engine.instances`. A repeat of the same kind within 10 minutes of the
+last one raises `count` instead of adding a row. Numbers 28 to 30 belong to branches that land
+separately: `migrate` applies every version that is not recorded, in any order, so merging needs
+only the union of the `MIGRATIONS` entries (sorted) and `SCHEMA_VERSION` = the highest of them.
+The new controller also heartbeats as `sampler`. Older binaries ignore both tables.

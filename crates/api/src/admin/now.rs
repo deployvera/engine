@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 const FRESH: Duration = Duration::from_secs(4);
 const DISKS_FRESH: Duration = Duration::from_secs(60);
+const PROBLEMS_FRESH: Duration = Duration::from_secs(30);
 const COOLIFY_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_BUILDS: usize = 30;
 const NAME_CHARS: usize = 80;
@@ -22,6 +23,7 @@ const NAME_CHARS: usize = 80;
 struct Cache {
     answer: Option<(Instant, Value)>,
     disks: Option<(Instant, Vec<Value>)>,
+    problems: Option<(Instant, usize)>,
 }
 
 /// The lock is held while the answer is made: one at a time, the others find it done.
@@ -42,7 +44,13 @@ pub async fn json(State(admin): State<Admin>) -> Result<Response, Response> {
     let mut builds = engine_builds(&admin).await?;
     let coolify_down = coolify.is_none();
     builds.extend(coolify.unwrap_or_default());
+    if cache.problems.is_none_or(|(at, _)| at.elapsed() >= PROBLEMS_FRESH) {
+        let disks = cache.disks.as_ref().map_or(&[][..], |(_, disks)| disks);
+        let count = super::suan::count(&admin, disks).await?;
+        cache.problems = Some((Instant::now(), count));
+    }
     let answer = json!({
+        "problems": cache.problems.map(|(_, count)| count),
         "load": load(&proc("/proc/loadavg"), cpus),
         "memory": memory(&proc("/proc/meminfo")),
         "disks": cache.disks.as_ref().map(|(_, disks)| disks),
@@ -78,7 +86,7 @@ fn memory(text: &str) -> Value {
 }
 
 /// The root disk and Docker's own, when it has one.
-async fn disks() -> Vec<Value> {
+pub(super) async fn disks() -> Vec<Value> {
     let mut df = tokio::process::Command::new("df");
     df.args(["-kP", "/", "/var/lib/docker"]).kill_on_drop(true);
     match tokio::time::timeout(COOLIFY_TIMEOUT, df.output()).await {

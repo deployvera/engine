@@ -6,12 +6,13 @@
 //! value that comes from outside, Docker's root directory, is checked before it reaches `df`) and a
 //! timeout. Nothing here can fail the controller: what cannot be read stays empty or `unknown`.
 
-use contract::host::{DfRow, Disk, Facts, Unit};
+use contract::host::{DfRow, Disk, Facts, Unit, VolumeUse};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+const LISTED: usize = 15;
 const PRUNE_TIMEOUT: Duration = Duration::from_secs(600);
 /// Units whose state the page shows.
 const UNITS: [&str; 7] = [
@@ -116,6 +117,68 @@ pub fn parse_docker_df(text: &str) -> Vec<DfRow> {
 }
 
 /// `docker info --format '{{.ServerVersion}}|{{.DockerRootDir}}'`.
+/// "12.3MB" as Docker prints sizes (powers of 1000).
+fn parse_size(text: &str) -> u64 {
+    let split = text.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let scale = match unit.trim() {
+        "kB" => 1e3,
+        "MB" => 1e6,
+        "GB" => 1e9,
+        "TB" => 1e12,
+        _ => 1.0,
+    };
+    number.parse::<f64>().map_or(0, |n| (n * scale) as u64)
+}
+
+/// The largest volumes of `docker system df -v --format '{{json .}}'`: one object whose
+/// `Volumes` carry `Name`, `Size` and `Labels` ("a=b,c=d") as text.
+pub fn parse_volumes(text: &str) -> Vec<VolumeUse> {
+    let Ok(all) = serde_json::from_str::<serde_json::Value>(text.trim()) else { return Vec::new() };
+    let mut volumes: Vec<VolumeUse> = all["Volumes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let workload =
+                row["Labels"].as_str().unwrap_or("").split(',').find_map(|label| {
+                    label.strip_prefix(contract::LABEL_WORKLOAD)?.strip_prefix('=')
+                });
+            Some(VolumeUse {
+                name: capped(row["Name"].as_str()?, 120),
+                bytes: parse_size(row["Size"].as_str().unwrap_or("")),
+                workload: workload.map(|id| capped(id, 40)),
+            })
+        })
+        .collect();
+    volumes.sort_by_key(|v| std::cmp::Reverse(v.bytes));
+    volumes.truncate(LISTED);
+    volumes
+}
+
+/// The json-file logs under Docker's root; `None` when the directory cannot be read.
+async fn log_sizes(root: &str) -> Option<(u64, Vec<(String, u64)>)> {
+    let mut containers = tokio::fs::read_dir(format!("{root}/containers")).await.ok()?;
+    let mut all = Vec::new();
+    while let Ok(Some(container)) = containers.next_entry().await {
+        let id = container.file_name().to_string_lossy().into_owned();
+        let Ok(mut files) = tokio::fs::read_dir(container.path()).await else { continue };
+        let mut bytes = 0;
+        while let Ok(Some(file)) = files.next_entry().await {
+            if file.file_name().to_string_lossy().contains("-json.log")
+                && let Ok(meta) = file.metadata().await
+            {
+                bytes += meta.len();
+            }
+        }
+        all.push((id.chars().take(12).collect::<String>(), bytes));
+    }
+    let total = all.iter().map(|(_, bytes)| bytes).sum();
+    all.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
+    all.truncate(LISTED);
+    Some((total, all))
+}
+
 pub fn parse_docker_info(text: &str) -> (String, Option<String>) {
     let (version, root) = text.trim().split_once('|').unwrap_or((text.trim(), ""));
     let safe = !root.is_empty()
@@ -177,6 +240,15 @@ pub async fn collect() -> Facts {
         .await
         .map(|out| parse_docker_df(&out))
         .unwrap_or_default();
+    let verbose = ["system", "df", "-v", "--format", "{{json .}}"];
+    let volumes = run("docker", &verbose, COMMAND_TIMEOUT)
+        .await
+        .map(|out| parse_volumes(&out))
+        .unwrap_or_default();
+    let logs = match root.as_deref() {
+        Some(root) => log_sizes(root).await,
+        None => None,
+    };
     let mut units = Vec::new();
     for name in UNITS {
         let state = run_checked("systemctl", &["is-active", name], COMMAND_TIMEOUT, false).await;
@@ -209,6 +281,9 @@ pub async fn collect() -> Facts {
         docker_df,
         units,
         backup_age_secs: backup,
+        volumes,
+        log_bytes: logs.as_ref().map(|(total, _)| *total),
+        logs: logs.map(|(_, list)| list).unwrap_or_default(),
     }
 }
 
@@ -268,6 +343,17 @@ mod tests {
             None,
             "an odd root directory never reaches df"
         );
+    }
+
+    #[test]
+    fn volumes_are_ordered_by_size_and_know_their_workload() {
+        let text = r#"{"Images":[],"Volumes":[{"Name":"a","Size":"12kB","Labels":""},
+            {"Name":"b","Size":"1.5GB","Labels":"x=y,engine.workload=shop"}]}"#;
+        let found = parse_volumes(text);
+        assert_eq!((found[0].name.as_str(), found[0].bytes), ("b", 1_500_000_000));
+        assert_eq!(found[0].workload.as_deref(), Some("shop"));
+        assert_eq!((found[1].bytes, found[1].workload.clone()), (12_000, None));
+        assert!(parse_volumes("junk").is_empty());
     }
 
     #[tokio::test]

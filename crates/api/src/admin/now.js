@@ -30,8 +30,17 @@
     var s = Math.max(0, Math.round((Date.now() - start) / 1000));
     return s < 3600 ? Math.floor(s / 60) + ':' + ('0' + s % 60).slice(-2) : Math.floor(s / 3600) + ' sa ' + Math.floor(s % 3600 / 60) + ' dk';
   }
+  function badge(count) {
+    var link = document.querySelector('.side a[href="/suan"]');
+    if (!link) return;
+    var mark = link.querySelector('.badge');
+    if (!count) { if (mark) mark.remove(); return; }
+    if (!mark) { mark = el('b', 'badge'); link.append(mark); }
+    mark.textContent = count;
+  }
   function draw() {
     if (!last) return;
+    badge(last.problems);
     var parts = [], builds = last.builds || [];
     if (last.coolify_down) parts.push(el('p', 'nh warn', 'Coolify yanıt vermiyor'));
     else if (!builds.length) parts.push(el('p', 'nh', 'Süren derleme yok'));

@@ -100,7 +100,7 @@ pub fn actions(csrf: &str, w: &Workload) -> String {
 }
 
 /// Turkish name of a changed thing, escaped.
-fn name_of(changed: &str) -> String {
+pub(super) fn name_of(changed: &str) -> String {
     if let Some(key) = changed.strip_prefix("env:") {
         return format!("<span class=\"mono\">{}</span>", esc(key));
     }

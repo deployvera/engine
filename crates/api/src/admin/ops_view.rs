@@ -28,6 +28,7 @@ pub enum Tab {
     Backups,
     Service,
     Logs,
+    History,
 }
 
 impl Tab {
@@ -78,7 +79,14 @@ pub(super) fn form(csrf: &str, action: &str, inner: &str) -> String {
 }
 
 /// Everything above the content of a tab: where it is, its state, the buttons, the tabs.
-fn shell(csrf: &str, can: Can, w: &Workload, tab: Tab, notes: &str, content: &str) -> String {
+pub(super) fn shell(
+    csrf: &str,
+    can: Can,
+    w: &Workload,
+    tab: Tab,
+    notes: &str,
+    content: &str,
+) -> String {
     let id = esc(&w.id);
     let mut out =
         crumbs(&[(Some("/projects".to_owned()), "Projeler".to_owned()), (None, w.id.clone())]);
@@ -112,6 +120,7 @@ fn shell(csrf: &str, can: Can, w: &Workload, tab: Tab, notes: &str, content: &st
         (at("general"), "Ayarlar", tab.is_setting()),
         (at("deployments"), "Yayınlar", tab == Tab::Deployments),
         (format!("/workloads/{}/logs", w.id), "Çalışma kaydı", tab == Tab::Logs),
+        (format!("/workloads/{}/events", w.id), "Geçmiş", tab == Tab::History),
     ];
     if w.spec.compose_text().is_some() {
         top.insert(1, (at("service"), "Servis", tab == Tab::Service));
@@ -562,7 +571,7 @@ pub fn workload_page(
         Tab::Danger => danger(csrf, can, w),
         Tab::Deployments => deployments(csrf, can, w, releases, commits, now),
         Tab::Tasks | Tab::Backups | Tab::Service => section.to_owned(),
-        Tab::General | Tab::Logs => general(can, w) + section,
+        Tab::General | Tab::Logs | Tab::History => general(can, w) + section,
     };
     let banner = publish::banner(csrf, can, w, releases, notes, now);
     shell(csrf, can, w, tab, &banner, &content)

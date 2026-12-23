@@ -24,10 +24,12 @@ mod coolify_view;
 mod copy;
 mod customers;
 mod databases;
+mod disk;
 mod domains;
 mod dotenv;
 mod explain;
 mod geomap;
+mod history;
 mod host;
 mod host_routes;
 mod import;
@@ -50,6 +52,7 @@ mod server;
 mod services;
 mod session;
 mod settings_routes;
+mod suan;
 mod tasks_view;
 mod throttle;
 mod tokens_view;
@@ -355,6 +358,9 @@ pub fn router(
     let signed_in = Router::new()
         .route("/", get(canvas_page))
         .route("/status", get(index))
+        .route("/suan", get(suan::page))
+        .route("/events", get(history::all))
+        .route("/workloads/{id}/events", get(history::workload))
         .route("/audit", get(audit_view::page))
         .route("/tokens", get(tokens_view::page))
         .route("/tokens/{id}/revoke", post(tokens_view::revoke))
@@ -704,7 +710,7 @@ async fn login(
         "{COOKIE_NAME}={id}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
         SESSION_LIFETIME.as_secs()
     );
-    ([(SET_COOKIE, cookie)], Redirect::to("/projects")).into_response()
+    ([(SET_COOKIE, cookie)], Redirect::to("/suan")).into_response()
 }
 
 async fn logout(State(admin): State<Admin>, Extension(me): Extension<Signed>) -> Response {

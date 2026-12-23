@@ -51,6 +51,8 @@ const NAV: [(&str, &[Entry]); 3] = [
     (
         "Genel",
         &[
+            ("suan", "/suan", "pulse", "Şu an"),
+            ("events", "/events", "bell", "Olaylar"),
             ("projects", "/projects", "projects", "Projeler"),
             ("workloads", "/workloads", "list", "Tüm kaynaklar"),
             ("customers", "/customers", "users", "Müşteriler"),

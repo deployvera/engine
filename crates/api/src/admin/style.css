@@ -311,3 +311,12 @@ button,.btn{min-height:40px}
 .c0{--k:#7aa2f7}.c1{--k:#c6f35c}.c2{--k:#f5b942}.c3{--k:#bb9af7}.c4{--k:#4fd6be}.c5{--k:#ff9e64}
 .find select,.lb-nav select{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line2);border-radius:8px;padding:6px 10px}
 .ops-form.wide{max-width:900px}textarea.code{font:12px/1.5 var(--mono)}
+/* d6suan */
+.side nav a .badge{margin-left:auto;min-width:20px;padding:0 6px;border-radius:10px;background:var(--bad);color:var(--bg);font-size:11px;font-weight:600;text-align:center}
+.suan li{gap:12px;border-left:3px solid var(--warn);padding-left:10px}.suan li.bad{border-left-color:var(--bad)}
+.suan small{display:block;color:var(--mute)}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
+.chart{margin:0}.chart figcaption{display:flex;justify-content:space-between;gap:8px;font-size:12px;color:var(--mute)}
+.chart svg{display:block;width:100%;height:72px;margin-top:4px;border-bottom:1px solid var(--line2)}
+.chart polyline{fill:none;stroke:var(--ok);stroke-width:1.5;vector-effect:non-scaling-stroke}
+.chart line{stroke:var(--warn);stroke-width:1;stroke-dasharray:4 4;vector-effect:non-scaling-stroke}

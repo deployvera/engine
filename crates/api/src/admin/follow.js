@@ -4,7 +4,11 @@
   // Once: a swapped part carries this script's tag again.
   if (window.following || !document.querySelector('[data-busy]')) return;
   window.following = true;
-  function again() { setTimeout(tick, 4000); }
+  // A page that always watches says how often (data-every, ms).
+  function again() {
+    var busy = document.querySelector('[data-busy]');
+    setTimeout(tick, (busy && +busy.dataset.every) || 4000);
+  }
   function tick() {
     // An open dialog is left alone.
     var open = false;

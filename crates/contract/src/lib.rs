@@ -8,6 +8,7 @@ pub mod backups;
 pub mod bind;
 pub mod copy;
 pub mod cron;
+pub mod events;
 pub mod files;
 pub mod host;
 pub mod model;
@@ -25,7 +26,7 @@ use tokio_postgres::{Client, Error};
 
 /// Schema version this build of the engine expects. Newer schemas are accepted: within one
 /// contract version changes are additive.
-pub const SCHEMA_VERSION: i32 = 27;
+pub const SCHEMA_VERSION: i32 = 31;
 
 /// Channel that fires on every change of `engine.routes`.
 pub const ROUTES_CHANNEL: &str = "engine_routes";
@@ -70,6 +71,8 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (25, include_str!("../schema/0025_service_files.sql")),
     (26, include_str!("../schema/0026_admin_sessions.sql")),
     (27, include_str!("../schema/0027_release_snapshot.sql")),
+    // 28 to 30 belong to branches that land separately; `migrate` applies them when they do.
+    (31, include_str!("../schema/0031_events_usage.sql")),
 ];
 
 /// Arbitrary constant: serializes concurrent `migrate` calls.

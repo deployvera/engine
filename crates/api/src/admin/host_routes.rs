@@ -226,7 +226,9 @@ pub async fn server_page(
 ) -> Result<Response, Response> {
     let (snapshot, _) = current(&admin).await?;
     let age = host::facts_age(snapshot.facts.as_ref());
-    let body = super::server::page(snapshot.facts.as_ref(), age, &me.csrf);
+    let names = super::disk::names(&admin, &snapshot.containers).await;
+    let mut body = super::server::page(snapshot.facts.as_ref(), age, &me.csrf, &names);
+    body.push_str(&super::history::server_charts(&admin).await?);
     Ok(page(&me, "server", "Sunucu", &body))
 }
 
