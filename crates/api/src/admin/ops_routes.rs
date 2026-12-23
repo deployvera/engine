@@ -5,6 +5,7 @@
 //! calls the same internal function the `/v1` endpoint calls, so validation lives in one place.
 //! Nothing here runs by itself: every action starts with an operator's click.
 
+use super::dotenv;
 use super::ops::{self, Action, Confirm};
 use super::ops_view::{self, Can};
 use super::runlog::{self, RunQuery};
@@ -322,6 +323,47 @@ pub async fn env_set(
         let value = form.value.replace("\r\n", "\n");
         releases::env_set_one(&admin.app, &id, key.clone(), value, scope).await?;
         Ok::<_, ApiError>("env_set")
+    }
+    .await;
+    finish(&admin, &me, &id, &path, outcome).await
+}
+
+/// `POST /workloads/{id}/env/bulk`: the `.env` text in `value` adds or replaces its variables and
+/// keeps the others. A replaced one keeps its scope. Errors never carry the text.
+pub async fn env_bulk(
+    State(admin): State<Admin>,
+    Extension(me): Extension<Signed>,
+    Path(id): Path<String>,
+    Form(form): Form<EnvForm>,
+) -> Response {
+    if !valid_workload_id(&id) {
+        return not_found(&me);
+    }
+    let path = format!("/workloads/{id}/env/bulk");
+    if let Err(response) = gate(&admin, &me, &id, Scope::Write, Confirm::NotNeeded, &path).await {
+        return response;
+    }
+    let outcome = async {
+        let parsed = dotenv::parse(&form.value).map_err(ApiError::bad_request)?;
+        if parsed.is_empty() {
+            return Err(ApiError::bad_request("metinde değişken yok"));
+        }
+        let client = admin.app.pool.get().await?;
+        let known = store::env_entries(&client, &id).await?;
+        drop(client);
+        let mut set = serde_json::Map::new();
+        for (key, (line, value)) in parsed {
+            let scope = known.iter().find(|(name, _)| *name == key);
+            let scope = scope.map_or(EnvScope::Runtime, |(_, scope)| *scope);
+            if let Err(error) = releases::checked(key.clone(), value.clone(), scope) {
+                let why = format!("{line}. satır ({key}): {}", error.detail());
+                return Err(ApiError::bad_request(why));
+            }
+            set.insert(key, json!({ "value": value, "scope": scope.as_str() }));
+        }
+        let body = Json(typed(json!({ "set": set }))?);
+        let _ = releases::env_change(State(admin.app.clone()), Path(id.clone()), body).await?;
+        Ok("env_bulk")
     }
     .await;
     finish(&admin, &me, &id, &path, outcome).await

@@ -885,3 +885,128 @@ async fn volumes_are_backed_up_and_restored_through_the_api_and_the_page() {
         env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
     }
 }
+
+#[tokio::test]
+async fn a_workload_page_lists_its_own_containers_and_search_finds_it() {
+    let Some(env) = setup("127.0.0.52").await else { return };
+    let id = format!("c{:x}", nonce());
+    let host = format!("{id}.example.com");
+    env.make(&id, json!({"hosts": [host]})).await;
+    let (_, cookie, _) = env.session("cont", json!(["read"])).await;
+    let container = |hex: &str, name: String, network: String| contract::host::Container {
+        id: hex.into(),
+        name,
+        image: "app:1".into(),
+        kind: contract::host::Kind::Engine,
+        resource_uuid: None,
+        networks: vec![network],
+        ports: vec![],
+        state: "running".into(),
+        health: Some("healthy".into()),
+        restarts: 7,
+        status: "Up 3 days (healthy)".into(),
+        started_at: None,
+        cpu_percent: Some(1.5),
+        mem_bytes: Some(100 << 20),
+        mem_limit: Some(512 << 20),
+        uses: vec![],
+    };
+    let engine = || "engine".to_owned();
+    let snapshot = contract::host::Snapshot {
+        containers: vec![
+            container("111111111111", format!("engine-{id}-r12"), engine()),
+            container("222222222222", format!("dv-{id}-web-1"), format!("dv-{id}_default")),
+            // Neighbours whose names only start like this one.
+            container("333333333333", format!("engine-{id}-r1-r2"), engine()),
+            container("444444444444", format!("dv-{id}-b-web-1"), format!("dv-{id}-b_default")),
+        ],
+        facts: None,
+        detail_age_secs: None,
+    };
+    contract::host::snapshot_put(&env.db, &snapshot).await.unwrap();
+    let (_, page) = seen(env.ui.get(&format!("/workloads/{id}"), &cookie).await).await;
+    for shown in ["/host/c/111111111111", "/host/c/222222222222", "100 MB / sınır 512 MB"] {
+        assert!(page.contains(shown), "{shown}");
+    }
+    assert!(page.contains("<dd>7</dd>") && page.contains("Up 3 days (healthy)"));
+    assert!(!page.contains("333333333333") && !page.contains("444444444444"));
+    for q in [id.as_str(), host.as_str()] {
+        let (_, found) = seen(env.ui.get(&format!("/search?q={q}"), &cookie).await).await;
+        assert!(found.contains(&format!("href=\"/workloads/{id}\"")), "{q}");
+    }
+    env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
+}
+
+#[tokio::test]
+async fn a_pasted_env_file_adds_and_replaces_and_keeps_the_rest_without_echoing_values() {
+    let Some(env) = setup("127.0.0.53").await else { return };
+    let id = format!("b{:x}", nonce());
+    env.make(&id, json!({})).await;
+    let (name, cookie, csrf) = env.session("bulk", json!(["read", "write"])).await;
+    let set = format!("/workloads/{id}/env/set");
+    for (key, scope) in [("KEPT", "runtime"), ("REPLACED", "build")] {
+        let fields = [("key", key), ("value", "old"), ("scope", scope)];
+        env.ui.post(&set, &cookie, Some(&csrf), &fields).await;
+    }
+    let path = format!("/workloads/{id}/env/bulk");
+    // Larger than the common form limit.
+    let long = "x".repeat(6000);
+    let text = format!("# c\r\nexport REPLACED={SECRET}\r\nADDED=\"a=b #c\"\r\nLONG={long}\r\n");
+    let done = env.ui.post(&path, &cookie, Some(&csrf), &[("value", &text)]).await;
+    assert_eq!(location(&done), format!("/workloads/{id}?done=env_bulk"));
+    let rows = env
+        .db
+        .query(
+            "SELECT key, value, scope FROM engine.workload_env WHERE workload_id = $1 ORDER BY key",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    let stored: Vec<(String, String, String)> =
+        rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect();
+    let row = |k: &str, v: &str, s: &str| (k.to_owned(), v.to_owned(), s.to_owned());
+    assert_eq!(
+        stored,
+        [
+            row("ADDED", "a=b #c", "runtime"),
+            row("KEPT", "old", "runtime"),
+            row("LONG", &long, "runtime"),
+            row("REPLACED", SECRET, "build"),
+        ]
+    );
+    assert_eq!(env.audit(&name, &path, 303).await, 1);
+    // One bad line: nothing changes, and neither the answer nor the audit repeats a value.
+    for bad in [format!("NEW={SECRET}\n{SECRET}"), format!("NEW=1\nPATH=\"{SECRET}\"x")] {
+        let (status, body) =
+            seen(env.ui.post(&path, &cookie, Some(&csrf), &[("value", &bad)]).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("2. satır") && !body.contains(SECRET), "{body}");
+    }
+    let (_, listed) = env.call("GET", &format!("/v1/workloads/{id}/env"), None).await;
+    assert_eq!(listed["keys"], json!(["ADDED", "KEPT", "LONG", "REPLACED"]));
+    let (_, page) =
+        seen(env.ui.get(&format!("/workloads/{id}?tab=environment"), &cookie).await).await;
+    assert!(page.contains("/env/bulk") && !page.contains(SECRET));
+    // A read session is refused.
+    let (_, reader, token) = env.session("bulkread", json!(["read"])).await;
+    let refused = env.ui.post(&path, &reader, Some(&token), &[("value", "NEW=1")]).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
+}
+
+#[tokio::test]
+async fn the_audit_page_is_for_admins_and_filters() {
+    let Some(env) = setup("127.0.0.54").await else { return };
+    let id = format!("a{:x}", nonce());
+    env.make(&id, json!({})).await;
+    let (_, writer, _) = env.session("audw", json!(["read", "write"])).await;
+    assert_eq!(env.ui.get("/audit", &writer).await.status(), StatusCode::FORBIDDEN);
+    env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
+    let (_, admin, _) = env.session("auda", json!(["admin"])).await;
+    let (status, page) = seen(env.ui.get(&format!("/audit?q={id}"), &admin).await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains(&format!("/v1/workloads/{id}</td>")) && page.contains("DELETE"));
+    assert!(!page.contains("/v1/tokens</td>"), "the filter narrows");
+    let (_, none) = seen(env.ui.get("/audit?q=no-such-row%25", &admin).await).await;
+    assert!(none.contains("Kayıt yok"));
+}

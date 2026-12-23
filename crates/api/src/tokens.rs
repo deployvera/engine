@@ -137,6 +137,32 @@ pub struct AuditQuery {
     workload: Option<String>,
 }
 
+/// Audit rows, newest first: `id, at, actor, method, path, status, workload_id`. `before` pages
+/// back by id, `text` is looked for in who, method, path and result.
+pub(crate) async fn audit_rows(
+    client: &tokio_postgres::Client,
+    workload: Option<&str>,
+    before: Option<i64>,
+    text: Option<&str>,
+    limit: i64,
+) -> Result<Vec<tokio_postgres::Row>, tokio_postgres::Error> {
+    client
+        .query(
+            &format!(
+                "SELECT id, to_char(at AT TIME ZONE 'UTC', {TIME}), actor, method, path, status,
+                        workload_id
+                 FROM engine.audit_log
+                 WHERE ($1::text IS NULL OR workload_id = $1)
+                   AND ($2::bigint IS NULL OR id < $2)
+                   AND ($3::text IS NULL OR position(lower($3) IN
+                        lower(concat_ws(' ', actor, method, path, status))) > 0)
+                 ORDER BY id DESC LIMIT $4"
+            ),
+            &[&workload, &before, &text, &limit],
+        )
+        .await
+}
+
 /// Newest first.
 pub async fn audit(
     State(app): State<AppState>,
@@ -144,18 +170,7 @@ pub async fn audit(
 ) -> Result<Json<Value>, ApiError> {
     let client = app.pool.get().await?;
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    let rows = client
-        .query(
-            &format!(
-                "SELECT id, to_char(at AT TIME ZONE 'UTC', {TIME}), actor, method, path, status,
-                        workload_id
-                 FROM engine.audit_log
-                 WHERE ($1::text IS NULL OR workload_id = $1)
-                 ORDER BY id DESC LIMIT $2"
-            ),
-            &[&query.workload, &limit],
-        )
-        .await?;
+    let rows = audit_rows(&client, query.workload.as_deref(), None, None, limit).await?;
     let entries: Vec<Value> = rows
         .iter()
         .map(|row| {

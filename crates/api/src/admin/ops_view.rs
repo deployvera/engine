@@ -5,7 +5,8 @@
 
 use super::pages::{self, csrf_field, esc};
 use super::ui::{card, crumbs, dialog, dot, empty, facts, icon, links};
-use super::{appinfo, customers, inventory, ops};
+use super::{appinfo, customers, host, inventory, ops};
+use contract::host::Snapshot;
 use contract::model::{EnvScope, Release, Source, Workload, WwwRedirect};
 use std::fmt::Write;
 
@@ -41,7 +42,7 @@ impl Tab {
             (None, Some("service_created" | "service_saved" | "file_saved" | "file_removed")) => {
                 Tab::Service
             }
-            (None, Some("env_set" | "env_removed")) => Tab::Environment,
+            (None, Some("env_set" | "env_removed" | "env_bulk")) => Tab::Environment,
             (None, Some("deploy" | "restart" | "rollback")) => Tab::Deployments,
             (None, Some(code)) if code.starts_with("task_") => Tab::Tasks,
             (None, Some(code)) if code.starts_with("backup_") => Tab::Backups,
@@ -264,6 +265,25 @@ fn general(can: Can, w: &Workload) -> String {
     out
 }
 
+/// The workload's containers as the last host snapshot saw them.
+pub fn containers(w: &Workload, snapshot: &Snapshot, age: Option<f64>) -> String {
+    let found = host::of_workload(&snapshot.containers, &w.id);
+    let mut out = format!("<p class=\"hint\">{}</p>", host::age_line(age));
+    if found.is_empty() {
+        out.push_str(&empty("Anlık görüntüde bu uygulamanın konteyneri yok."));
+    }
+    for c in found {
+        let _ = write!(
+            out,
+            "<h3><a class=\"mono\" href=\"/host/c/{}\">{}</a></h3>{}",
+            esc(&c.id),
+            esc(&c.name),
+            host::container_facts(c)
+        );
+    }
+    card("Konteynerler", "", &out)
+}
+
 pub(super) fn scope_word(scope: EnvScope) -> &'static str {
     match scope.as_str() {
         "build" => "derleme",
@@ -298,6 +318,17 @@ fn env_form(csrf: &str, id: &str, known: Option<(&str, EnvScope)>) -> String {
     form(csrf, &format!("/workloads/{}/env/set", esc(id)), &inner)
 }
 
+fn bulk_form(csrf: &str, id: &str) -> String {
+    let inner = "<label>.env metni (en çok 64 KB)<textarea class=\"secret\" name=\"value\" rows=\"10\" \
+         required autocomplete=\"off\" spellcheck=\"false\"></textarea></label>\
+         <button class=\"primary\">Kaydet</button>";
+    format!(
+        "<p>Her satır AD=değer. Yazılan adlar eklenir veya değişir, diğerleri kalır. Tırnaksız \
+         değerde boşluktan sonra gelen # yorum sayılır.</p>{}",
+        form(csrf, &format!("/workloads/{}/env/bulk", esc(id)), inner)
+    )
+}
+
 fn environment(csrf: &str, can: Can, w: &Workload, env: &[(String, EnvScope)]) -> String {
     let editable = can.write && !ops::is_automation(&w.id);
     let mut out = String::new();
@@ -312,7 +343,9 @@ fn environment(csrf: &str, can: Can, w: &Workload, env: &[(String, EnvScope)]) -
                 env_form(csrf, &w.id, None)
             ),
         );
-        let _ = write!(out, "<div class=\"acts\">{add}</div>");
+        let paste =
+            dialog("env-bulk", "", "Toplu yapıştır", "Toplu yapıştır", &bulk_form(csrf, &w.id));
+        let _ = write!(out, "<div class=\"acts\">{add}{paste}</div>");
     }
     if env.is_empty() {
         out.push_str(&empty("Bu uygulamada ortam değişkeni yok."));
@@ -479,7 +512,7 @@ pub fn workload_page(
         Tab::Danger => danger(csrf, can, w),
         Tab::Deployments => deployments(csrf, can, w, releases, now),
         Tab::Tasks | Tab::Backups | Tab::Service => section.to_owned(),
-        Tab::General | Tab::Logs => general(can, w),
+        Tab::General | Tab::Logs => general(can, w) + section,
     };
     shell(csrf, can, w, tab, &content)
 }

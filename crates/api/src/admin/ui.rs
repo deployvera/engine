@@ -64,6 +64,7 @@ const NAV: [(&str, &[Entry]); 3] = [
             ("host", "/host", "box", "Konteynerler"),
             ("access", "/access", "globe", "Erişim"),
             ("status", "/status", "pulse", "Motor durumu"),
+            ("audit", "/audit", "check", "Kayıt defteri"),
             ("notifications", "/settings/notifications", "bell", "Bildirimler"),
             ("shared", "/settings/shared", "lock", "Ortak değişkenler"),
         ],

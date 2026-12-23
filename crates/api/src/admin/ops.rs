@@ -123,6 +123,9 @@ pub fn notice(code: &str) -> Option<&'static str> {
         "env_set" => {
             "Değişken kaydedildi. Bir sonraki yayında veya yeniden başlatmada geçerli olur."
         }
+        "env_bulk" => {
+            "Değişkenler kaydedildi. Bir sonraki yayında veya yeniden başlatmada geçerli olur."
+        }
         "env_removed" => {
             "Değişken silindi. Bir sonraki yayında veya yeniden başlatmada geçerli olur."
         }

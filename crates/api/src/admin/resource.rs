@@ -7,7 +7,7 @@
 use super::appinfo;
 use super::control::{self, Access, Outcome};
 use super::coolify::{Data, Item};
-use super::host::{action_form, age_line, megabytes, protected, state_look, usage};
+use super::host::{action_form, age_line, container_facts, megabytes, protected, usage};
 use super::host_routes::{RELOAD_WHILE_LOADING, coolify_data, coolify_notes, current};
 use super::inventory::domains_of;
 use super::inventory_routes::{now, resource_uuids};
@@ -584,13 +584,7 @@ fn container_list(out: &mut String, view: &View, containers: &[&Container]) {
     let platform = view.access != Access::Off
         && view.data.applications.iter().any(|a| a.get("uuid").is_some_and(|u| u == view.uuid));
     for c in containers {
-        let (class, label) = state_look(c);
-        let mut html = facts(&[
-            ("Durum", dot(class, &label)),
-            ("Kullanım", esc(&usage(c))),
-            ("İmaj", format!("<span class=\"mono\">{}</span>", esc(&c.image))),
-            ("Docker", esc(&c.status)),
-        ]);
+        let mut html = container_facts(c);
         if containers.len() > 1 && !platform {
             html.push_str(&actions(c, view.csrf, view.protected));
         }

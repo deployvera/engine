@@ -14,6 +14,7 @@
 mod access;
 mod app_logs;
 mod appinfo;
+mod audit_view;
 mod backups_routes;
 mod backups_view;
 mod canvas;
@@ -22,6 +23,7 @@ mod coolify;
 mod coolify_view;
 mod copy;
 mod customers;
+mod dotenv;
 mod geomap;
 mod host;
 mod host_routes;
@@ -81,6 +83,8 @@ const CLEAR_COOKIE: &str = "engine_admin=; HttpOnly; SameSite=Strict; Path=/; Ma
 const FORM_LIMIT: usize = 4096;
 /// A task's command (up to 2048 bytes) grows when it is urlencoded.
 const TASK_FORM_LIMIT: usize = 8 * 1024;
+/// A pasted `.env` file.
+const BULK_ENV_LIMIT: usize = 64 * 1024;
 /// The settings form holds five commands of that size.
 const WORKLOAD_FORM_LIMIT: usize = 48 * 1024;
 
@@ -340,6 +344,7 @@ pub fn router(
     let signed_in = Router::new()
         .route("/", get(canvas_page))
         .route("/status", get(index))
+        .route("/audit", get(audit_view::page))
         .route("/static/canvas.js", get(canvas_js))
         .route("/static/topology.js", get(topology_js))
         .route("/static/topology-layout.js", get(topology_layout_js))
@@ -404,6 +409,10 @@ pub fn router(
         .route("/workloads/{id}/backups/{verb}", post(backups_routes::verb))
         .route("/workloads/{id}/backups/{backup}/restore", post(backups_routes::restore))
         .route("/workloads/{id}/env/set", post(ops_routes::env_set))
+        .route(
+            "/workloads/{id}/env/bulk",
+            post(ops_routes::env_bulk).layer(DefaultBodyLimit::max(BULK_ENV_LIMIT)),
+        )
         .route("/workloads/{id}/env/remove", post(ops_routes::env_remove))
         .route("/workloads/{id}/env/shared/{verb}", post(settings_routes::attach))
         .route(
@@ -559,6 +568,8 @@ async fn require_csrf(request: Request, next: Next) -> Response {
         services::SERVICE_FORM_LIMIT
     } else if path.starts_with("/workloads/") && path.ends_with("/tasks") {
         TASK_FORM_LIMIT
+    } else if path.starts_with("/workloads/") && path.ends_with("/env/bulk") {
+        BULK_ENV_LIMIT
     } else {
         FORM_LIMIT
     };
@@ -818,6 +829,10 @@ async fn workload(
         let sets = contract::shared::list(&client).await.map_err(failed)?;
         let admin_scope = me.actor.allows(Scope::Admin) && !ops::is_automation(&found.id);
         section = settings_routes::inherited(&me.csrf, admin_scope, &id, &env, &sets);
+    }
+    if tab == ops_view::Tab::General {
+        let (snapshot, age) = host_routes::current(&admin).await?;
+        section = ops_view::containers(&found, &snapshot, age);
     }
     let notice = done.done.as_deref().and_then(ops::notice);
     let mut body = notice

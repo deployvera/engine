@@ -132,11 +132,13 @@ the JSON those functions take and refuse what is not even a number.
 | Where | What it does | Scope |
 |---|---|---|
 | `/workloads/new` | Create form: id, git URL + branch/tag/commit or image, build strategy, static site (publish directory, SPA), port, hosts, replicas (0 or 1). `POST /v1/workloads`. | `write` |
+| `/workloads/{id}` (tab "Genel") | Besides the settings, a "Konteynerler" card: the workload's containers in the host snapshot (state, health, restarts, cpu, memory and limit, Docker's status text, link to `/host/c/{id}`) with the snapshot's age. Matched on whole names: `engine-<id>-r<release>`, or for Compose the project network `dv-<id>_default`; a Compose service with its own `network_mode` is not listed. | `read` |
 | `/workloads/{id}/edit` | Edit form, prefilled: source, strategy, static site, port, hosts. Sends only the fields that differ (`PATCH`); the rest of the spec is kept. Replicas are the start/stop buttons. A source URL shown without credentials is not re-sent unless changed. | `write` |
 | Deploy (optional ref) / Restart / Start | `lifecycle::deploy`, `restart`, `start`. | `deploy` |
 | Stop / Roll back (pick a release) | `lifecycle::stop`, `rollback`; **type the workload id**. | `deploy` |
 | Delete | `workloads::remove`; **type the workload id**. | `write` |
-| Environment | Names and scopes are listed, **values are never rendered**. "Save variable" adds or replaces one (write-only password input), "Remove variable" drops one (**type the id**). Both read the stored variables inside the handler, change one, and call `env_replace`, so the others are kept; values live only in that request's memory. | `write` |
+| Environment | Names and scopes are listed, **values are never rendered**. "Save variable" adds or replaces one (write-only password input), "Remove variable" drops one (**type the id**). Both read the stored variables inside the handler, change one, and call `env_replace`, so the others are kept; values live only in that request's memory. "Toplu yapıştır" (`/workloads/{id}/env/bulk`, at most 64 KB) takes `.env` text and adds or replaces those variables with one `env_change`: a replaced one keeps its scope, a new one is `runtime`, an empty value is refused, and an error names only the line and the variable. | `write` |
+| `/audit` ("Kayıt defteri") | `engine.audit_log` newest first (the query behind `GET /v1/audit`): time (UTC), who, method, path, result; 100 per page with a link to older rows; a text filter. Read only. | `admin` |
 | Scheduled tasks (workload page) | List with cron, command, timeout and state; a form that creates or replaces a task by name (a replaced one stays enabled or disabled); enable, disable, remove (**type the workload id**); the last 10 runs with exit code and output. Not shown for Compose workloads. The post-deploy command is shown with the workload's details and set through the API. | `write` |
 | Run now | Queues one run of a task. | `deploy` |
 | Backups (page of a managed database, or of a single-container workload with volumes) | The schedule, "back up now", the list with state, size, duration and error, and the restores. Restoring into a new database, or into a stopped workload's empty volumes, and moving an application's link **need the source's id typed**. For volumes the tab says that a copy of a running application is not one moment in time. Problems also show on `/status` and `/verify`. | `write` |
@@ -576,7 +578,7 @@ running, apps, dbs, domains, requests 24 h; search and sorting by query string).
 Host cards of its containers and its Coolify resources with domains as links (`https://`, new tab,
 `rel="noopener noreferrer"`; anything that is not a plain domain or an http(s) URL stays text), repository,
 status, last deployment and traffic 24 h / 7 d. **Search**: the top-bar box (`/search?q=`) finds customers,
-domains, Coolify resources and containers; the Host search also matches domains and the Coolify name (joined
+domains, engine workloads (id, host, tag; customer for an imported `cf-` one), Coolify resources and containers; the Host search also matches domains and the Coolify name (joined
 by the container's resource uuid), and Host cards show the Coolify name as the title with the container name as
 the small line and the first domain underneath.
 

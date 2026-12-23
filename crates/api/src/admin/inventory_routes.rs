@@ -285,9 +285,15 @@ pub async fn search(
     Extension(me): Extension<Signed>,
     Query(query): Query<SearchQuery>,
 ) -> Result<Response, Response> {
-    let j = join(&admin).await?;
+    let mut j = join(&admin).await?;
+    let client = admin.app.pool.get().await.map_err(failed)?;
+    let list = store::list_workloads(&client).await.map_err(failed)?;
+    drop(client);
+    let imported: Vec<String> =
+        list.iter().filter_map(|w| w.id.strip_prefix("cf-").map(str::to_owned)).collect();
+    j.owners.extend(admin.owners.resolve(&imported).await.owners);
     let q = bare(query.q);
-    let rows = inventory::rows(&[], j.data.as_deref(), &j.owners, None);
+    let rows = inventory::rows(&list, j.data.as_deref(), &j.owners, None);
     let all = super::customers::collect(&j.snapshot, &j.owners);
     let apps = super::customers::directory(j.data.as_deref());
     let mut body = loading_body(&j.notes, j.loading);
