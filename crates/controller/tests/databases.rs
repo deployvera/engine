@@ -776,6 +776,10 @@ async fn round_trip(
         assert_eq!(contents(database, &again), before);
     }
     // Cut off during the restore, and back on its networks afterwards.
+    // Its name leads to the link network only: on the engine's own nobody reaches it.
+    let names = "{{json (index .NetworkSettings.Networks \"engine\").DNSNames}}";
+    let names = docker(&["inspect", "-f", names, &again]);
+    assert!(!names.contains(&format!("\"{old}\"")), "{names}");
     let reachable = format!("nc -z -w 2 {old} {port}");
     eventually("the app to reach the restored database", 60, || async {
         succeeds(&app_container, &reachable).then_some(())

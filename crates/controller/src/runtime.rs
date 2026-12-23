@@ -1364,7 +1364,9 @@ impl Runtime for DockerRuntime {
         let request = NetworkConnectRequest {
             container: container.into(),
             endpoint_config: Some(EndpointSettings {
-                aliases: Some(vec![alias.to_owned()]),
+                // Not on the engine's own network: containers cannot reach each other there, and
+                // an application would get that address for the name of its database.
+                aliases: (network != NETWORK).then(|| vec![alias.to_owned()]),
                 ..Default::default()
             }),
         };
