@@ -138,6 +138,13 @@ fn needs_convergence(
     !leftovers(workload, instances).is_empty() || !routes_match(workload, &upstreams, routes)
 }
 
+/// The workloads one of whose containers a job is removing as an orphan: a deleted workload that
+/// was brought back at once waits for that job, or both would remove the same container.
+pub fn being_removed(instances: &[Instance], busy: &HashSet<String>) -> Vec<String> {
+    let leaving = instances.iter().filter(|instance| busy.contains(&instance.id));
+    leaving.map(|instance| instance.workload.clone()).collect()
+}
+
 /// `pending` holds the workloads with a queued or built release; `in_flight` those a job is
 /// already working on (they are skipped).
 pub fn plan(
@@ -266,6 +273,13 @@ mod tests {
         );
         assert_eq!(found, [Action::Converge("app".into())]);
         assert!(actions(&[stopped], &[], &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn a_workload_waits_while_its_old_container_is_being_removed() {
+        let all = [instance("back", 1, true, 40_001), instance("other", 1, true, 40_002)];
+        let busy = HashSet::from([all[0].id.clone()]);
+        assert_eq!(being_removed(&all, &busy), ["back"]);
     }
 
     #[test]

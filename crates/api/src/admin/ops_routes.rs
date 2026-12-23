@@ -10,6 +10,7 @@ use super::ops::{self, Action, Confirm};
 use super::ops_view::{self, Can};
 use super::publish;
 use super::runlog::{self, RunQuery};
+use super::trash;
 use super::workload_form::{self, WorkloadForm};
 use super::{Admin, Signed, failed, not_found, page, pages};
 use crate::access::{Scope, record};
@@ -93,6 +94,9 @@ pub(super) fn typed<T: DeserializeOwned>(value: Value) -> Result<T, ApiError> {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct ActionForm {
+    /// The deploy's idempotency key; only the bulk actions set it.
+    #[serde(skip)]
+    client_request_id: Option<String>,
     confirm: String,
     git_ref: String,
     release: String,
@@ -100,6 +104,12 @@ pub struct ActionForm {
     same_as: String,
     /// Not empty: build without the cache.
     no_cache: String,
+}
+
+impl ActionForm {
+    pub(super) fn keyed(client_request_id: Option<String>) -> Self {
+        Self { client_request_id, ..Self::default() }
+    }
 }
 
 /// The commit of the release `which` (a number, or `live`) of a git workload; `None` where
@@ -121,7 +131,7 @@ async fn same_commit(admin: &Admin, id: &str, which: &str) -> Result<Option<Stri
     })
 }
 
-async fn run(
+pub(super) async fn run(
     admin: &Admin,
     me: &Signed,
     id: &str,
@@ -140,6 +150,9 @@ async fn run(
             let mut body = json!({ "no_cache": !form.no_cache.is_empty() });
             if !git_ref.is_empty() {
                 body["ref"] = git_ref.into();
+            }
+            if let Some(key) = &form.client_request_id {
+                body["client_request_id"] = key.as_str().into();
             }
             let body = Some(Json(typed(body)?));
             lifecycle::deploy(State(app), Extension(actor), id, body).await.map(|_| ())
@@ -172,13 +185,7 @@ async fn run(
                 )
             })
         }
-        Action::Delete => workloads::remove(
-            State(app),
-            id,
-            axum::extract::Query(workloads::RemoveQuery::default()),
-        )
-        .await
-        .map(|_| ()),
+        Action::Delete => Err(ApiError::internal("a delete goes through `trash::delete`")),
     }
 }
 
@@ -198,15 +205,10 @@ pub async fn action(
     if let Err(response) = gate(&admin, &me, &id, action.scope(), confirm, &path).await {
         return response;
     }
-    let outcome = run(&admin, &me, &id, action, &form).await;
-    if action == Action::Delete && outcome.is_ok() {
-        audit(&admin, &me, &path, 200).await;
-        let body = format!(
-            "<p>{} silindi.</p><p><a href=\"/workloads\">Tüm kaynaklar</a></p>",
-            pages::esc(&id)
-        );
-        return page(&me, "workloads", "Silindi", &body);
+    if action == Action::Delete {
+        return trash::delete(&admin, &me, &id, &path).await;
     }
+    let outcome = run(&admin, &me, &id, action, &form).await;
     finish(&admin, &me, &id, &path, outcome.map(|()| notice_code(action))).await
 }
 

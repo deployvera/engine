@@ -174,8 +174,11 @@ pub async fn create_workload_with_env(
     new: &NewWorkload,
     env: &[(String, String)],
 ) -> Result<Workload, Error> {
-    let (keys, values): (Vec<&str>, Vec<&str>) =
-        env.iter().map(|(key, value)| (key.as_str(), value.as_str())).unzip();
+    let keys: Vec<&str> = env.iter().map(|(key, _)| key.as_str()).collect();
+    let values = env
+        .iter()
+        .map(|(key, value)| secret::seal(&new.id, key, value).map_err(Error::Data))
+        .collect::<Result<Vec<_>, _>>()?;
     let spec = to_json(&new.spec)?;
     let source = new.source.as_ref().map(to_json).transpose()?;
     let sql = format!(
@@ -229,9 +232,14 @@ pub async fn update_workload(
 }
 
 /// Deletes the workload with its releases, variables and routes (the foreign keys cascade). The
-/// controller removes its containers afterwards. Returns whether it existed.
+/// controller removes its containers afterwards. Returns whether it existed. An older workload of
+/// the same id in the trash learns that its name was used again ([`crate::trash`]).
 pub async fn delete_workload(client: &Client, id: &str) -> Result<bool, Error> {
-    Ok(client.execute("DELETE FROM engine.workloads WHERE id = $1", &[&id]).await? > 0)
+    let sql = "WITH gone AS (DELETE FROM engine.workloads WHERE id = $1 RETURNING id),
+                    older AS (UPDATE engine.trash SET reused = true
+                              WHERE workload_id IN (SELECT id FROM gone))
+               SELECT id FROM gone";
+    Ok(client.query_opt(sql, &[&id]).await?.is_some())
 }
 
 /// The workloads that link to the database `id`.
@@ -750,7 +758,8 @@ pub async fn remove_env_var(client: &Client, workload_id: &str, key: &str) -> Re
 }
 
 /// Image tags that must survive cleanup: the newest `keep` different images of each workload (so a
-/// rollback still has its image) and every workload's live image. Restarts share the image of the
+/// rollback still has its image), every workload's live image and that of a deleted workload that
+/// can still be brought back. Restarts share the image of the
 /// release they copy and failed releases are no rollback target, so neither takes a place.
 pub async fn images_to_keep(
     client: &Client,
@@ -765,7 +774,9 @@ pub async fn images_to_keep(
                  WHERE kind = 'normal' AND image <> '' AND status NOT IN ('failed', 'cancelled')
                  GROUP BY workload_id, image
              ) recent WHERE rank <= $1
-             UNION SELECT image FROM engine.workloads WHERE image <> ''",
+             UNION SELECT image FROM engine.workloads WHERE image <> ''
+             UNION SELECT snapshot #>> '{workload,image}' FROM engine.trash
+                   WHERE expires_at > now() AND snapshot #>> '{workload,image}' <> ''",
             &[&keep],
         )
         .await?;

@@ -1,0 +1,46 @@
+services:
+  mattermost:
+    image: mattermost/mattermost-team-edition:12.2.1
+    mem_limit: 2g
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      MM_SQLSETTINGS_DRIVERNAME: "postgres"
+      MM_SQLSETTINGS_DATASOURCE: "postgres://mattermost:${POSTGRES_PASSWORD:?}@db:5432/mattermost?sslmode=disable&connect_timeout=10"
+      MM_SERVICESETTINGS_SITEURL: "${URL:?}"
+      MM_TEAMSETTINGS_ENABLEOPENSERVER: "${OPEN_SERVER:?}"
+    volumes:
+      - config:/mattermost/config
+      - data:/mattermost/data
+      - logs:/mattermost/logs
+      - plugins:/mattermost/plugins
+      - client-plugins:/mattermost/client/plugins
+    healthcheck:
+      test: ["CMD", "/mattermost/bin/mmctl", "system", "status", "--local"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 90s
+  db:
+    image: postgres:18.7-alpine
+    mem_limit: 512m
+    environment:
+      POSTGRES_USER: mattermost
+      POSTGRES_DB: mattermost
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    volumes:
+      - db-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "mattermost", "-d", "mattermost"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+volumes:
+  config:
+  data:
+  logs:
+  plugins:
+  client-plugins:
+  db-data:

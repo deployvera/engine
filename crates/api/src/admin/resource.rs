@@ -87,6 +87,19 @@ pub async fn coolify_detail(
     // Only what the open tab shows is asked for, and only for an application.
     let client = &admin.coolify;
     let copied = AtomicBool::new(false);
+    // Coolify sends every build log along with its history: megabytes per page.
+    let history = |skip| {
+        let (copied, uuid) = (&copied, uuid.as_str());
+        async move {
+            if copier.following().await
+                && let Some(found) = copier.stored_history(uuid, skip).await
+            {
+                return Ok(found);
+            }
+            let live = || appinfo::history(client, uuid, skip);
+            or_copy(down, copied, live, || copier.stored_history(uuid, skip)).await
+        }
+    };
     let is_app = data.applications.iter().any(|a| a.get("uuid") == Some(&uuid));
     // Only for a uuid the inventory (or the copy, above) knows.
     let mut asked = if tab == Tab::Logs && resource_uuids(&data).contains(&uuid) {
@@ -115,20 +128,11 @@ pub async fn coolify_detail(
                         || appinfo::auto_deploy(client, &uuid),
                         || copier.stored_auto_deploy(&uuid)
                     ),
-                    or_copy(
-                        down,
-                        &copied,
-                        || appinfo::history(client, &uuid, 0),
-                        || copier.stored_history(&uuid, 0)
-                    )
+                    history(0)
                 );
                 Asked::Git(auto, history)
             }
-            Tab::Deployments => {
-                let live = || appinfo::history(client, &uuid, skip);
-                let stored = || copier.stored_history(&uuid, skip);
-                Asked::History(or_copy(down, &copied, live, stored).await, skip)
-            }
+            Tab::Deployments => Asked::History(history(skip).await, skip),
             Tab::Environment => Asked::Variables(
                 or_copy(
                     down,
@@ -169,10 +173,11 @@ pub async fn coolify_detail(
     };
     let mut rollback = None;
     if let (true, Access::Open, Tab::Deployments, Some(grant)) = (writer, access, tab, &grant) {
-        match admin.control.rollback_options(grant, &uuid).await {
-            Outcome::Done(_, data) => rollback = Some(Ok(data)),
-            Outcome::Failed(_, why) => rollback = Some(Err(why)),
-            Outcome::Locked => {
+        match admin.control.rollback_soon(grant, &uuid).await {
+            None => rollback = Some(None),
+            Some(Outcome::Done(_, data)) => rollback = Some(Some(Ok(data))),
+            Some(Outcome::Failed(_, why)) => rollback = Some(Some(Err(why))),
+            Some(Outcome::Locked) => {
                 admin.sessions().drop_grant(&me.id);
                 access = Access::Locked;
             }
@@ -304,7 +309,8 @@ struct View<'a> {
     protected: &'a [String],
     access: Access,
     /// The platform's roll back list, asked for on the Deployments tab of an unlocked session.
-    rollback: Option<&'a Result<serde_json::Value, String>>,
+    /// `Some(None)`: asked for, not here yet.
+    rollback: Option<&'a Option<Result<serde_json::Value, String>>>,
 }
 
 impl<'a> View<'a> {
@@ -461,14 +467,24 @@ fn render(view: &View) -> Option<(String, String)> {
         (Tab::Backups, _) => backups(&mut out, view),
         (Tab::Traffic, _) => visits(&mut out, view),
         (Tab::Deployments, Asked::History(found, skip)) => {
+            out.push_str("<div data-follow=\"rollback\">");
             match (platform, view.rollback) {
-                (Some(csrf), Some(found)) => {
+                (Some(csrf), Some(Some(found))) => {
                     out.push_str(&control::rollback_section(uuid, csrf, found));
                 }
+                (Some(_), Some(None)) => out.push_str(control::ROLLBACK_COMING),
                 (Some(_), None) => out.push_str(&control::locked_note("Eski sürüme dönmek")),
                 _ => {}
             }
-            out.push_str(&appinfo::deployments_tab(found, *skip, now()));
+            let _ = write!(
+                out,
+                "</div><div data-follow=\"deploys\">{}</div>",
+                appinfo::deployments_tab(found, *skip, now())
+            );
+            let running = found.as_ref().is_ok_and(|h| h.deployments.iter().any(appinfo::running));
+            if running || matches!(view.rollback, Some(None)) {
+                out.push_str(&super::publish::follow_every(1500));
+            }
         }
         (Tab::Logs, Asked::Run(html)) => out.push_str(html),
         (Tab::Containers, _) => container_list(&mut out, view, &containers),

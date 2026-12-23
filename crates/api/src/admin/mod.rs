@@ -17,7 +17,9 @@ mod appinfo;
 mod audit_view;
 mod backups_routes;
 mod backups_view;
+mod bulk;
 mod canvas;
+mod clone;
 mod control;
 mod coolify;
 mod coolify_view;
@@ -32,6 +34,7 @@ mod domains;
 mod dotenv;
 mod envedit;
 mod explain;
+mod gallery;
 mod geomap;
 mod git_routes;
 mod git_view;
@@ -48,6 +51,7 @@ mod offsite_view;
 mod ops;
 mod ops_routes;
 mod ops_view;
+mod organize;
 mod owners;
 mod pages;
 mod palette;
@@ -69,6 +73,7 @@ mod tasks_view;
 mod throttle;
 mod tokens_view;
 mod traffic;
+mod trash;
 mod ui;
 mod verify;
 mod workload_form;
@@ -403,6 +408,14 @@ pub fn router(
         .route("/import", get(import_routes::import_page).post(import_routes::import_post))
         .route("/projects", get(projects::projects_page))
         .route("/projects/{uuid}", get(projects::project_page))
+        .route("/projects/own", post(organize::create))
+        .route("/projects/own/{id}", get(organize::show))
+        .route("/projects/own/{id}/{verb}", post(organize::change))
+        .route("/bulk/review", post(bulk::review))
+        .route("/bulk/run", post(bulk::run))
+        .route("/workloads/{id}/project", post(organize::move_workload))
+        .route("/workloads/{id}/tags", post(organize::tags))
+        .route("/workloads/{id}/clone", get(clone::show).post(clone::create))
         .route("/workloads", get(inventory_routes::workloads))
         .route("/workloads/coolify/{uuid}", get(resource::coolify_detail))
         .route("/workloads/coolify/{uuid}/deployments/{deployment}", get(copy::log_page))
@@ -428,6 +441,7 @@ pub fn router(
                 .post(services::create)
                 .layer(DefaultBodyLimit::max(services::SERVICE_FORM_LIMIT)),
         )
+        .route("/workloads/new/service/{template}", post(gallery::install))
         .route("/workloads/new/database", get(databases::create_page).post(databases::create))
         .route("/workloads/{id}/databases", post(databases::link))
         .route("/workloads/{id}/databases/{database}/unlink", post(databases::unlink))
@@ -491,6 +505,8 @@ pub fn router(
                 .layer(DefaultBodyLimit::max(TASK_FORM_LIMIT)),
         )
         .route("/settings/registries/{host}/{verb}", post(registries_view::verb))
+        .route("/settings/trash", get(trash::list))
+        .route("/workloads/{id}/trash/{entry}/{verb}", post(trash::verb))
         .route("/workloads/{id}/parts/{service}/{verb}", post(parts_view::act))
         .route("/workloads/{id}/files/open", get(services::open_file))
         .route("/workloads/{id}/volumes/{volume}", get(disks_view::browse))
@@ -963,6 +979,10 @@ async fn workload(
         let may = me.actor.allows(Scope::Admin) && !ops::is_automation(&id);
         section.push_str(&settings_routes::mute_card(&me.csrf, may, &id, muted));
         section = dbtools::general(&admin, &me, &client, &found).await.map_err(failed)? + &section;
+        let projects = contract::projects::list(&client).await.map_err(failed)?;
+        let places = contract::projects::places(&client).await.map_err(failed)?;
+        let place = places.get(&id);
+        section.push_str(&organize::workload_card(&me.csrf, can.write, &found, &projects, place));
     }
     let writer = ops_view::Can { write: can.write && !ops::is_automation(&id), ..can };
     if let (ops_view::Tab::Git, Some(Source::Git { git_ref, .. })) = (tab, &found.source) {

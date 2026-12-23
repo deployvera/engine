@@ -6,7 +6,7 @@
 use contract::git::{self, Credential, Kind};
 use contract::model::{EnvScope, EnvVar};
 use contract::sealed_file::Sealer;
-use contract::{files, notify, offsite, push, registries, secret, shared, store};
+use contract::{files, notify, offsite, push, registries, secret, shared, store, trash};
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -43,6 +43,7 @@ async fn stored(client: &Client) -> String {
                            (SELECT string_agg(secret, ' ') FROM engine.git_access),
                            (SELECT string_agg(secret, ' ') FROM engine.push_deploy),
                            (SELECT string_agg(password, ' ') FROM engine.registry_credentials),
+                           (SELECT string_agg(snapshot::text, ' ') FROM engine.trash),
                            (SELECT secret_key FROM engine.backup_target))",
             &[],
         )
@@ -129,6 +130,14 @@ async fn without_a_key(client: &mut Client) {
         extra: PASSWORD.into(),
     };
     notify::create(client, "team", &secrets, &[]).await.unwrap().unwrap();
+    // A deleted workload keeps its values as they were stored, one variable and one file here.
+    client
+        .batch_execute("INSERT INTO engine.workloads (id, image) VALUES ('old', '')")
+        .await
+        .unwrap();
+    store::set_env_var(client, "old", &var("DB")).await.unwrap();
+    files::put(client, "old", &file).await.unwrap();
+    trash::delete_workload(client, "old", "test").await.unwrap().unwrap();
     let refused = registries::put(client, &login()).await.unwrap_err().to_string();
     assert!(refused.contains("ENGINE_SECRET_KEY_FILE") && !refused.contains(PASSWORD));
     assert!(registries::list(client).await.unwrap().is_empty(), "never in clear text");
@@ -138,7 +147,7 @@ async fn without_a_key(client: &mut Client) {
     assert!(Sealer::new(&b"dump"[..]).is_err(), "no copy without a key");
     all_readable(client, compose, build).await;
     let text = stored(client).await;
-    assert_eq!((text.matches(PASSWORD).count(), text.matches(TOKEN).count()), (6, 2));
+    assert_eq!((text.matches(PASSWORD).count(), text.matches(TOKEN).count()), (8, 2));
     assert!(secret::convert(client, true).await.unwrap_err().contains("is not set"));
 
     // Repository access and hook secrets are never stored in clear text.
@@ -213,7 +222,7 @@ async fn with_a_key(client: &mut Client) {
     let (compose, build): (i64, i64) = (ids[0].get(0), ids[1].get(0));
     // Clear rows stay readable; the step encrypts them once, and once only.
     all_readable(client, compose, build).await;
-    assert_eq!(secret::convert(client, true).await.unwrap(), 8);
+    assert_eq!(secret::convert(client, true).await.unwrap(), 10);
     assert_eq!(store::env_pairs(client, "b").await.unwrap(), [("SHARED".into(), PASSWORD.into())]);
     let channel = notify::list(client).await.unwrap()[0].id;
     assert_eq!(notify::secrets(client, channel).await.unwrap().unwrap().extra, PASSWORD);
@@ -242,10 +251,10 @@ async fn with_a_key(client: &mut Client) {
         assert!(store::remove_env_var(client, workload, key).await.unwrap());
     }
 
-    assert_eq!(secret::convert(client, false).await.unwrap(), 8);
+    assert_eq!(secret::convert(client, false).await.unwrap(), 10);
     assert_eq!(secret::convert(client, false).await.unwrap(), 0);
     let text = stored(client).await;
-    assert_eq!((text.matches(PASSWORD).count(), text.matches(TOKEN).count()), (6, 2));
+    assert_eq!((text.matches(PASSWORD).count(), text.matches(TOKEN).count()), (8, 2));
     all_readable(client, compose, build).await;
 
     client
@@ -293,6 +302,30 @@ async fn with_a_key(client: &mut Client) {
     let token = store::git_token(client, shadow.unwrap().id).await.unwrap();
     assert_eq!(token.as_deref(), Some(TOKEN));
     git_access(client).await;
+    deleted(client).await;
+}
+
+/// The values of a deleted workload are sealed in the trash, take part in the conversion and open
+/// again under the same id.
+async fn deleted(client: &mut Client) {
+    let entry = trash::list(client).await.unwrap().remove(0);
+    trash::restore(client, entry.id, &[], &entry.spec).await.unwrap().unwrap();
+    git::create_key(client, "old").await.unwrap();
+    git::set_token(client, "old", HOST, TOKEN).await.unwrap();
+    push::set_secret(client, "old", PASSWORD).await.unwrap();
+    let id = trash::delete_workload(client, "old", "test").await.unwrap().unwrap();
+    for encrypt in [false, true] {
+        secret::convert(client, encrypt).await.unwrap();
+        assert_eq!(stored(client).await.contains(PASSWORD), !encrypt);
+    }
+    trash::restore(client, id, &[], &entry.spec).await.unwrap().unwrap();
+    let pairs = store::env_pairs(client, "old").await.unwrap();
+    assert_eq!(pairs, [("DB".into(), PASSWORD.to_owned())]);
+    assert_eq!(files::contents(client, "old").await.unwrap()[0].content, PASSWORD);
+    let token = git::credential(client, "old", Kind::Token, HOST).await.unwrap();
+    assert!(matches!(token, Some(Credential::Token(token)) if token == TOKEN));
+    assert_eq!(push::active_secret(client, "old").await.unwrap().as_deref(), Some(PASSWORD));
+    trash::delete_workload(client, "old", "test").await.unwrap().unwrap();
 }
 
 /// Third pass, in a process with a key that is not the one of the rows.
@@ -358,8 +391,8 @@ async fn secrets_are_encrypted_in_the_database_and_opened_by_the_store() {
     assert_eq!(step("encrypt-secrets", None).0, Some(1));
     assert_eq!(step("decrypt-secrets", Some(2)).0, Some(1));
     assert_eq!(step("no-such-step", Some(1)).0, Some(2));
-    assert_eq!(step("decrypt-secrets", Some(1)), (Some(0), "decrypted 11 value(s)\n".into()));
-    assert_eq!(step("encrypt-secrets", Some(1)), (Some(0), "encrypted 11 value(s)\n".into()));
+    assert_eq!(step("decrypt-secrets", Some(1)), (Some(0), "decrypted 16 value(s)\n".into()));
+    assert_eq!(step("encrypt-secrets", Some(1)), (Some(0), "encrypted 16 value(s)\n".into()));
 
     let (sealed, opened) = (file(1).with_extension("enc"), file(1).with_extension("dump"));
     let decrypt = |key: Option<u8>| {
@@ -378,7 +411,31 @@ async fn secrets_are_encrypted_in_the_database_and_opened_by_the_store() {
     assert_eq!(decrypt(Some(1)), Some(1), "an existing file is never overwritten");
     assert_eq!(std::fs::read(&opened).unwrap(), DUMP);
 
-    for path in [file(1), file(2), sealed, opened] {
+    // Killed in the middle, it leaves nothing under the final name.
+    std::fs::remove_file(&opened).unwrap();
+    let pipe = file(1).with_extension("pipe");
+    assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_engine-migrate"))
+        .arg("decrypt-backup")
+        .args([&pipe, &opened])
+        .env(KEY_FILE, file(1))
+        .spawn()
+        .unwrap();
+    let partial = file(1).with_extension("dump.partial");
+    let writer = std::fs::OpenOptions::new().write(true).open(&pipe).unwrap();
+    for _ in 0..200 {
+        if partial.exists() || opened.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    drop(writer);
+    assert!(!opened.exists());
+    assert_eq!(std::fs::metadata(&partial).unwrap().permissions().mode() & 0o777, 0o600);
+
+    for path in [file(1), file(2), sealed, pipe, partial] {
         std::fs::remove_file(path).unwrap();
     }
     drop(client);

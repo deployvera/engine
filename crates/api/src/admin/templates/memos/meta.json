@@ -1,0 +1,21 @@
+{
+  "name": "Memos",
+  "category": "Ekip çalışması",
+  "summary": "Kısa notlar almak için hafif bir not defteri.",
+  "site": "https://usememos.com",
+  "service": "memos",
+  "port": 5230,
+  "vars": [],
+  "notes": [
+    "Hemen https://{domain} adresinde ilk hesabı oluştur: ilk hesap yönetici olur.",
+    "Sonra ayarlardan yeni kullanıcı kaydını kapat.",
+    "Yedekle: data diski."
+  ],
+  "sources": [
+    "https://raw.githubusercontent.com/usememos/memos/26.11.3/scripts/Dockerfile",
+    "https://raw.githubusercontent.com/usememos/memos/main/README.md",
+    "https://raw.githubusercontent.com/usememos/memos/26.11.3/server/server.go",
+    "https://hub.docker.com/r/neosmemo/memos/tags?name=26.11.3"
+  ],
+  "checked": "2026-12-23"
+}

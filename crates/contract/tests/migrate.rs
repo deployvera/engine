@@ -53,6 +53,7 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
             "notifications",
             "notify_channels",
             "notify_mutes",
+            "projects",
             "push_deliveries",
             "push_deploy",
             "registry_credentials",
@@ -64,11 +65,13 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
             "service_files",
             "task_runs",
             "traffic",
+            "trash",
             "usage_samples",
             "vpn_releases",
             "workload_env",
             "workload_env_sets",
             "workload_events",
+            "workload_projects",
             "workloads"
         ]
     );

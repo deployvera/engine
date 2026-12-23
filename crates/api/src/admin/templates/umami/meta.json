@@ -1,0 +1,33 @@
+{
+  "name": "Umami",
+  "category": "Veri ve analiz",
+  "summary": "Sitene gelen ziyaretçileri çerezsiz sayan, sade bir istatistik paneli.",
+  "site": "https://umami.is",
+  "service": "umami",
+  "port": 3000,
+  "vars": [
+    {
+      "name": "POSTGRES_PASSWORD",
+      "kind": "generated"
+    },
+    {
+      "name": "APP_SECRET",
+      "kind": "generated"
+    },
+    {
+      "name": "TWO_FACTOR_ENCRYPTION_KEY",
+      "kind": "generated"
+    }
+  ],
+  "notes": [
+    "ÖNEMLİ: hemen https://{domain} adresine admin kullanıcı adı ve umami parolasıyla gir ve parolayı değiştir. Bu parola herkesçe biliniyor.",
+    "Yedekle: db-data diski."
+  ],
+  "sources": [
+    "https://raw.githubusercontent.com/umami-software/umami/v3.5.1/README.md",
+    "https://raw.githubusercontent.com/umami-software/umami/master/docker-compose.yml",
+    "https://docs.umami.is/docs/login",
+    "https://hub.docker.com/r/umamisoftware/umami/tags?name=3.5.1"
+  ],
+  "checked": "2026-12-23"
+}

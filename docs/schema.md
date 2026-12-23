@@ -20,6 +20,7 @@ version are additive (new tables, new nullable or defaulted columns).
 | `engine.usage_samples` | CPU and memory in 5-minute buckets per workload, and for the server (`subject` empty); 7 days (contract 31) | controller | API |
 | `engine.routes` | Routing: host to ready upstreams (`address:port`); `workload_id` is set on routes the controller wrote | controller, or a client for static setups | edge |
 | `engine.releases` | One row per deploy attempt: status, image, log, error (contract 2); `kind`, `external`, `build_stats` for shadow builds (contract 6); claim, image and idempotency columns (contract 14) | client (queues), controller (progress) | client |
+| `engine.projects`, `engine.workload_projects` | The operator's projects and which workload is in which environment (contract 35) | API | API |
 | `engine.api_tokens` | Management API tokens: SHA-256 of the token, scopes, usage, revocation (contract 3) | API | API |
 | `engine.audit_log` | One row per state-changing or refused API call; no request bodies (contract 3) | API | API |
 | `engine.workload_env` | Environment variables of a workload; `scope` says runtime, build or both (contract 2, scope in 4) | client | controller |
@@ -33,8 +34,9 @@ version are additive (new tables, new nullable or defaulted columns).
 | `engine.node_requests` | Unlogged: a question of the API that only the controller can answer (parts, one part's action, volumes, a registry login) and its answer; a row lives for seconds (contract 32) | API (asks), controller (answers) | controller, API |
 | `engine.registry_credentials` | Logins of private registries, one per host: user name, encrypted password (NULL after a delete: the host is remembered), `for_customers` (contract 32) | API | controller |
 | `engine.backup_target` | The one bucket for copies of backups: address, access key id, sealed secret key, `keep_days` (contract 37) | API | controller, API |
-| `engine.backup_copies` | One row per backup that has or had a copy: `status`, tries, `place` and `object`, the open `upload_id`, a requested fetch (contract 37) | controller; API (requests) | API |
+| `engine.backup_copies` | One row per backup that has or had a copy: `status`, tries, `place` and `object` of the finished copy, `upload_place`, `upload_object` and `upload_id` of one under way, a requested fetch (contract 37) | controller; API (requests) | API |
 | `engine.compose_purge` | A request to delete the named volumes of a deleted Compose workload's project (`workload_id`, `requested_at`); without a row the volumes are kept (contract 13) | API | controller |
+| `engine.trash` | Workloads deleted in the admin UI that can still be brought back: name, kind, when, by whom, `expires_at` (7 days), `reused`, and `snapshot` with the deleted rows as they were stored (contract 34) | API; the controller removes expired rows | API |
 | `engine.heartbeats` | One row per long-running component (`controller`, `edge`): when it last finished a pass and a few facts (contract 5) | controller, edge | API (`/v1/status`) |
 
 Contract 7 (scale to zero, off unless the components run with `ENGINE_SLEEP=true`, see
@@ -344,6 +346,35 @@ added. `engine.notify_mutes(workload_id)`: nothing is queued for these. `engine.
 Older binaries ignore the new tables and column, so they accept expired tokens: revoke before a
 rollback.
 
+## Version 34: the trash
+
+`engine.trash` holds what a delete in the admin UI removed. The delete and the copy are one
+transaction, and so are the restore and the removal of the entry. `snapshot` has the workload's row,
+the `uid` of each linked database, the last live commit, and the rows of `workload_env`, `env_locks`,
+`workload_env_sets`, `service_files`, `git_access`, `push_deploy`, `scheduled_tasks`,
+`backup_schedules`, `notify_mutes` and `workload_projects` (while its project exists). Values are copied as stored: sealed ones stay sealed, and
+`encrypt-secrets` and `decrypt-secrets` convert them there too. They open only under the same
+workload id, which is why a restore keeps the id. It also keeps the `uid`, so the volumes and
+backups belong to the workload again.
+
+Not copied: releases and logs, routes, task runs, traffic, crash events, push deliveries, one-off
+clone tokens and node requests. Backups, restores, database jobs and usage samples do not reference
+the workload's row and stay where they are. `contract/tests/trash.rs` fails when a new table
+references `engine.workloads` and is on neither list.
+
+`reused` is set when a later workload with the same id is deleted. The volumes of a Compose project
+carry the id but no `uid`, so such an entry is not brought back. Image cleanup keeps the last image
+of every entry. The controller removes expired entries in its hourly cleanup and never a volume.
+Migrate before starting the new API and controller. With an older controller nothing breaks, but
+entries stay after their seven days (they are no longer shown) and the image may be gone.
+
+## Version 35: projects and environments
+
+`engine.projects(id, name)` and `engine.workload_projects(workload_id, project_id, environment)`:
+the operator's grouping in the admin UI, written and read by the API only. A project with a
+workload in it cannot be deleted; a deleted workload takes its row with it. They are tables and not
+`spec` fields so that an older binary still reads every workload. Older binaries ignore them.
+
 ## Version 37: copies of backups in a bucket
 
 Two new tables, `engine.backup_target` and `engine.backup_copies` (see the table list), and the
@@ -351,4 +382,4 @@ channel `engine_offsite`. Channels that listen to `backup` also get the new even
 row goes with its backup row, so the controller keeps backup rows that have a copy. Older binaries
 ignore the tables, but their cleanup of old backup rows does not spare those rows: the objects stay in
 the bucket and are no longer listed. Rollback notes are in the header of `0037_offsite_backups.sql`.
-34 to 36 belong to other branches.
+36 belongs to another branch.

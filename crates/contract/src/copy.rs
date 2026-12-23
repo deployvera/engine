@@ -8,6 +8,9 @@ use tokio_postgres::{Client, Error};
 /// The most a build log may take (`octet_length(log)` is checked by the table too).
 pub const MAX_LOG_BYTES: usize = 2 * 1024 * 1024;
 
+/// The `run` document that says when the live copy of the deployments was last alive.
+pub const FOLLOWER: &str = "deployments";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Put {
     Added,
@@ -114,19 +117,20 @@ pub async fn with_log(client: &Client, deployments: &[String]) -> Result<Vec<Str
     Ok(rows.iter().map(|row| row.get(0)).collect())
 }
 
+/// The build log of a deployment, and its status.
 pub async fn log(
     client: &Client,
     application: &str,
     deployment: &str,
-) -> Result<Option<String>, Error> {
+) -> Result<Option<(String, String)>, Error> {
     let row = client
         .query_opt(
-            "SELECT log FROM engine.admin_copy
+            "SELECT log, coalesce(data ->> 'status', '') FROM engine.admin_copy
              WHERE kind = 'deployment' AND parent = $1 AND id = $2 AND log <> ''",
             &[&application, &deployment],
         )
         .await?;
-    Ok(row.map(|row| row.get(0)))
+    Ok(row.map(|row| (row.get(0), row.get(1))))
 }
 
 /// The application of a copied deployment that ended and has no log yet.

@@ -113,6 +113,10 @@ pub fn check(id: &str, allowed: bool, needed: Scope, confirm: Confirm) -> Result
 /// Text of the green line after a successful redirect; unknown codes show nothing.
 pub fn notice(code: &str) -> Option<&'static str> {
     Some(match code {
+        "moved" => "Projesi kaydedildi.",
+        "tags" => "Etiketler kaydedildi.",
+        "cloned" => "Kopya oluşturuldu. Durmuş halde; hazır olunca yayınla.",
+        "cloned_deploy" => "Kopya oluşturuldu ve yayın sıraya alındı.",
         "created" => "Uygulama oluşturuldu. Çalışması için yayınla.",
         "database_created" => "Veritabanı oluşturuldu. Çalışması için yayınla.",
         "database_linked" => {
@@ -122,6 +126,9 @@ pub fn notice(code: &str) -> Option<&'static str> {
             "Bağlantı kaldırıldı. Değişken, bir sonraki yayında veya yeniden başlatmada kalkar."
         }
         "service_created" => "Servis oluşturuldu. Dosya gerekiyorsa ekle, sonra yayınla.",
+        "template_installed" => {
+            "Servis kuruldu ve yayın sıraya alındı. Aşağıdaki \"Kurulumdan sonra\" notlarını oku."
+        }
         "service_saved" | "file_saved" => "Kaydedildi. Bir sonraki yayında geçerli olur.",
         "file_removed" => "Dosya silindi. Bir sonraki yayında geçerli olur.",
         "edited" => "Kaydedildi. Bir sonraki yayında veya yeniden başlatmada geçerli olur.",
@@ -163,6 +170,8 @@ pub fn notice(code: &str) -> Option<&'static str> {
         "part_restart" => "Parça yeniden başlatıldı.",
         "registry_saved" => "Giriş kaydedildi. Dene düğmesiyle kontrol et.",
         "registry_removed" => "Giriş silindi.",
+        "undeleted" => "Geri alındı. Durum birkaç saniye içinde güncellenir.",
+        "trash_purged" => "Kayıt kalıcı olarak silindi. Diskteki veriler duruyor.",
         "registry_works" => "Giriş çalışıyor.",
         "backup_run" => "Yedek sıraya alındı. Sonuç aşağıda kendiliğinden görünür.",
         "backup_scheduled" => "Otomatik yedek kaydedildi.",

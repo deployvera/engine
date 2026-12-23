@@ -44,7 +44,12 @@ pub fn section(look: bool, w: &Workload, volumes: &[Volume]) -> String {
     const HINT: &str = "Uygulamanın yayınlar arasında silinmeyen dosyaları. Boyutlar sayfa \
                         açılırken ölçülür.";
     if volumes.is_empty() {
-        let none = "Bu uygulamanın kalıcı diski yok. Yazdığı dosyalar bir sonraki yayında silinir.";
+        // The disks of a Compose workload are read from its live release.
+        let none = if w.spec.compose.is_some() && w.current_release.is_none() {
+            "Diskler ilk yayından sonra burada görünür."
+        } else {
+            "Bu uygulamanın kalıcı diski yok. Yazdığı dosyalar bir sonraki yayında silinir."
+        };
         return card("Diskler", HINT, &empty(none));
     }
     let mut out = String::from("<ul class=\"rows\">");

@@ -1,0 +1,48 @@
+{
+  "name": "Nextcloud",
+  "category": "Ekip çalışması",
+  "summary": "Kendi dosya paylaşım ve takvim sunucun (Google Drive benzeri).",
+  "site": "https://nextcloud.com",
+  "service": "nextcloud",
+  "port": 80,
+  "vars": [
+    {
+      "name": "POSTGRES_PASSWORD",
+      "kind": "generated"
+    },
+    {
+      "name": "ADMIN_USER",
+      "kind": "asked",
+      "label": "Yönetici kullanıcı adı",
+      "input": "text",
+      "min": 3
+    },
+    {
+      "name": "ADMIN_PASSWORD",
+      "kind": "asked",
+      "label": "Yönetici parolan",
+      "input": "password",
+      "min": 10
+    },
+    {
+      "name": "DOMAIN",
+      "kind": "fixed",
+      "value": "{domain}"
+    },
+    {
+      "name": "URL",
+      "kind": "fixed",
+      "value": "https://{domain}"
+    }
+  ],
+  "notes": [
+    "İlk kurulum birkaç dakika sürebilir. Sonra https://{domain} adresine yazdığın kullanıcı adı ve parolayla gir.",
+    "Yedekle: html diski (dosyaların) ve db-data diski."
+  ],
+  "sources": [
+    "https://raw.githubusercontent.com/docker-library/docs/master/nextcloud/README.md",
+    "https://raw.githubusercontent.com/nextcloud/docker/master/.examples/docker-compose/insecure/postgres/apache/compose.yaml",
+    "https://hub.docker.com/_/nextcloud/tags?name=35.0.4-apache"
+  ],
+  "checked": "2026-12-23"
+}

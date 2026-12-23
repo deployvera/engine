@@ -1,0 +1,36 @@
+{
+  "name": "Mattermost",
+  "category": "Ekip çalışması",
+  "summary": "Ekip içi yazışma uygulaman (Slack benzeri).",
+  "site": "https://mattermost.com",
+  "service": "mattermost",
+  "port": 8065,
+  "vars": [
+    {
+      "name": "POSTGRES_PASSWORD",
+      "kind": "generated"
+    },
+    {
+      "name": "URL",
+      "kind": "fixed",
+      "value": "https://{domain}"
+    },
+    {
+      "name": "OPEN_SERVER",
+      "kind": "fixed",
+      "value": "false"
+    }
+  ],
+  "notes": [
+    "Hemen https://{domain} adresini aç ve ilk hesabı oluştur: ilk hesap sistem yöneticisi olur. Diğerlerini davetle ekle.",
+    "Yedekle: db-data, data ve config diskleri."
+  ],
+  "sources": [
+    "https://raw.githubusercontent.com/mattermost/docker/main/docker-compose.yml",
+    "https://raw.githubusercontent.com/mattermost/docker/main/env.example",
+    "https://raw.githubusercontent.com/mattermost/mattermost/v12.2.1/server/build/Dockerfile",
+    "https://docs.mattermost.com/administration-guide/configure/authentication-configuration-settings.html",
+    "https://hub.docker.com/r/mattermost/mattermost-team-edition/tags?name=12.2.1"
+  ],
+  "checked": "2026-12-23"
+}
