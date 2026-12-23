@@ -50,7 +50,7 @@ mod verify;
 mod workload_form;
 
 use crate::AppState;
-use crate::access::{Actor, Scope, identify, record};
+use crate::access::{Actor, Scope, identify, identify_hash, record};
 use axum::body::Body;
 use axum::extract::connect_info::IntoMakeServiceWithConnectInfo;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, Path, Query, Request, State};
@@ -469,22 +469,42 @@ fn session_cookie(headers: &HeaderMap) -> Option<String> {
         .map(str::to_owned)
 }
 
+async fn find_session(admin: &Admin, id: &str) -> Result<Option<String>, String> {
+    let client = admin.app.pool.get().await.map_err(|error| error.to_string())?;
+    session::find(&client, id).await.map_err(|error| error.to_string())
+}
+
+async fn open_session(admin: &Admin, id: &str, token: &str) -> Result<(), String> {
+    let client = admin.app.pool.get().await.map_err(|error| error.to_string())?;
+    session::open(&client, id, token).await.map_err(|error| error.to_string())
+}
+
+async fn close_session(admin: &Admin, id: &str) -> Result<(), String> {
+    admin.sessions().remove(id);
+    let client = admin.app.pool.get().await.map_err(|error| error.to_string())?;
+    session::close(&client, id).await.map_err(|error| error.to_string())
+}
+
 /// Pages behind the login: a live session whose token still passes the `/v1` check with `read`.
 async fn require_session(State(admin): State<Admin>, mut request: Request, next: Next) -> Response {
     let to_login = || Redirect::to("/login").into_response();
     let Some(id) = session_cookie(request.headers()) else { return to_login() };
-    let found = admin.sessions().lookup(&id, Instant::now());
-    let Some((token, csrf)) = found else { return to_login() };
+    let token = match find_session(&admin, &id).await {
+        Ok(Some(token)) => token,
+        Ok(None) => return to_login(),
+        Err(error) => return failed(error),
+    };
     // Asked again on every request, so a revoked token ends its session at once.
-    match identify(&admin.app, &token).await {
+    match identify_hash(&admin.app, &token).await {
         Ok(Some(actor)) if actor.allows(Scope::Read) => {
+            let csrf = session::csrf_of(&id);
             request.extensions_mut().insert(Signed { actor, id, csrf });
             next.run(request).await
         }
-        Ok(_) => {
-            admin.sessions().remove(&id);
-            to_login()
-        }
+        Ok(_) => match close_session(&admin, &id).await {
+            Ok(()) => to_login(),
+            Err(error) => failed(error),
+        },
         Err(_) => server_error(),
     }
 }
@@ -624,20 +644,24 @@ async fn login(
         collect_failures(&admin, source, count, StatusCode::UNAUTHORIZED.as_u16()).await;
     }
     record(&admin.app, name, &Method::POST, "/login", status.as_u16()).await;
-    let (id, csrf) = match (session::new_id(), session::new_id()) {
-        (Ok(id), Ok(csrf)) => (id, csrf),
-        (Err(error), _) | (_, Err(error)) => return failed(error),
+    let id = match session::new_id() {
+        Ok(id) => id,
+        Err(error) => return failed(error),
     };
+    if let Err(error) = open_session(&admin, &id, &form.token).await {
+        return failed(error);
+    }
     let cookie = format!(
         "{COOKIE_NAME}={id}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
         SESSION_LIFETIME.as_secs()
     );
-    admin.sessions().insert(id, form.token, csrf, Instant::now());
     ([(SET_COOKIE, cookie)], Redirect::to("/projects")).into_response()
 }
 
 async fn logout(State(admin): State<Admin>, Extension(me): Extension<Signed>) -> Response {
-    admin.sessions().remove(&me.id);
+    if let Err(error) = close_session(&admin, &me.id).await {
+        return failed(error);
+    }
     record(&admin.app, &me.actor.name, &Method::POST, "/logout", 303).await;
     ([(SET_COOKIE, CLEAR_COOKIE)], Redirect::to("/login")).into_response()
 }

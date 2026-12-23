@@ -36,13 +36,13 @@ same token check:
 - `GET /login` shows a form; `POST /login` takes an API token and validates it with the code
   every `/v1` call uses (the bootstrap token or a stored token, revoked ones refused). It needs at
   least the `read` scope.
-- On success the daemon creates a random 256-bit session id (hex) held **in memory only**: at most
-  8 sessions (the ninth login evicts the oldest), 8 hours from login, expired ones pruned on
-  access, all lost on restart. The cookie is `engine_admin=<id>; HttpOnly; SameSite=Strict;
+- On success the daemon creates a random 256-bit session id (hex), valid for 8 hours from login.
+  `engine.admin_sessions` keeps only its SHA-256 and that of the API token, so a restart or an
+  update signs nobody out and the table holds nothing that opens a session. The cookie is `engine_admin=<id>; HttpOnly; SameSite=Strict;
   Path=/; Max-Age=28800`. It has **no `Secure` flag** because the listener speaks plain HTTP inside
   the VPN tunnel and browsers do not keep a `Secure` cookie from a plain-HTTP origin; the tunnel
   is the transport protection.
-- The session keeps the token and checks it again on every request, so revoking a token (or
+- The session keeps the token's hash and checks it again on every request, so revoking a token (or
   taking its `read` scope away) ends its sessions at once.
 - `POST /logout` destroys the session. Successful logins and logouts go to the audit log, one row
   each, with the token's name; the token itself is never written anywhere. Failed logins are
@@ -83,8 +83,8 @@ login only, as a pure state machine with an injectable clock.
 
 ### CSRF tokens
 
-Every session has a random 256-bit token (hex, made with the session id, kept in memory beside it,
-never logged). Every signed-in page puts it into every form as the hidden field `csrf` (the sign-out
+Every session has a 256-bit token (hex, a hash of the session's secret id, so it survives a restart
+without being stored; never logged). Every signed-in page puts it into every form as the hidden field `csrf` (the sign-out
 form in the layout today). `require_csrf`, a layer on the whole signed-in router, refuses every
 request that is not a `GET` or `HEAD` unless its urlencoded body carries `csrf=<this session's
 token>` (constant-time comparison): `403`, and the handler never runs. A token of another session,

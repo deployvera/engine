@@ -4,3 +4,5 @@
 8ba7859204060964105f86ad396d6ea9ef1834bf:crates/api/src/admin/scrub.rs:private-key:269
 # Bildirim testindeki uydurma imza anahtarı ("0123456789abcdef"), gerçek sır değil.
 88872058c3e7673f5fe1915eb2178cf75c067964:crates/api/src/notify.rs:generic-api-key:377
+# Kayıt ekranı testindeki uydurma anahtar bloğu (içeriği "secret"), gerçek sır değil.
+2ca9066a3a5ac969df13e3968af95bdf08f84ba5:crates/api/src/admin/runlog.rs:private-key:264
