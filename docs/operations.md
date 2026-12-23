@@ -88,6 +88,17 @@ Besides the lines in [bench.md](bench.md): the latency and error rate of neighbo
 the same applications with the engine idle. The pilot does not pass if a neighbour's p99 latency
 rises noticeably during an engine build; limits are tightened until it does not.
 
+### Container watch (contract 31)
+
+The controller follows Docker's event stream (`die`, `oom`, `kill`; a push, nothing is polled for
+it) and once a minute makes one container list call and reads four cgroup files per running engine
+container. Estimated, not measured: under 1 ms of the controller's CPU per container per minute,
+one statement each for the list and the samples, no extra process and no `docker stats` stream.
+Storage: 288 rows per workload and day, 7 days kept, so 80 workloads are about 160 000 rows (some
+tens of MB with indexes). `ENGINE_USAGE_STATS=false` stops the CPU and memory history; the list and
+the events stay, because "Şu an" needs them. While an admin page is open the facts round (once a
+minute) also runs `docker system df -v` and sums the container log files.
+
 ## 5. Certificates on demand
 
 With automatic HTTPS on (the default) the edge does not ask for certificates when it loads the

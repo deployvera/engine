@@ -125,6 +125,23 @@ pub struct Facts {
     pub units: Vec<Unit>,
     /// Age of the newest file in `ENGINE_BACKUP_DIR`, when the controller knows that directory.
     pub backup_age_secs: Option<u64>,
+    /// The largest Docker volumes (`docker system df -v`).
+    #[serde(default)]
+    pub volumes: Vec<VolumeUse>,
+    /// Log files of all containers together; `None` when the controller may not read them.
+    #[serde(default)]
+    pub log_bytes: Option<u64>,
+    /// The largest of them: `(container id, 12 characters, bytes)`.
+    #[serde(default)]
+    pub logs: Vec<(String, u64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct VolumeUse {
+    pub name: String,
+    pub bytes: u64,
+    /// The engine workload the volume is labelled with.
+    pub workload: Option<String>,
 }
 
 /// `container_id` of a maintenance request: it names the host, not a container.

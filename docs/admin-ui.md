@@ -542,6 +542,31 @@ memory and disks of the host `engine-api` runs on, and the queued or running bui
 and of Coolify (`GET /deployments`, 3 s at most; no answer is said, not hidden). All tabs share one
 answer of at most 4 s. No log text and no owner.
 
+## Şu an, Olaylar and Geçmiş
+
+`/suan` (first menu entry, where a login lands; the map stays at `/`) lists only problems, most
+serious first, each with one button: an engine component down; an app not running, restarting in a
+loop (Docker says `restarting`, or 3 crashes within 15 minutes) or failing its health check; a
+disk at 90 % or more; a memory kill in the last 24 hours; a failed last deploy (with the sentence
+of `explain.rs`); a failed or late backup; a release under way for over 30 minutes; a disk at
+80 % or more; Coolify not answering. Coolify resources count when their status says restarting,
+degraded or running unhealthy, or their newest copied deployment failed (as old as the last copy);
+a bare `exited` may be a stop by hand and counts for nothing. Host containers that are not the
+engine's count when restarting or unhealthy, from the topology snapshot when it is under 3 minutes
+old. Workloads stopped by hand or asleep are never listed. With nothing to show: "Her şey yolunda",
+apps running, last deploy, last backup. The page asks again every 30 s while visible
+(`follow.js`, `data-every`). The menu badge is `problems` in `/now.json`, recounted at most every
+30 s and without asking the controller for a new host snapshot. All `read`.
+
+`/events` and `/workloads/{id}/events` (tab "Geçmiş") merge releases, container events, state
+changing audit rows (restart, stop, start, rollback, deploy, settings, variables by name,
+backups), backups and failed task runs; newest 100. Who did it is shown to `admin` only, like the
+audit log. The workload page also shows which settings and variable names each deploy changed, and
+CPU and memory charts (24 h and 7 d, server-rendered SVG, dashed limit line). `/server` has the
+server's charts and "Diski ne dolduruyor": Docker's images, build cache and volumes (15 largest
+with their owner), container log sizes and free space, collected by the controller while a page
+is open.
+
 ## Canvas, Customers and search
 
 **Canvas** (`/`) is read-only. The server sends nodes and links as JSON (embedded in a

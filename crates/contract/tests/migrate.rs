@@ -58,8 +58,10 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
             "service_files",
             "task_runs",
             "traffic",
+            "usage_samples",
             "workload_env",
             "workload_env_sets",
+            "workload_events",
             "workloads"
         ]
     );

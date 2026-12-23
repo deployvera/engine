@@ -87,7 +87,7 @@ pub fn layout(title: &str, viewer: Option<Viewer>, body: &str) -> String {
     // A page with its own header brings its own heading; text cannot fake one, it is escaped.
     let heading = if body.contains("<h1>") { String::new() } else { format!("<h1>{title}</h1>") };
     format!(
-        "{head}<body><div class=\"shell\"><aside class=\"side\"><a class=\"brand\" href=\"/projects\">\
+        "{head}<body><div class=\"shell\"><aside class=\"side\"><a class=\"brand\" href=\"/suan\">\
          <span class=\"logo\"></span>DeployVera motoru</a>{}</aside><div class=\"col\"><header class=\"top\">\
          <form method=\"get\" action=\"/search\" class=\"gsearch\"><input name=\"q\" type=\"search\" maxlength=\"80\" placeholder=\"Müşteri, alan adı veya uygulama ara\" aria-label=\"Her yerde ara\"></form>\
          <div id=\"now\" class=\"now\" hidden></div>\

@@ -27,6 +27,7 @@ pub mod pool;
 pub mod runtime;
 pub mod sleep;
 mod stateful;
+pub mod stats;
 pub mod swap;
 pub mod tasks;
 pub mod watch;

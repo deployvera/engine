@@ -41,6 +41,7 @@
 //! - `ENGINE_PROTECTED_RESOURCES`: comma-separated Coolify resource uuids whose containers the
 //!   operator's start, stop and restart must never touch (unset: none). A malformed value stops
 //!   the start. Give `engine-api` the same value.
+//! - `ENGINE_USAGE_STATS=false`: no CPU and memory history (crashes are still recorded).
 //! - `ENGINE_ALLOW_LOCAL_SOURCES=true`: accept `file://` repositories (local trials only).
 
 use controller::config::Config;
@@ -95,6 +96,7 @@ async fn main() {
             }
             // Never ends; lives and dies with the converge loop (same thread, own connection).
             () = controller::host::run(&config.database_url, &protected) => {}
+            () = controller::stats::run(&config.database_url) => {}
             _ = tokio::signal::ctrl_c() => return,
         }
         tokio::time::sleep(RESTART_DELAY).await;

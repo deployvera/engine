@@ -84,7 +84,7 @@ pub fn actions(csrf: &str, w: &Workload) -> String {
     let builds = !matches!(w.source, Some(Source::Image { .. }));
     let inner = if builds {
         let git = matches!(w.source, Some(Source::Git { .. }));
-        build_form(csrf, &action, git, w.current_release.is_some())
+        build_form(csrf, &action, &w.id, git, w.current_release.is_some())
     } else {
         format!(
             "<p>İmaj yeniden indirilip yayınlanır.</p>{}",
@@ -98,7 +98,7 @@ pub fn actions(csrf: &str, w: &Workload) -> String {
 }
 
 /// Turkish name of a changed thing, escaped.
-fn name_of(changed: &str) -> String {
+pub(super) fn name_of(changed: &str) -> String {
     if let Some(key) = changed.strip_prefix("env:") {
         return format!("<span class=\"mono\">{}</span>", esc(key));
     }

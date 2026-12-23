@@ -245,7 +245,7 @@ async fn sign_in_checks_host_origin_and_scope_and_pages_never_leak() {
     let ok_before = audit_rows(&db, "bootstrap", 303).await;
     let signed_in = ui.login(TOKEN).await;
     assert_eq!(signed_in.status(), StatusCode::SEE_OTHER);
-    assert_eq!(signed_in.headers()["location"], "/projects");
+    assert_eq!(signed_in.headers()["location"], "/suan");
     let set_cookie = signed_in.headers()["set-cookie"].to_str().unwrap().to_owned();
     assert!(set_cookie.starts_with("engine_admin="), "{set_cookie}");
     for attribute in ["HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=28800"] {
