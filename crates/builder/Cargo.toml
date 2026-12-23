@@ -8,7 +8,12 @@ publish.workspace = true
 [dependencies]
 contract.workspace = true
 hmac.workspace = true
+# hyper and tokio-rustls are in the tree already (reqwest, tokio-postgres-rustls): the S3 client.
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true

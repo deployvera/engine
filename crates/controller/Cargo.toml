@@ -22,3 +22,7 @@ sha2.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true
+
+[dev-dependencies]
+# The S3 server of the tests checks signatures itself.
+hmac.workspace = true

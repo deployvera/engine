@@ -253,6 +253,7 @@ fn label(event: &str) -> String {
 /// Workload, event, release, time and a link: never a value, a log line or an address of anyone.
 fn message(config: &Config, due: &Due) -> (String, Value) {
     let link = config.admin.as_ref().map(|base| match due.subject.as_str() {
+        "" if due.event.ends_with("backup_copy") => format!("{base}/settings/backup-target"),
         "" => format!("{base}/server"),
         id => format!("{base}/workloads/{id}"),
     });

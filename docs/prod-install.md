@@ -161,7 +161,8 @@ value as its `ENGINE_ADMIN_ACTION_TOKEN`. It must differ from the owner lookup t
 Backups of managed databases ([databases.md](databases.md#backups)) need a directory of their own:
 `install -d -m 0700 -o engine -g engine /var/backups/engine-databases`, then
 `ENGINE_DATABASE_BACKUP_DIR=/var/backups/engine-databases` here, a restart of `engine-controller`, and
-the directory added to the server's off-site job. Do not put it inside `/var/backups/engine`, which
+an off-site copy, either the engine's own (step 21, i) or the server's job. Do not put it inside
+`/var/backups/engine`, which
 `engine-remove --delete-data` deletes. Not done on the server yet.
 
 For the domain card of the admin UI to judge DNS and show certificates, add
@@ -377,7 +378,8 @@ on the same disk as the database, so **it is not an off-site copy**.
 **The dump holds the workloads' environment variables**, in clear text until step 21 is done. It is `0600` in a `0700`
 directory; keep it so, and anything that copies it off this machine must encrypt it first.
 
-**Off-site copy: TODO, not part of this step.** The platform's own backup units and its off-site job
+**Off-site copy of these dumps: TODO, not part of this step** (step 21, i copies the customers'
+backups only, not the engine's own database). The platform's own backup units and its off-site job
 have not been read, so how the copy should join them (and with which encryption) is undecided; do
 that after reading them. Until then the only copies are on this machine. The restore drill of
 [prod-demo.md](prod-demo.md) section 6 follows.
@@ -594,6 +596,14 @@ systemctl start engine-backup.service
 Then deploy one demo workload that has a variable and check that the app sees it. The dumps made
 before step h still hold clear values: they leave with the retention (30 days) unless you delete
 them. The same goes for Postgres's write-ahead log until it is recycled.
+
+**i. Copies of the backups in a bucket (optional).** Needs the key above and
+`ENGINE_DATABASE_BACKUP_DIR`. Make a private bucket (R2, B2, S3), a key that may read, write and
+delete objects in that bucket only, and a lifecycle rule that aborts incomplete multipart uploads. In
+the admin UI: Ayarlar, Yedek hedefi, fill the form, Kaydet, "Bağlantıyı dene". Then "Şimdi yedekle" on
+one database, wait for the copy, and open it once on another machine with `engine-migrate
+decrypt-backup` and the key **from the password manager**: that proves both. See
+[databases.md](databases.md#copies-in-a-bucket).
 
 *Going back to a binary without encryption*, in this order:
 

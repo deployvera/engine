@@ -178,9 +178,22 @@ its default route stays on `engine`).
 controller's user. A path is built only from the recorded workload id (checked again), its uid and
 the backup's number. The password is not an argument of any dump command. Error texts are the first
 error line only, because the lines after it can quote rows. A restore writes only into a database
-created by the same call. The files are not encrypted at rest and their number is limited only by
+created by the same call. The files are not encrypted on this server and their number is limited only by
 `keep` and the free-space floor. "Back up now" without a schedule removes nothing, so it can fill
 the disk down to that floor.
+
+**Copies in a bucket (contract 37, not reviewed).** A copy is encrypted before it leaves
+([format](databases.md#the-encrypted-file)); the storage provider sees the workload's id, engine,
+version, size, date and the sha256 of the content. Tests: `contract::sealed_file::tests::*` (cut,
+reordered, extended, wrong key), `copies_of_backups`.
+
+| Risk | What is done | Open |
+|---|---|---|
+| The secret of the bucket leaks | sealed in `backup_target.secret_key`, refused without a key, never sent back by a page or an error | it can delete: whoever has it, or root here, can delete the copies. Object lock or versioning on the bucket is the operator's |
+| SSRF through the address | `https` only, resolved and checked at each connection, connected to the checked address, no redirects; `admin` only | `ENGINE_OFFSITE_ALLOW_PRIVATE=true` turns it off |
+| The key is lost | a warning on the page | the copies are lost with it |
+| A copy is swapped in the bucket | each file opens only with the key and is compared with the recorded sha256 before a restore | a manual `decrypt-backup` has only the manifest, which is not authenticated |
+| Deleted customer data | the copy stays unless its box is ticked; the default keeps copies for ever | erasure requests must include the bucket |
 
 ## Traffic rules, domain checks and traffic figures (contract 30)
 

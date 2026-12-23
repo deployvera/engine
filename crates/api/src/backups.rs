@@ -130,7 +130,7 @@ pub async fn restore(
     let (found, mut spec) = backups::backup(&client, &id, backup)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("{id} has no backup {backup}")))?;
-    if found.status != "succeeded" || found.removed_at.is_some() {
+    if !found.obtainable() {
         return Err(gone());
     }
     let Some(image) = spec.database.as_ref().map(|database| database.image()) else {

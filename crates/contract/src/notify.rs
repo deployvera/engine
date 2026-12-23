@@ -8,10 +8,11 @@ use crate::store::Error;
 use tokio_postgres::Client;
 
 /// Key, Turkish label, on for a new channel, and the minutes between two of one workload.
-pub const EVENTS: [(&str, &str, bool, i32); 6] = [
+pub const EVENTS: [(&str, &str, bool, i32); 7] = [
     ("deploy_failed", "Yayın başarısız", true, 10),
     ("deploy_succeeded", "Yayın başarılı", false, 1),
     ("backup", "Yedek başarısız veya gecikti", true, 60),
+    ("backup_copy", "Yedeklerin uzak kopyası alınamıyor", true, 60),
     ("task_failed", "Zamanlanmış görev başarısız", true, 60),
     ("disk_low", "Diskte yer azaldı", true, 360),
     ("unhealthy", "Yayındaki uygulama çöktü veya sağlıksız", true, 60),
@@ -19,7 +20,7 @@ pub const EVENTS: [(&str, &str, bool, i32); 6] = [
 pub const MAX_CHANNELS: i64 = 20;
 /// Failures that go on until something recovers: one message, then silence (for a day at most)
 /// until "düzeldi". A failed deploy is each time somebody's own action and is not among them.
-const ONGOING: [&str; 4] = ["unhealthy", "backup", "task_failed", "disk_low"];
+const ONGOING: [&str; 5] = ["unhealthy", "backup", "backup_copy", "task_failed", "disk_low"];
 /// Prefix of the event of a recovery message.
 pub const RECOVERED: &str = "recovered:";
 /// Deliveries tried before a message is given up (after 2, 4, 8 and 16 minutes).
@@ -172,9 +173,11 @@ pub async fn any_enabled(client: &Client) -> Result<bool, Error> {
 /// What the database says happened in the last hour. `warn_free_bytes` is the disk warning level.
 /// shortcut: what happens while the API is down for over an hour is never sent.
 pub async fn happened(client: &Client, warn_free_bytes: i64) -> Result<Vec<Event>, Error> {
+    // One message for the server, however many workloads it is about.
+    let copies = crate::offsite::failing_sql();
     let rows = client
         .query(
-            "SELECT CASE WHEN status = 'failed' THEN 'deploy_failed' ELSE 'deploy_succeeded' END,
+            &format!("SELECT CASE WHEN status = 'failed' THEN 'deploy_failed' ELSE 'deploy_succeeded' END,
                     workload_id, 'release:' || id || ':' || (status = 'failed'), id,
                     extract(epoch FROM finished_at)::float8
              FROM engine.releases
@@ -200,6 +203,10 @@ pub async fn happened(client: &Client, warn_free_bytes: i64) -> Result<Vec<Event
              FROM engine.database_backups
              WHERE status = 'failed' AND finished_at > now() - interval '1 hour'
              UNION ALL
+             SELECT 'backup_copy', '', 'copy:' || backup_id, NULL,
+                    extract(epoch FROM failed_at)::float8
+             FROM ({copies}) f WHERE failed_at > now() - interval '1 hour'
+             UNION ALL
              SELECT 'task_failed', t.workload_id, 'task:' || r.id, NULL,
                     extract(epoch FROM r.finished_at)::float8
              FROM engine.task_runs r JOIN engine.scheduled_tasks t ON t.id = r.task_id
@@ -209,7 +216,7 @@ pub async fn happened(client: &Client, warn_free_bytes: i64) -> Result<Vec<Event
                         || floor(extract(epoch FROM now()) / 21600), NULL,
                     extract(epoch FROM now())::float8
              FROM engine.nodes
-             WHERE disk_free_bytes < $1 AND last_seen_at > now() - interval '10 minutes'",
+             WHERE disk_free_bytes < $1 AND last_seen_at > now() - interval '10 minutes'"),
             &[&warn_free_bytes],
         )
         .await?;
@@ -292,9 +299,11 @@ pub async fn enqueue(client: &Client, event: &Event) -> Result<(), Error> {
 /// Queues "düzeldi" for the newest delivered failure of each workload once what failed has worked
 /// again. Once per failure (the `ref` is unique), never for a muted workload.
 pub async fn recover(client: &Client, warn_free_bytes: i64) -> Result<(), Error> {
+    let copies = crate::offsite::failing_sql();
     client
         .execute(
-            "INSERT INTO engine.notifications (channel_id, event, subject, ref, status)
+            &format!(
+                "INSERT INTO engine.notifications (channel_id, event, subject, ref, status)
              SELECT n.channel_id, 'recovered:' || n.event, n.subject, 'recovered:' || n.id,
                     'queued'
              FROM engine.notifications n
@@ -315,6 +324,8 @@ pub async fn recover(client: &Client, warn_free_bytes: i64) -> Result<(), Error>
                        SELECT 1 FROM engine.database_backups b
                        WHERE b.workload_id = n.subject AND b.status = 'succeeded'
                          AND b.finished_at > n.created_at)
+                   WHEN 'backup_copy' THEN NOT EXISTS ({copies}) AND EXISTS (
+                       SELECT 1 FROM engine.backup_copies c WHERE c.copied_at > n.created_at)
                    WHEN 'task_failed' THEN EXISTS (
                        SELECT 1 FROM engine.task_runs ok
                        JOIN engine.task_runs bad ON bad.task_id = ok.task_id
@@ -343,7 +354,8 @@ pub async fn recover(client: &Client, warn_free_bytes: i64) -> Result<(), Error>
                            WHERE disk_free_bytes < $1
                              AND last_seen_at > now() - interval '10 minutes')
                    ELSE false END
-             ON CONFLICT (channel_id, ref) DO NOTHING",
+             ON CONFLICT (channel_id, ref) DO NOTHING"
+            ),
             &[&warn_free_bytes],
         )
         .await?;

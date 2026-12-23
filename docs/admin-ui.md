@@ -769,6 +769,14 @@ unhealthy application after 10 quiet minutes with a live release. While an unhea
 or disk problem has not recovered, repeats are held back for 24 hours. Three or more crashes of a
 container count as unhealthy.
 
+**Yedek hedefi** (`/settings/backup-target`, `admin`): the bucket for copies of backups. Kaydet,
+"Bağlantıyı dene" (`POST .../test`) and "Hedefi kaldır" (`POST .../delete`). The secret key is
+write-only; left empty it stays. Without `ENGINE_SECRET_KEY_FILE` there is no form, only the reason.
+On a workload's Yedekler tab each backup shows its copy ("Uzakta da var", "Yalnız uzakta", …) and the
+button "Uzağa kopyala"; İndir on one that is only in the bucket fetches it first. Failing copies are on
+"Şu an" and are the notification event "Yedeklerin uzak kopyası alınamıyor".
+See [databases.md](databases.md#copies-in-a-bucket).
+
 **Rapor indir.** `GET /workloads/{id}/report.txt`: state, hosts, variable names, last release, error
 explanation, last 60 build and 100 run log lines. Every value the workload is given (4 characters or
 more) is blanked, then the log masker runs. A Compose application's run log is not included.

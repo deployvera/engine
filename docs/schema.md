@@ -32,6 +32,8 @@ version are additive (new tables, new nullable or defaulted columns).
 | `engine.traffic` | One row per workload and hour: request counts by status class, bytes, a latency histogram and at most 50 failing paths without queries (jsonb); no visitor address; rows older than 8 days are deleted; deleted with the workload (contract 30) | edge | API |
 | `engine.node_requests` | Unlogged: a question of the API that only the controller can answer (parts, one part's action, volumes, a registry login) and its answer; a row lives for seconds (contract 32) | API (asks), controller (answers) | controller, API |
 | `engine.registry_credentials` | Logins of private registries, one per host: user name, encrypted password (NULL after a delete: the host is remembered), `for_customers` (contract 32) | API | controller |
+| `engine.backup_target` | The one bucket for copies of backups: address, access key id, sealed secret key, `keep_days` (contract 37) | API | controller, API |
+| `engine.backup_copies` | One row per backup that has or had a copy: `status`, tries, `place` and `object`, the open `upload_id`, a requested fetch (contract 37) | controller; API (requests) | API |
 | `engine.compose_purge` | A request to delete the named volumes of a deleted Compose workload's project (`workload_id`, `requested_at`); without a row the volumes are kept (contract 13) | API | controller |
 | `engine.heartbeats` | One row per long-running component (`controller`, `edge`): when it last finished a pass and a few facts (contract 5) | controller, edge | API (`/v1/status`) |
 
@@ -293,7 +295,8 @@ the migration.
   version of the contract and a migration period where both are supported.
 - `spec` carries references to secrets, never values. The values are in `workload_env.value`,
   `service_files.content`, `releases.compose` (its `file`), `release_credentials.git_token`, and
-  `git_access.secret`, `push_deploy.secret` and `registry_credentials.password` (the last three are
+  `git_access.secret`, `push_deploy.secret`, `registry_credentials.password` and
+  `backup_target.secret_key` (the last four are
   never stored in clear text). With `ENGINE_SECRET_KEY_FILE`
   set they are stored as `engine-sealed:v1:<key id>:<base64>`, without it in clear text. The columns
   and the schema version are the same in both cases. Read and write them through `contract::store`;
@@ -340,3 +343,12 @@ added. `engine.notify_mutes(workload_id)`: nothing is queued for these. `engine.
 `recovered:` is the "düzeldi" message of the row named in its `ref`. 32 belongs to another branch.
 Older binaries ignore the new tables and column, so they accept expired tokens: revoke before a
 rollback.
+
+## Version 37: copies of backups in a bucket
+
+Two new tables, `engine.backup_target` and `engine.backup_copies` (see the table list), and the
+channel `engine_offsite`. Channels that listen to `backup` also get the new event `backup_copy`. A copy
+row goes with its backup row, so the controller keeps backup rows that have a copy. Older binaries
+ignore the tables, but their cleanup of old backup rows does not spare those rows: the objects stay in
+the bucket and are no longer listed. Rollback notes are in the header of `0037_offsite_backups.sql`.
+34 to 36 belong to other branches.

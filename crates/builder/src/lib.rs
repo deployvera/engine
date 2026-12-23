@@ -21,6 +21,7 @@ pub use remote::{Branches, RemoteError, host_key, ls_remote, repository_host};
 pub use ssh::{normalize_git_url, sweep_leftovers};
 
 pub mod compose;
+pub mod s3;
 
 use contract::git::Credential;
 use std::path::{Path, PathBuf};

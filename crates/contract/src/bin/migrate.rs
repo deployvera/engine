@@ -4,22 +4,71 @@
 //! `engine-migrate encrypt-secrets` encrypts the secret values that are still in clear text with
 //! the key in `ENGINE_SECRET_KEY_FILE`; `engine-migrate decrypt-secrets` undoes it, which is
 //! needed before a binary that does not know encrypted values runs. Neither touches the schema.
+//!
+//! `engine-migrate decrypt-backup <encrypted file> <new file>` turns a copy from the bucket back
+//! into the backup. It needs the key file only: no database and no running engine.
 
+use contract::sealed_file::Opener;
 use contract::secret;
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+
+/// Writes to `to`, which must not exist; it is removed again when the file does not open whole.
+fn decrypt_backup(from: &str, to: &str) -> Result<String, String> {
+    let at = |path: &str| {
+        let path = path.to_owned();
+        move |error: std::io::Error| format!("{path}: {error}")
+    };
+    let mut opener = Opener::new()?;
+    let mut input = std::fs::File::open(from).map_err(at(from))?;
+    let mut options = std::fs::OpenOptions::new();
+    let mut output = options.write(true).create_new(true).mode(0o600).open(to).map_err(at(to))?;
+    let write = || {
+        let (mut buffer, mut plain, mut bytes) = (vec![0; 1 << 20], Vec::new(), 0);
+        loop {
+            let read = input.read(&mut buffer).map_err(at(from))?;
+            if read == 0 {
+                break;
+            }
+            opener.push(&buffer[..read], &mut plain)?;
+            output.write_all(&plain).map_err(at(to))?;
+            bytes += plain.len();
+            plain.clear();
+        }
+        opener.finish(&mut plain)?;
+        output.write_all(&plain).map_err(at(to))?;
+        output.sync_all().map_err(at(to))?;
+        Ok(format!("wrote {} bytes to {to}", bytes + plain.len()))
+    };
+    write().inspect_err(|_| drop(std::fs::remove_file(to)))
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if let [step, from, to] = &arguments[..]
+        && step == "decrypt-backup"
+    {
+        match decrypt_backup(from, to) {
+            Ok(message) => return println!("{message}"),
+            Err(error) => {
+                eprintln!("decrypting failed: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     let Ok(url) = std::env::var("ENGINE_DATABASE_URL") else {
         eprintln!("ENGINE_DATABASE_URL is not set");
         std::process::exit(2);
     };
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
     let encrypt = match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => None,
         ["encrypt-secrets"] => Some(true),
         ["decrypt-secrets"] => Some(false),
         _ => {
-            eprintln!("usage: engine-migrate [encrypt-secrets | decrypt-secrets]");
+            eprintln!(
+                "usage: engine-migrate [encrypt-secrets | decrypt-secrets | decrypt-backup FROM TO]"
+            );
             std::process::exit(2);
         }
     };

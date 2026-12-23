@@ -169,6 +169,14 @@ pub fn notice(code: &str) -> Option<&'static str> {
         "backup_unscheduled" => "Otomatik yedek kaldırıldı. Alınmış yedekler duruyor.",
         "backup_restored" => "Geri yükleme sıraya alındı. Sonuç bu sayfada görünür.",
         "backup_deleted" => "Yedek silindi.",
+        "backup_copying" => "Yedek uzağa kopyalanmak üzere sıraya alındı.",
+        "backup_fetching" => {
+            "Yedeğin dosyası bu sunucuda yok, kovadan getiriliyor. Bitince İndir düğmesine yeniden bas."
+        }
+        "backup_copy_deleted" => "Uzaktaki kopya siliniyor.",
+        "target_saved" => "Yedek hedefi kaydedildi. Şimdi “Bağlantıyı dene” düğmesine bas.",
+        "target_works" => "Bağlantı çalışıyor: deneme dosyası yazıldı, okundu ve silindi.",
+        "target_removed" => "Yedek hedefi kaldırıldı. Kovadaki kopyalar duruyor.",
         "backup_uploaded" => {
             "Dosya alındı, geri yükleme sıraya girdi. Sonuç aşağıda kendiliğinden görünür."
         }

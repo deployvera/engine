@@ -8,10 +8,10 @@ use super::pages::{csrf_field, esc};
 use super::publish::follow_while;
 use super::ui::{card, dialog, dot, empty};
 use super::verify::{Finding, Severity};
-use contract::backups::{Backup, Problem, Restore, Schedule};
+use contract::backups::{Backup, Problem, RemoteCopy, Restore, Schedule};
 use std::fmt::Write;
 
-fn size(bytes: i64) -> String {
+pub(super) fn size(bytes: i64) -> String {
     let bytes = bytes.unsigned_abs();
     if bytes < 1 << 20 {
         format!("{} KB", bytes.div_ceil(1024))
@@ -111,6 +111,54 @@ fn good(backup: &Backup) -> bool {
     backup.status == "succeeded" && backup.removed_at.is_none()
 }
 
+/// Where the copy of a backup outside this server stands: class of the text and the text.
+fn copy_line(copy: &RemoteCopy) -> (&'static str, String) {
+    let why = copy.error.as_deref().unwrap_or("");
+    let (class, text) = match copy.status.as_str() {
+        "waiting" if copy.attempts > 0 => {
+            ("bad", format!("Uzağa kopyalanamadı, yeniden denenecek: {why}"))
+        }
+        "waiting" => ("", "Uzağa kopyalanmayı bekliyor".into()),
+        "uploading" => ("", "Uzağa kopyalanıyor".into()),
+        "failed" => ("bad", format!("Uzağa kopyalanamadı: {why}")),
+        "deleting" if copy.attempts > 0 => {
+            ("bad", format!("Uzaktaki kopya silinemedi, yeniden denenecek: {why}"))
+        }
+        "deleting" => ("", "Uzaktaki kopya siliniyor".into()),
+        "deleted" => ("", "Uzaktaki kopya silindi".into()),
+        _ if !copy.here => ("", "Kopyası önceki yedek hedefinde".into()),
+        _ if copy.fetching => ("", "Kovadan getiriliyor".into()),
+        _ => match &copy.fetch_error {
+            Some(error) => ("bad", error.clone()),
+            None => ("ok", "Uzakta kopyası var".into()),
+        },
+    };
+    (class, text)
+}
+
+/// Whether the state of a copy changes soon, so that the page keeps looking.
+fn moving(copy: &RemoteCopy) -> bool {
+    copy.fetching
+        || copy.status == "uploading"
+        || (copy.attempts == 0 && ["waiting", "deleting"].contains(&copy.status.as_str()))
+}
+
+/// The button that queues a copy, when there is something to copy and somewhere to put it.
+fn copy_button(csrf: &str, base: &str, backup: &Backup) -> String {
+    let label = match &backup.copy {
+        None => "Uzağa kopyala",
+        Some(copy) => match copy.status.as_str() {
+            "failed" => "Yeniden dene",
+            "waiting" if copy.attempts > 0 => "Yeniden dene",
+            "deleted" => "Uzağa kopyala",
+            "copied" if !copy.here => "Uzağa kopyala",
+            _ => return String::new(),
+        },
+    };
+    let button = format!("<button class=\"quiet\">{label}</button>");
+    form(csrf, &format!("{base}/{}/copy", backup.id), &button)
+}
+
 /// When the last good backup was made, and what is wrong with the schedule.
 fn last_good(shown: &Shown) -> String {
     let found =
@@ -137,13 +185,19 @@ struct Tools {
     /// The only good backup of the database.
     last: bool,
     volumes: bool,
+    /// A backup target is set.
+    offsite: bool,
 }
 
 /// Download, restore into the same database, delete.
 fn tools(csrf: &str, id: &str, base: &str, backup: &Backup, tools: &Tools) -> String {
     let action = |verb: &str| format!("{base}/{}/{verb}", backup.id);
     let number = backup.id;
+    let (here, remote) = (good(backup), backup.copy.as_ref().is_some_and(RemoteCopy::usable));
     let mut out = form(csrf, &action("download"), "<button class=\"quiet\">İndir</button>");
+    if here && tools.offsite {
+        out.push_str(&copy_button(csrf, base, backup));
+    }
     if !tools.volumes && !backup.earlier_workload {
         let inner = format!("{}<button class=\"danger\">Üstüne yükle</button>", confirm_input(id));
         out.push_str(&dialog(
@@ -164,20 +218,33 @@ fn tools(csrf: &str, id: &str, base: &str, backup: &Backup, tools: &Tools) -> St
     } else {
         "Bu tek sağlam yedek, yine de sil"
     };
-    let only = if tools.last {
+    let only = if tools.last && here {
         format!(
             "<label class=\"tick\"><input type=\"checkbox\" name=\"only\" value=\"yes\">{why}</label>"
         )
     } else {
         String::new()
     };
-    let inner = format!("{only}{}<button class=\"danger\">Sil</button>", confirm_input(id));
+    let (copy, text) = match (here, remote) {
+        (true, false) => ("", "Dosya geri getirilemez."),
+        (true, true) => (
+            "<label class=\"tick\"><input type=\"checkbox\" name=\"remote\" value=\"yes\">\
+             Uzaktaki kopyayı da sil</label>",
+            "Bu sunucudaki dosya silinir. Uzaktaki kopya durur ve oradan geri yüklenebilir; \
+             kutuyu işaretlersen o da silinir ve yedek geri getirilemez.",
+        ),
+        (false, _) => (
+            "<input type=\"hidden\" name=\"remote\" value=\"yes\">",
+            "Bu yedek yalnız uzakta duruyor. Silinirse geri getirilemez.",
+        ),
+    };
+    let inner = format!("{only}{copy}{}<button class=\"danger\">Sil</button>", confirm_input(id));
     out.push_str(&dialog(
         &format!("delete-{number}"),
         "quiet",
         "Sil",
         &format!("{number} numaralı yedek silinsin mi?"),
-        &format!("<p>Dosya geri getirilemez.</p>{}", form(csrf, &action("delete"), &inner)),
+        &format!("<p>{text}</p>{}", form(csrf, &action("delete"), &inner)),
     ));
     out
 }
@@ -209,7 +276,9 @@ fn backup_row(
     backup: &Backup,
     extra: Option<Tools>,
 ) -> String {
-    let (class, word) = if backup.removed_at.is_some() {
+    let (class, word) = if backup.removed_at.is_some() && backup.obtainable() {
+        ("ok", "Yalnız uzakta".to_owned())
+    } else if backup.removed_at.is_some() {
         ("mute", "Dosyası silindi".to_owned())
     } else {
         release_look(&backup.status)
@@ -233,7 +302,11 @@ fn backup_row(
     ]);
     let note = backup.note.as_deref().map(|n| format!("<br><small>{}</small>", esc(n)));
     let error = backup.error.as_deref().map(|e| format!("<p class=\"bad\">{}</p>", esc(e)));
-    let restore = if can.write && backup.status == "succeeded" && backup.removed_at.is_none() {
+    let copy = backup.copy.as_ref().map(|copy| {
+        let (class, text) = copy_line(copy);
+        format!("<br><small class=\"{class}\">{}</small>", esc(&text))
+    });
+    let restore = if can.write && backup.obtainable() {
         let fields = "<label>Yeni veritabanının adı<input name=\"target\" required maxlength=\"40\" autocomplete=\"off\" spellcheck=\"false\"></label>";
         let (label, button, text) = if backup.engine == "volumes" {
             (
@@ -258,7 +331,8 @@ fn backup_row(
             button,
             &format!("{} numaralı yedeği geri yükle", backup.id),
             &format!(
-                "<p>{text}</p>{}",
+                "<p>{text}{}</p>{}",
+                if good(backup) { "" } else { " Dosya önce kovadan getirilir." },
                 form(csrf, &format!("{base}/{}/restore", backup.id), &inner)
             ),
         )
@@ -266,14 +340,15 @@ fn backup_row(
         String::new()
     };
     let extra = extra
-        .filter(|_| good(backup))
+        .filter(|_| backup.obtainable())
         .map(|extra| tools(csrf, id, base, backup, &extra))
         .unwrap_or_default();
     format!(
-        "<li>{}<span class=\"grow\"><b>{}</b> <small>{line}</small>{}{}</span>{restore}{extra}</li>",
+        "<li>{}<span class=\"grow\"><b>{}</b> <small>{line}</small>{}{}{}</span>{restore}{extra}</li>",
         dot(class, &word),
         backup.id,
         note.unwrap_or_default(),
+        copy.unwrap_or_default(),
         error.unwrap_or_default(),
     )
 }
@@ -311,6 +386,8 @@ pub struct Shown<'a> {
     /// Download, delete, upload and restoring into the same database.
     pub admin: bool,
     pub problem: Option<&'a Problem>,
+    /// A backup target is set.
+    pub offsite: bool,
 }
 
 pub fn section(csrf: &str, can: Can, id: &str, shown: &Shown) -> String {
@@ -329,7 +406,8 @@ pub fn section(csrf: &str, can: Can, id: &str, shown: &Shown) -> String {
             .iter()
             .map(|b| {
                 let last = own(b) && owned == 1 || b.trigger == "safety";
-                let tools = admin.then_some(Tools { last, volumes: shown.volumes });
+                let tools =
+                    admin.then_some(Tools { last, volumes: shown.volumes, offsite: shown.offsite });
                 backup_row(csrf, can, id, &base, b, tools)
             })
             .collect();
@@ -337,6 +415,7 @@ pub fn section(csrf: &str, can: Can, id: &str, shown: &Shown) -> String {
     };
     let under_way = |status: &str| matches!(status, "queued" | "running");
     let busy = shown.backups.iter().any(|b| under_way(&b.status))
+        || shown.backups.iter().filter_map(|b| b.copy.as_ref()).any(moving)
         || shown.restores.iter().any(|r| under_way(&r.status));
     out.push_str(&follow_while(busy));
     let _ = write!(out, "<div data-follow=\"backups\">{}</div>", card("Yedekler", "", &list));
@@ -445,6 +524,7 @@ mod tests {
             volumes: false,
             admin: false,
             problem: None,
+            offsite: false,
         };
         let html = section("tok", Can { deploy: true, write: true }, "db", &shown);
         for needle in ["/backups/run", "/backups/schedule", "/backups/7/restore", "/backups/move"] {
@@ -476,6 +556,7 @@ mod tests {
             volumes: false,
             admin: false,
             problem: Some(&failed),
+            offsite: false,
         };
         let can = Can { deploy: true, write: true };
         let tools =
@@ -505,11 +586,58 @@ mod tests {
             volumes: true,
             admin: false,
             problem: None,
+            offsite: false,
         };
         let html = section("tok", Can { deploy: true, write: true }, "shop", &shown);
         assert!(html.contains("tek bir ana ait değildir") && html.contains("2 dosya"));
         assert!(html.contains("/backups/3/restore") && html.contains("durdurulmuş iş yükü"));
         assert!(!html.contains("veritabanı"), "{html}");
+    }
+
+    #[test]
+    fn the_copy_of_a_backup_is_shown_and_a_backup_that_is_only_remote_stays_usable() {
+        let copy = |status: &str, here: bool| {
+            Some(RemoteCopy { status: status.into(), here, ..RemoteCopy::default() })
+        };
+        let one = Backup {
+            id: 7,
+            status: "succeeded".into(),
+            engine: "postgres".into(),
+            copy: copy("copied", true),
+            ..Backup::default()
+        };
+        let page = |backup: Backup| {
+            let shown = Shown {
+                schedule: None,
+                backups: &[backup],
+                restores: &[],
+                apps: &[],
+                volumes: false,
+                admin: true,
+                problem: None,
+                offsite: true,
+            };
+            section("tok", Can { deploy: true, write: true }, "db", &shown)
+        };
+        let html = page(one.clone());
+        assert!(html.contains("Uzakta kopyası var") && html.contains("Uzaktaki kopyayı da sil"));
+        assert!(!html.contains("/backups/7/copy"));
+        let html = page(Backup { removed_at: Some("x".into()), ..one.clone() });
+        assert!(html.contains("Yalnız uzakta") && html.contains("önce kovadan getirilir"));
+        for verb in ["restore", "download", "inplace", "delete"] {
+            assert!(html.contains(&format!("/backups/7/{verb}")), "{verb}");
+        }
+        assert!(html.contains("type=\"hidden\" name=\"remote\""));
+        let gone =
+            Backup { removed_at: Some("x".into()), copy: copy("copied", false), ..one.clone() };
+        let html = page(gone);
+        assert!(html.contains("önceki yedek hedefinde") && !html.contains("/backups/7/restore"));
+        let error = Some("<script>".to_owned());
+        let failed = RemoteCopy { status: "failed".into(), error, ..RemoteCopy::default() };
+        let html = page(Backup { copy: Some(failed), ..one.clone() });
+        assert!(html.contains("Yeniden dene") && html.contains("/backups/7/copy"));
+        assert!(!html.contains("<script>"));
+        assert!(page(Backup { copy: None, ..one }).contains("Uzağa kopyala"));
     }
 
     #[test]

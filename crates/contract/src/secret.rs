@@ -2,7 +2,8 @@
 //! Encryption of the secret values kept in the engine schema: environment variables, the pinned
 //! Compose file (it holds interpolated variables), service files, registry passwords and repository
 //! tokens. Only this
-//! crate seals and opens them.
+//! crate seals and opens them. Copies of backup files are encrypted with keys derived from the same
+//! key ([`crate::sealed_file`]).
 //!
 //! The key is a file named by `ENGINE_SECRET_KEY_FILE` (32 random bytes, hex or base64). Without
 //! it values are written in clear text; clear rows stay readable with it. A stored value is
@@ -34,6 +35,8 @@ pub(crate) struct Key {
     id: String,
     aead: LessSafeKey,
     mac: hmac::Key,
+    /// Derives the key of every encrypted file.
+    files: hmac::Key,
 }
 
 impl Key {
@@ -43,7 +46,25 @@ impl Key {
         let key = UnboundKey::new(&AES_256_GCM, bytes).map_err(|_| "unusable key".to_owned())?;
         let mac =
             hmac::Key::new(hmac::HMAC_SHA256, &[b"engine-digest:", bytes.as_slice()].concat());
-        Ok(Self { id, aead: LessSafeKey::new(key), mac })
+        let files =
+            hmac::Key::new(hmac::HMAC_SHA256, &[b"engine-backup-file:", bytes.as_slice()].concat());
+        Ok(Self { id, aead: LessSafeKey::new(key), mac, files })
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The key of the file with this header.
+    pub(crate) fn file_key(&self, header: &[u8]) -> LessSafeKey {
+        let derived = hmac::sign(&self.files, header);
+        let key = UnboundKey::new(&AES_256_GCM, derived.as_ref()).expect("HMAC-SHA256 is 32 bytes");
+        LessSafeKey::new(key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test(byte: u8) -> Self {
+        Self::new(&[byte; KEY_LEN]).unwrap()
     }
 
     fn read(path: &Path) -> Result<Self, String> {
@@ -81,7 +102,7 @@ fn decode_key(text: &str) -> Option<[u8; KEY_LEN]> {
 }
 
 /// The configured key, read once per process.
-fn configured() -> Result<Option<&'static Key>, String> {
+pub(crate) fn configured() -> Result<Option<&'static Key>, String> {
     static KEY: OnceLock<Result<Option<Key>, String>> = OnceLock::new();
     KEY.get_or_init(|| {
         std::env::var_os("ENGINE_SECRET_KEY_FILE").map(|path| Key::read(path.as_ref())).transpose()
@@ -99,6 +120,12 @@ pub fn enabled() -> bool {
 /// Fails when `ENGINE_SECRET_KEY_FILE` is set but cannot be used. For the start of a daemon.
 pub fn check() -> Result<(), String> {
     configured().map(|_| ())
+}
+
+/// Names the configured key without telling anything about it; in the header of every value and file
+/// it encrypted.
+pub fn key_id() -> Option<&'static str> {
+    configured().ok().flatten().map(Key::id)
 }
 
 /// Whether new values are encrypted. What may never be stored in clear is refused without.
@@ -191,7 +218,7 @@ fn digest_with(key: Option<&Key>, uid: &str, name: &str, value: &str) -> String 
 
 /// Every place a sealed value is stored: how to read (workload, name, stored text, row address)
 /// and how to write it back, encrypted and in clear text.
-const PLACES: [(&str, &str, &str); 11] = [
+const PLACES: [(&str, &str, &str); 12] = [
     (
         "SELECT workload_id, 'database_jobs.secret', secret, ctid::text FROM engine.database_jobs
          WHERE secret IS NOT NULL",
@@ -254,6 +281,12 @@ const PLACES: [(&str, &str, &str); 11] = [
         "UPDATE engine.registry_credentials SET password = $1 WHERE ctid = $2::text::tid",
         "UPDATE engine.registry_credentials SET password = $1 WHERE ctid = $2::text::tid",
     ),
+    (
+        "SELECT 'backup:target', 'backup_target.secret_key', secret_key, ctid::text
+         FROM engine.backup_target",
+        "UPDATE engine.backup_target SET secret_key = $1 WHERE ctid = $2::text::tid",
+        "UPDATE engine.backup_target SET secret_key = $1 WHERE ctid = $2::text::tid",
+    ),
 ];
 
 /// Encrypts every clear value (`encrypt`), or brings every encrypted one back to clear text, in
@@ -269,7 +302,7 @@ pub async fn convert(client: &mut Client, encrypt: bool) -> Result<u64, String> 
             "LOCK TABLE engine.workload_env, engine.releases, engine.release_credentials,
                  engine.env_set_vars, engine.notify_channels, engine.service_files,
                  engine.git_access, engine.push_deploy, engine.registry_credentials,
-                 engine.database_jobs
+                 engine.database_jobs, engine.backup_target
              IN SHARE ROW EXCLUSIVE MODE",
         )
         .await

@@ -212,10 +212,14 @@ version = "0.1.0"
 dependencies = [
  "contract",
  "hmac",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "serde_json",
  "sha2",
  "tempfile",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -316,6 +320,7 @@ dependencies = [
  "contract",
  "futures-util",
  "getrandom 0.4.4",
+ "hmac",
  "reqwest",
  "serde",
  "serde_json",

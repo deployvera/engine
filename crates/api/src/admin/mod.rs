@@ -44,6 +44,7 @@ mod import_routes;
 mod inventory;
 mod inventory_routes;
 mod now;
+mod offsite_view;
 mod ops;
 mod ops_routes;
 mod ops_view;
@@ -502,6 +503,7 @@ pub fn router(
         .route("/now.json", get(now::json))
         .route("/workloads/{id}/releases/{release}", get(release))
         .merge(dbtools::routes())
+        .merge(offsite_view::routes())
         .route("/logout", post(logout))
         .route_layer(middleware::from_fn(require_csrf))
         .route_layer(middleware::from_fn_with_state(admin.clone(), require_session));
@@ -927,6 +929,7 @@ async fn workload(
             volumes,
             admin: me.actor.allows(Scope::Admin),
             problem: problem.as_ref(),
+            offsite: contract::offsite::shown(&client).await.map_err(failed)?.is_some(),
         };
         section = backups_view::section(&me.csrf, can, &id, &shown);
     }
