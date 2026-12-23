@@ -3,8 +3,11 @@
 //! Forgejo and GitLab, which share the fields used here.
 
 use serde::Deserialize;
+use serde::de::{Deserializer, IgnoredAny, SeqAccess, Visitor};
+use std::fmt;
 
-/// GitHub lists at most this many commits and says nothing about the rest.
+/// GitHub lists at most this many commits and says nothing about the rest. Of a longer list only the
+/// newest commit is kept too: a commit is three bytes in a payload and many more in memory.
 const MAX_COMMITS: usize = 2048;
 /// More changed files than this are not compared with the watch paths: the push is deployed.
 const MAX_FILES: usize = 2000;
@@ -22,7 +25,7 @@ struct Payload {
     created: Option<bool>,
     deleted: Option<bool>,
     forced: Option<bool>,
-    commits: Option<Vec<Commit>>,
+    commits: Option<Commits>,
     head_commit: Option<Commit>,
     /// Gitea and GitLab: how many commits the push really has.
     total_commits: Option<u64>,
@@ -36,9 +39,91 @@ struct Payload {
 struct Commit {
     id: Option<String>,
     message: Option<String>,
-    added: Option<Vec<String>>,
-    removed: Option<Vec<String>>,
-    modified: Option<Vec<String>>,
+    added: Option<Files>,
+    removed: Option<Files>,
+    modified: Option<Files>,
+}
+
+/// The first [`MAX_FILES`] names of a list. What follows is read and never stored.
+#[derive(Debug, Default)]
+struct Files {
+    names: Vec<String>,
+    complete: bool,
+}
+
+/// The commits of a push, their files together in one [`Files`].
+#[derive(Debug, Default)]
+struct Commits {
+    /// Without their files; the last one is the push's last also when others are left out.
+    list: Vec<Commit>,
+    files: Files,
+    listed: u64,
+}
+
+impl<'de> Deserialize<'de> for Files {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        struct List;
+        impl<'de> Visitor<'de> for List {
+            type Value = Files;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a list of file names")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Files, A::Error> {
+                let mut names = Vec::new();
+                while names.len() < MAX_FILES {
+                    match seq.next_element()? {
+                        Some(name) => names.push(name),
+                        None => return Ok(Files { names, complete: true }),
+                    }
+                }
+                let mut complete = true;
+                while seq.next_element::<IgnoredAny>()?.is_some() {
+                    complete = false;
+                }
+                Ok(Files { names, complete })
+            }
+        }
+        from.deserialize_seq(List)
+    }
+}
+
+impl Commits {
+    fn add(&mut self, mut commit: Commit) {
+        self.listed += 1;
+        let lists = [commit.added.take(), commit.removed.take(), commit.modified.take()];
+        for files in lists.into_iter().flatten() {
+            let fits = self.files.names.len() + files.names.len() <= MAX_FILES;
+            self.files.complete &= files.complete && fits;
+            if self.files.complete {
+                self.files.names.extend(files.names);
+            }
+        }
+        if self.list.len() == MAX_COMMITS {
+            self.list.pop();
+        }
+        self.list.push(commit);
+    }
+}
+
+impl<'de> Deserialize<'de> for Commits {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        struct List;
+        impl<'de> Visitor<'de> for List {
+            type Value = Commits;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a list of commits")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Commits, A::Error> {
+                let files = Files { names: Vec::new(), complete: true };
+                let mut commits = Commits { files, ..Commits::default() };
+                while let Some(commit) = seq.next_element()? {
+                    commits.add(commit);
+                }
+                Ok(commits)
+            }
+        }
+        from.deserialize_seq(List)
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -73,7 +158,7 @@ pub fn read(event: &str, body: &[u8]) -> Read {
         "Tag Push Hook" => return unusable("tag"),
         _ => return unusable("other_event"),
     }
-    let Ok(payload) = serde_json::from_slice::<Payload>(body) else {
+    let Ok(mut payload) = serde_json::from_slice::<Payload>(body) else {
         return unusable("not_json");
     };
     let git_ref = payload.git_ref.as_deref().unwrap_or("");
@@ -81,11 +166,12 @@ pub fn read(event: &str, body: &[u8]) -> Read {
         return unusable(if git_ref.starts_with("refs/tags/") { "tag" } else { "other_event" });
     };
     let shown = |text: &str, most: usize| text.chars().take(most).collect::<String>();
+    let commits = payload.commits.take().unwrap_or_default();
     let gone = payload.deleted == Some(true) || is_zero(&payload.after);
-    let commits = payload.commits.as_deref().unwrap_or(&[]);
     let head = payload.head_commit.as_ref().or_else(|| {
-        let tip = commits.iter().find(|commit| commit.id.is_some() && commit.id == payload.after);
-        tip.or(commits.last())
+        let list = &commits.list;
+        let tip = list.iter().find(|commit| commit.id.is_some() && commit.id == payload.after);
+        tip.or(list.last())
     });
     Read {
         branch: Some(shown(branch, 200)),
@@ -98,35 +184,27 @@ pub fn read(event: &str, body: &[u8]) -> Read {
             .and_then(|repository| repository.default_branch.clone())
             .or_else(|| payload.project.as_ref().and_then(|p| p.default_branch.clone())),
         message: head.and_then(|commit| commit.message.clone()).unwrap_or_default(),
-        files: changed_files(&payload, commits),
+        files: changed_files(&payload, commits.listed, commits.files),
     }
 }
 
 /// Every file the push touched, or `None` when the list may be incomplete: a new or force-pushed
 /// branch, more commits than listed, or commits without any file.
-fn changed_files(payload: &Payload, commits: &[Commit]) -> Option<Vec<String>> {
+fn changed_files(payload: &Payload, listed: u64, files: Files) -> Option<Vec<String>> {
     let total = payload.total_commits.or(payload.total_commits_count);
     let complete = match total {
-        Some(total) => total == commits.len() as u64,
-        None => commits.len() < MAX_COMMITS,
+        Some(total) => total == listed,
+        None => listed < MAX_COMMITS as u64,
     };
     if payload.created == Some(true)
         || payload.forced == Some(true)
         || is_zero(&payload.before)
         || !complete
+        || !files.complete
     {
         return None;
     }
-    let mut files = Vec::new();
-    for commit in commits {
-        for list in [&commit.added, &commit.removed, &commit.modified].into_iter().flatten() {
-            if files.len() + list.len() > MAX_FILES {
-                return None;
-            }
-            files.extend(list.iter().cloned());
-        }
-    }
-    (!files.is_empty()).then_some(files)
+    (!files.names.is_empty()).then_some(files.names)
 }
 
 /// Why this delivery deploys nothing; `None` when it does. `wanted` is the configured branch
@@ -334,6 +412,37 @@ mod tests {
         ] {
             assert_eq!(with(&unsure, &api), None, "{unsure:?}");
         }
+    }
+
+    #[test]
+    fn a_payload_cannot_grow_in_memory() {
+        // One MiB of the smallest commits, then of the shortest file names.
+        let body = format!("{{\"commits\":[{}{{\"id\":\"last\"}}]}}", "{},".repeat(349_000));
+        let commits = serde_json::from_str::<Payload>(&body).unwrap().commits.unwrap();
+        assert_eq!((commits.list.len(), commits.listed), (MAX_COMMITS, 349_001));
+        assert!(commits.list.capacity() <= 2 * MAX_COMMITS);
+        assert_eq!(commits.list.last().unwrap().id.as_deref(), Some("last"));
+        let names = format!("[{}\"\"]", "\"\",".repeat(300_000));
+        let files: Files = serde_json::from_str(&names).unwrap();
+        assert!(!files.complete && files.names.capacity() <= 2 * MAX_FILES);
+        let commit = format!("{{\"added\":{names},\"modified\":[\"a\"]}}");
+        let body = format!("{{\"commits\":[{commit},{{\"added\":[\"b\"]}}]}}");
+        let commits = serde_json::from_str::<Payload>(&body).unwrap().commits.unwrap();
+        assert!(!commits.files.complete && commits.files.names.len() <= MAX_FILES);
+        assert!(commits.list.iter().all(|commit| commit.added.is_none()));
+        // Exactly full is still complete.
+        let full: Files = serde_json::from_str(&json!(vec!["a"; MAX_FILES]).to_string()).unwrap();
+        assert!(full.complete);
+    }
+
+    #[test]
+    fn the_newest_commit_counts_also_after_a_list_that_was_cut() {
+        let many = |b: &mut Value| {
+            let mut list = vec![json!({"modified": ["docs/a"]}); MAX_COMMITS + 5];
+            list.push(json!({"message": "x [skip ci]"}));
+            b["commits"] = json!(list);
+        };
+        assert_eq!(verdict(&push(many)), Some("skip_marker"));
     }
 
     #[test]

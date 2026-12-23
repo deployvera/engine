@@ -10,7 +10,13 @@ use std::time::Duration;
 use tokio::sync::mpsc::unbounded_channel;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
-const OUTPUT_LIMIT: u64 = 1 << 20;
+/// About 6000 branches. Every line is held until git ends.
+const OUTPUT_LIMIT: u64 = 512 << 10;
+/// What git may allocate for one question, in KiB and for each of its processes (two at most hold
+/// the server's list). It runs inside the memory limit of `engine-api`, and it keeps every branch,
+/// tag and pull request the server names, however many a hostile one invents. The small stack is
+/// for curl's resolver thread, whose stack counts.
+const LIMITS: &str = "ulimit -s 1024 && ulimit -d 16384 && exec \"$@\"";
 /// Branches returned; a longer list is cut.
 pub const MAX_BRANCHES: usize = 500;
 
@@ -107,7 +113,25 @@ async fn run(
     err: &Log,
     out: &Log,
 ) -> Result<(), String> {
+    let command = limited(&command);
     run_io(command, program, err, &quick(tools), &[], Stdio::null(), Some(out)).await
+}
+
+/// `command` under [`LIMITS`]. The shell gets it as arguments, so it reads none of it as a script.
+fn limited(command: &tokio::process::Command) -> tokio::process::Command {
+    let inner = command.as_std();
+    let mut outer = tokio::process::Command::new("sh");
+    outer.args(["-c", LIMITS, "sh"]).arg(inner.get_program()).args(inner.get_args());
+    for (key, value) in inner.get_envs() {
+        match value {
+            Some(value) => outer.env(key, value),
+            None => outer.env_remove(key),
+        };
+    }
+    if let Some(dir) = inner.get_current_dir() {
+        outer.current_dir(dir);
+    }
+    outer
 }
 
 fn drain(lines: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> Vec<String> {
@@ -173,6 +197,46 @@ mod tests {
         assert_eq!(found.names, ["main", "feat/x"]);
         let many: Vec<String> = (0..600).map(|n| format!("a\trefs/heads/b{n}")).collect();
         assert_eq!(parse(&many).names.len(), MAX_BRANCHES);
+    }
+
+    /// macOS has no limit of this kind, and the engine does not run there.
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn a_question_cannot_use_up_the_memory_of_the_api() {
+        let ask = async |megabytes: u32| {
+            let (log, mut lines) = unbounded_channel();
+            let mut command = tokio::process::Command::new("perl");
+            let script =
+                format!("my $x = 'a' x ({megabytes} << 20); print \"$ENV{{WHO}} $ARGV[0]\\n\"");
+            command.args(["-e", &script, "$(id); a b"]).env("WHO", "me");
+            let done = run(command, "perl", &Tools::default(), &log, &log).await;
+            (done.is_ok(), drain(&mut lines))
+        };
+        assert_eq!(ask(4).await, (true, vec!["me $(id); a b".to_owned()]));
+        assert!(!ask(32).await.0);
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn an_ordinary_repository_fits_into_the_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let me = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+            let done = std::process::Command::new("git")
+                .args([&me[..], args].concat())
+                .current_dir(dir.path())
+                .status();
+            assert!(done.unwrap().success());
+        };
+        git(&["init", "--quiet", "-b", "main"]);
+        git(&["commit", "--quiet", "--allow-empty", "-m", "one"]);
+        for n in 0..50 {
+            git(&["branch", &format!("b{n}")]);
+        }
+        let tools = Tools { allow_local_sources: true, ..Tools::default() };
+        let url = format!("file://{}", dir.path().display());
+        let found = ls_remote(&url, None, &tools).await.unwrap();
+        assert_eq!((found.default.as_deref(), found.names.len()), (Some("main"), 51));
     }
 
     #[test]

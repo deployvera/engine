@@ -123,7 +123,7 @@ pub async fn note_refused(client: &Client, workload: &str) -> Result<(), Error> 
 
 /// Records a delivery and queues a build of the branch's tip unless `ignored` says why not, pushes
 /// are paused, or the workload is stopped. Returns the result and the release; `None` for a
-/// delivery seen before. One transaction: when it fails, nothing is recorded and the forge can send
+/// delivery that was deployed before. One transaction: when it fails, nothing is recorded and the forge can send
 /// the delivery again.
 pub async fn receive(
     client: &mut Client,
@@ -147,6 +147,16 @@ pub async fn receive(
         _ => None,
     };
     let result = ignored.or(held).unwrap_or("deployed");
+    // Sent again after it deployed nothing (paused, stopped, another branch configured): judged
+    // anew. When its id or its body belongs to one that was deployed, the insert below still finds
+    // that one and the whole transaction, this deletion included, is dropped.
+    transaction
+        .execute(
+            "DELETE FROM engine.push_deliveries
+             WHERE workload_id = $1 AND (delivery = $2 OR body_hash = $3) AND result <> 'deployed'",
+            &[&workload, &delivery.id, &delivery.body_hash],
+        )
+        .await?;
     let inserted = transaction
         .query_opt(
             "INSERT INTO engine.push_deliveries

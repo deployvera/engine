@@ -33,7 +33,8 @@ CREATE TABLE engine.push_deploy (
     last_refused_at timestamptz
 );
 
--- One row per accepted push; the two unique keys make a repeated delivery a no-op.
+-- One row per accepted push; the two unique keys make a repeat of a deployed one a no-op (a repeat
+-- of one that deployed nothing replaces it).
 CREATE TABLE engine.push_deliveries (
     id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     workload_id text NOT NULL REFERENCES engine.push_deploy (workload_id) ON DELETE CASCADE,
