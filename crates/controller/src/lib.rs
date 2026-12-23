@@ -163,6 +163,10 @@ pub async fn run_with<R: Runtime>(
         }
         if Instant::now() >= next_node_refresh {
             alongside(&mut in_flight, &mut ended, disk::refresh_node(&client)).await;
+            let sick = work::report_sick(&client, runtime, &snapshot.views);
+            if let Err(error) = alongside(&mut in_flight, &mut ended, sick).await {
+                eprintln!("cannot report unhealthy containers: {error}");
+            }
             next_node_refresh = Instant::now() + NODE_REFRESH_EVERY;
         }
         cooling.retain(|_, until| *until > Instant::now());

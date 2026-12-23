@@ -142,6 +142,16 @@ async fn builds_swaps_survives_a_bad_release_restarts_and_stops() {
     .await
     .unwrap();
 
+    // A shared variable attached to the workload reaches its container.
+    contract::shared::create(&client, &id).await.unwrap();
+    let shared = contract::model::EnvVar {
+        key: "SHARED".into(),
+        value: "from-the-set".into(),
+        scope: contract::model::EnvScope::Runtime,
+    };
+    assert!(contract::shared::set_var(&client, &id, &shared).await.unwrap());
+    contract::shared::attach(&client, &id, &id, true).await.unwrap();
+
     let work_dir = tempfile::tempdir().unwrap();
     let config = Config {
         database_url: url.clone(),
@@ -168,6 +178,12 @@ async fn builds_swaps_survives_a_bad_release_restarts_and_stops() {
             wait_for_status(&client, &id, first.id, "live").await;
             let first_upstream = eventually("the route", 30, || upstream_of(&client, &host)).await;
             assert_eq!(page(&first_upstream).await.trim(), "version-1");
+            let container = containers(&runtime, &id).await.remove(0).id;
+            let told = Command::new("docker")
+                .args(["exec", &container, "printenv", "SHARED"])
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&told.stdout).trim(), "from-the-set");
             let workload = store::get_workload(&client, &id).await.unwrap().unwrap();
             assert_eq!(workload.current_release, Some(first.id));
             assert_eq!(workload.image, format!("engine/{id}:{}", first.id));

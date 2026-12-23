@@ -531,6 +531,8 @@ pub async fn env_entries(
         .collect()
 }
 
+/// The workload's own variables and those of its shared sets (`crate::shared`): an own name wins
+/// over a shared one whatever their scopes, and of two sets the first by name.
 async fn pairs_where(
     client: &Client,
     workload_id: &str,
@@ -539,15 +541,27 @@ async fn pairs_where(
     let scopes: Vec<String> = scopes.iter().map(|scope| (*scope).to_owned()).collect();
     let rows = client
         .query(
-            "SELECT key, value FROM engine.workload_env
-             WHERE workload_id = $1 AND scope = ANY($2) ORDER BY key",
+            "SELECT key, value, set_name FROM (
+                 SELECT DISTINCT ON (key) key, value, scope, set_name FROM (
+                     SELECT key, value, scope, NULL::text AS set_name FROM engine.workload_env
+                     WHERE workload_id = $1
+                     UNION ALL
+                     SELECT v.key, v.value, v.scope, v.set_name
+                     FROM engine.workload_env_sets a JOIN engine.env_set_vars v USING (set_name)
+                     WHERE a.workload_id = $1
+                 ) every ORDER BY key, set_name NULLS FIRST
+             ) chosen WHERE scope = ANY($2) ORDER BY key",
             &[&workload_id, &scopes],
         )
         .await?;
     rows.iter()
         .map(|row| {
             let key: String = row.get(0);
-            let value = secret::open(workload_id, &key, row.get(1)).map_err(Error::Data)?;
+            let owner = match row.get::<_, Option<&str>>(2) {
+                Some(set) => crate::shared::sealed_as(set),
+                None => workload_id.to_owned(),
+            };
+            let value = secret::open(&owner, &key, row.get(1)).map_err(Error::Data)?;
             Ok((key, value))
         })
         .collect()

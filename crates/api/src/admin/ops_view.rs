@@ -228,7 +228,7 @@ fn general(can: Can, w: &Workload) -> String {
     out
 }
 
-fn scope_word(scope: EnvScope) -> &'static str {
+pub(super) fn scope_word(scope: EnvScope) -> &'static str {
     match scope.as_str() {
         "build" => "derleme",
         "runtime" => "çalışma",
@@ -439,7 +439,7 @@ pub fn workload_page(
     now: i64,
 ) -> String {
     let content = match tab {
-        Tab::Environment => environment(csrf, can, w, env),
+        Tab::Environment => environment(csrf, can, w, env) + section,
         Tab::Danger => danger(csrf, can, w),
         Tab::Deployments => deployments(csrf, can, w, releases, now),
         Tab::Tasks | Tab::Backups => section.to_owned(),

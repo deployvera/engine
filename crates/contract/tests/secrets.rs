@@ -4,7 +4,7 @@
 //! in its own database because the conversion touches every row.
 
 use contract::model::{EnvScope, EnvVar};
-use contract::{secret, store};
+use contract::{notify, secret, shared, store};
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use tokio_postgres::Client;
@@ -25,7 +25,10 @@ async fn stored(client: &Client) -> String {
         .query_one(
             "SELECT concat((SELECT string_agg(value, ' ') FROM engine.workload_env),
                            (SELECT string_agg(compose::text, ' ') FROM engine.releases),
-                           (SELECT string_agg(git_token, ' ') FROM engine.release_credentials))",
+                           (SELECT string_agg(git_token, ' ') FROM engine.release_credentials),
+                           (SELECT string_agg(value, ' ') FROM engine.env_set_vars),
+                           (SELECT string_agg(target || ' ' || extra, ' ')
+                            FROM engine.notify_channels))",
             &[],
         )
         .await
@@ -71,9 +74,18 @@ async fn without_a_key(client: &mut Client) {
     store::set_release_compose(client, "app", compose, &pinned()).await.unwrap();
     let build =
         store::enqueue_build_with_token(client, "app", None, Some(TOKEN), None).await.unwrap().id;
+    assert!(shared::create(client, "set").await.unwrap());
+    assert!(shared::set_var(client, "set", &var("SHARED")).await.unwrap());
+    shared::attach(client, "b", "set", true).await.unwrap();
+    let secrets = notify::Secrets {
+        kind: "webhook".into(),
+        target: format!("https://example.com/{TOKEN}"),
+        extra: PASSWORD.into(),
+    };
+    notify::create(client, "team", &secrets, &[]).await.unwrap().unwrap();
     all_readable(client, compose, build).await;
     let text = stored(client).await;
-    assert_eq!((text.matches(PASSWORD).count(), text.matches(TOKEN).count()), (3, 1));
+    assert_eq!((text.matches(PASSWORD).count(), text.matches(TOKEN).count()), (5, 2));
     assert!(secret::convert(client, true).await.unwrap_err().contains("is not set"));
 }
 
@@ -83,7 +95,10 @@ async fn with_a_key(client: &mut Client) {
     let (compose, build): (i64, i64) = (ids[0].get(0), ids[1].get(0));
     // Clear rows stay readable; the step encrypts them once, and once only.
     all_readable(client, compose, build).await;
-    assert_eq!(secret::convert(client, true).await.unwrap(), 4);
+    assert_eq!(secret::convert(client, true).await.unwrap(), 7);
+    assert_eq!(store::env_pairs(client, "b").await.unwrap(), [("SHARED".into(), PASSWORD.into())]);
+    let channel = notify::list(client).await.unwrap()[0].id;
+    assert_eq!(notify::secrets(client, channel).await.unwrap().unwrap().extra, PASSWORD);
     let sealed = stored(client).await;
     assert!(!sealed.contains(PASSWORD) && !sealed.contains(TOKEN));
     assert_eq!(secret::convert(client, true).await.unwrap(), 0);
@@ -109,11 +124,16 @@ async fn with_a_key(client: &mut Client) {
         assert!(store::remove_env_var(client, workload, key).await.unwrap());
     }
 
-    assert_eq!(secret::convert(client, false).await.unwrap(), 4);
+    assert_eq!(secret::convert(client, false).await.unwrap(), 7);
     assert_eq!(secret::convert(client, false).await.unwrap(), 0);
     let text = stored(client).await;
-    assert_eq!((text.matches(PASSWORD).count(), text.matches(TOKEN).count()), (3, 1));
+    assert_eq!((text.matches(PASSWORD).count(), text.matches(TOKEN).count()), (5, 2));
     all_readable(client, compose, build).await;
+
+    client
+        .batch_execute("DELETE FROM engine.env_set_vars; DELETE FROM engine.notify_channels")
+        .await
+        .unwrap();
 
     // New writes of every kind are encrypted.
     store::replace_env(client, "app", &[var("DB")]).await.unwrap();

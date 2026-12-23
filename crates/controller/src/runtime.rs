@@ -220,6 +220,10 @@ pub trait Runtime {
     }
     /// All managed containers, running or not.
     async fn list(&self) -> Result<Vec<Instance>, String>;
+    /// `(workload, release)` of the managed containers Docker keeps restarting or calls unhealthy.
+    async fn sick(&self) -> Result<Vec<(String, i64)>, String> {
+        Ok(Vec::new())
+    }
     /// Running and not restarted since it was started: a container that crashed and was restarted
     /// by Docker's restart policy has not come up healthy.
     async fn is_running(&self, id: &str) -> bool;
@@ -1023,6 +1027,24 @@ impl Runtime for DockerRuntime {
             Err(DockerError::DockerResponseServerError { status_code: 409, .. }) => Ok(()),
             Err(error) => Err(format!("creating the network {name}: {error}")),
         }
+    }
+
+    async fn sick(&self) -> Result<Vec<(String, i64)>, String> {
+        let filters = HashMap::from([("label", vec![format!("{LABEL_MANAGED}=true")])]);
+        let options = ListContainersOptionsBuilder::default().all(true).filters(&filters).build();
+        let containers = self.docker.list_containers(Some(options)).await.map_err(describe)?;
+        Ok(containers
+            .into_iter()
+            .filter(|c| {
+                matches!(c.state, Some(ContainerSummaryStateEnum::RESTARTING))
+                    || c.status.as_deref().is_some_and(|status| status.contains("(unhealthy)"))
+            })
+            .filter_map(|c| {
+                let labels = c.labels?;
+                let release = labels.get(LABEL_RELEASE)?.parse().ok()?;
+                Some((labels.get(LABEL_WORKLOAD)?.clone(), release))
+            })
+            .collect())
     }
 
     async fn link_networks(&self) -> Result<Vec<String>, String> {

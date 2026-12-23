@@ -17,6 +17,8 @@
 //! - `ENGINE_NODE_MEMORY_MB` (default: host memory minus `ENGINE_NODE_MEMORY_RESERVE_MB`, 1024),
 //!   `ENGINE_NODE_CPUS` (default: this machine's CPUs) times `ENGINE_NODE_CPU_OVERCOMMIT` (4):
 //!   what the running workloads' limits may add up to; a change beyond it answers 409.
+//! - `ENGINE_WARN_FREE_GB` (25), `ENGINE_MIN_FREE_GB` (15): below the larger of them the "disk"
+//!   notification is sent. Give the same values as `engine-controller`.
 //! - `ENGINE_ALLOW_LOCAL_SOURCES=true`: accept `file://` repositories (local trials only).
 //! - `ENGINE_ADMIN_LISTEN`: socket address of the read-only admin UI, the VPN address only (for
 //!   example `10.0.0.5:8081`). Unset: no admin listener. `0.0.0.0` and `::` are refused.
@@ -53,6 +55,14 @@ async fn main() {
         eprintln!("{error}");
         std::process::exit(1);
     }
+}
+
+/// The controller's disk warning level, for the notification: the same variables and defaults.
+fn warn_free_bytes() -> i64 {
+    let gib = |name: &str, default: i64| {
+        std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+    };
+    gib("ENGINE_WARN_FREE_GB", 25).max(gib("ENGINE_MIN_FREE_GB", 15)).saturating_mul(1 << 30)
 }
 
 /// Build logs of Coolify from stdin into the copy (`admin::import_logs`).
@@ -137,7 +147,14 @@ async fn serve() -> Result<(), String> {
 
     let state = api::AppState::new(&database_url, &token, allow_local)?;
     state.check_schema().await?;
+    // Sends the operator's notifications (channels are added in the admin UI).
+    let notices = api::notify::Config {
+        warn_free_bytes: warn_free_bytes(),
+        admin: admin.as_ref().map(api::admin::Settings::base_url),
+    };
+    tokio::spawn(api::notify::run(state.clone(), notices.clone()));
     if let Some(settings) = admin {
+        let settings = settings.with_notices(notices);
         let address = settings.listen();
         let listener = tokio::net::TcpListener::bind(address)
             .await

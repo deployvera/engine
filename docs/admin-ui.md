@@ -562,6 +562,28 @@ to look, not to change), write one audit row per action through the same code as
 API, never put a secret or an environment value on a page, and answer the form with a redirect so
 a reload does not repeat it.
 
+## Bildirimler and Ortak değişkenler (contract 24)
+
+`/settings/notifications` and `/settings/shared`. Reading needs a signed-in token, every change the
+`admin` scope; there is no `/v1` endpoint, so a runtime token reaches neither.
+
+- **Channels:** Discord (`https://discord.com/api/webhooks/...`), Slack
+  (`https://hooks.slack.com/...`), Telegram (bot token and chat id), generic webhook (JSON with
+  `event`, `workload`, `name`, `release`, `time`, `link`, `text`, and
+  `X-Engine-Signature: sha256=<HMAC-SHA256 of the body>`). At most 20. Addresses and keys are
+  sealed, never shown again and never logged.
+- **Events and repeat limit** (per channel and workload): deploy failed (10 min), deploy succeeded
+  (1 min, off by default), backup failed or overdue (60 min), scheduled task failed (60 min), disk
+  below the warning level (6 h), crashed or unhealthy after being live (60 min).
+- **Sending:** `engine-api`, every 10 s, 5 messages a pass, 5 s timeout, up to 5 tries (after 2,
+  4, 8, 16 minutes). It reads the last hour of releases, backups, task runs and the node row. The
+  controller queues only `unhealthy` (once a minute), because the API has no Docker access.
+- **Destinations:** HTTPS only; the name is resolved, refused unless every address is public
+  (no loopback, private, link-local, metadata or carrier-grade NAT), and that address is connected
+  to. No redirects; only the status line of the answer is read.
+- **Shared variables:** server-wide sets, attached per workload on its "Ortam değişkenleri" tab
+  (engine workloads belong to no project). Applied at the next deploy or restart.
+
 ## Licence note
 
 Coolify is Apache-2.0 (checked against its `LICENSE` file on 2026-12-20; it has no `NOTICE` file). Apache-2.0
