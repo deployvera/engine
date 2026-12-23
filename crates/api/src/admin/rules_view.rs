@@ -233,7 +233,7 @@ fn redirect_card(csrf: &str, editable: bool, w: &Workload) -> String {
         let inner = "<label>Hangi adres<input name=\"from\" required maxlength=\"200\" \
              placeholder=\"/eski veya /blog/*\"></label>\
              <label>Nereye gitsin<input name=\"to\" required maxlength=\"500\" \
-             placeholder=\"/yeni veya https://ornek.com/yeni\"></label>\
+             placeholder=\"/yeni, /yeni/* veya https://ornek.com/*\"></label>\
              <label>Tür<select name=\"status\">\
              <option value=\"302\">Geçici (302)</option><option value=\"301\">Kalıcı (301)</option>\
              <option value=\"307\">Geçici, istek aynen (307)</option>\
@@ -243,7 +243,9 @@ fn redirect_card(csrf: &str, editable: bool, w: &Workload) -> String {
     }
     card(
         "Yönlendirmeler",
-        "Sonu /* olan kural altındaki her adresi aynı hedefe gönderir. Üstteki kural önce gelir. \
+        "Sonu /* olan kural, altındaki her adresi yakalar. Hedefin sonu da /* ise adresin geri \
+         kalanı korunur (/eski/a, /yeni/a olur); değilse hepsi aynı yere gider. Üstteki kural önce \
+         gelir. \
          Emin değilsen \"Geçici\" seç: tarayıcılar kalıcı yönlendirmeyi uzun süre hatırlar.",
         &out,
     )
