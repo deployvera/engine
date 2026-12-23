@@ -221,6 +221,20 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
   address on the `engine` network instead of its loopback port (visible in `engine.routes`); health
   probes still go to the published loopback port. Changing the mode moves the routes within one
   controller pass, without a new release.
+- `spec.cgroup_parent`: the shared resource pool of one customer service, a systemd slice that the
+  platform makes on the host with the plan's memory and CPU limit. Only the form
+  `deployvera-dv<32 lowercase hex digits>.slice` is accepted (400 otherwise), for every kind of
+  workload; each container of a Compose project gets it, and a customer's file still cannot set it.
+  `spec.limits` stays the limit of each container, so the containers of one service together get at
+  most the pool. Builds do not run in it. A change takes effect at the next deploy or restart.
+  Docker makes a slice that does not exist without any limit and says nothing, so before each start
+  the controller reads `memory.max` and `cpu.max` in
+  `/sys/fs/cgroup/deployvera.slice/<slice>/`. When the slice is missing, has no memory or no CPU
+  limit, or Docker does not use the systemd cgroup driver, nothing is started: a release fails with
+  the reason and the previous one keeps serving; a stopped or lost container is tried again at every
+  pass until the pool is back. Containers that already run are never stopped for it: the controller
+  looks once a minute, logs `runs without its shared limit`, and reports the number of such workloads
+  as `missing_pools` in its heartbeat (`GET /v1/status`).
 - `spec.volumes`: persistent directories, `[{"name": "data", "path": "/var/lib/postgresql"}]`. At
   most 8. `name` is 1 to 32 lowercase letters, digits and hyphens, unique in the workload. `path` is
   an absolute, normalized container directory without `:`: not `/`, not `/proc`, `/sys`, `/dev`, `/etc`,

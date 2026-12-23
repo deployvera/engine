@@ -213,7 +213,11 @@ pub async fn deploy<R: Runtime>(
                 "the checkout of release {checkout} was removed; build the commit again"
             ));
         }
+        if let Some(slice) = &workload.spec.cgroup_parent {
+            ctx.runtime.check_pool(slice).await?;
+        }
         let mut file = stored["file"].clone();
+        set_pool(&mut file, workload.spec.cgroup_parent.as_deref());
         let project = project_name(&workload.id);
         prepare(ctx, &mut file, &project, release).await?;
         let path = workload_root.join("engine.compose.json");
@@ -254,6 +258,15 @@ pub async fn deploy<R: Runtime>(
             Ok(())
         }
         Err(reason) => fail_release(ctx.client, release, &reason).await,
+    }
+}
+
+/// Puts every service of the file in the workload's resource pool. The stored file never names one
+/// ([`crate::compose_policy`] refuses it), so a restart or rollback gets today's pool.
+fn set_pool(file: &mut Value, slice: Option<&str>) {
+    let (Some(slice), Some(services)) = (slice, file["services"].as_object_mut()) else { return };
+    for service in services.values_mut() {
+        service["cgroup_parent"] = json!(slice);
     }
 }
 
@@ -334,6 +347,10 @@ pub async fn converge<R: Runtime>(
         }
         sync_route_table(client, &workload.id, &BTreeMap::new()).await?;
     } else if !running {
+        // Also before a redeploy: that would leave a failed release, which nothing tries again.
+        if let Some(slice) = &workload.spec.cgroup_parent {
+            ctx.runtime.check_pool(slice).await?;
+        }
         if !mine.is_empty() {
             quietly(project, |log| async move { dc::start(project, tools, &log).await }).await?;
             return Ok(false);
@@ -411,5 +428,22 @@ pub async fn housekeeping<R: Runtime>(ctx: &Ctx<'_, R>) {
     for row in orphans.unwrap_or_default() {
         let id: String = row.get(0);
         remove_project(ctx, &id).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_service_runs_in_the_workloads_pool_and_none_without_one() {
+        let stored = json!({ "services": { "web": { "image": "a" }, "db": { "image": "b" } } });
+        let mut file = stored.clone();
+        set_pool(&mut file, None);
+        assert_eq!(file, stored);
+        set_pool(&mut file, Some("x.slice"));
+        for service in ["web", "db"] {
+            assert_eq!(file["services"][service]["cgroup_parent"], "x.slice");
+        }
     }
 }

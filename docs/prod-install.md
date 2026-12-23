@@ -487,6 +487,12 @@ header** that Caddy's reverse proxy adds to every response and neither Traefik n
 (seen with `caddy:2` 2.11.9 in `tests/cutover.sh`; the engine's edge uses the plain `reverse_proxy`
 handler). Without it the switch undoes itself.
 
+*Capacity.* The API sums the memory limits of all running workloads and answers 409 above the host's
+memory. Customers' plan limits overcommit it by design (2026-12-23: 330 GB of limits on Coolify, 24 GB
+of memory), so set `ENGINE_NODE_MEMORY_MB` (and `ENGINE_NODE_CPU_OVERCOMMIT`) in engine.env above the
+sum of the workloads to be moved before moving them. `spec.cgroup_parent` caps each customer, not the host:
+watch the host's real memory while moving.
+
 *Settings.* Environment variables, or `KEY=value` lines in `/etc/engine/cutover.env` (mode 0600; read
 like `/etc/engine/edge-firewall.env`, which already has `PROXY_CONTAINER`). `PROXY_DIR` is **new in a file**:
 add it (`printf 'PROXY_DIR=%s\n' "$PROXY_DIR" >> /etc/engine/cutover.env`). The token, the API address, the edge address and the disk floor are read

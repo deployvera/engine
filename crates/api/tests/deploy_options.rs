@@ -242,6 +242,45 @@ async fn git_app_options_are_validated_stored_and_a_release_can_be_cancelled() {
     let (status, _) = call(&base, "DELETE", &format!("/v1/workloads/{cid}"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
+    // The resource pool: one exact form of name, for every kind of workload; a PATCH replaces it.
+    let slice = "deployvera-dv0123456789abcdef0123456789abcdef.slice";
+    let routes = json!({"file": "compose.yml", "routes": []});
+    for (n, (source, spec)) in [
+        (Some(git(json!({}))), json!({})),
+        (Some(git(json!({}))), json!({"publish_directory": "dist"})),
+        (Some(git(json!({}))), json!({"strategy": "compose", "compose": routes})),
+        (Some(json!({"kind": "image", "image": "busybox:1"})), json!({})),
+        (None, json!({"database": {"engine": "redis", "version": "8"}})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pid = format!("p{n}{nonce:x}");
+        let mut body = json!({"id": pid, "spec": spec});
+        if let Some(source) = source {
+            body["source"] = source;
+        }
+        for bad in ["", "system.slice", "/deployvera.slice", "deployvera-dv0123.slice"] {
+            body["spec"]["cgroup_parent"] = json!(bad);
+            let (status, text) = call(&base, "POST", "/v1/workloads", Some(body.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {text}");
+            assert!(text.contains("cgroup_parent"), "{text}");
+        }
+        body["spec"]["cgroup_parent"] = json!(slice);
+        let (status, text) = call(&base, "POST", "/v1/workloads", Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{text}");
+        let mut shown: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(shown["spec"]["cgroup_parent"], slice);
+        shown["spec"].as_object_mut().unwrap().remove("cgroup_parent");
+        let patch = json!({"spec": shown["spec"]});
+        let path = format!("/v1/workloads/{pid}");
+        let (status, text) = call(&base, "PATCH", &path, Some(patch)).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(!text.contains("cgroup_parent"), "{text}");
+        let (status, _) = call(&base, "DELETE", &path, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
     // A token: https git sources only, one printable word.
     let deploy = |id: &str| format!("/v1/workloads/{id}/deploy");
     for (workload, token) in

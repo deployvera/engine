@@ -330,6 +330,7 @@ mod tests {
                 shm_bytes: None,
                 publish: true,
                 networks: Vec::new(),
+                cgroup_parent: None,
             },
             probe: Probe::Http("/".into()),
             secrets: Vec::new(),

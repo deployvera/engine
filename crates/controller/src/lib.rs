@@ -22,6 +22,7 @@ pub mod facts;
 pub mod host;
 pub mod link;
 pub mod plan;
+pub mod pool;
 pub mod runtime;
 pub mod sleep;
 mod stateful;
@@ -35,7 +36,7 @@ use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use plan::Action;
 use runtime::Runtime;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
@@ -125,6 +126,7 @@ pub async fn run_with<R: Runtime>(
     let mut next_heartbeat = Instant::now();
     let mut next_node_refresh = Instant::now();
     let mut known: HashSet<String> = HashSet::new();
+    let mut missing_pools: BTreeMap<String, String> = BTreeMap::new();
 
     // LISTEN is active before the first read, so no change can fall between the two.
     loop {
@@ -154,7 +156,11 @@ pub async fn run_with<R: Runtime>(
             if let Err(error) = &docker {
                 eprintln!("docker does not answer: {error}");
             }
-            let detail = serde_json::json!({ "jobs": in_flight.len(), "docker": docker.is_ok() });
+            let detail = serde_json::json!({
+                "jobs": in_flight.len(),
+                "docker": docker.is_ok(),
+                "missing_pools": missing_pools.len(),
+            });
             let beat = contract::store::heartbeat(&client, "controller", &detail);
             if let Err(error) = alongside(&mut in_flight, &mut ended, beat).await {
                 eprintln!("heartbeat failed: {error}");
@@ -163,6 +169,10 @@ pub async fn run_with<R: Runtime>(
         }
         if Instant::now() >= next_node_refresh {
             alongside(&mut in_flight, &mut ended, disk::refresh_node(&client)).await;
+            let pools = pool::watch(&client, runtime, &mut missing_pools);
+            if let Err(error) = alongside(&mut in_flight, &mut ended, pools).await {
+                eprintln!("cannot check the resource pools: {error}");
+            }
             next_node_refresh = Instant::now() + NODE_REFRESH_EVERY;
         }
         cooling.retain(|_, until| *until > Instant::now());
