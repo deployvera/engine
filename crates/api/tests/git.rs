@@ -567,6 +567,58 @@ async fn unfinished_calls_of_one_address_do_not_hold_up_another() {
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
 }
 
+/// Six unknown addresses, each with two unfinished bodies of almost 1 MiB.
+#[tokio::test]
+async fn bodies_of_unknown_addresses_leave_a_forge_its_memory() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if !with_key("bodies_of_unknown_addresses_leave_a_forge_its_memory") {
+        return;
+    }
+    let env = setup().await.unwrap();
+    let id = env.make(PUBLIC).await;
+    let secret = env.push_on(&id).await;
+    let address = env.hooks.trim_start_matches("http://").to_owned();
+    let push = async || {
+        let mut body = pushed("refs/heads/main");
+        body["commits"][0]["message"] = json!("x".repeat(100_000));
+        let body = body.to_string();
+        let request = env
+            .http
+            .post(format!("{}/hooks/{id}", env.hooks))
+            .header("X-Forwarded-For", "192.0.2.1")
+            .header("X-GitHub-Event", "push")
+            .header("X-Hub-Signature-256", format!("sha256={}", sign(&secret, &body)));
+        request.body(body).send().await.unwrap().status()
+    };
+    assert_eq!(push().await, StatusCode::ACCEPTED, "now a known forge");
+
+    let mut open = Vec::new();
+    for n in 0..12 {
+        let mut stream = tokio::net::TcpStream::connect(&address).await.unwrap();
+        let head = format!(
+            "POST /hooks/{id} HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 203.0.113.{}\r\n\
+             X-Hub-Signature-256: sha256=00\r\nContent-Length: 1048576\r\n\r\n",
+            n / 2
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        // Refused ones are closed while they still send.
+        let _ = stream.write_all(&vec![b'x'; 1_048_000]).await;
+        open.push(stream);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(push().await, StatusCode::ACCEPTED);
+    // The attack did fill the memory of the unknown ones.
+    let mut full = 0;
+    for stream in &mut open {
+        let mut answer = [0; 12];
+        let read = stream.read_exact(&mut answer);
+        let wait = std::time::Duration::from_millis(50);
+        full += usize::from(tokio::time::timeout(wait, read).await.is_ok());
+    }
+    assert!(full >= 6, "{full}");
+    env.call("DELETE", &format!("/v1/workloads/{id}"), Value::Null).await;
+}
+
 #[tokio::test]
 async fn the_hook_listener_serves_nothing_else_and_limits_what_it_reads() {
     let Some(env) = setup().await else { return };

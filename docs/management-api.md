@@ -338,12 +338,15 @@ Forgejo), `X-Gitea-Signature`, `X-Forgejo-Signature`, or GitLab's `X-Gitlab-Toke
 and a wrong signature all get 401 `refused`, and so does a workload whose stored secret does not open
 (the reason is in the log of `engine-api`). Limits:
 
-- 1 MiB body (413) and 5 seconds to send it (408); 12 MiB of bodies in memory at once (429).
+- 1 MiB body (413) and 5 seconds to send it (408); 6 MiB of bodies in memory at once for unknown
+  addresses and 6 MiB for known ones (429).
 - Two calls of one address in progress; more of them wait up to 5 seconds, then get 429.
 - 30 calls a minute per address without a right signature, 3000 for all addresses together (429). A right
-  signature does not count. An address that signed rightly in the last 24 hours (a forge's) has its own
-  limit of 300 and its own places, so calls from other addresses cannot use them up. The engine forgets
-  these addresses at a restart. A whole IPv6 `/64` counts as one address.
+  signature does not count. An address that signed rightly in the last 24 hours (a forge's) leaves these
+  two limits: it has its own places and memory, and its wrong signatures count per workload, 30 a minute
+  for one and at most 300 different workloads. So neither calls from other addresses nor somebody else's
+  webhook at the same forge use up what a real push needs. The engine forgets these addresses at a
+  restart. A whole IPv6 `/64` counts as one address.
 - 30 accepted pushes a minute per workload (429).
 - A call without any signature header gets its 401 before the body is read and counts nowhere.
 

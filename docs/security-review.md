@@ -232,7 +232,7 @@ records request details of failed requests.
 | Finding out which workloads exist | One answer for unknown, switched off, wrongly signed and a stored secret that does not open; the signature is computed in every case. The database query itself is not constant in time | the same test, `a_secret_that_does_not_open_answers_like_an_unknown_workload` |
 | A captured push sent again | The delivery id and the body hash of a deployed push are refused for good. One that deployed nothing can be sent again and then deploys once. Only the branch's newest commit is ever built, so a repeat cannot bring an old one back. Once a delivery is older than the last 200, a repeat queues one build of the newest commit | the same test |
 | Flooding | Limits on size, time, simultaneous requests, calls and accepted pushes; the listener has no other path. Bodies are kept in memory only for a workload that has deploy on push | `the_hook_listener_serves_nothing_else_and_limits_what_it_reads`, `a_body_takes_memory_only_when_it_can_be_of_use` |
-| Someone uses the limits up so that real pushes are refused | Calls without a signature count nowhere; wrong ones count per address (IPv6: per `/64`); an address that signed rightly in the last day has its own limit and places. Needs `ENGINE_TRUSTED_PROXIES` behind another proxy (prod-install.md, step 23) | `a_flood_does_not_shut_a_forge_out`, `unfinished_calls_of_one_address_do_not_hold_up_another` |
+| Someone uses the limits up so that real pushes are refused | Calls without a signature count nowhere; wrong ones count per address (IPv6: per `/64`); an address that signed rightly in the last day (a forge) has its own places and 6 MiB of memory, and its wrong signatures count per workload, so another customer of the same forge cannot use them up. Needs `ENGINE_TRUSTED_PROXIES` behind another proxy (prod-install.md, step 23) | `a_flood_does_not_shut_a_forge_out`, `wrong_calls_through_a_forge_stop_their_own_workload_only`, `bodies_of_unknown_addresses_leave_a_forge_its_memory`, `unfinished_calls_of_one_address_do_not_hold_up_another` |
 | A signed payload that grows in memory (hundreds of thousands of empty commits) | Reading stops storing at 2048 commits and 2000 files; the file list then counts as incomplete | `a_payload_cannot_grow_in_memory` |
 
 Accepted: root on the host can read the key while git runs. GitLab's header carries the secret itself, so
@@ -240,7 +240,9 @@ anything that ends TLS in front of the engine sees it. Whoever may push to the b
 that is the purpose. A deploy key made for one workload can be added to several GitLab projects by its
 owner; the engine cannot see that. More than 100 addresses sending wrong signatures at full speed can
 still keep out a forge's address that has not signed rightly in the last day; the forge's "Redeliver"
-or a deploy by hand makes up for it.
+or a deploy by hand makes up for it. The same goes for whoever knows a workload's hook address and sends
+wrong signatures to it through the same address of the same forge (30 a minute), or sends them for 300
+different workloads a minute through it.
 
 ## Parts, volumes and registry logins (contract 32)
 
