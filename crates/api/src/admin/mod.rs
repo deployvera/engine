@@ -391,6 +391,7 @@ pub fn router(
         )
         .route("/workloads/new/database", get(databases::create_page).post(databases::create))
         .route("/workloads/{id}/databases", post(databases::link))
+        .route("/workloads/{id}/databases/{database}/unlink", post(databases::unlink))
         .route(
             "/workloads/{id}/compose",
             post(services::save).layer(DefaultBodyLimit::max(services::SERVICE_FORM_LIMIT)),

@@ -1183,11 +1183,30 @@ async fn a_database_is_created_and_linked_without_a_password_ever_being_shown() 
     }
     let [.., app_page, db_page, _] = &seen_pages[..] else { panic!("pages") };
     assert!(app_page.contains(&format!("action=\"{link}\"")) && app_page.contains(&db));
+    assert!(app_page.contains(&format!("/databases/{db}/unlink")));
     assert!(db_page.contains("Bağlantı bilgileri") && db_page.contains(&app));
     for body in &seen_pages {
         assert!(!body.contains(&password) && !body.contains("postgresql://"));
         assert!(!body.contains(SECRET));
     }
+
+    let unlink = format!("/workloads/{app}/databases/{db}/unlink");
+    let confirmed = [("confirm", app.as_str())];
+    let refused = env.ui.post(&unlink, &reader, Some(&token), &confirmed).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let refused = env.ui.post(&unlink, &cookie, None, &confirmed).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let (status, _) = seen(env.ui.post(&unlink, &cookie, Some(&csrf), &[]).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(env.workload(&app).await.1["spec"]["databases"][0]["id"], db.as_str());
+    let done = env.ui.post(&unlink, &cookie, Some(&csrf), &confirmed).await;
+    assert_eq!(location(&done), format!("/workloads/{app}?done=database_unlinked"));
+    assert!(env.workload(&app).await.1["spec"]["databases"].as_array().is_none_or(Vec::is_empty));
+    assert_eq!(env.workload(&db).await.0, StatusCode::OK);
+    assert_eq!(env.audit(&name, &unlink, 303).await, 1);
+    let (status, body) = seen(env.ui.post(&unlink, &cookie, Some(&csrf), &confirmed).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("bağlantısı yok"), "{body}");
     env.call("DELETE", &format!("/v1/workloads/{app}"), None).await;
     env.call("DELETE", &format!("/v1/workloads/{db}"), None).await;
 }

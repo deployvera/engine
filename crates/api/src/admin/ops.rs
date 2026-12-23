@@ -118,6 +118,9 @@ pub fn notice(code: &str) -> Option<&'static str> {
         "database_linked" => {
             "Veritabanı bağlandı. Değişken, uygulamanın bir sonraki yayınında veya yeniden başlatmasında eklenir."
         }
+        "database_unlinked" => {
+            "Bağlantı kaldırıldı. Değişken, bir sonraki yayında veya yeniden başlatmada kalkar."
+        }
         "service_created" => "Servis oluşturuldu. Dosya gerekiyorsa ekle, sonra yayınla.",
         "service_saved" | "file_saved" => "Kaydedildi. Bir sonraki yayında geçerli olur.",
         "file_removed" => "Dosya silindi. Bir sonraki yayında geçerli olur.",

@@ -5,9 +5,9 @@
 
 use super::ops::{self, Confirm};
 use super::ops_routes::{audit, finish, gate, typed};
-use super::ops_view::form;
+use super::ops_view::{confirm_input, form};
 use super::pages::esc;
-use super::ui::{card, empty, facts};
+use super::ui::{card, dialog, empty, facts};
 use super::{Admin, Signed, not_found, page};
 use crate::access::Scope;
 use crate::error::ApiError;
@@ -221,6 +221,45 @@ pub async fn link(
     finish(&admin, &me, &id, &path, outcome).await
 }
 
+/// `POST /workloads/{id}/databases/{database}/unlink`: drops one `spec.databases` entry, with the
+/// application's id typed. The database and its data are not touched.
+pub async fn unlink(
+    State(admin): State<Admin>,
+    Extension(me): Extension<Signed>,
+    Path((id, database)): Path<(String, String)>,
+    Form(fields): Form<LinkForm>,
+) -> Response {
+    if !valid_workload_id(&id) || !valid_workload_id(&database) {
+        return not_found(&me);
+    }
+    let path = format!("/workloads/{id}/databases/{database}/unlink");
+    let confirm = Confirm::Typed(&fields.confirm);
+    if let Err(response) = gate(&admin, &me, &id, Scope::Write, confirm, &path).await {
+        return response;
+    }
+    let outcome = async {
+        let client = admin.app.pool.get().await?;
+        let mut spec = workloads::load(&client, &id).await?.spec;
+        drop(client);
+        let before = spec.databases.len();
+        spec.databases.retain(|link| link.id != database);
+        if spec.databases.len() == before {
+            return Err(ApiError::bad_request(format!("bu uygulamada {database} bağlantısı yok")));
+        }
+        let _ = workloads::update(
+            State(admin.app.clone()),
+            Extension(me.actor.clone()),
+            None,
+            Path(id.clone()),
+            Json(typed(json!({ "spec": spec }))?),
+        )
+        .await?;
+        Ok("database_unlinked")
+    }
+    .await;
+    finish(&admin, &me, &id, &path, outcome).await
+}
+
 /// On an application's environment tab: what is linked, and the form. Linked variables are not
 /// stored with the application, so the list of variables does not show them.
 pub fn link_card(csrf: &str, can: bool, app: &Workload, all: &[Workload]) -> String {
@@ -230,10 +269,30 @@ pub fn link_card(csrf: &str, can: bool, app: &Workload, all: &[Workload]) -> Str
     let mut out = String::new();
     if !app.spec.databases.is_empty() {
         out.push_str("<ul class=\"rows\">");
-        for link in &app.spec.databases {
+        for (index, link) in app.spec.databases.iter().enumerate() {
+            let remove = if can {
+                let action =
+                    format!("/workloads/{}/databases/{}/unlink", esc(&app.id), esc(&link.id));
+                let inner =
+                    format!("{}<button class=\"danger\">Kaldır</button>", confirm_input(&app.id));
+                dialog(
+                    &format!("unlink-{index}"),
+                    "quiet",
+                    "Bağlantıyı kaldır",
+                    &format!("{} bağlantısı kaldırılsın mı?", link.id),
+                    &format!(
+                        "<p>Veritabanından hiçbir şey silinmez. Uygulamanın veritabanına erişimi \
+                         hemen kapanır; değişken bir sonraki yayında veya yeniden başlatmada \
+                         kalkar.</p>{}",
+                        form(csrf, &action, &inner)
+                    ),
+                )
+            } else {
+                String::new()
+            };
             let _ = write!(
                 out,
-                "<li><span class=\"mono grow\">{}</span><a class=\"mono\" href=\"/workloads/{1}\">{1}</a></li>",
+                "<li><span class=\"mono grow\">{}</span><a class=\"mono\" href=\"/workloads/{1}\">{1}</a>{remove}</li>",
                 esc(link.env.as_deref().unwrap_or("yalnız ağ erişimi")),
                 esc(&link.id)
             );

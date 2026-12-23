@@ -604,7 +604,9 @@ the small line and the first domain underneath.
   `write`): adds an entry to `spec.databases` through `workloads::update`; the engine composes the
   URL at deploy (docs/databases.md). The default name is `DATABASE_URL`, `REDIS_URL` or
   `MONGODB_URL`. If the name is already a stored, linked or shared variable, the workload id must be
-  typed. The page cannot remove a link; that is still `PATCH /v1/workloads/{id}`.
+  typed. "Bağlantıyı kaldır" (`POST /workloads/{id}/databases/{database}/unlink`, `write`, the
+  application's id typed) removes the entry and nothing from the database. The network closes at
+  once; the variable goes with the next deploy or restart.
 - **Bağlantı bilgileri**, on a database's page: host, port, database name, user and the linked
   applications. No password and no URL.
 
