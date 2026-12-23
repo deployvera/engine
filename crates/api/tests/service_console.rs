@@ -97,7 +97,7 @@ async fn site() -> Option<(Site, String)> {
 async fn play_controller(url: String) {
     let client = contract::connect(&url).await.unwrap();
     loop {
-        for one in requests::claim(&client, 10).await.unwrap() {
+        for one in requests::claim(&client, 10, true).await.unwrap() {
             let value = |value: Value| Ok(Answer { value, content: None });
             let content =
                 |text: &str| Ok(Answer { content: Some(text.into()), ..Answer::default() });

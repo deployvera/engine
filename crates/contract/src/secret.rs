@@ -250,7 +250,7 @@ const PLACES: [(&str, &str, &str); 11] = [
     ),
     (
         "SELECT 'registry:' || host, 'registry.password', password, ctid::text
-         FROM engine.registry_credentials",
+         FROM engine.registry_credentials WHERE password IS NOT NULL",
         "UPDATE engine.registry_credentials SET password = $1 WHERE ctid = $2::text::tid",
         "UPDATE engine.registry_credentials SET password = $1 WHERE ctid = $2::text::tid",
     ),

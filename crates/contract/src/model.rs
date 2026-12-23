@@ -1273,6 +1273,18 @@ pub fn valid_host(host: &str) -> bool {
 /// Repository namespace of the images the builder produces (`engine/<workload>:<release>`).
 pub const BUILT_IMAGE_NAMESPACE: &str = "engine/";
 
+/// Ids of the DeployVera API's customer workloads: `dv-` and 12 hex digits.
+pub const RUNTIME_PREFIX: &str = "dv-";
+/// Ids of resources imported from Coolify.
+pub const IMPORT_PREFIX: &str = "cf-";
+/// Ids of workloads that only try to build a customer's repository.
+pub const SHADOW_PREFIX: &str = "shadow-";
+
+/// Whether the source of this workload is a customer's, who must not reach what is the operator's.
+pub fn is_customer(workload: &str) -> bool {
+    [RUNTIME_PREFIX, IMPORT_PREFIX, SHADOW_PREFIX].iter().any(|it| workload.starts_with(it))
+}
+
 /// True for a reference to an image that only exists because this engine built it, or to a local
 /// image by id: the `engine/` repository (also behind a registry prefix such as
 /// `registry.example.com/engine/x`), `sha256:` ids and bare hex ids. Such a reference must never

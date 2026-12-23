@@ -32,7 +32,7 @@ fn view(csrf: &str, can: bool, has_key: bool, list: &[Registry]) -> String {
              autocomplete=\"new-password\"></label>\
              <label class=\"tick\"><input type=\"checkbox\" name=\"for_customers\"> Müşteri \
              uygulamalarında da kullan</label>\
-             <p>Müşteriler kendi derleme dosyasını yazar. Bunu işaretlersen her müşteri bu girişin \
+             <p>Coolify'dan aktarılanlar ve deneme derlemeleri de müşteri uygulamasıdır. Müşteriler kendi derleme dosyasını yazar. Bunu işaretlersen her müşteri bu girişin \
              açtığı bütün özel imajları kullanabilir.</p>\
              <button class=\"primary\">Kaydet</button>";
         let add = dialog(
@@ -72,8 +72,7 @@ fn view(csrf: &str, can: bool, has_key: bool, list: &[Registry]) -> String {
                 ),
             ));
         }
-        let who =
-            if one.for_customers { "müşteriler dahil" } else { "yalnız kendi uygulamaların" };
+        let who = if one.for_customers { "müşteriler dahil" } else { "müşterilere kapalı" };
         let _ = write!(
             out,
             "<li><span class=\"grow\"><b class=\"mono\">{}</b> <span class=\"tag\">{who}</span><br>\

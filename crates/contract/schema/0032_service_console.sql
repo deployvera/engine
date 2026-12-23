@@ -27,9 +27,10 @@ CREATE UNLOGGED TABLE engine.node_requests (
 CREATE TABLE engine.registry_credentials (
     host          text PRIMARY KEY,
     username      text NOT NULL,
-    -- Always encrypted: the API refuses to store one without a key.
-    password      text NOT NULL,
-    -- May workloads of customers (`dv-*`) pull with it too?
+    -- Always encrypted: the API refuses to store one without a key. NULL: the login was deleted.
+    -- The row stays, because images it brought may still be on the node.
+    password      text,
+    -- May workloads of customers (`contract::model::is_customer`) pull with it too?
     for_customers boolean NOT NULL DEFAULT false,
     updated_at    timestamptz NOT NULL DEFAULT now()
 );

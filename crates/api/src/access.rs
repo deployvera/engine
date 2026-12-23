@@ -88,9 +88,9 @@ pub struct PrivateListener;
 #[derive(Debug, Clone, Copy)]
 pub struct RuntimeOnly;
 
-/// The DeployVera API names its customer workloads `dv-` + 12 hex; a runtime token on the private
-/// listener can reach nothing else.
-pub const RUNTIME_PREFIX: &str = "dv-";
+/// A runtime token on the private listener reaches only [`RUNTIME_PREFIX`] workloads, a shadow
+/// token only [`SHADOW_PREFIX`] ones.
+pub use contract::model::{RUNTIME_PREFIX, SHADOW_PREFIX};
 
 /// Extra check for a runtime token on the private listener, on top of the scope table: every
 /// route naming a workload must name a `dv-*` one (403 otherwise, whether or not it exists), and
@@ -108,9 +108,6 @@ fn runtime_gate(path: &str) -> Result<(), ApiError> {
         _ => Ok(()),
     }
 }
-
-/// Workload ids a shadow token may touch start with this.
-pub const SHADOW_PREFIX: &str = "shadow-";
 
 /// A shadow workload never runs and is never routed: `shadow-` name, zero replicas, no hosts, and
 /// an https git source. A shadow token can reach nothing else.

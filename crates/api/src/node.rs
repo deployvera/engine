@@ -8,9 +8,10 @@ use crate::access::{Actor, record};
 use crate::error::ApiError;
 use crate::workloads::load;
 use axum::Json;
+use axum::body::{Body, Bytes};
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -20,6 +21,7 @@ use contract::store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant;
 
 /// A look at containers takes well under a second; a page waits for it.
@@ -29,6 +31,9 @@ const READ_WAIT: Duration = Duration::from_secs(15);
 /// Stopping gives the part ten seconds to end by itself.
 const ACT_WAIT: Duration = Duration::from_secs(30);
 const LOOK_EVERY: Duration = Duration::from_millis(150);
+/// A downloaded file is in memory until the browser has it, and the service has 64 MB.
+static DOWNLOADS: Semaphore = Semaphore::const_new(2);
+const PIECE_BYTES: usize = 64 * 1024;
 
 /// The admin UI has its own words for these.
 pub(crate) const TOO_MANY: &str =
@@ -232,19 +237,38 @@ pub async fn volume_file(
     Query(Inside { path }): Query<Inside>,
 ) -> Result<Response, ApiError> {
     let question = Ask::File { volume: volume.clone(), path: path.clone() };
-    let outcome = inside(&app, &id, &volume, &path, question).await;
+    let permit = DOWNLOADS.try_acquire().map_err(|_| ApiError::unavailable(TOO_MANY));
+    let outcome = match permit {
+        Ok(permit) => {
+            inside(&app, &id, &volume, &path, question).await.map(|answer| (answer, permit))
+        }
+        Err(error) => Err(error),
+    };
     let status = outcome.as_ref().map_or_else(|error| error.status(), |_| StatusCode::OK);
     let seen = format!("/v1/workloads/{id}/volumes/{volume}/file?path={path}");
     record(&app, &actor.name, &Method::GET, &seen, status.as_u16()).await;
-    let content = outcome?.content.unwrap_or_default();
+    let (answer, permit) = outcome?;
+    let content = answer.content.unwrap_or_default();
     // The browser saves it: whatever a customer stored never runs on this origin.
     let headers = [
         (CONTENT_TYPE, "application/octet-stream".to_owned()),
         (CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", plain_name(&path))),
         (X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
         (CACHE_CONTROL, "no-store".to_owned()),
+        (CONTENT_LENGTH, content.len().to_string()),
     ];
-    Ok((headers, content).into_response())
+    Ok((headers, held(permit, content.into())).into_response())
+}
+
+/// A body that keeps `permit` until its last piece is taken or the browser has left.
+fn held(permit: SemaphorePermit<'static>, content: Bytes) -> Body {
+    let pieces = (0..content.len()).step_by(PIECE_BYTES);
+    Body::from_stream(futures_util::stream::iter(pieces.map(move |from| {
+        let _ = &permit;
+        Ok::<_, std::convert::Infallible>(
+            content.slice(from..content.len().min(from + PIECE_BYTES)),
+        )
+    })))
 }
 
 /// The last part of the path, as a file name every browser takes.
@@ -261,7 +285,18 @@ pub(crate) async fn try_registry(app: &AppState, host: &str) -> Result<(), ApiEr
 
 #[cfg(test)]
 mod tests {
-    use super::plain_name;
+    use super::*;
+
+    #[tokio::test]
+    async fn a_download_counts_until_its_body_is_gone() {
+        static ONE: Semaphore = Semaphore::const_new(1);
+        let content = Bytes::from(vec![7; 2 * PIECE_BYTES + 1]);
+        let body = held(ONE.try_acquire().unwrap(), content.clone());
+        assert!(ONE.try_acquire().is_err());
+        assert_eq!(axum::body::to_bytes(body, usize::MAX).await.unwrap(), content);
+        drop(held(ONE.try_acquire().unwrap(), content));
+        assert!(ONE.try_acquire().is_ok());
+    }
 
     #[test]
     fn a_download_gets_a_harmless_name() {

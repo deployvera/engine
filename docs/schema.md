@@ -31,7 +31,7 @@ version are additive (new tables, new nullable or defaulted columns).
 | `engine.admin_copy` | The admin UI's copy of Coolify's resources, deployment history (with scrubbed build logs), backup runs, and the last traffic reports; allow-listed fields only, rows are never deleted (contract 20) | API | API |
 | `engine.traffic` | One row per workload and hour: request counts by status class, bytes, a latency histogram and at most 50 failing paths without queries (jsonb); no visitor address; rows older than 8 days are deleted; deleted with the workload (contract 30) | edge | API |
 | `engine.node_requests` | Unlogged: a question of the API that only the controller can answer (parts, one part's action, volumes, a registry login) and its answer; a row lives for seconds (contract 32) | API (asks), controller (answers) | controller, API |
-| `engine.registry_credentials` | Logins of private registries, one per host: user name, encrypted password, `for_customers` (contract 32) | API | controller |
+| `engine.registry_credentials` | Logins of private registries, one per host: user name, encrypted password (NULL after a delete: the host is remembered), `for_customers` (contract 32) | API | controller |
 | `engine.compose_purge` | A request to delete the named volumes of a deleted Compose workload's project (`workload_id`, `requested_at`); without a row the volumes are kept (contract 13) | API | controller |
 | `engine.heartbeats` | One row per long-running component (`controller`, `edge`): when it last finished a pass and a few facts (contract 5) | controller, edge | API (`/v1/status`) |
 
@@ -82,7 +82,8 @@ and 4) is additive and changes no behaviour by itself. `engine.nodes` gets `role
 `last_seen_at`, and a row `local` (address `127.0.0.1`): `workloads.node_id IS NULL` still means
 that node. `engine.releases` gets `claimed_by`, `claimed_at` and `attempts` (the controller writes
 them when it takes a queued release; `lease_expires_at` is reserved, nothing renews or reaps leases
-yet), `image_digest`, `image_bytes` and `built_node_id` (written after a successful build;
+yet), `image_digest`, `image_bytes` and `built_node_id` (written after a successful build, and
+`image_digest` also when a registry's image goes live;
 `image_digest` is today the local Docker image id, `sha256:...`, and becomes the registry manifest
 digest once images are pushed), `client_request_id` (the optional key of a deploy request;
 a partial unique index on `(workload_id, client_request_id)` makes a repeated request return the

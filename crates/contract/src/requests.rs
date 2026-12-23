@@ -84,6 +84,13 @@ pub enum Ask {
     },
 }
 
+impl Ask {
+    /// Answered one at a time ([`claim`]).
+    pub fn reads_a_volume(&self) -> bool {
+        matches!(self, Self::Sizes | Self::Files { .. } | Self::File { .. })
+    }
+}
+
 /// One container of a Compose workload.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Part {
@@ -232,7 +239,8 @@ pub struct Claimed {
 }
 
 /// For the controller: removes what nobody waits for any more and claims up to `limit` requests.
-pub async fn claim(client: &Client, limit: i64) -> Result<Vec<Claimed>, Error> {
+/// Of those that read a volume at most one, and none unless `volumes`.
+pub async fn claim(client: &Client, limit: i64, volumes: bool) -> Result<Vec<Claimed>, Error> {
     client
         .execute(
             "DELETE FROM engine.node_requests
@@ -243,10 +251,14 @@ pub async fn claim(client: &Client, limit: i64) -> Result<Vec<Claimed>, Error> {
     let rows = client
         .query(
             "UPDATE engine.node_requests SET status = 'running' WHERE id IN (
-                 SELECT id FROM engine.node_requests WHERE status = 'queued' ORDER BY id LIMIT $1
+                 SELECT id FROM engine.node_requests WHERE status = 'queued'
+                 AND (ask ->> 'kind' NOT IN ('sizes', 'files', 'file') OR $2 AND id = (
+                     SELECT min(id) FROM engine.node_requests WHERE status = 'queued'
+                     AND ask ->> 'kind' IN ('sizes', 'files', 'file')))
+                 ORDER BY id LIMIT $1
                  FOR UPDATE SKIP LOCKED)
              RETURNING id, workload_id, ask",
-            &[&limit],
+            &[&limit, &volumes],
         )
         .await?;
     // A question of a newer API stays unanswered; the API gives up on it.
