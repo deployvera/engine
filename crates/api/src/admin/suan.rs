@@ -316,7 +316,7 @@ pub async fn gather(admin: &Admin, disks: &[Value], look: bool) -> Result<(Input
         .filter_map(|d| Some((d["mount"].as_str()?.to_owned(), d["percent"].as_u64()?)))
         .collect();
     let client = admin.app.pool.get().await.map_err(failed)?;
-    input.workloads = store::list_workloads(&client).await.map_err(failed)?;
+    input.workloads = store::list_applications(&client).await.map_err(failed)?;
     input.asleep = store::sleep_states(&client)
         .await
         .map_err(failed)?

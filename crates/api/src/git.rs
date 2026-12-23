@@ -76,7 +76,7 @@ fn host_of(url: &str) -> Result<String, ApiError> {
         .ok_or_else(|| ApiError::conflict("the repository address has no host to give access to"))
 }
 
-fn need_sealing() -> Result<(), ApiError> {
+pub(crate) fn need_sealing() -> Result<(), ApiError> {
     if secret::enabled() {
         return Ok(());
     }

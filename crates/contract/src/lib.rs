@@ -17,6 +17,7 @@ pub mod host;
 pub mod model;
 pub mod notify;
 pub mod offsite;
+pub mod previews;
 pub mod projects;
 pub mod push;
 pub mod registries;
@@ -90,6 +91,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (33, include_str!("../schema/0033_kolay.sql")),
     (34, include_str!("../schema/0034_trash.sql")),
     (35, include_str!("../schema/0035_projects.sql")),
+    (36, include_str!("../schema/0036_previews.sql")),
     (37, include_str!("../schema/0037_offsite_backups.sql")),
 ];
 

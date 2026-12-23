@@ -354,7 +354,7 @@ and a wrong signature all get 401 `refused`, and so does a workload whose stored
 `ENGINE_TRUSTED_PROXIES` is set, and then everyone shares one limit
 ([prod-install.md](prod-install.md), step 23). A push with a payload above 1 MiB has to be deployed by hand.
 
-The answer is `{"result"}`, 202 for `deployed` and 200 otherwise (400 for `not_json`):
+The answer is `{"result"}`, 202 for `deployed` and `preview` and 200 otherwise (400 for `not_json`):
 
 | `result` | Meaning |
 |---|---|
@@ -363,6 +363,7 @@ The answer is `{"result"}`, 202 for `deployed` and 200 otherwise (400 for `not_j
 | `other_branch`, `tag`, `deleted`, `ping`, `other_event` | Not a push to the workload's branch (`source.ref`, or the default branch the payload names). |
 | `skip_marker` | The newest commit's message has `[skip ci]` or `[ci skip]`. |
 | `watch_paths` | No changed file matches `watch_paths`. |
+| `preview...` | An event about a pull request, see [below](#previews-of-pull-requests). |
 | `paused`, `stopped`, `no_git` | A rollback holds pushes back; the workload has 0 replicas; it no longer has a git source. |
 
 `watch_paths` holds at most 20 patterns of 100 characters, relative to the repository root. `*` and `?` stay
@@ -373,6 +374,50 @@ count.
 
 A rollback sets `paused_at`; `{"paused": false}` ends it, and so does switching deploy on push off and on.
 The last 200 deliveries per workload are kept. Deployed pushes are in the audit log as `push-hook`.
+
+### Previews of pull requests
+
+An open pull request (GitLab: merge request) can get a temporary copy of the workload at
+`<number>-<workload>.<ENGINE_PREVIEW_DOMAIN>`. It is off until three things are set: `ENGINE_PREVIEW_DOMAIN`
+([prod-install.md](prod-install.md), step 24), deploy on push for the workload, and the switch below. Only
+git workloads of the engine itself have previews: not `dv-*`, `cf-*`, `shadow-*`, databases or Compose.
+
+| Call | What it does |
+|---|---|
+| `GET .../previews` | `enabled`, `missing` (the first thing that is not set up, or null), `domain`, `limits` (`per_workload`, `total`), `previews` (`number`, `title`, `state`, `reason`, `commit`, `pushed_at`, `workload`, `host`, `release`) and `vars` (`key` and `scope`, never a value). `title` is text by whoever opened the pull request. |
+| `PUT .../previews` | `{"enabled": true}` or `false`. Off deletes the previews that exist. 409 says what is missing. |
+| `DELETE .../previews/{number}` | Deletes one preview. Later pushes do not bring it back, closing and reopening the pull request does. |
+| `PUT .../previews/env/{key}` | `{"value", "scope"?}`, a variable for the previews (scope `runtime`, `build` or `both`), at most 50. 409 without `ENGINE_SECRET_KEY_FILE`. Used from a preview's next push on. |
+| `DELETE .../previews/env/{key}` | Removes it. |
+
+The events come to the same address with the same signature, limits and delivery check as pushes. GitHub
+([`pull_request`](https://docs.github.com/en/webhooks/webhook-events-and-payloads#pull_request)) and Gitea
+([payload](https://github.com/go-gitea/gitea/blob/main/modules/structs/hook.go)): `opened`, `reopened`,
+`synchronize` (Gitea: `synchronized`), `closed`. GitLab
+([merge request events](https://docs.gitlab.com/user/project/integrations/webhook_events/#merge-request-events)):
+`open`, `reopen`, `update` with new commits, `close`, `merge`.
+
+| `result` | Meaning |
+|---|---|
+| `preview` | A build of the event's exact commit is queued for the preview. |
+| `preview_closed` | The pull request is closed or merged; its preview is deleted. |
+| `preview_fork` | The code is in another repository or in one that no longer exists, or on no branch (a Gitea or Forgejo pull request made with `refs/for/`). Never built. |
+| `preview_off` | The switch is off, or the workload cannot have previews. |
+| `preview_refused` | No room or no address; `reason` of the preview: `limit_workload` (3 open), `limit_total` (10 open on the engine), `node_full`, `host_taken` (this also ends an open preview whose new name is taken). The next push asks again. |
+| `preview_stale` | Older than what is known (the forge's `updated_at`), or about a closed or removed one. |
+
+A preview is a workload named `pull-preview-<n>`. Nobody can create such a name, and every call that would
+change one is refused with 403, whatever the token. `GET /v1/workloads` and the counters leave previews
+out; `GET /v1/workloads/{id}` and its releases and logs work. It takes over the source, port, health check,
+build and start settings, `read_only`, `user` and the password in front of the site. It does not get the workload's variables,
+databases, volumes, tasks, deploy commands, custom headers or tags. Memory and CPU are the workload's
+own, at most 512 MB and 0.5; `X-Robots-Tag: noindex` is always sent. Watch paths, `[skip ci]`, a paused
+deploy on push and a stopped workload do not hold previews back.
+
+With deploy on push off the engine hears of no event: previews that are open then stay until the 7 days
+are over or somebody deletes them. A preview ends when its pull request closes, when the switch goes off, when the workload is deleted, and
+after 7 days without a push. Its build waits while a deploy is queued, and a running one is stopped and
+queued again when a deploy waits for a build slot.
 
 ### Scheduled tasks and the post-deploy command
 

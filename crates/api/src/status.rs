@@ -93,7 +93,7 @@ async fn read(app: &AppState) -> Result<(i32, Beat, Beat, Value), String> {
     let counts = client
         .query_one(
             "SELECT COALESCE((SELECT max(version) FROM engine.schema_version), 0),
-                    (SELECT count(*) FROM engine.workloads),
+                    (SELECT count(*) FROM engine.workloads WHERE NOT starts_with(id, $1)),
                     (SELECT count(*) FROM engine.releases
                        WHERE kind = 'normal' AND status = 'queued'),
                     (SELECT count(*) FROM engine.releases
@@ -102,10 +102,11 @@ async fn read(app: &AppState) -> Result<(i32, Beat, Beat, Value), String> {
                        FROM engine.releases WHERE kind = 'normal' AND status = 'queued'),
                     (SELECT count(*) FROM engine.releases
                        WHERE kind = 'normal' AND status = 'failed'
-                         AND finished_at > now() - interval '1 day'),
+                         AND finished_at > now() - interval '1 day'
+                         AND NOT starts_with(workload_id, $1)),
                     (SELECT count(*) FROM engine.releases
                        WHERE kind = 'shadow' AND status = 'queued')",
-            &[],
+            &[&contract::model::PREVIEW_PREFIX],
         )
         .await
         .map_err(|error| error.to_string())?;

@@ -236,6 +236,7 @@ async fn build_in<R: Runtime>(
                 dockerfile: service.dockerfile.as_deref(),
                 memory_mb: build_limits.memory_mb,
                 cpus: build_limits.cpus,
+                untrusted: false, // a Compose workload has no previews
                 args: &service.args,
                 target: service.target.as_deref(),
                 publish_directory: None,

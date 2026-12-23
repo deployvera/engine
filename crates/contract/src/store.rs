@@ -138,6 +138,14 @@ pub async fn list_workloads(client: &Client) -> Result<Vec<Workload>, Error> {
     Ok(list)
 }
 
+/// [`list_workloads`] without the previews of pull requests, for people: a preview is shown with the
+/// workload it belongs to.
+pub async fn list_applications(client: &Client) -> Result<Vec<Workload>, Error> {
+    let mut list = list_workloads(client).await?;
+    list.retain(|workload| !crate::model::is_preview(&workload.id));
+    Ok(list)
+}
+
 /// The workloads (or the one asked about) whose newest release that was not cancelled failed.
 async fn failed_last(client: &Client, id: Option<&str>) -> Result<HashSet<String>, Error> {
     let rows = client

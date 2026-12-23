@@ -218,7 +218,7 @@ fn digest_with(key: Option<&Key>, uid: &str, name: &str, value: &str) -> String 
 
 /// Every place a sealed value is stored: how to read (workload, name, stored text, row address)
 /// and how to write it back, encrypted and in clear text.
-const PLACES: [(&str, &str, &str); 13] = [
+const PLACES: [(&str, &str, &str); 14] = [
     (
         "SELECT workload_id, 'database_jobs.secret', secret, ctid::text FROM engine.database_jobs
          WHERE secret IS NOT NULL",
@@ -287,9 +287,15 @@ const PLACES: [(&str, &str, &str); 13] = [
         "UPDATE engine.backup_target SET secret_key = $1 WHERE ctid = $2::text::tid",
         "UPDATE engine.backup_target SET secret_key = $1 WHERE ctid = $2::text::tid",
     ),
+    (
+        "SELECT 'preview:' || workload_id, key, value, ctid::text FROM engine.preview_env",
+        "UPDATE engine.preview_env SET value = $1 WHERE ctid = $2::text::tid",
+        "UPDATE engine.preview_env SET value = $1 WHERE ctid = $2::text::tid",
+    ),
     // One row holds many values: the address is its id and the path inside `snapshot`.
     (
-        "SELECT t.workload_id, v.name, v.stored,
+        "SELECT CASE v.part WHEN 'preview_env' THEN 'preview:' ELSE '' END || t.workload_id,
+                v.name, v.stored,
                 format('%s|{%s,%s,%s}', t.id, v.part, v.ord - 1, v.field)
          FROM engine.trash t CROSS JOIN LATERAL (
              SELECT 'workload_env' AS part, 'value' AS field, ord, e->>'key' AS name,
@@ -305,6 +311,9 @@ const PLACES: [(&str, &str, &str); 13] = [
              UNION ALL
              SELECT 'push_deploy', 'secret', ord, 'push_deploy.secret', e->>'secret'
              FROM jsonb_array_elements(t.snapshot->'push_deploy') WITH ORDINALITY x (e, ord)
+             UNION ALL
+             SELECT 'preview_env', 'value', ord, e->>'key', e->>'value'
+             FROM jsonb_array_elements(t.snapshot->'preview_env') WITH ORDINALITY x (e, ord)
          ) v WHERE v.stored IS NOT NULL",
         TRASH_WRITE,
         TRASH_WRITE,
@@ -328,7 +337,7 @@ pub async fn convert(client: &mut Client, encrypt: bool) -> Result<u64, String> 
             "LOCK TABLE engine.workload_env, engine.releases, engine.release_credentials,
                  engine.env_set_vars, engine.notify_channels, engine.service_files,
                  engine.git_access, engine.push_deploy, engine.registry_credentials,
-                 engine.database_jobs, engine.backup_target, engine.trash
+                  engine.database_jobs, engine.backup_target, engine.trash, engine.preview_env
              IN SHARE ROW EXCLUSIVE MODE",
         )
         .await

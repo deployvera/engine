@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tokio_postgres::Client;
 
 /// Rows that reference a workload and are not copied, and why.
-const LEFT_BEHIND: [(&str, &str); 7] = [
+const LEFT_BEHIND: [(&str, &str); 8] = [
     ("releases", "history; the snapshot keeps the last live image and commit"),
     ("routes", "the controller writes them again when the workload runs"),
     ("traffic", "visit counts"),
@@ -16,6 +16,7 @@ const LEFT_BEHIND: [(&str, &str); 7] = [
     ("node_requests", "questions of a moment"),
     ("coolify_import", "only cf-* workloads, which are never kept"),
     ("instances", "what runs now"),
+    ("previews", "deleted with their pull request's application; the next push makes a new one"),
 ];
 
 async fn connect() -> Option<Client> {

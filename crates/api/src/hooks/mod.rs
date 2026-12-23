@@ -6,6 +6,7 @@
 
 mod limit;
 mod payload;
+mod pull;
 
 use crate::AppState;
 use crate::access::{hash_token, record};
@@ -31,6 +32,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 pub(crate) use payload::check_watch_paths;
+pub(crate) use pull::Pull;
 
 /// A larger push is refused with 413 and has to be deployed by hand.
 const BODY_LIMIT: usize = 1 << 20;
@@ -198,7 +200,7 @@ async fn receive(
                 record(&hooks.app, ACTOR, &Method::POST, &path, 202).await;
             }
             let status = match result {
-                "deployed" => StatusCode::ACCEPTED,
+                "deployed" | "preview" => StatusCode::ACCEPTED,
                 "not_json" => StatusCode::BAD_REQUEST,
                 _ => StatusCode::OK,
             };
@@ -286,6 +288,25 @@ async fn accept(
         .or_else(|| text(headers, "x-github-event"))
         .or_else(|| text(headers, "x-gitea-event"))
         .unwrap_or("");
+    let hash: String = {
+        use sha2::Digest;
+        Sha256::digest(body).iter().map(|byte| format!("{byte:02x}")).collect()
+    };
+    let pull = match pull::read(event, body) {
+        Some(Ok(pull)) => {
+            let name = format!("PR #{}", pull.number);
+            let delivery = Delivery {
+                id: delivery_id(headers, &hash),
+                body_hash: &hash,
+                branch: Some(&name),
+                commit: Some(&pull.commit),
+            };
+            let done = crate::previews::receive(app, &mut client, &workload, &pull, &delivery);
+            return done.await.map_err(|error| error.detail().to_owned());
+        }
+        Some(Err(why)) => Some(why),
+        None => None,
+    };
     let read = payload::read(event, body);
     let ignored = match &workload.source {
         Some(Source::Git { git_ref, .. }) => {
@@ -293,17 +314,15 @@ async fn accept(
         }
         _ => Some("no_git"),
     };
-    let hash: String = {
-        use sha2::Digest;
-        Sha256::digest(body).iter().map(|byte| format!("{byte:02x}")).collect()
-    };
     let delivery = Delivery {
         id: delivery_id(headers, &hash),
         body_hash: &hash,
         branch: read.branch.as_deref(),
         commit: read.commit.as_deref(),
     };
-    push::receive(&mut client, id, &delivery, ignored).await.map_err(|error| text_of(&error))
+    push::receive(&mut client, id, &delivery, pull.or(ignored))
+        .await
+        .map_err(|error| text_of(&error))
 }
 
 #[cfg(test)]

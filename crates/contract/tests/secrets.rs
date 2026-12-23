@@ -6,7 +6,7 @@
 use contract::git::{self, Credential, Kind};
 use contract::model::{EnvScope, EnvVar};
 use contract::sealed_file::Sealer;
-use contract::{files, notify, offsite, push, registries, secret, shared, store, trash};
+use contract::{files, notify, offsite, previews, push, registries, secret, shared, store, trash};
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -42,6 +42,7 @@ async fn stored(client: &Client) -> String {
                            (SELECT string_agg(content, ' ') FROM engine.service_files),
                            (SELECT string_agg(secret, ' ') FROM engine.git_access),
                            (SELECT string_agg(secret, ' ') FROM engine.push_deploy),
+                           (SELECT string_agg(value, ' ') FROM engine.preview_env),
                            (SELECT string_agg(password, ' ') FROM engine.registry_credentials),
                            (SELECT string_agg(snapshot::text, ' ') FROM engine.trash),
                            (SELECT secret_key FROM engine.backup_target))",
@@ -155,6 +156,8 @@ async fn without_a_key(client: &mut Client) {
     assert!(git::set_token(client, "app", "example.com:443", TOKEN).await.is_err());
     assert!(push::set_secret(client, "app", PASSWORD).await.is_err());
     assert!(push::settings(client, "app").await.unwrap().is_none());
+    let refused = previews::put_variable(client, "app", &var("DB")).await.unwrap_err().to_string();
+    assert!(refused.contains("ENGINE_SECRET_KEY_FILE") && !refused.contains(PASSWORD));
 }
 
 const HOST: &str = "git.example.com:443";
@@ -193,6 +196,22 @@ async fn git_access(client: &Client) {
     let shown = git::stored(client, "app").await.unwrap();
     assert_eq!(shown.public_key, Some(public));
     assert_eq!(shown.token_host.as_deref(), Some(HOST));
+
+    // A preview variable opens for the previews of its workload and nowhere else.
+    assert!(previews::put_variable(client, "app", &var("DB")).await.unwrap());
+    assert!(!stored(client).await.contains(PASSWORD));
+    previews::copy_variables(client, "app", "b").await.unwrap();
+    let pairs = store::env_pairs(client, "b").await.unwrap();
+    assert!(pairs.contains(&("DB".into(), PASSWORD.into())));
+    client
+        .batch_execute(
+            "UPDATE engine.workload_env SET value = (SELECT value FROM engine.preview_env)
+                        WHERE workload_id = 'b'",
+        )
+        .await
+        .unwrap();
+    assert!(store::env_pairs(client, "b").await.is_err());
+    client.batch_execute("DELETE FROM engine.workload_env WHERE workload_id = 'b'").await.unwrap();
 
     // Rows copied to another workload do not open.
     client
@@ -313,6 +332,7 @@ async fn deleted(client: &mut Client) {
     git::create_key(client, "old").await.unwrap();
     git::set_token(client, "old", HOST, TOKEN).await.unwrap();
     push::set_secret(client, "old", PASSWORD).await.unwrap();
+    assert!(previews::put_variable(client, "old", &var("DB")).await.unwrap());
     let id = trash::delete_workload(client, "old", "test").await.unwrap().unwrap();
     for encrypt in [false, true] {
         secret::convert(client, encrypt).await.unwrap();
@@ -322,6 +342,9 @@ async fn deleted(client: &mut Client) {
     let pairs = store::env_pairs(client, "old").await.unwrap();
     assert_eq!(pairs, [("DB".into(), PASSWORD.to_owned())]);
     assert_eq!(files::contents(client, "old").await.unwrap()[0].content, PASSWORD);
+    previews::copy_variables(client, "old", "b").await.unwrap();
+    assert!(store::env_pairs(client, "b").await.unwrap().contains(&("DB".into(), PASSWORD.into())));
+    client.batch_execute("DELETE FROM engine.workload_env WHERE workload_id = 'b'").await.unwrap();
     let token = git::credential(client, "old", Kind::Token, HOST).await.unwrap();
     assert!(matches!(token, Some(Credential::Token(token)) if token == TOKEN));
     assert_eq!(push::active_secret(client, "old").await.unwrap().as_deref(), Some(PASSWORD));
@@ -391,8 +414,8 @@ async fn secrets_are_encrypted_in_the_database_and_opened_by_the_store() {
     assert_eq!(step("encrypt-secrets", None).0, Some(1));
     assert_eq!(step("decrypt-secrets", Some(2)).0, Some(1));
     assert_eq!(step("no-such-step", Some(1)).0, Some(2));
-    assert_eq!(step("decrypt-secrets", Some(1)), (Some(0), "decrypted 16 value(s)\n".into()));
-    assert_eq!(step("encrypt-secrets", Some(1)), (Some(0), "encrypted 16 value(s)\n".into()));
+    assert_eq!(step("decrypt-secrets", Some(1)), (Some(0), "decrypted 18 value(s)\n".into()));
+    assert_eq!(step("encrypt-secrets", Some(1)), (Some(0), "encrypted 18 value(s)\n".into()));
 
     let (sealed, opened) = (file(1).with_extension("enc"), file(1).with_extension("dump"));
     let decrypt = |key: Option<u8>| {

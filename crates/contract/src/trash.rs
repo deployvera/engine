@@ -11,7 +11,9 @@
 //! Coolify import record (`cf-*` never comes here). Backups, restores, database jobs and usage
 //! are not deleted with a workload at all.
 
-use crate::model::{COMPOSE_STRATEGY, IMPORT_PREFIX, RUNTIME_PREFIX, SHADOW_PREFIX, Spec};
+use crate::model::{
+    COMPOSE_STRATEGY, IMPORT_PREFIX, RUNTIME_PREFIX, SHADOW_PREFIX, Spec, is_preview,
+};
 use crate::store::{self, Error};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -21,22 +23,25 @@ pub const KEEP_DAYS: i32 = 7;
 
 /// Every table of rows that come back, by `workload_id`. A new table that references
 /// `engine.workloads` goes here or into the list of `tests/trash.rs`, which fails until it does.
-pub const BELONGINGS: [&str; 10] = [
+pub const BELONGINGS: [&str; 11] = [
     "workload_env",
     "env_locks",
     "workload_env_sets",
     "service_files",
     "git_access",
     "push_deploy",
+    "preview_env",
     "scheduled_tasks",
     "backup_schedules",
     "notify_mutes",
     "workload_projects",
 ];
 
-/// Workloads of the automations are never kept.
+/// Workloads of the automations and previews of pull requests are never kept.
 pub fn keeps(workload: &str) -> bool {
-    !workload.starts_with(SHADOW_PREFIX) && !workload.starts_with(IMPORT_PREFIX)
+    !workload.starts_with(SHADOW_PREFIX)
+        && !workload.starts_with(IMPORT_PREFIX)
+        && !is_preview(workload)
 }
 
 /// A deleted workload. No variable, file or credential is read for it.

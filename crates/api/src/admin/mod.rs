@@ -56,6 +56,7 @@ mod owners;
 mod pages;
 mod palette;
 mod parts_view;
+mod previews_view;
 mod projects;
 mod publish;
 mod registries_view;
@@ -75,7 +76,7 @@ mod tokens_view;
 mod traffic;
 mod trash;
 mod ui;
-mod verify;
+pub(crate) mod verify;
 mod workload_form;
 
 use crate::AppState;
@@ -467,6 +468,7 @@ pub fn router(
         )
         .route("/workloads/{id}/tasks/{name}/{verb}", post(ops_routes::task_verb))
         .route("/workloads/{id}/git/{verb}", post(git_routes::verb))
+        .route("/workloads/{id}/previews/{verb}", post(previews_view::verb))
         .route("/git/branches", post(git_routes::branches))
         .route("/static/git.js", get(git_routes::script))
         .route("/workloads/{id}/backups/{verb}", post(backups_routes::verb))
@@ -822,7 +824,7 @@ async fn canvas_js() -> Response {
 /// pages use (one `list_releases` per workload, limit 1).
 async fn canvas_entries(admin: &Admin) -> Result<Vec<canvas::Entry>, Response> {
     let client = admin.app.pool.get().await.map_err(failed)?;
-    let list = store::list_workloads(&client).await.map_err(failed)?;
+    let list = store::list_applications(&client).await.map_err(failed)?;
     let asleep: std::collections::HashSet<String> = store::sleep_states(&client)
         .await
         .map_err(failed)?
@@ -963,7 +965,7 @@ async fn workload(
         let admin_scope = me.actor.allows(Scope::Admin) && !ops::is_automation(&found.id);
         section = settings_routes::inherited(&me.csrf, admin_scope, &id, &env, &sets);
         if found.spec.compose.is_none() {
-            let list = store::list_workloads(&client).await.map_err(failed)?;
+            let list = store::list_applications(&client).await.map_err(failed)?;
             let can_link = can.write && !ops::is_automation(&id);
             section = databases::link_card(&me.csrf, can_link, &found, &list) + &section;
         }
@@ -988,11 +990,18 @@ async fn workload(
     if let (ops_view::Tab::Git, Some(Source::Git { git_ref, .. })) = (tab, &found.source) {
         let view = crate::git::view(&admin.app, &id).await.map_err(|e| failed(e.detail()))?;
         section = git_view::section(&me.csrf, writer, &id, git_ref.as_deref(), &view);
+        let previews = crate::previews::view(&admin.app, &client, &found).await;
+        let previews = previews.map_err(|e| failed(e.detail()))?;
+        section.push_str(&previews_view::section(&me.csrf, writer, &id, &previews));
     }
     let notice = done.done.as_deref().and_then(ops::notice);
     let mut body = notice
         .map(|text| format!("<p class=\"flash good\" role=\"status\">{text}</p>"))
         .unwrap_or_default();
+    let parent = crate::previews::parent_of(&client, &id).await.map_err(|e| failed(e.detail()))?;
+    if let Some((parent, number)) = parent {
+        body.push_str(&previews_view::note(&parent, number));
+    }
     let push = contract::push::settings(&client, &id).await.map_err(failed)?;
     body.push_str(&git_view::banner(&me.csrf, writer, &id, push.as_ref()));
     let commits = commits(&client, &id).await.map_err(failed)?;

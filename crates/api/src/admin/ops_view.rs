@@ -125,7 +125,7 @@ pub(super) fn shell(
         "<div data-follow=\"head\"><header class=\"head\"><div><h1>{id}</h1><p class=\"under\">{}{hosts}</p></div>{buttons}</header>{notes}</div>",
         dot(class, &word)
     );
-    if ops::is_automation(&w.id) {
+    if ops::is_automation(&w.id) && !contract::model::is_preview(&w.id) {
         out.push_str(
             "<p class=\"note\">Bu, deneme derlemelerinin kaydı. Buradan değiştirilemez.</p>",
         );

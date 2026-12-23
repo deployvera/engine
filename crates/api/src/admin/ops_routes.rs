@@ -277,7 +277,7 @@ pub async fn edit_page(
         return Ok(not_found(&me));
     };
     if ops::is_automation(&id) {
-        let body = "<p>Bu uygulama deneme derlemesi otomasyonuna ait, burada salt okunur.</p>";
+        let body = "<p>Bu kaydı motor yönetiyor, burada salt okunur.</p>";
         return Ok(with_status(StatusCode::FORBIDDEN, page(&me, "workloads", "Düzenle", body)));
     }
     if found.spec.compose_text().is_some() {

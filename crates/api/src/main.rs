@@ -18,6 +18,8 @@
 //!   nothing else: what GitHub, GitLab and Gitea call after a push. Unset: deploy on push is off.
 //!   Needs `ENGINE_HOOK_URL`, the public `https://` address the edge serves it under
 //!   (`docs/prod-install.md`, step 23).
+//! - `ENGINE_PREVIEW_DOMAIN`: e.g. `pr.example.com`; previews of pull requests get names below it.
+//!   Unset: no previews (`docs/prod-install.md`, step 24).
 //! - `ENGINE_NODE_MEMORY_MB` (default: host memory minus `ENGINE_NODE_MEMORY_RESERVE_MB`, 1024),
 //!   `ENGINE_NODE_CPUS` (default: this machine's CPUs) times `ENGINE_NODE_CPU_OVERCOMMIT` (4):
 //!   what the running workloads' limits may add up to; a change beyond it answers 409.
@@ -175,6 +177,9 @@ async fn serve() -> Result<(), String> {
     let mut state = api::AppState::new(&database_url, &token, allow_local)?;
     if let Some((_, url)) = &hooks {
         state = state.with_hook_url(url)?;
+    }
+    if let Ok(domain) = std::env::var("ENGINE_PREVIEW_DOMAIN") {
+        state = state.with_preview_domain(&domain)?;
     }
     state.check_schema().await?;
     // Sends the operator's notifications (channels are added in the admin UI).

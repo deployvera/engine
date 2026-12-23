@@ -337,6 +337,18 @@ separately: `migrate` applies every version that is not recorded, in any order, 
 only the union of the `MIGRATIONS` entries (sorted) and `SCHEMA_VERSION` = the highest of them.
 The new controller also heartbeats as `sampler`. Older binaries ignore both tables.
 
+## Version 36: previews of pull requests
+
+`engine.push_deploy.previews` is the switch. `engine.preview_env(workload_id, key, value, scope)` holds the
+preview variables, always sealed. `engine.previews` has one row per pull request of a workload: `number`,
+`title`, `state` (`open`, `refused`, `closed`, `removed`, `expired`, `off`), `reason`, `commit_id`, `event_at`
+(the forge's clock, epoch seconds), `pushed_at` and `preview_id`, the workload made for it. A row outlives its
+preview by 90 days, so that a late event is known as one. A trigger deletes the workload with the row;
+deleting the parent cascades to both. The controller ends previews without a push for 7 days. An older binary
+lists previews as ordinary workloads and keeps serving them. In the trash (version 34) a deleted workload keeps
+its switch and its preview variables; its previews are gone and come back with the next push. 37 belongs
+to another branch.
+
 ## Version 33: locks, mutes, e-mail channels, token expiry
 
 `engine.env_locks(workload_id, key)`: variables whose value the admin UI never shows; rows are only

@@ -106,7 +106,7 @@ pub async fn json_index(
         admin: me.actor.allows(Scope::Admin),
     };
     let client = admin.app.pool.get().await.map_err(failed)?;
-    let list = store::list_workloads(&client).await.map_err(failed)?;
+    let list = store::list_applications(&client).await.map_err(failed)?;
     drop(client);
     let (rows, customers) = inventory_routes::palette_rows(&admin, &list).await?;
     let apps: Vec<Value> = list.iter().map(|w| app(w, may)).collect();
