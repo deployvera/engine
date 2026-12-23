@@ -1131,3 +1131,27 @@ async fn a_good_backup_is_copied_and_one_that_is_only_remote_is_restored_from_th
     assert_eq!((done.status.as_str(), done.items), ("succeeded", Some(3)), "{done:?}");
     assert_eq!(bench.fake.loaded.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn files_held_for_a_copy_that_is_never_made_do_not_fill_the_disk_for_good() {
+    let Some(mut bench) = bench("held").await else { return };
+    let db = bench.database("db", true).await;
+    backups::put_schedule(&bench.client, "db", &every_minute(1)).await.unwrap();
+    let old = bench.back_up("db").await.id;
+    let copying = "INSERT INTO engine.backup_copies (backup_id, status) VALUES ($1, 'uploading')";
+    bench.client.execute(copying, &[&old]).await.unwrap();
+    let newest = bench.back_up("db").await.id;
+    let folder = bench.folder(&db);
+    let names = |ids: &[i64]| ids.iter().map(|id| format!("{id}.dump")).collect::<Vec<_>>();
+    assert_eq!(files(&folder), names(&[old, newest]), "held for a day");
+
+    let aged = "UPDATE engine.database_backups SET requested_at = now() - interval '25 hours'
+                WHERE id = $1";
+    bench.client.execute(aged, &[&old]).await.unwrap();
+    bench.config.policy.min_free_bytes = 1 << 60;
+    backups::request_backup(&bench.client, "db").await.unwrap().unwrap();
+    assert_eq!(bench.work().await, 1);
+    let failed = bench.backup("db", newest + 1).await;
+    assert!(failed.error.unwrap().contains("ENGINE_MIN_FREE_GB"));
+    assert_eq!(files(&folder), names(&[newest]), "the full disk was relieved first");
+}

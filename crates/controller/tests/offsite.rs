@@ -102,8 +102,14 @@ impl Bench {
         self.dir.path().join(format!("db-{}/{id}.dump", self.uid))
     }
 
-    fn object(&self, id: i64) -> String {
-        format!("one/two/db-{}/{id}.dump.enc", self.uid)
+    /// How the names of its objects begin.
+    fn start(&self, id: i64) -> String {
+        format!("one/two/db-{}/{id}.dump.", self.uid)
+    }
+
+    async fn object(&self, id: i64) -> String {
+        let sql = "SELECT object FROM engine.backup_copies WHERE backup_id = $1";
+        self.client.query_one(sql, &[&id]).await.unwrap().get(0)
     }
 
     /// A good backup with its file, `days` old, and its copy asked for.
@@ -162,7 +168,8 @@ async fn a_copy_is_encrypted_described_and_comes_back_whole() {
     assert!(copy.usable() && copy.copied_at.is_some() && copy.error.is_none(), "{copy:?}");
     assert!(!target::request_copy(&bench.client, "db", id).await.unwrap(), "it is there");
 
-    let object = bench.object(id);
+    let object = bench.object(id).await;
+    assert!(object.starts_with(&bench.start(id)) && object.ends_with(".enc"), "{object}");
     let sent = bench.s3.object(&object);
     assert!(sent.starts_with(b"EVBACK01") && !sent.windows(8).any(|w| w == b"customer"));
     let manifest = bench.s3.object(&format!("{object}.json"));
@@ -221,7 +228,7 @@ async fn a_large_file_goes_in_parts_and_a_failed_upload_is_aborted_and_tried_aga
     let plain = content(20 * MIB + 5);
     let id = bench.backup(&plain, 0).await;
     bench.s3.fail(
-        &format!("PUT /{BUCKET}/{}?partNumber=2", bench.object(id)),
+        &format!("PUT /{BUCKET}/{}*?partNumber=2", bench.start(id)),
         403,
         "AccessDenied",
         1,
@@ -236,7 +243,7 @@ async fn a_large_file_goes_in_parts_and_a_failed_upload_is_aborted_and_tried_aga
     // "a 200 OK response can contain either a success or an error"
     bench.due_now().await;
     bench.s3.fail(
-        &format!("POST /{BUCKET}/{}?uploadId", bench.object(id)),
+        &format!("POST /{BUCKET}/{}*?uploadId", bench.start(id)),
         200,
         "InternalError",
         9,
@@ -271,8 +278,11 @@ async fn a_controller_killed_in_the_middle_leaves_no_open_upload_behind() {
     assert!(!bench.step().await, "somebody is on it");
 
     bench.s3.state.lock().unwrap().hang = None;
-    recover(&bench.client).await.unwrap();
-    recover(&bench.client).await.unwrap();
+    let arriving = bench.file(id).with_file_name(format!("{id}.fetch"));
+    std::fs::write(&arriving, "a customer's row").unwrap();
+    recover(&bench.client, &bench.policy).await.unwrap();
+    assert!(!arriving.exists() && bench.file(id).exists(), "nothing readable is left behind");
+    recover(&bench.client, &bench.policy).await.unwrap();
     assert!(bench.step().await);
     assert!(bench.copy(id).await.usable());
     assert_eq!(bench.s3.open_uploads(), 0);
@@ -386,6 +396,50 @@ async fn a_private_address_gets_nothing_and_the_loop_wakes_up_by_itself() {
         () = offsite::run(&bench.url, &bench.policy) => unreachable!(),
         done = tokio::time::timeout(Duration::from_secs(20), done) => done.unwrap(),
     }
+}
+
+#[tokio::test]
+#[ignore = "run by copies_of_backups"]
+async fn a_number_that_is_used_again_never_replaces_an_older_copy() {
+    let Some(bench) = bench("again").await else { return };
+    let id = bench.backup(b"before the disaster", 0).await;
+    while bench.step().await {}
+    let old = bench.object(id).await;
+    let bytes = bench.s3.object(&old);
+    // The engine's database comes back from a dump that is older than this backup.
+    let sql = "DELETE FROM engine.database_backups;
+               ALTER SEQUENCE engine.database_backups_id_seq RESTART";
+    bench.client.batch_execute(sql).await.unwrap();
+    assert_eq!(bench.backup(b"after it", 0).await, id);
+    while bench.step().await {}
+    assert_ne!(bench.object(id).await, old);
+    assert!(bench.s3.object(&old) == bytes);
+    assert_eq!(bench.s3.names().len(), 4);
+}
+
+#[tokio::test]
+#[ignore = "run by copies_of_backups"]
+async fn a_good_copy_is_not_forgotten_when_a_second_one_elsewhere_fails() {
+    let Some(bench) = bench("second").await else { return };
+    let id = bench.backup(b"x", 0).await;
+    while bench.step().await {}
+    let object = bench.object(id).await;
+    let other = Target { bucket: "other".into(), ..bench.target() };
+    target::put(&bench.client, &other).await.unwrap();
+    assert!(target::request_copy(&bench.client, "db", id).await.unwrap());
+    assert!(bench.step().await);
+    let copy = bench.copy(id).await;
+    assert!(copy.status == "waiting" && copy.error.unwrap().contains("böyle bir kova"));
+    assert_eq!(bench.object(id).await, object);
+
+    // The first bucket again: the copy there is good without another upload, also when the file
+    // here is gone meanwhile.
+    bench.lose_file(id).await;
+    target::put(&bench.client, &bench.target()).await.unwrap();
+    assert!(bench.copy(id).await.usable(), "{:?}", bench.copy(id).await);
+    assert!(!bench.step().await);
+    offsite::ensure_file(&bench.client, &bench.policy, id, 1).await.unwrap();
+    assert_eq!(std::fs::read(bench.file(id)).unwrap(), b"x");
 }
 
 /// Against a real service. Not in CI: set `ENGINE_TEST_S3_ENDPOINT`, `_REGION`, `_BUCKET`,

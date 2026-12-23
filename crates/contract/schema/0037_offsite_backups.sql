@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: FSL-1.1-ALv2
 -- Engine schema contract, version 37: copies of backups in an S3-compatible bucket. Additive;
--- 34 to 36 belong to other branches. Older binaries ignore both tables: they make no copies, and
+-- 36 belongs to another branch. Older binaries ignore both tables: they make no copies, and
 -- an older controller may delete the row of a backup whose file is gone, which also deletes the
 -- record of its copy here (the object stays in the bucket, its manifest names it).
 --
@@ -34,10 +34,14 @@ CREATE TABLE engine.backup_copies (
     next_at     timestamptz NOT NULL DEFAULT now(),
     error       text,
     failed_at   timestamptz,
-    -- `endpoint/bucket` and the object's name there, set when the upload starts.
+    -- `endpoint/bucket` and the object's name there, of a finished copy only: a copy that is made
+    -- again elsewhere is known here until the new one is complete.
     place       text,
     object      text,
-    -- An open multipart upload, to be aborted if the controller stops in the middle.
+    -- The same of the upload that is under way or failed, and its open multipart upload, to be
+    -- aborted if the controller stops in the middle.
+    upload_place  text,
+    upload_object text,
     upload_id   text,
     bytes       bigint,
     copied_at   timestamptz,

@@ -27,7 +27,7 @@ pub struct State {
     pub uploads: HashMap<String, (String, BTreeMap<u32, Vec<u8>>)>,
     /// `METHOD path?query` of everything that came.
     pub seen: Vec<String>,
-    /// Requests that start with the text are answered with status and code, this many times.
+    /// Requests that start with the text (and hold what follows a `*` in it) are answered with status and code, this many times.
     pub fail: Vec<(String, u16, &'static str, usize)>,
     /// Requests that hold the text never get an answer.
     pub hang: Option<String>,
@@ -173,7 +173,10 @@ fn answer(asked: &Asked, state: &mut State) -> Option<Answer> {
     if state.hang.as_ref().is_some_and(|text| line.contains(text)) {
         return None;
     }
-    if let Some(found) = state.fail.iter_mut().find(|f| f.3 > 0 && line.starts_with(&f.0)) {
+    if let Some(found) = state.fail.iter_mut().find(|f| {
+        let (start, rest) = f.0.split_once('*').unwrap_or((&f.0, ""));
+        f.3 > 0 && line.starts_with(start) && line.contains(rest)
+    }) {
         found.3 -= 1;
         return Some(refusal(found.1, found.2));
     }

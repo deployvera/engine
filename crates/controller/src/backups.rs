@@ -312,7 +312,8 @@ async fn finish_backup<R: Runtime>(
                               WHERE workload_uid = $1::text::uuid ORDER BY id DESC LIMIT $2)
                AND NOT EXISTS (SELECT 1 FROM engine.database_restores WHERE backup_id = b.id)
                AND NOT EXISTS (SELECT 1 FROM engine.backup_copies
-                               WHERE backup_id = b.id AND status NOT IN ('failed', 'deleted'))",
+                               WHERE backup_id = b.id
+                                 AND (object IS NOT NULL OR status NOT IN ('failed', 'deleted')))",
             &[&backup.source.uid, &ROWS_KEPT],
         )
         .await
@@ -432,6 +433,21 @@ pub(crate) async fn too_full(dir: &Path, min: u64) -> Option<String> {
     })
 }
 
+/// Refuses a backup on a full disk, but only after retention had its turn: files that were held for
+/// their copy may be what fills it, and it otherwise runs after a good backup only.
+async fn make_room<R: Runtime>(
+    ctx: &Ctx<'_, R>,
+    source: &Source,
+    dir: &Path,
+) -> Result<(), String> {
+    let min = ctx.config.policy.min_free_bytes;
+    if too_full(dir, min).await.is_none() {
+        return Ok(());
+    }
+    retain(ctx, source).await?;
+    too_full(dir, min).await.map_or(Ok(()), Err)
+}
+
 /// Removes files of this database beyond the newest `keep` good ones that are really there.
 async fn retain<R: Runtime>(ctx: &Ctx<'_, R>, source: &Source) -> Result<(), String> {
     let Some(dir) = ctx.config.policy.backup_dir.as_deref() else { return Ok(()) };
@@ -440,7 +456,8 @@ async fn retain<R: Runtime>(ctx: &Ctx<'_, R>, source: &Source) -> Result<(), Str
         .query(
             "SELECT b.id, b.bytes, s.keep,
                     EXISTS (SELECT 1 FROM engine.backup_copies c WHERE c.backup_id = b.id
-                            AND c.status IN ('waiting', 'uploading')) AS copying
+                            AND c.status IN ('waiting', 'uploading')
+                            AND b.requested_at > now() - interval '1 day') AS copying
              FROM engine.database_backups b
              JOIN engine.workloads w ON w.uid = b.workload_uid
              JOIN engine.backup_schedules s ON s.workload_id = w.id
@@ -462,7 +479,7 @@ async fn retain<R: Runtime>(ctx: &Ctx<'_, R>, source: &Source) -> Result<(), Str
             good += i32::from(size == u64::try_from(bytes).ok());
             continue;
         }
-        // Its copy is still to be made; that ends after about a day at the latest.
+        // Its copy is still to be made. For a day only, whatever keeps the copy from being made.
         if row.get("copying") {
             continue;
         }
@@ -946,9 +963,7 @@ async fn back_up<R: Runtime>(ctx: &Ctx<'_, R>, backup: &Backup) -> Result<Good, 
         owners: false,
     };
     let done = async {
-        if let Some(reason) = too_full(dir, policy.min_free_bytes).await {
-            return Err(reason);
-        }
+        make_room(ctx, source, dir).await?;
         let dumped = dump(&shell, tokio::fs::File::from_std(output), &partial, &file);
         while_there_is_room(dir, policy.min_free_bytes, dumped).await
     }
@@ -1321,7 +1336,7 @@ fn restore_tag(id: i64) -> String {
 pub async fn recover<R: Runtime>(ctx: &Ctx<'_, R>) -> Result<(), String> {
     const REASON: &str = "interrupted by a controller restart";
     if let Some(dir) = ctx.config.policy.backup_dir.as_deref() {
-        offsite::sweep(dir).await;
+        offsite::sweep(dir, offsite::RESTORE).await;
     }
     let sql = "UPDATE engine.database_backups SET status = 'failed', finished_at = now(),
                    error = $1 WHERE status = 'running'

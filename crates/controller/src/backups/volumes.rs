@@ -9,7 +9,7 @@
 
 use super::{
     END, Good, NO_DIRECTORY, Restore, Source, TIMEOUT, backup_tag, blocking, create, ended, hash,
-    partial, restore_tag, seal, strip_end, too_full, while_there_is_room,
+    partial, restore_tag, seal, strip_end, while_there_is_room,
 };
 use crate::disk;
 use crate::runtime::{Helper, Runtime};
@@ -129,9 +129,7 @@ pub(super) async fn back_up<R: Runtime>(
         .map_err(text)?
         .filter(|workload| workload.uid == source.uid)
         .ok_or("the workload was deleted")?;
-    if let Some(reason) = too_full(dir, policy.min_free_bytes).await {
-        return Err(reason);
-    }
+    super::make_room(ctx, source, dir).await?;
     let file = source.file(dir, id)?;
     let partial = partial(&file);
     let output = {

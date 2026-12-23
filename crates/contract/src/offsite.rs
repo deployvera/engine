@@ -74,7 +74,7 @@ pub async fn shown(client: &Client) -> Result<Option<Target>, Error> {
 }
 
 /// Sets the target (checked by the caller) and tries the copies that are waiting or were given up
-/// again. An error without a secret key; the API asks [`secret::has_key`] first.
+/// again; one that this bucket already has is simply good again. An error without a secret key; the API asks [`secret::has_key`] first.
 pub async fn put(client: &Client, target: &Target) -> Result<(), Error> {
     if !secret::has_key() {
         return Err(Error::Data("a backup target needs ENGINE_SECRET_KEY_FILE".into()));
@@ -91,10 +91,12 @@ pub async fn put(client: &Client, target: &Target) -> Result<(), Error> {
                      access_key = EXCLUDED.access_key, secret_key = EXCLUDED.secret_key,
                      keep_days = EXCLUDED.keep_days, updated_at = now()),
          again AS (
-             UPDATE engine.backup_copies c SET status = 'waiting', attempts = 0, next_at = now()
+             UPDATE engine.backup_copies c SET attempts = 0, next_at = now(),
+                 status = CASE WHEN c.place = $1 || '/' || $3 THEN 'copied' ELSE 'waiting' END,
+                 error = CASE WHEN c.place = $1 || '/' || $3 THEN NULL ELSE c.error END
              FROM engine.database_backups b
              WHERE b.id = c.backup_id AND c.status IN ('waiting', 'failed')
-               AND b.removed_at IS NULL)
+               AND (b.removed_at IS NULL OR c.place = $1 || '/' || $3))
          SELECT pg_notify('{OFFSITE_CHANNEL}', '')"
     );
     client
@@ -119,7 +121,9 @@ pub async fn put(client: &Client, target: &Target) -> Result<(), Error> {
 pub async fn remove(client: &Client) -> Result<bool, Error> {
     let sql = "WITH gone AS (DELETE FROM engine.backup_target RETURNING 1),
                     dropped AS (DELETE FROM engine.backup_copies
-                                WHERE status IN ('waiting', 'failed'))
+                                WHERE status IN ('waiting', 'failed') AND object IS NULL),
+                    kept AS (UPDATE engine.backup_copies SET status = 'copied', error = NULL
+                             WHERE status IN ('waiting', 'failed') AND object IS NOT NULL)
                SELECT count(*) FROM gone";
     Ok(client.query_one(sql, &[]).await?.get::<_, i64>(0) > 0)
 }

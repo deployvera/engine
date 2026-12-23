@@ -73,7 +73,7 @@ async fn session(url: &str, policy: &Policy) -> Result<(), String> {
     let (client, mut notified) = contract::listen(url).await?;
     contract::check(&client).await?;
     client.batch_execute(&format!("LISTEN {OFFSITE_CHANNEL}")).await.map_err(text)?;
-    recover(&client).await?;
+    recover(&client, policy).await?;
     loop {
         if step(&client, policy).await? {
             continue;
@@ -90,8 +90,12 @@ async fn session(url: &str, policy: &Policy) -> Result<(), String> {
     }
 }
 
-/// An upload a stopped controller left open starts again; its parts are removed first.
-pub async fn recover(client: &Client) -> Result<(), String> {
+/// An upload a stopped controller left open starts again; its parts are removed first. What it was
+/// fetching is readable, so it goes now and not with the next fetch.
+pub async fn recover(client: &Client, policy: &Policy) -> Result<(), String> {
+    if let Some(dir) = policy.backup_dir.as_deref() {
+        sweep(dir, FETCH).await;
+    }
     let sql = "UPDATE engine.backup_copies SET status = 'waiting', next_at = now()
                WHERE status = 'uploading'";
     client.execute(sql, &[]).await.map_err(text).map(|_| ())
@@ -110,7 +114,7 @@ async fn until_next(client: &Client) -> Result<Duration, String> {
 /// Does one thing: a file somebody waits for, a removal, or an upload. `false`: nothing is due.
 pub async fn step(client: &Client, policy: &Policy) -> Result<bool, String> {
     if let Some(copy) = next(client, "c.fetch_at IS NOT NULL", "c.fetch_at").await? {
-        let done = bring_back(client, policy, &copy, "fetch").await.err();
+        let done = bring_back(client, policy, &copy, FETCH).await.err();
         if let Some(reason) = &done {
             eprintln!("fetching backup {} failed: {reason}", copy.id);
         }
@@ -175,13 +179,15 @@ struct Copy {
     items: i64,
     place: Option<String>,
     object: Option<String>,
+    upload_place: Option<String>,
+    upload_object: Option<String>,
     upload_id: Option<String>,
 }
 
 const COPY: &str = "SELECT b.id, b.workload_id, b.workload_uid::text, b.spec, b.bytes, b.sha256,
         coalesce(b.items, 0),
         to_char(b.requested_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
-        c.place, c.object, c.upload_id
+        c.place, c.object, c.upload_place, c.upload_object, c.upload_id
     FROM engine.backup_copies c JOIN engine.database_backups b ON b.id = c.backup_id";
 
 fn copy(row: &Row) -> Result<Copy, String> {
@@ -203,7 +209,9 @@ fn copy(row: &Row) -> Result<Copy, String> {
         items: row.get(6),
         place: row.get(8),
         object: row.get(9),
-        upload_id: row.get(10),
+        upload_place: row.get(10),
+        upload_object: row.get(11),
+        upload_id: row.get(12),
     })
 }
 
@@ -232,10 +240,23 @@ async fn settle(
     let failure = match done {
         Ok(size) => {
             let size = size.and_then(|size| i64::try_from(size).ok());
-            let sql = "UPDATE engine.backup_copies SET status = $2, attempts = 0, error = NULL,
-                           failed_at = NULL, upload_id = NULL, bytes = coalesce($3, bytes),
-                           copied_at = CASE WHEN $2 = 'copied' THEN now() ELSE copied_at END
-                       WHERE backup_id = $1";
+            // When the target was set back to where a good copy is while this one was made, that
+            // one stays the known one.
+            let sql = "UPDATE engine.backup_copies c SET status = $2, attempts = 0, error = NULL,
+                           failed_at = NULL, upload_id = NULL, upload_place = NULL,
+                           upload_object = NULL,
+                           bytes = CASE WHEN k.kept THEN bytes ELSE coalesce($3, bytes) END,
+                           copied_at = CASE WHEN $2 = 'copied' AND NOT k.kept THEN now()
+                                            ELSE copied_at END,
+                           place = CASE WHEN $2 = 'deleted' THEN NULL WHEN k.kept THEN place
+                                        ELSE upload_place END,
+                           object = CASE WHEN $2 = 'deleted' THEN NULL WHEN k.kept THEN object
+                                         ELSE upload_object END
+                       FROM (SELECT EXISTS (
+                                 SELECT 1 FROM engine.backup_copies o, engine.backup_target p
+                                 WHERE o.backup_id = $1
+                                   AND o.place = p.endpoint || '/' || p.bucket) AS kept) k
+                       WHERE c.backup_id = $1";
             client.execute(sql, &[&copy.id, &good, &size]).await.map_err(text)?;
             return Ok(());
         }
@@ -271,6 +292,30 @@ async fn bucket(client: &Client, policy: &Policy) -> Result<(Target, Bucket), St
         .ok_or(NO_TARGET)?;
     let bucket = Bucket::new(target.clone(), policy.offsite_allow_private).map_err(text)?;
     Ok((target, bucket))
+}
+
+/// The object of a finished copy, if it is in the bucket of `target`: the same name in another
+/// bucket is somebody else's.
+fn object_in<'a>(copy: &'a Copy, target: &Target) -> Result<&'a str, String> {
+    if copy.place.as_deref() != Some(&target.place()) {
+        return Err(OTHER_PLACE.into());
+    }
+    Ok(copy.object.as_deref().ok_or(NO_TARGET)?)
+}
+
+/// The most a transfer of `bytes` may take: half an hour and a second for each MiB. A line that
+/// trickles would otherwise hold the queue forever.
+fn deadline(bytes: u64) -> Duration {
+    Duration::from_secs(1800 + (bytes >> 20))
+}
+
+async fn within<T, E: From<String>>(
+    limit: Duration,
+    work: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    tokio::time::timeout(limit, work)
+        .await
+        .unwrap_or_else(|_| Err(E::from("Aktarım çok yavaş ilerledi ve durduruldu.".to_owned())))
 }
 
 fn manifest(object: &str) -> String {
@@ -324,19 +369,25 @@ fn same(from: Sealer<Hashed>, copy: &Copy) -> Result<(), Failure> {
 async fn upload(client: &Client, policy: &Policy, copy: &Copy) -> Result<Option<u64>, Failure> {
     let (target, bucket) = bucket(client, policy).await?;
     let name = copy.name.to_str().ok_or("the file name is not text")?;
-    let object = target.object(&format!("{name}.enc"));
     // What an interrupted try left there. In another bucket it stays (its lifecycle rule).
-    if let (Some(upload), Some(left)) = (&copy.upload_id, &copy.object)
-        && copy.place.as_deref() == Some(&target.place())
+    if let (Some(upload), Some(left)) = (&copy.upload_id, &copy.upload_object)
+        && copy.upload_place.as_deref() == Some(&target.place())
     {
         bucket.abort_upload(left, upload).await?;
     }
-    let sql = "UPDATE engine.backup_copies SET status = 'uploading', place = $2, object = $3,
-                   upload_id = NULL WHERE backup_id = $1 AND status = 'waiting'";
-    let claimed = client.execute(sql, &[&copy.id, &target.place(), &object]).await?;
-    if claimed == 0 {
-        return Err("Kopyadan vazgeçildi.".into());
-    }
+    // The random part keeps a new backup from replacing an older copy: after the engine's database
+    // was restored from a dump, or cloned, the numbers of backups start again. Another try of the
+    // same copy keeps its name, so nothing is left behind.
+    let sql = "UPDATE engine.backup_copies SET status = 'uploading', upload_id = NULL,
+                   upload_place = $2,
+                   upload_object = CASE
+                       WHEN upload_place = $2 AND starts_with(upload_object, $3)
+                       THEN upload_object
+                       ELSE $3 || replace(gen_random_uuid()::text, '-', '') || '.enc' END
+               WHERE backup_id = $1 AND status = 'waiting' RETURNING upload_object";
+    let start = target.object(&format!("{name}."));
+    let claimed = client.query_opt(sql, &[&copy.id, &target.place(), &start]).await?;
+    let object: String = claimed.ok_or("Kopyadan vazgeçildi.")?.get(0);
     let dir = policy.backup_dir.as_deref().ok_or_else(|| Failure::for_good(GONE))?;
     let path = dir.join(&copy.name);
     let from = blocking(move || {
@@ -375,7 +426,7 @@ async fn in_parts(
         )));
     }
     let upload = bucket.start_upload(object).await?;
-    let sent = async {
+    let sent = within(deadline(size), async {
         // Recorded before the first part, so a killed controller can still abort it.
         let sql = "UPDATE engine.backup_copies SET upload_id = $2 WHERE backup_id = $1";
         client.execute(sql, &[&copy.id, &upload]).await?;
@@ -394,7 +445,7 @@ async fn in_parts(
         }
         same(sealer, copy)?;
         Ok(bucket.finish_upload(object, &upload, &etags).await?)
-    }
+    })
     .await;
     if sent.is_err() {
         match bucket.abort_upload(object, &upload).await {
@@ -436,11 +487,10 @@ fn describe(copy: &Copy, object: &str, size: u64) -> Vec<u8> {
 }
 
 async fn remove(client: &Client, policy: &Policy, copy: &Copy) -> Result<Option<u64>, Failure> {
-    let (_, bucket) = bucket(client, policy).await?;
-    if let Some(object) = &copy.object {
-        bucket.delete(object).await?;
-        bucket.delete(&manifest(object)).await?;
-    }
+    let (target, bucket) = bucket(client, policy).await?;
+    let object = object_in(copy, &target)?;
+    bucket.delete(object).await?;
+    bucket.delete(&manifest(object)).await?;
     Ok(None)
 }
 
@@ -461,8 +511,10 @@ pub async fn ensure_file(
     bring_back(client, policy, &copy(&row)?, &format!("{RESTORE}{restore}")).await
 }
 
+/// In the name of a file that arrives because somebody asked for it.
+const FETCH: &str = "fetch";
 /// In the name of a file that arrives for a restore.
-const RESTORE: &str = "restore-";
+pub(crate) const RESTORE: &str = "restore-";
 
 async fn bring_back(
     client: &Client,
@@ -474,10 +526,7 @@ async fn bring_back(
     let file = dir.join(&copy.name);
     if !tokio::fs::try_exists(&file).await.map_err(text)? {
         let (target, bucket) = bucket(client, policy).await?;
-        if copy.place.as_deref() != Some(&target.place()) {
-            return Err(OTHER_PLACE.into());
-        }
-        let object = copy.object.as_deref().ok_or(NO_TARGET)?;
+        let object = object_in(copy, &target)?;
         let min = policy.min_free_bytes;
         let needed = min + u64::try_from(copy.bytes).map_err(text)?;
         if min > 0 && too_full(dir, needed).await.is_some() {
@@ -489,6 +538,7 @@ async fn bring_back(
         // contents.
         let partial = file.with_file_name(format!("{}.{purpose}", copy.id));
         let arrived = arrive(&bucket, object, copy, &partial, &file);
+        let arrived = within(deadline(copy.bytes.unsigned_abs()), arrived);
         if let Err(reason) = while_there_is_room(dir, min, arrived).await {
             if let Err(error) = tokio::fs::remove_file(&partial).await
                 && error.kind() != io::ErrorKind::NotFound
@@ -576,8 +626,9 @@ async fn arrive(
     .await
 }
 
-/// Removes files that were arriving for restores of a stopped controller. Before any restore runs.
-pub(crate) async fn sweep(dir: &Path) {
+/// Removes files that were arriving when the controller stopped, of one `kind` ([`FETCH`] or
+/// [`RESTORE`]). Before anything of that kind arrives.
+pub(crate) async fn sweep(dir: &Path, kind: &'static str) {
     let dir = dir.to_owned();
     let swept = blocking(move || {
         let folders = match std::fs::read_dir(&dir) {
@@ -586,7 +637,9 @@ pub(crate) async fn sweep(dir: &Path) {
         };
         for folder in folders.flatten().filter(|entry| entry.path().is_dir()) {
             for file in std::fs::read_dir(folder.path()).map_err(text)?.flatten() {
-                if file.file_name().to_string_lossy().contains(&format!(".{RESTORE}")) {
+                let name = file.file_name();
+                let after = name.to_str().and_then(|name| name.split_once('.'));
+                if after.is_some_and(|(_, after)| after.starts_with(kind)) {
                     std::fs::remove_file(file.path()).map_err(text)?;
                 }
             }
@@ -607,5 +660,44 @@ mod tests {
         let waits: Vec<i32> = (1..MAX_ATTEMPTS).map(backoff_minutes).collect();
         assert_eq!(waits, [2, 4, 8, 16, 32, 64, 128, 256, 360]);
         assert_eq!(backoff_minutes(i32::MAX), 360);
+    }
+
+    #[tokio::test]
+    async fn a_transfer_that_never_ends_is_stopped_and_a_large_one_has_longer() {
+        assert_eq!(deadline(5).as_secs(), 1800);
+        assert_eq!(deadline(100 << 30).as_secs(), 1800 + 102_400);
+        let stuck = within(Duration::from_millis(5), std::future::pending::<Result<(), String>>());
+        assert!(stuck.await.unwrap_err().contains("çok yavaş"));
+    }
+
+    #[test]
+    fn an_object_is_only_named_for_the_bucket_it_was_put_in() {
+        let target = |bucket: &str| Target {
+            endpoint: "https://s3.example.com".into(),
+            region: "auto".into(),
+            bucket: bucket.into(),
+            prefix: String::new(),
+            access_key: String::new(),
+            secret_key: String::new(),
+            keep_days: 0,
+        };
+        let copy = Copy {
+            id: 1,
+            name: "db-1/1.dump".into(),
+            workload: "db".into(),
+            uid: "1".into(),
+            engine: None,
+            created: String::new(),
+            bytes: 0,
+            sha256: String::new(),
+            items: 0,
+            place: Some(target("mine").place()),
+            object: Some("x".into()),
+            upload_place: None,
+            upload_object: None,
+            upload_id: None,
+        };
+        assert_eq!(object_in(&copy, &target("mine")), Ok("x"));
+        assert_eq!(object_in(&copy, &target("other")), Err(OTHER_PLACE.into()));
     }
 }

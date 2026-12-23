@@ -13,7 +13,8 @@ use contract::secret;
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 
-/// Writes to `to`, which must not exist; it is removed again when the file does not open whole.
+/// Makes `to`, which must not exist. It has that name only when the whole file opened; until then
+/// it is `to` with `.partial`, removed again on an error.
 fn decrypt_backup(from: &str, to: &str) -> Result<String, String> {
     let at = |path: &str| {
         let path = path.to_owned();
@@ -21,8 +22,13 @@ fn decrypt_backup(from: &str, to: &str) -> Result<String, String> {
     };
     let mut opener = Opener::new()?;
     let mut input = std::fs::File::open(from).map_err(at(from))?;
+    if std::fs::symlink_metadata(to).is_ok() {
+        return Err(format!("{to}: this file exists already"));
+    }
+    let partial = &format!("{to}.partial");
     let mut options = std::fs::OpenOptions::new();
-    let mut output = options.write(true).create_new(true).mode(0o600).open(to).map_err(at(to))?;
+    let options = options.write(true).create_new(true).mode(0o600);
+    let mut output = options.open(partial).map_err(at(partial))?;
     let write = || {
         let (mut buffer, mut plain, mut bytes) = (vec![0; 1 << 20], Vec::new(), 0);
         loop {
@@ -38,9 +44,10 @@ fn decrypt_backup(from: &str, to: &str) -> Result<String, String> {
         opener.finish(&mut plain)?;
         output.write_all(&plain).map_err(at(to))?;
         output.sync_all().map_err(at(to))?;
+        std::fs::rename(partial, to).map_err(at(to))?;
         Ok(format!("wrote {} bytes to {to}", bytes + plain.len()))
     };
-    write().inspect_err(|_| drop(std::fs::remove_file(to)))
+    write().inspect_err(|_| drop(std::fs::remove_file(partial)))
 }
 
 #[tokio::main(flavor = "current_thread")]

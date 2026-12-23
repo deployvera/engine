@@ -436,7 +436,7 @@ pub async fn mark_removed(
     id: i64,
     even_the_last: bool,
 ) -> Result<bool, Error> {
-    // A copy that was still to be made has nothing to read any more.
+    // A copy that was still to be made has nothing to read any more; an older one elsewhere stays.
     let sql = "WITH gone AS (
          UPDATE engine.database_backups b SET removed_at = now()
          WHERE b.workload_id = $1 AND b.id = $2 AND b.status = 'succeeded' AND b.removed_at IS NULL
@@ -448,7 +448,11 @@ pub async fn mark_removed(
                  AND o.removed_at IS NULL AND o.trigger <> 'upload'))
          RETURNING b.id),
          dropped AS (DELETE FROM engine.backup_copies c USING gone
-                     WHERE c.backup_id = gone.id AND c.status IN ('waiting', 'failed'))
+                     WHERE c.backup_id = gone.id AND c.status IN ('waiting', 'failed')
+                       AND c.object IS NULL),
+         kept AS (UPDATE engine.backup_copies c SET status = 'copied', error = NULL FROM gone
+                  WHERE c.backup_id = gone.id AND c.status IN ('waiting', 'failed')
+                    AND c.object IS NOT NULL)
          SELECT id FROM gone";
     Ok(!client.query(sql, &[&workload_id, &id, &even_the_last]).await?.is_empty())
 }
