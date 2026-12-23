@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 //! Five-field cron expressions in UTC: minute, hour, day of month, month, day of week. Numbers,
 //! `*`, ranges (`1-5`), steps (`*/15`, `10-50/10`) and lists (`1,15`); no names, no `@daily`.
-//! The calendar itself (which day a minute falls on) is Postgres's.
 
 /// One bit per allowed value of each field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +77,38 @@ impl Cron {
         let date = if self.any_day || self.any_weekday { day && weekday } else { day || weekday };
         date && has(self.minutes, minute) && has(self.hours, hour) && has(self.months, month)
     }
+
+    /// Whether `minute` (Unix time / 60) is a tick.
+    pub fn is_tick(&self, minute: i64) -> bool {
+        let (day, rest) = (minute.div_euclid(MINUTES_A_DAY), minute.rem_euclid(MINUTES_A_DAY));
+        let (month, day_of_month) = civil(day);
+        // Day 0 (1970-01-01) was a Thursday.
+        let weekday = (day + 4).rem_euclid(7) as u32;
+        self.matches((rest % 60) as u32, (rest / 60) as u32, day_of_month, month, weekday)
+    }
+
+    /// The last `count` ticks before `now`, newest first (both in Unix time / 60). Fewer when the
+    /// expression is rarer than that within [`LOOK_BACK_DAYS`].
+    pub fn ticks_before(&self, now: i64, count: usize) -> Vec<i64> {
+        (now - LOOK_BACK_DAYS * MINUTES_A_DAY..now)
+            .rev()
+            .filter(|minute| self.is_tick(*minute))
+            .take(count)
+            .collect()
+    }
+}
+
+const MINUTES_A_DAY: i64 = 1440;
+const LOOK_BACK_DAYS: i64 = 70;
+
+/// Month and day of month of a day counted from 1970-01-01 (Howard Hinnant's civil_from_days).
+fn civil(day: i64) -> (u32, u32) {
+    let doe = (day + 719_468).rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let shifted = (5 * doy + 2) / 153;
+    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 };
+    (month as u32, (doy - (153 * shifted + 2) / 5 + 1) as u32)
 }
 
 #[cfg(test)]
@@ -107,6 +138,20 @@ mod tests {
         assert!(!nightly.matches(30, 4, 9, 6, 2) && !nightly.matches(31, 3, 9, 6, 2));
         assert!(cron("0 0 * 2 *").matches(0, 0, 1, 2, 0));
         assert!(!cron("0 0 * 2 *").matches(0, 0, 1, 3, 0));
+    }
+
+    #[test]
+    fn past_ticks_follow_the_calendar() {
+        // 2028-03-01 00:10 UTC, a Wednesday right after a leap day.
+        let now = 1_835_481_600 / 60 + 10;
+        let day = 1440;
+        let midnight = now - 10;
+        assert_eq!(cron("0 0 * * *").ticks_before(now, 2), [midnight, midnight - day]);
+        assert_eq!(cron("10 0 * * *").ticks_before(now, 1), [midnight + 10 - day], "not yet");
+        assert_eq!(cron("0 0 29 2 *").ticks_before(now, 2), [midnight - day]);
+        assert_eq!(cron("0 0 * * 0").ticks_before(now, 1), [midnight - 3 * day]);
+        assert_eq!(cron("*/5 * * * *").ticks_before(now, 2), [midnight + 5, midnight]);
+        assert!(cron("0 0 31 2 *").ticks_before(now, 1).is_empty());
     }
 
     #[test]

@@ -156,9 +156,17 @@ database, release log or API or admin answer (`crates/api/tests/databases.rs`,
 `crates/controller/tests/databases.rs`). No port is published. A database is reached over one
 internal network per declared link; an application without a link does not reach it by name or
 address (same test). The engine has no owner concept: the platform must check that both sides of a
-link belong to one customer. Open: no size limit on the volume, no backup from the engine yet, and
+link belong to one customer. Open: no size limit on the volume, and
 a transparent application's route with a link is not tested with the host step in place (only that
 its default route stays on `engine`).
+
+**Backups** hold all of a customer's data unencrypted, in `0700` directories and `0600` files of the
+controller's user. A path is built only from the recorded workload id (checked again), its uid and
+the backup's number. The password is not an argument of any dump command. Error texts are the first
+error line only, because the lines after it can quote rows. A restore writes only into a database
+created by the same call. The files are not encrypted at rest and their number is limited only by
+`keep` and the free-space floor. "Back up now" without a schedule removes nothing, so it can fill
+the disk down to that floor.
 
 ## How the review closes
 

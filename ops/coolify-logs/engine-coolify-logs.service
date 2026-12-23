@@ -1,0 +1,7 @@
+[Unit]
+Description=Copies Coolify's build logs into the engine
+
+[Service]
+Type=oneshot
+ExecStart=/opt/engine/ops/coolify-logs/import.sh
+TimeoutStartSec=20min

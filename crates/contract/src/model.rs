@@ -553,6 +553,16 @@ pub struct Spec {
     /// Single page application: unknown paths answer `index.html` instead of 404.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub spa: bool,
+    /// Replaces Railpack's install step (`RAILPACK_INSTALL_CMD`). Railpack builds only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_command: Option<String>,
+    /// Replaces Railpack's build step (`RAILPACK_BUILD_CMD`). Railpack builds only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_command: Option<String>,
+    /// Run as `/bin/sh -c` in the container instead of the image's entrypoint and command. Not
+    /// for databases, Compose or static sites.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_command: Option<String>,
     /// Run with a read-only root file system and a small in-memory `/tmp`. Off by default because
     /// many applications write next to their code.
     pub read_only: bool,
@@ -604,6 +614,9 @@ impl Default for Spec {
             strategy: None,
             publish_directory: None,
             spa: false,
+            install_command: None,
+            build_command: None,
+            start_command: None,
             read_only: false,
             user: None,
             build: BuildLimits::default(),
@@ -694,6 +707,49 @@ impl Spec {
         Ok(())
     }
 
+    /// The custom commands. The message never repeats a command: it may hold a secret. What
+    /// depends on the source (an image, a Dockerfile path) is checked by the API.
+    fn validate_commands(&self) -> Result<(), String> {
+        let commands = [
+            ("install_command", &self.install_command),
+            ("build_command", &self.build_command),
+            ("start_command", &self.start_command),
+        ];
+        for (name, command) in commands {
+            let Some(command) = command else { continue };
+            if command.is_empty()
+                || command.trim() != command
+                || command.len() > MAX_COMMAND_BYTES
+                || command.contains(['\0', '\n', '\r'])
+            {
+                return Err(format!(
+                    "{name} must be one line of 1 to {MAX_COMMAND_BYTES} bytes without leading \
+                     or trailing spaces"
+                ));
+            }
+            if self.database.is_some() {
+                return Err(format!("{name}: the engine decides how a database is run"));
+            }
+            if self.compose.is_some() {
+                return Err(format!(
+                    "{name} is not supported for Compose workloads: set it in the Compose file"
+                ));
+            }
+        }
+        let builds = self.install_command.is_some() || self.build_command.is_some();
+        if builds && self.strategy.as_deref() == Some("dockerfile") {
+            return Err("install_command and build_command are for Railpack builds: with a \
+                        Dockerfile, put them in the Dockerfile"
+                .into());
+        }
+        if self.start_command.is_some() && self.publish_directory.is_some() {
+            return Err("a static site (publish_directory) is served by the engine's web server: \
+                        leave start_command out"
+                .into());
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !self.health.path.starts_with('/') || self.health.path.contains(char::is_whitespace) {
             return Err("health.path must start with / and contain no spaces".into());
@@ -771,6 +827,7 @@ impl Spec {
             check_command(&step.command, step.timeout_seconds)
                 .map_err(|error| format!("post_deploy.{error}"))?;
         }
+        self.validate_commands()?;
         validate_volumes(&self.volumes)?;
         if self.user.as_deref().is_some_and(|user| !valid_user(user)) {
             return Err("user must be a numeric uid or uid:gid".into());
@@ -964,6 +1021,40 @@ pub fn valid_env_key(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_commands_are_one_trimmed_line_and_only_where_they_apply() {
+        let check = |spec: serde_json::Value| {
+            let mut spec: Spec = serde_json::from_value(spec).unwrap();
+            spec.apply_database();
+            spec.validate()
+        };
+        let odd = "echo 'a b' \"$(id)\"; npm ci && x=1,2";
+        for field in ["install_command", "build_command", "start_command"] {
+            assert!(check(serde_json::json!({ field: odd })).is_ok(), "{field}");
+            assert!(check(serde_json::json!({ field: "x".repeat(MAX_COMMAND_BYTES) })).is_ok());
+            for bad in ["", " ", " a", "a ", "a\nb", "a\rb", "a\0b"] {
+                assert!(check(serde_json::json!({ field: bad })).is_err(), "{field} {bad:?}");
+            }
+            let long = "x".repeat(MAX_COMMAND_BYTES + 1);
+            assert!(check(serde_json::json!({ field: long })).is_err());
+            let database = serde_json::json!({"engine": "redis", "version": "8"});
+            assert!(check(serde_json::json!({"database": database, field: "x"})).is_err());
+            let compose = serde_json::json!({"strategy": "compose", "compose": {}, field: "x"});
+            assert!(check(compose).is_err(), "{field}");
+        }
+        for field in ["install_command", "build_command"] {
+            assert!(check(serde_json::json!({"strategy": "dockerfile", field: "x"})).is_err());
+            assert!(check(serde_json::json!({"publish_directory": "dist", field: "x"})).is_ok());
+        }
+        assert!(check(serde_json::json!({"strategy": "dockerfile", "start_command": "x"})).is_ok());
+        assert!(
+            check(serde_json::json!({"publish_directory": "d", "start_command": "x"})).is_err()
+        );
+        // Unset fields are not written, so older binaries still read other workloads.
+        let written = serde_json::to_string(&Spec::default()).unwrap();
+        assert!(!written.contains("_command"), "{written}");
+    }
 
     #[test]
     fn spec_defaults_are_valid_and_unknown_fields_are_rejected() {

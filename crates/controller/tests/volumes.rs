@@ -349,6 +349,7 @@ async fn data_outlives_releases_restarts_crashes_and_the_workload() {
                 user: None,
                 volumes: vec![(volume.clone(), "/data".into())],
                 command: None,
+                entrypoint: None,
                 shm_bytes: None,
                 publish: true,
                 networks: Vec::new(),

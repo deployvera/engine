@@ -128,6 +128,13 @@ pub fn notice(code: &str) -> Option<&'static str> {
         "task_disabled" => "Görev kapatıldı.",
         "task_removed" => "Görev silindi. Şu an çalışan varsa durmaz.",
         "task_run" => "Görev sıraya alındı. Sonucu görmek için sayfayı yenile.",
+        "backup_run" => "Yedek sıraya alındı. Sonucu görmek için sayfayı yenile.",
+        "backup_scheduled" => "Otomatik yedek kaydedildi.",
+        "backup_unscheduled" => "Otomatik yedek kaldırıldı. Alınmış yedekler duruyor.",
+        "backup_restored" => {
+            "Yeni veritabanı açılıyor, yedek ardından yüklenecek. Sonuç bu sayfada görünür."
+        }
+        "backup_moved" => "Bağlantı taşındı. Uygulamayı yeniden başlatınca geçerli olur.",
         _ => return None,
     })
 }

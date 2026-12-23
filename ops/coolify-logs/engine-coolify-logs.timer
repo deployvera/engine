@@ -1,0 +1,9 @@
+[Unit]
+Description=Hourly copy of Coolify's build logs
+
+[Timer]
+OnCalendar=*-*-* *:50:00
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

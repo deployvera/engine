@@ -157,6 +157,49 @@ async fn git_app_options_are_validated_stored_and_a_release_can_be_cancelled() {
     let (status, _) = call(&base, "DELETE", &format!("/v1/workloads/{sid}"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
+    // Custom commands: stored as given, refused where nothing would run them.
+    let cid = format!("c{nonce:x}");
+    let from_image = json!({"kind": "image", "image": "busybox:1"});
+    let database = json!({"database": {"engine": "redis", "version": "8"}, "start_command": "x"});
+    for (source, spec) in [
+        (Some(from_image.clone()), json!({"build_command": "make"})),
+        (Some(from_image.clone()), json!({"install_command": "make"})),
+        (Some(git(json!({"dockerfile": "/Dockerfile"}))), json!({"build_command": "make"})),
+        (Some(git(json!({}))), json!({"strategy": "dockerfile", "install_command": "make"})),
+        (Some(git(json!({}))), json!({"publish_directory": "d", "start_command": "make"})),
+        (Some(git(json!({}))), json!({"strategy": "compose", "compose": {}, "build_command": "m"})),
+        (Some(git(json!({}))), json!({"start_command": "a\nb"})),
+        (None, database),
+    ] {
+        let mut body = json!({"id": cid, "port": 80, "spec": spec.clone()});
+        if let Some(source) = source {
+            body["source"] = source;
+        } else {
+            body.as_object_mut().unwrap().remove("port");
+        }
+        let (status, text) = call(&base, "POST", "/v1/workloads", Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{spec}: {text}");
+    }
+    let odd = r#"echo 'a b' "$(id)"; true"#;
+    let spec = json!({"install_command": odd, "build_command": odd, "start_command": odd});
+    let body = create(&cid, git(json!({})), spec.clone());
+    let (status, text) = call(&base, "POST", "/v1/workloads", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let shown: Value = serde_json::from_str(&text).unwrap();
+    for name in ["install_command", "build_command", "start_command"] {
+        assert_eq!(shown["spec"][name], odd);
+    }
+    // A later source change may not leave commands nothing runs.
+    let patch = json!({"source": from_image});
+    let (status, text) =
+        call(&base, "PATCH", &format!("/v1/workloads/{cid}"), Some(patch.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    let patch = json!({"source": patch["source"], "spec": {"start_command": "sleep 1"}});
+    let (status, text) = call(&base, "PATCH", &format!("/v1/workloads/{cid}"), Some(patch)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (status, _) = call(&base, "DELETE", &format!("/v1/workloads/{cid}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
     // A token: https git sources only, one printable word.
     let deploy = |id: &str| format!("/v1/workloads/{id}/deploy");
     for (workload, token) in

@@ -28,6 +28,9 @@
 //!   deploys and builds. 0 release logs or audit days: everything is kept.
 //! - `ENGINE_MIN_FREE_GB` (15), `ENGINE_WARN_FREE_GB` (25): a build is refused while the Docker root
 //!   has less free space than the first (0: never), and warned about below the second.
+//! - `ENGINE_DATABASE_BACKUP_DIR`: absolute path of the directory for backups of managed databases
+//!   (docs/databases.md). Unset: backups and restores fail and say so. The free space floor
+//!   (`ENGINE_MIN_FREE_GB`) holds for its disk too.
 //! - `ENGINE_STUCK_MINUTES` (10): a release job running longer than this is reported once in the
 //!   log (and again when it ends); Docker calls and loop steps are reported after 60 seconds.
 //! - `ENGINE_COMPOSE_POOL` (10.250.0.0/16): IPv4 block the project networks of Compose workloads are

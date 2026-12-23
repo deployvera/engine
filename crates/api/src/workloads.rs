@@ -95,7 +95,11 @@ fn check_database(
 
 /// Every linked id must be a managed database. Whether app and database belong to the same owner
 /// is the platform's to check; a runtime token at least stays within `dv-*`.
-async fn check_links(client: &Client, spec: &Spec, runtime_only: bool) -> Result<(), ApiError> {
+pub(crate) async fn check_links(
+    client: &Client,
+    spec: &Spec,
+    runtime_only: bool,
+) -> Result<(), ApiError> {
     for link in &spec.databases {
         if runtime_only && !link.id.starts_with(RUNTIME_PREFIX) {
             return Err(ApiError::forbidden_because(
@@ -212,6 +216,28 @@ fn check_static(spec: &Spec, source: Option<&Source>) -> Result<(), ApiError> {
         ));
     }
     Ok(())
+}
+
+/// Install and build commands need a source Railpack builds. A Dockerfile found only at build
+/// time is refused by the builder.
+fn check_commands(spec: &Spec, source: Option<&Source>) -> Result<(), ApiError> {
+    if spec.install_command.is_none() && spec.build_command.is_none() {
+        return Ok(());
+    }
+    match source {
+        Some(Source::Image { .. }) => Err(ApiError::bad_request(
+            "install_command and build_command need a git source: an image is run as it is",
+        )),
+        Some(Source::Git { dockerfile: Some(_), .. })
+            if spec.strategy.as_deref() != Some("railpack") =>
+        {
+            Err(ApiError::bad_request(
+                "install_command and build_command are for Railpack builds: with a Dockerfile, \
+                 put them in the Dockerfile",
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Hosts of a Compose workload's routes.
@@ -409,6 +435,7 @@ pub async fn create(
         check_source(source, app.allow_local_sources)?;
     }
     check_static(&body.spec, body.source.as_ref())?;
+    check_commands(&body.spec, body.source.as_ref())?;
     let hosts = check_hosts(body.hosts)?;
     check_database(&body.spec, &mut body.source, &hosts, &mut body.port)?;
     let env = database_env(&body.spec, body.password)?;
@@ -505,6 +532,7 @@ pub async fn update(
         let hosts_now = hosts.as_ref().unwrap_or(&current.hosts);
         let port = body.port.or(current.port);
         check_static(&spec, source)?;
+        check_commands(&spec, source)?;
         check_compose(&mut spec, source, hosts_now, port)?;
         check_noindex_hosts(&spec, hosts_now)?;
         check_links(&client, &spec, runtime.is_some()).await?;

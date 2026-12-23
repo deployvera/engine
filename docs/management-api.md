@@ -70,6 +70,10 @@ private network or behind the edge).
 | `GET/PUT/PATCH .../env` | `GET` returns names and scopes (`{"keys": [...], "vars": [{"key", "scope"}]}`), never values. `PUT {"vars": {...}}` replaces all variables; `PATCH {"set": {...}, "unset": ["KEY"]}` changes only the named ones and answers like `GET`. A value is a string (a runtime variable) or `{"value": "...", "scope": "runtime" \| "build" \| "both"}`. Runtime variables reach the container at the next deploy or restart; **build variables** at the next build. Values are stored in clear text in Postgres (see [schema.md](schema.md)). |
 | Build variables | A `build` or `both` variable is given to the build as a BuildKit **secret**, never as image environment, never on a command line, and masked as `***` in the build log (values shorter than four characters are not masked). Dockerfile builds see them as environment variables in every `RUN`, as on Coolify: the engine builds a copy of the Dockerfile that has `--mount=type=secret,id=NAME,env=NAME` on each `RUN` (the repository is not changed), and inside `RUN` the variable wins over an `ARG` or `ENV` of the same name. A `RUN` that already mounts that name is left as it is. If the Dockerfile itself declares `ARG NAME`, the value is also passed as a build argument and therefore **lands in image history**, as with Docker and Coolify (not for names that would steer the Docker client, such as `*_PROXY`). The copy needs the Dockerfile frontend 1.10 or newer: with an older or unknown `# syntax=` line, or a file the engine cannot follow, the original is built, the log says the variables were not added, and `RUN --mount=type=secret,id=NAME` (the value is at `/run/secrets/NAME`) still works. Compose builds get no build variables. Railpack builds see them as environment variables in every build step, and `RAILPACK_*` names configure Railpack itself. Names such as `PATH`, `HOME`, `DOCKER_*`, `BUILDKIT_*`, `BUILDX_*`, `ENGINE_*` and `GIT_*` are refused for build variables (they would change how the build tools run). A changed value busts the build cache (of a rewritten Dockerfile through an `ENGINE_SECRETS_HASH` argument, an HMAC with the engine's key). Restart and rollback reuse an image and do not build. |
 | `GET .../tasks`, `PUT/DELETE .../tasks/{name}` | Scheduled tasks. Read scope to list, `write` to change. See [Scheduled tasks](#scheduled-tasks-and-the-post-deploy-command). |
+| `GET .../backups`, `POST .../backups` | Backups of a managed database: `{schedule, backups, restores}`, newest first, at most 100 each (read; a deleted database still answers), and back up now (`write`, 202; 409 while one is open or the database is stopped). |
+| `PUT/DELETE .../backups/schedule` | `{"cron": "0 3 * * *", "keep": 7, "enabled": true}`, UTC (`write`). Deleting it removes no backup. |
+| `POST .../backups/{backup}/restore` | `{"id": "new-id"}`: creates a new database and restores into it (`write`, 202 with `restore` and `workload`; 409 when the id is taken or the backup has no file). See [databases.md](databases.md#restoring). |
+| `POST .../databases/{database}/move` | `{"to": "new-id"}` on an application: its link now names a database restored from `{database}` (`write`; 409 when it is not one). |
 | `POST .../tasks/{name}/run`, `GET .../tasks/{name}/runs?limit=` | Run now (`deploy` scope, 202 with the queued run) and the run history, newest first (read). |
 | `GET .../logs?tail=&follow=` | Container output as text, or server-sent events with `follow=true`. 503 "not available" when the API process has no access to Docker (the demo install runs it without the docker group, which is root-equivalent; logs would then have to come through the controller, not built yet). |
 
@@ -102,6 +106,30 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
   `Caddyfile.template` in the build copy and sets `provider` in `railpack.json`, so a repository's
   own `Caddyfile` is not used. A generator that needs no `package.json` (Hugo, MkDocs) is not built
   this way: use a Dockerfile, or an npm package that ships the generator.
+- `spec.install_command`, `spec.build_command`, `spec.start_command` (**custom commands**, as on
+  Coolify): each is one line of 1 to 2048 bytes without leading or trailing spaces, NUL or newline.
+  In the admin UI they are the three command fields of the settings form.
+  - *Install and build* are for Railpack builds. They reach Railpack 0.46.1 as
+    `RAILPACK_INSTALL_CMD` and `RAILPACK_BUILD_CMD`: each **replaces** that step's own commands
+    (all files are copied in first) and runs with `sh -c` inside the build container; build
+    variables are in its environment. Refused (400) for an image source, a database, Compose,
+    `strategy: dockerfile` and a `source.dockerfile` without `strategy: railpack`. A Dockerfile
+    that is only found in the repository, and a static site without `package.json`, fail the
+    build with the reason. PHP: Railpack 0.46.1 names its step `install:composer`, so
+    `install_command` does **not** replace `composer install`; it runs as an extra step on an
+    image without PHP. A `railpack.json` in the repository wins over all three.
+  - Node: Railpack copies `node_modules` into the image. An `install_command` that does not
+    create it (not even empty) fails the build with `"/app/node_modules": not found`.
+  - *Start* is for Railpack, Dockerfile and image workloads (not databases, Compose or static
+    sites). The container is started as `/bin/sh -c "<command>"` **instead of the image's
+    `ENTRYPOINT` and `CMD`**, so an entrypoint script of the image does not run. Put `exec` before
+    the last program of a compound command so that it receives the stop signal. An image without
+    `/bin/sh` cannot start: the release fails with Docker's error and the previous one keeps
+    serving (with volumes, it is started again). It takes effect at the next deploy or restart.
+    Like every spec field, the **current** value applies to a rollback too, not the value the old
+    release ran with. Railpack also gets it at build time (`RAILPACK_START_CMD`), so after
+    removing it a Railpack workload keeps running that command until its next deploy (a restart
+    or rollback reuses an image).
 - `spec.strategy`: `nixpacks` is accepted on input and **stored and shown as `railpack`** (Nixpacks
   apps are built with Railpack).
 - `spec.strategy: "compose"` with `spec.compose` (**Docker Compose apps**, contract 13):

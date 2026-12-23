@@ -6,6 +6,7 @@
 
 use crate::work::log_tail;
 use bollard::Docker;
+use bollard::container::LogOutput;
 use bollard::errors::Error as DockerError;
 use bollard::exec::{StartExecOptions, StartExecResults};
 use bollard::models::{
@@ -26,6 +27,8 @@ use contract::model::{ClientIpMode, VOLUME_PREFIX, is_engine_image, within};
 use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
+use tokio::fs::File;
+use tokio::io::AsyncWriteExt;
 
 // Marks containers the engine created; everything else on the host is left alone.
 pub use contract::{LABEL_COMPOSE, LABEL_MANAGED, LABEL_RELEASE, LABEL_UID, LABEL_WORKLOAD};
@@ -47,6 +50,8 @@ const LABEL_LINK: &str = "engine.link";
 const ICC_OPTION: &str = "com.docker.network.bridge.enable_icc";
 /// One health command inside a container.
 const EXEC_TIMEOUT: Duration = Duration::from_secs(5);
+/// Read at once from a file that is fed to a command.
+const COPY_BUFFER: usize = 64 * 1024;
 
 /// Capabilities a container keeps. Everything else is dropped; images that run as root and
 /// change ownership of their files at start (`chown`, `su`) still work. Notably gone: `NET_RAW`
@@ -95,6 +100,8 @@ pub struct ContainerSpec {
     pub volumes: Vec<(String, String)>,
     /// Replaces the image's command.
     pub command: Option<Vec<String>>,
+    /// Replaces the image's entrypoint; the image's command is then not used.
+    pub entrypoint: Option<Vec<String>>,
     /// Size of `/dev/shm`; `None` keeps Docker's 64 MB.
     pub shm_bytes: Option<i64>,
     /// Publish `container_port` on the host's loopback address (not databases).
@@ -230,7 +237,21 @@ pub trait Runtime {
     ) -> Result<Exec, String> {
         Err("this runtime cannot run commands".into())
     }
-    /// Kills what an earlier [`Runtime::exec`] with this tag left running.
+    /// [`Runtime::exec`] with files of the node as its stdin and stdout; `Exec::output` is then
+    /// stderr only. Nothing is held in memory. The command must know how much it reads (`head -c`):
+    /// Docker does not pass the end of `input` on reliably.
+    async fn pipe(
+        &self,
+        _id: &str,
+        _command: &str,
+        _tag: &str,
+        _timeout: Duration,
+        _input: Option<File>,
+        _output: Option<File>,
+    ) -> Result<Exec, String> {
+        Err("this runtime cannot run commands".into())
+    }
+    /// Kills what an earlier [`Runtime::exec`] or [`Runtime::pipe`] with this tag left running.
     async fn kill_tagged(&self, _id: &str, _tag: &str) {}
     /// Runs `command` inside the container; healthy means it ran and exited 0.
     async fn check(&self, _id: &str, _command: &[&str]) -> bool {
@@ -504,8 +525,10 @@ impl DockerRuntime {
         cmd: &[&str],
         env: Vec<String>,
         output: &mut String,
+        (input, mut stdout): (Option<File>, Option<File>),
     ) -> Result<i64, String> {
         let config = ExecConfig {
+            attach_stdin: Some(input.is_some()),
             attach_stdout: Some(true),
             attach_stderr: Some(true),
             cmd: Some(cmd.iter().map(|part| (*part).to_owned()).collect()),
@@ -515,14 +538,37 @@ impl DockerRuntime {
         let exec = self.docker.create_exec(id, config).await.map_err(describe)?;
         let started =
             self.docker.start_exec(&exec.id, None::<StartExecOptions>).await.map_err(describe)?;
-        // The write half is held: dropping it would close the connection's other direction.
-        if let StartExecResults::Attached { output: mut chunks, input: _input } = started {
-            while let Some(chunk) = chunks.next().await {
-                // Postgres text holds no NUL.
-                output.push_str(&chunk.map_err(describe)?.to_string().replace('\0', ""));
+        if let StartExecResults::Attached { output: mut chunks, input: mut stdin } = started {
+            let feed = async {
+                if let Some(file) = input {
+                    let mut file = tokio::io::BufReader::with_capacity(COPY_BUFFER, file);
+                    // A command that stopped reading says why in its exit code.
+                    let _ = tokio::io::copy_buf(&mut file, &mut stdin).await;
+                }
+                // The write half is held: dropping it would close the connection's other direction.
+                std::future::pending::<()>().await;
+            };
+            tokio::pin!(feed);
+            loop {
+                let chunk = tokio::select! {
+                    chunk = chunks.next() => chunk,
+                    () = &mut feed => None,
+                };
+                let Some(chunk) = chunk else { break };
+                match (chunk.map_err(describe)?, stdout.as_mut()) {
+                    (LogOutput::StdOut { message }, Some(file)) => {
+                        file.write_all(&message).await.map_err(|e| format!("writing: {e}"))?;
+                    }
+                    // Postgres text holds no NUL.
+                    (text, _) => output.push_str(&text.to_string().replace('\0', "")),
+                }
                 if output.len() > EXEC_OUTPUT_BYTES {
                     *output = log_tail(output, EXEC_OUTPUT_BYTES).to_owned();
                 }
+            }
+            if let Some(file) = stdout.as_mut() {
+                // Tokio reports a failed write at the next call.
+                file.flush().await.map_err(|e| format!("writing: {e}"))?;
             }
         }
         // The stream can end before the daemon has recorded the exit.
@@ -648,6 +694,7 @@ impl Runtime for DockerRuntime {
             labels: Some(labels),
             user: spec.user.clone(),
             cmd: spec.command.clone(),
+            entrypoint: spec.entrypoint.clone(),
             exposed_ports: Some(vec![key.clone()]),
             host_config: Some(HostConfig {
                 port_bindings: publish,
@@ -838,12 +885,29 @@ impl Runtime for DockerRuntime {
         tag: &str,
         timeout: Duration,
     ) -> Result<Exec, String> {
+        self.pipe(id, command, tag, timeout, None, None).await
+    }
+
+    async fn pipe(
+        &self,
+        id: &str,
+        command: &str,
+        tag: &str,
+        timeout: Duration,
+        input: Option<File>,
+        stdout: Option<File>,
+    ) -> Result<Exec, String> {
         let env = vec![format!("{EXEC_TAG}={tag}")];
         let mut output = String::new();
         let command = ["/bin/sh", "-c", command];
-        let ran = self.attached(id, &command, env, &mut output);
+        let ran = self.attached(id, &command, env, &mut output, (input, stdout));
         match tokio::time::timeout(timeout, ran).await {
-            Ok(code) => Ok(Exec { exit_code: Some(code?), output }),
+            Ok(Ok(code)) => Ok(Exec { exit_code: Some(code), output }),
+            Ok(Err(error)) => {
+                // Our side broke off (a full disk, say); the command must not go on alone.
+                self.kill_tagged(id, tag).await;
+                Err(error)
+            }
             Err(_) => {
                 self.kill_tagged(id, tag).await;
                 Ok(Exec { exit_code: None, output })
@@ -854,7 +918,7 @@ impl Runtime for DockerRuntime {
     async fn kill_tagged(&self, id: &str, tag: &str) {
         let mut output = String::new();
         let command = ["/bin/sh", "-c", KILL_TAGGED, tag];
-        let kill = self.attached(id, &command, Vec::new(), &mut output);
+        let kill = self.attached(id, &command, Vec::new(), &mut output, (None, None));
         if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(10), kill).await {
             eprintln!("cannot stop a command in container {id}: {error}");
         }
@@ -862,7 +926,7 @@ impl Runtime for DockerRuntime {
 
     async fn check(&self, id: &str, command: &[&str]) -> bool {
         let mut output = String::new();
-        let run = self.attached(id, command, Vec::new(), &mut output);
+        let run = self.attached(id, command, Vec::new(), &mut output, (None, None));
         matches!(tokio::time::timeout(EXEC_TIMEOUT, run).await, Ok(Ok(0)))
     }
 

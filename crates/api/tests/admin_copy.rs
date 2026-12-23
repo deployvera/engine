@@ -354,5 +354,25 @@ async fn the_copy_resumes_repeats_cheaply_keeps_no_secret_and_draws_the_pages_al
         let panel = ui.get("/coolify").await;
         assert_eq!(panel.contains("Şimdi kopyala"), coolify.is_some());
     }
+
+    // Logs from Coolify's database: scrubbed the same way, once, and only for what was copied.
+    db.batch_execute("UPDATE engine.admin_copy SET log = NULL WHERE id = 'dep005'").await.unwrap();
+    let raw = json!([
+        {"output": "HIDDEN-LOG-1", "hidden": true},
+        {"output": "imported\u{0}\nAPI_KEY=BUILD-ARG-1", "hidden": false}
+    ])
+    .to_string();
+    let line = |id: &str| json!({ "id": id, "logs": raw }).to_string();
+    let input = format!("{}\n{}\n{}\n", line("dep005"), line("dep006"), line("unknown"));
+    let done = api::admin::import_logs::import(&db, input.as_bytes()).await.unwrap();
+    assert_eq!((done.stored, done.skipped), (1, 2));
+    let log: String = db
+        .query_one("SELECT log FROM engine.admin_copy WHERE id = 'dep005'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(log, "imported\nAPI_KEY=***");
+    let error = api::admin::import_logs::import(&db, "SECRET-1".as_bytes()).await.unwrap_err();
+    assert!(!error.contains("SECRET-1"), "{error}");
     db.batch_execute(CLEAR).await.unwrap();
 }

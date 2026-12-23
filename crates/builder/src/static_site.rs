@@ -10,6 +10,11 @@ use std::path::Path;
 /// Where Railpack's Node provider looks for `package.json`.
 const PACKAGE_MANIFESTS: [&str; 3] = ["package.json", "package.json5", "package.yaml"];
 
+/// Whether Railpack builds the site before serving it.
+pub(crate) fn has_manifest(context: &Path) -> bool {
+    PACKAGE_MANIFESTS.iter().any(|name| context.join(name).is_file())
+}
+
 /// Writes the configuration for serving `publish` (a path inside `context`, `/` for all of it) and
 /// returns the variables to plan with. With a `package.json` Railpack builds the site first.
 pub(crate) fn prepare(
@@ -18,7 +23,7 @@ pub(crate) fn prepare(
     spa: bool,
 ) -> Result<Vec<(&'static str, String)>, String> {
     let publish = crate::clean_relative_path(publish)?;
-    let node = PACKAGE_MANIFESTS.iter().any(|name| context.join(name).is_file());
+    let node = has_manifest(context);
     // Without a build the directory has to be there already, or every page would answer 404.
     if !node && let Some(relative) = &publish {
         crate::guard::resolve_inside(context, relative, false).map_err(|error| {

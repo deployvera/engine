@@ -595,6 +595,10 @@ pub struct BuildOptions<'a> {
     pub publish_directory: Option<&'a str>,
     /// Static sites: unknown paths answer `index.html`.
     pub spa: bool,
+    /// Railpack only: replace its install step, its build step and the image's start command.
+    pub install_command: Option<&'a str>,
+    pub build_command: Option<&'a str>,
+    pub start_command: Option<&'a str>,
     pub memory_mb: Option<u64>,
     pub cpus: Option<f64>,
     /// `--build-arg`s of the Dockerfile strategy (a Compose service's `build.args`).
@@ -644,6 +648,19 @@ async fn build_inner(request: &Build<'_>, tools: &Tools, log: &Log) -> Result<St
     let _ = log.send(format!("build strategy: {}", strategy.name()));
     if dockerfile.is_some() && strategy != Strategy::Dockerfile {
         let _ = log.send("the Dockerfile path is not used by the Railpack strategy".to_owned());
+    }
+    if options.install_command.is_some() || options.build_command.is_some() {
+        if strategy == Strategy::Dockerfile {
+            return Err("install and build commands are for Railpack builds, and this \
+                        repository builds with its Dockerfile: remove them or choose the \
+                        railpack strategy"
+                .into());
+        }
+        if options.publish_directory.is_some() && !static_site::has_manifest(&base_dir) {
+            return Err("install and build commands need a build step, and this static site has \
+                        no package.json: its files are served as committed"
+                .into());
+        }
     }
     let context = base_dir.to_str().ok_or("source directory is not valid UTF-8")?;
     let builder = limited_builder(&options, tools, log).await?;
@@ -797,6 +814,22 @@ fn limited_builder_create_args(
     args
 }
 
+/// The custom commands, as the variables Railpack 0.46.1 reads (`core/core.go`,
+/// `GenerateConfigFromEnvironment`). Install and build are wrapped there as `sh -c '<command>'`
+/// with no escaping and split again like a POSIX shell would, so a single quote is escaped here.
+/// The start command becomes one argument as it is.
+fn command_variables(options: &BuildOptions<'_>) -> Vec<(&'static str, String)> {
+    let quoted = |command: &str| command.replace('\'', r"'\''");
+    [
+        ("RAILPACK_INSTALL_CMD", options.install_command.map(quoted)),
+        ("RAILPACK_BUILD_CMD", options.build_command.map(quoted)),
+        ("RAILPACK_START_CMD", options.start_command.map(str::to_owned)),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| value.map(|value| (name, value)))
+    .collect()
+}
+
 /// `railpack prepare` runs on the host. `--env NAME` without a value makes Railpack read the value
 /// from its process environment, so no secret appears on a command line; every such name becomes a
 /// secret of the plan. A name that changes how a host process behaves (`LD_AUDIT`, `HTTPS_PROXY`,
@@ -836,6 +869,11 @@ async fn railpack_build(
     // After the build variables, so that the engine's own settings win.
     for (name, value) in site {
         prepare.arg("--env").arg(format!("{name}={value}"));
+    }
+    // By name only, the value in the environment: a command is never on a command line. Last, so
+    // that the spec wins over a build variable of the same name.
+    for (name, value) in command_variables(&request.options) {
+        prepare.arg("--env").arg(name).env(name, value);
     }
     let masks = masks_for(request.secrets);
     run_masked(prepare, "railpack prepare", log, tools, &masks).await?;
@@ -934,6 +972,47 @@ mod tests {
             !args.iter().any(|a| a.contains("evil.example") || a.contains("plain-value")),
             "{args:?}"
         );
+    }
+
+    #[test]
+    fn custom_commands_reach_railpack_as_variables_with_quotes_escaped() {
+        let command = r#"echo 'a b' "$(id)"; true, x"#;
+        let options = BuildOptions {
+            install_command: Some(command),
+            build_command: Some("make"),
+            start_command: Some(command),
+            ..BuildOptions::default()
+        };
+        assert_eq!(
+            command_variables(&options),
+            [
+                ("RAILPACK_INSTALL_CMD", r#"echo '\''a b'\'' "$(id)"; true, x"#.to_owned()),
+                ("RAILPACK_BUILD_CMD", "make".to_owned()),
+                ("RAILPACK_START_CMD", command.to_owned()),
+            ]
+        );
+        assert!(command_variables(&BuildOptions::default()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn install_and_build_commands_are_refused_for_what_would_ignore_them() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Dockerfile"), "FROM scratch\n").unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let (log, _lines) = tokio::sync::mpsc::unbounded_channel();
+        let mut request = Build {
+            context: dir.path(),
+            tag: "engine-test/refused:1",
+            strategy: None,
+            scratch: scratch.path(),
+            secrets: &[],
+            options: BuildOptions { build_command: Some("make"), ..BuildOptions::default() },
+        };
+        let error = build(&request, &Tools::default(), &log).await.unwrap_err();
+        assert!(error.contains("its Dockerfile"), "{error}");
+        request.options.publish_directory = Some("/");
+        let error = build(&request, &Tools::default(), &log).await.unwrap_err();
+        assert!(error.contains("no package.json"), "{error}");
     }
 
     #[test]

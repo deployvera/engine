@@ -528,6 +528,9 @@ async fn build<R: Runtime>(
             dockerfile: dockerfile.as_deref(),
             publish_directory: workload.spec.publish_directory.as_deref(),
             spa: workload.spec.spa,
+            install_command: workload.spec.install_command.as_deref(),
+            build_command: workload.spec.build_command.as_deref(),
+            start_command: workload.spec.start_command.as_deref(),
             memory_mb: build_limits.memory_mb,
             cpus: build_limits.cpus,
             ..BuildOptions::default()
@@ -729,6 +732,12 @@ async fn shadow_phase<R: Runtime>(
     store::drop_git_token(ctx.client, pending.id).await.map_err(text)
 }
 
+/// `spec.start_command` in place of the image's entrypoint and command (Docker drops the image's
+/// command when an entrypoint is set). The command is one argument of the container's own shell.
+fn start_entrypoint(command: &str) -> Vec<String> {
+    vec!["/bin/sh".into(), "-c".into(), command.into()]
+}
+
 /// Starts the new container, waits for it, moves the route, retires the old containers.
 async fn deploy_phase<R: Runtime>(
     ctx: &Ctx<'_, R>,
@@ -800,6 +809,7 @@ async fn deploy_phase<R: Runtime>(
                 let default = i64::try_from(ctx.config.policy.default_memory_mb << 20);
                 database.command(memory_bytes.or(default.ok()).unwrap_or(i64::MAX))
             }),
+            entrypoint: workload.spec.start_command.as_deref().map(start_entrypoint),
             shm_bytes: database.map(|_| DATABASE_SHM_BYTES),
             publish: database.is_none(),
             networks,
@@ -1078,6 +1088,12 @@ async fn converge<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &str) -> Result<(),
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_start_command_is_one_argument_of_the_containers_shell() {
+        let command = r#"echo 'a b' "$(id)"; exec x"#;
+        assert_eq!(super::start_entrypoint(command), ["/bin/sh", "-c", command]);
+    }
+
     use super::log_tail;
     use super::{error_class, host_loaded, shadow_may_start, shadow_must_yield};
 

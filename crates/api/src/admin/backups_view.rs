@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+//! The backups of a managed database on its page: schedule, list, restores, and the buttons.
+
+use super::appinfo::when;
+use super::ops;
+use super::ops_view::{Can, confirm_input, form, release_look};
+use super::pages::esc;
+use super::ui::{card, dialog, dot, empty};
+use super::verify::{Finding, Severity};
+use contract::backups::{Backup, Problem, Restore, Schedule};
+use std::fmt::Write;
+
+fn size(bytes: i64) -> String {
+    let bytes = bytes.unsigned_abs();
+    if bytes < 1 << 20 {
+        format!("{} KB", bytes.div_ceil(1024))
+    } else {
+        super::host::megabytes(bytes)
+    }
+}
+
+fn count(engine: &str, items: i64) -> String {
+    format!("{items} {}", if engine == "postgres" { "tablo" } else { "anahtar" })
+}
+
+/// Time, trigger, size and duration, as far as they are known.
+fn details(parts: &[Option<String>]) -> String {
+    parts.iter().flatten().map(String::as_str).collect::<Vec<_>>().join(" \u{b7} ")
+}
+
+fn seconds(value: Option<f64>) -> Option<String> {
+    value.map(|s| format!("{} saniye", s.ceil()))
+}
+
+fn schedule_card(csrf: &str, can: Can, base: &str, schedule: Option<&Schedule>) -> String {
+    let mut out = String::new();
+    if can.write {
+        let run = "<button class=\"primary\">Şimdi yedekle</button>";
+        let (cron, keep) = schedule.map_or(("0 3 * * *", 7), |s| (s.cron.as_str(), s.keep));
+        let fields = format!(
+            "<label>Zaman (cron, UTC)<input name=\"cron\" value=\"{}\" required maxlength=\"100\" autocomplete=\"off\"></label>\
+             <label>Saklanacak yedek sayısı<input name=\"keep\" value=\"{keep}\" required inputmode=\"numeric\" autocomplete=\"off\"></label>\
+             <button class=\"primary\">Kaydet</button>",
+            esc(cron)
+        );
+        let set = dialog(
+            "backup-schedule",
+            "",
+            "Zamanla",
+            "Otomatik yedek",
+            &format!(
+                "<p>Sayıyı aşan en eski yedekler, daha yeni bir sağlam yedek alındıktan sonra silinir.</p>{}",
+                form(csrf, &format!("{base}/schedule"), &fields)
+            ),
+        );
+        let off = if schedule.is_some() {
+            let button = "<button class=\"quiet\">Zamanlamayı kaldır</button>";
+            form(csrf, &format!("{base}/unschedule"), button)
+        } else {
+            String::new()
+        };
+        let _ = write!(
+            out,
+            "<div class=\"acts\">{}{set}{off}</div>",
+            form(csrf, &format!("{base}/run"), run)
+        );
+    }
+    out.push_str(&match schedule {
+        None => dot("mute", "Otomatik yedek yok"),
+        Some(s) if !s.enabled => dot("mute", "Otomatik yedek kapalı"),
+        Some(s) => format!(
+            "{} <code>{}</code> UTC, son {} yedek saklanır",
+            dot("ok", "Otomatik yedek açık"),
+            esc(&s.cron),
+            s.keep
+        ),
+    });
+    card("Yedekleme", "", &out)
+}
+
+fn backup_row(csrf: &str, can: Can, id: &str, base: &str, backup: &Backup) -> String {
+    let (class, word) = if backup.removed_at.is_some() {
+        ("mute", "Dosyası silindi".to_owned())
+    } else {
+        release_look(&backup.status)
+    };
+    let trigger = if backup.trigger == "schedule" { "zamanlayıcı" } else { "elle" };
+    let line = details(&[
+        Some(format!("{} UTC", when(&backup.requested_at))),
+        Some(trigger.to_owned()),
+        backup.bytes.map(size),
+        backup.items.map(|items| count(&backup.engine, items)),
+        seconds(backup.seconds),
+        backup.earlier_workload.then(|| "aynı adlı eski veritabanının".to_owned()),
+    ]);
+    let note = backup.note.as_deref().map(|n| format!("<br><small>{}</small>", esc(n)));
+    let error = backup.error.as_deref().map(|e| format!("<p class=\"bad\">{}</p>", esc(e)));
+    let restore = if can.write && backup.status == "succeeded" && backup.removed_at.is_none() {
+        let fields = "<label>Yeni veritabanının adı<input name=\"target\" required maxlength=\"40\" autocomplete=\"off\" spellcheck=\"false\"></label>";
+        let inner =
+            format!("{fields}{}<button class=\"primary\">Geri yükle</button>", confirm_input(id));
+        dialog(
+            &format!("restore-{}", backup.id),
+            "quiet",
+            "Yeni veritabanına geri yükle",
+            &format!("{} numaralı yedeği geri yükle", backup.id),
+            &format!(
+                "<p>Yeni bir veritabanı açılır ve yedek oraya yüklenir. Şu anki veritabanı değişmez.</p>{}",
+                form(csrf, &format!("{base}/{}/restore", backup.id), &inner)
+            ),
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "<li>{}<span class=\"grow\"><b>{}</b> <small>{line}</small>{}{}</span>{restore}</li>",
+        dot(class, &word),
+        backup.id,
+        note.unwrap_or_default(),
+        error.unwrap_or_default(),
+    )
+}
+
+/// Moves the link of one of `apps` to the database this restore filled.
+fn move_dialog(csrf: &str, id: &str, base: &str, restore: &Restore, apps: &[String]) -> String {
+    let options: String = apps.iter().map(|app| format!("<option>{}</option>", esc(app))).collect();
+    let inner = format!(
+        "<input type=\"hidden\" name=\"target\" value=\"{}\">\
+         <label>Uygulama<select name=\"app\">{options}</select></label>{}\
+         <button class=\"primary\">Bağlantıyı taşı</button>",
+        esc(&restore.target),
+        confirm_input(id)
+    );
+    dialog(
+        &format!("move-{}", restore.id),
+        "quiet",
+        "Bağlantıyı taşı",
+        &format!("Uygulamayı {} veritabanına bağla", restore.target),
+        &format!(
+            "<p>Yedekten sonra eski veritabanına yazılanlar yenisinde yoktur. Değişiklik, uygulama yeniden başlatılınca geçerli olur.</p>{}",
+            form(csrf, &format!("{base}/move"), &inner)
+        ),
+    )
+}
+
+/// What the section shows; `apps` are the applications linked to this database.
+pub struct Shown<'a> {
+    pub schedule: Option<&'a Schedule>,
+    pub backups: &'a [Backup],
+    pub restores: &'a [Restore],
+    pub apps: &'a [String],
+}
+
+pub fn section(csrf: &str, can: Can, id: &str, shown: &Shown) -> String {
+    let can = Can { write: can.write && !ops::is_automation(id), ..can };
+    let base = format!("/workloads/{}/backups", esc(id));
+    let mut out = schedule_card(csrf, can, &base, shown.schedule);
+    let list = if shown.backups.is_empty() {
+        empty("Henüz yedek yok.")
+    } else {
+        let rows: String =
+            shown.backups.iter().map(|b| backup_row(csrf, can, id, &base, b)).collect();
+        format!("<ul class=\"rows\">{rows}</ul>")
+    };
+    out.push_str(&card("Yedekler", "", &list));
+    if shown.restores.is_empty() {
+        return out;
+    }
+    let mut rows = String::from("<ul class=\"rows\">");
+    for restore in shown.restores {
+        let (class, word) = release_look(&restore.status);
+        let error = restore.error.as_deref().map(|e| format!("<p class=\"bad\">{}</p>", esc(e)));
+        let movable = can.write
+            && restore.status == "succeeded"
+            && restore.source == id
+            && !shown.apps.is_empty();
+        let button =
+            if movable { move_dialog(csrf, id, &base, restore, shown.apps) } else { String::new() };
+        let line = details(&[
+            Some(format!("{} UTC", when(&restore.requested_at))),
+            seconds(restore.seconds),
+        ]);
+        let _ = write!(
+            rows,
+            "<li>{}<span class=\"grow\">{} ({} numaralı yedek) &rarr; <a href=\"/workloads/{target}\">{target}</a> \
+             <small>{line}</small>{}</span>{button}</li>",
+            dot(class, &word),
+            esc(&restore.source),
+            restore.backup,
+            error.unwrap_or_default(),
+            target = esc(&restore.target),
+        );
+    }
+    rows.push_str("</ul>");
+    out.push_str(&card("Geri yüklemeler", "", &rows));
+    out
+}
+
+fn problem_text(problem: &Problem) -> String {
+    let good = problem.last_good_at.as_deref().map_or_else(
+        || "sağlam yedek yok".to_owned(),
+        |at| format!("son sağlam yedek {} UTC", when(at)),
+    );
+    if problem.kind == "failed" {
+        format!("son yedek başarısız: {} ({good})", problem.error.as_deref().unwrap_or("?"))
+    } else {
+        format!("yedek gecikti ({good})")
+    }
+}
+
+/// For the verification page.
+pub fn findings(problems: &[Problem]) -> Vec<Finding> {
+    problems
+        .iter()
+        .map(|problem| Finding {
+            severity: Severity::High,
+            resource: format!("veritabanı {}", problem.workload),
+            link: format!("/workloads/{}?tab=backups", problem.workload),
+            text: problem_text(problem),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buttons_need_write_and_a_file_and_everything_is_escaped() {
+        let good = Backup {
+            id: 7,
+            status: "succeeded".into(),
+            engine: "postgres".into(),
+            bytes: Some(2048),
+            note: Some("<b>".into()),
+            ..Backup::default()
+        };
+        let removed = Backup { id: 6, removed_at: Some("x".into()), ..good.clone() };
+        let failed = Backup {
+            id: 5,
+            status: "failed".into(),
+            error: Some("<script>".into()),
+            ..Backup::default()
+        };
+        let restore = Restore {
+            id: 1,
+            source: "db".into(),
+            target: "db2".into(),
+            status: "succeeded".into(),
+            ..Restore::default()
+        };
+        let shown = Shown {
+            schedule: None,
+            backups: &[good, removed, failed],
+            restores: &[restore],
+            apps: &["shop".to_owned()],
+        };
+        let html = section("tok", Can { deploy: true, write: true }, "db", &shown);
+        for needle in ["/backups/run", "/backups/schedule", "/backups/7/restore", "/backups/move"] {
+            assert!(html.contains(needle), "{needle}");
+        }
+        assert!(!html.contains("/backups/6/restore") && !html.contains("/backups/5/restore"));
+        assert!(html.contains("2 KB") && html.contains("<option>shop</option>"));
+        assert!(!html.contains("<script>") && !html.contains("<b><"));
+        let read = section("tok", Can { deploy: true, write: false }, "db", &shown);
+        assert!(!read.contains("<form"));
+    }
+
+    #[test]
+    fn a_problem_names_the_error_and_the_last_good_backup() {
+        let failed = Problem {
+            workload: "db".into(),
+            kind: "failed",
+            error: Some("disk full".into()),
+            last_good_at: None,
+        };
+        let stale = Problem { kind: "stale", error: None, ..failed.clone() };
+        let found = findings(&[failed, stale]);
+        assert!(found[0].text.contains("disk full") && found[0].text.contains("sağlam yedek yok"));
+        assert!(found[1].text.contains("gecikti"));
+        assert_eq!(found[1].link, "/workloads/db?tab=backups");
+    }
+}

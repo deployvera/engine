@@ -47,7 +47,7 @@ async fn audit(admin: &Admin, me: &Signed, path: &str, status: u16) {
 }
 
 /// `ops::check` plus the audit row of a refusal.
-async fn gate(
+pub(super) async fn gate(
     admin: &Admin,
     me: &Signed,
     id: &str,
@@ -62,7 +62,7 @@ async fn gate(
 }
 
 /// Ends a handler: the audit row, then a redirect with a notice code or the failure page.
-async fn finish(
+pub(super) async fn finish(
     admin: &Admin,
     me: &Signed,
     id: &str,

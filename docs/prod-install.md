@@ -158,6 +158,12 @@ value as its `ENGINE_ADMIN_ACTION_TOKEN`. It must differ from the owner lookup t
 `DEPLOYVERA_OWNER_LOOKUP_URL` ending in `/owners`. Unset: no such controls
 ([admin-ui.md](admin-ui.md)).
 
+Backups of managed databases ([databases.md](databases.md#backups)) need a directory of their own:
+`install -d -m 0700 -o engine -g engine /var/backups/engine-databases`, then
+`ENGINE_DATABASE_BACKUP_DIR=/var/backups/engine-databases` here, a restart of `engine-controller`, and
+the directory added to the server's off-site job. Do not put it inside `/var/backups/engine`, which
+`engine-remove --delete-data` deletes. Not done on the server yet.
+
 While the admin UI is reachable over the VPN alone, the 2FA step can be left out:
 `DEPLOYVERA_ADMIN_NO_UNLOCK=true` here and `ENGINE_ADMIN_NO_UNLOCK_USER_ID=<admin user id>` at the API.
 Anyone with an admin token of the engine can then change customer applications; the API still
