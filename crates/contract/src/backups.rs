@@ -122,6 +122,7 @@ pub struct Restore {
 pub struct Problem {
     pub workload: String,
     /// `failed`: the last backup failed. `stale`: the last good one is older than two intervals.
+    /// `detached`: an interrupted restore left the database off its networks.
     pub kind: &'static str,
     pub error: Option<String>,
     pub last_good_at: Option<String>,
@@ -409,8 +410,8 @@ pub async fn unmark_removed(client: &Client, id: i64) -> Result<(), Error> {
     Ok(())
 }
 
-/// Enabled schedules of running workloads whose last backup failed, or whose last good one is
-/// older than two intervals.
+/// Databases cut off by an interrupted restore, then enabled schedules of running workloads whose
+/// last backup failed, or whose last good one is older than two intervals.
 pub async fn problems(client: &Client) -> Result<Vec<Problem>, Error> {
     let sql = format!(
         "SELECT w.id, s.cron, extract(epoch FROM now())::bigint / 60 AS now,
@@ -432,22 +433,29 @@ pub async fn problems(client: &Client) -> Result<Vec<Problem>, Error> {
          WHERE s.enabled AND w.replicas > 0 ORDER BY w.id",
         utc("good.finished_at")
     );
+    // First: a database an interrupted restore left cut off.
+    let stranded = "SELECT target_id, error FROM engine.database_restores
+         WHERE in_place AND status = 'running' AND error IS NOT NULL ORDER BY target_id";
+    let detached = client.query(stranded, &[]).await?;
+    let detached = detached.iter().map(|row| Problem {
+        workload: row.get(0),
+        kind: "detached",
+        error: row.get(1),
+        last_good_at: None,
+    });
     let rows = client.query(&sql, &[]).await?;
-    Ok(rows
-        .iter()
-        .filter_map(|row| {
-            let error: Option<String> = row.get("error");
-            let failed = row.get::<_, Option<&str>>("status") == Some("failed");
-            let stale =
-                is_stale(row.get("cron"), row.get("now"), row.get("changed"), row.get("good"));
-            (failed || stale).then(|| Problem {
-                workload: row.get("id"),
-                kind: if failed { "failed" } else { "stale" },
-                error,
-                last_good_at: row.get("good_at"),
-            })
+    let late = rows.iter().filter_map(|row| {
+        let error: Option<String> = row.get("error");
+        let failed = row.get::<_, Option<&str>>("status") == Some("failed");
+        let stale = is_stale(row.get("cron"), row.get("now"), row.get("changed"), row.get("good"));
+        (failed || stale).then(|| Problem {
+            workload: row.get("id"),
+            kind: if failed { "failed" } else { "stale" },
+            error,
+            last_good_at: row.get("good_at"),
         })
-        .collect())
+    });
+    Ok(detached.chain(late).collect())
 }
 
 /// Two ticks passed without a good backup. Everything in Unix time / 60; `since` is when the

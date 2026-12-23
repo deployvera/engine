@@ -266,7 +266,9 @@ pub fn find(input: &Input, can: Can, now: i64) -> Vec<Problem> {
     }
     for late in &input.backups {
         let id = &late.workload;
-        let text = if late.kind == "failed" {
+        let text = if late.kind == "detached" {
+            format!("{id}: geri yükleme yarıda kaldı, veritabanı ağa bağlanamıyor.")
+        } else if late.kind == "failed" {
             format!("{id}: son yedek alınamadı.")
         } else {
             format!("{id}: yedek gecikti.")

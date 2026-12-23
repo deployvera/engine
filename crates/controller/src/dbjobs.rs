@@ -13,15 +13,11 @@ use std::time::Duration;
 const TIMEOUT: Duration = Duration::from_secs(20);
 
 pub async fn run<R: Runtime>(ctx: &Ctx<'_, R>, job: Claimed) {
-    // Set once a command that changes the password was started: from then on the new one may be
-    // the server's, so it is kept unless the job succeeds.
-    let mut sent = false;
     let outcome = match job.kind {
         Kind::Stats => figures(ctx, &job).await.map(Some),
-        Kind::Rotate => rotate(ctx, &job, &mut sent).await.map(|()| None),
+        Kind::Rotate => rotate(ctx, &job).await.map(|()| None),
     };
-    let keep = sent && outcome.is_err();
-    if let Err(error) = contract::dbjobs::finish(ctx.client, job.id, outcome, keep).await {
+    if let Err(error) = contract::dbjobs::finish(ctx.client, job.id, outcome).await {
         eprintln!("cannot record database job {}: {error}", job.id);
     }
 }
@@ -168,11 +164,7 @@ fn rotate_command(engine: DatabaseEngine) -> Option<String> {
     }
 }
 
-async fn rotate<R: Runtime>(
-    ctx: &Ctx<'_, R>,
-    job: &Claimed,
-    sent: &mut bool,
-) -> Result<(), String> {
+async fn rotate<R: Runtime>(ctx: &Ctx<'_, R>, job: &Claimed) -> Result<(), String> {
     let new = job.secret.as_deref().ok_or("no password")?;
     // They go into SQL between quotes and are split at spaces.
     let plain = |p: &str| p.bytes().all(|b| b.is_ascii_alphanumeric());
@@ -190,7 +182,6 @@ async fn rotate<R: Runtime>(
         writeln!(input, "{line}").and_then(|()| input.rewind()).map_err(text)?;
         let input = Some(tokio::fs::File::from_std(input));
         let tag = format!("dbjob-{}", job.id);
-        *sent = true;
         let ran = ctx.runtime.pipe(&container, &command, &tag, TIMEOUT, input, None).await?;
         ended(ran).map_err(|error| format!("the password was not changed: {error}"))?;
     }

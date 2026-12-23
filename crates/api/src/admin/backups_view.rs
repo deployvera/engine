@@ -381,6 +381,10 @@ pub fn section(csrf: &str, can: Can, id: &str, shown: &Shown) -> String {
 }
 
 fn problem_text(problem: &Problem) -> String {
+    if problem.kind == "detached" {
+        let why = problem.error.as_deref().unwrap_or("?");
+        return format!("geri yükleme yarıda kaldı, motor yeniden deniyor: {why}");
+    }
     let good = problem.last_good_at.as_deref().map_or_else(
         || "sağlam yedek yok".to_owned(),
         |at| format!("son sağlam yedek {} UTC", when(at)),

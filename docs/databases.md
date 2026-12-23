@@ -135,8 +135,8 @@ and every action is audited.
   Postgres. The new value reaches the container on stdin and is in no process argument. Postgres runs
   `ALTER ROLE` with `log_statement = 'none'`; MySQL and MariaDB change `root@localhost` and
   `root@%`; MongoDB calls `changeUserPassword`; Redis and Valkey only need the restart. A job cut by
-  a controller restart runs again. When a command that changes the password was started and the job
-  did not succeed, the server may already have the new one: it stays encrypted on the failed job, and
+  a controller restart runs again. A failed job keeps the new password
+  encrypted, because the server may already have it (an earlier run of the job may have set it), and
   the next rotation also tries it to log in (MySQL, MariaDB, MongoDB). It is emptied when a rotation
   succeeds. Linked applications keep the old password until they are
   restarted, and the page lists them with a "Yeniden başlat" button. A database the platform manages
@@ -235,7 +235,8 @@ same engine and version, can go in.
    (the VPN one too) are closed, until the job is over. The engine's commands still run inside it.
 2. A backup of what is there now is made, with trigger `safety`. If that fails nothing is touched.
 3. **Postgres** loads into a second database, `engine_restore`, in the same server, with owners and
-   grants (an uploaded file without them). Only when the load ended and the tables are counted are the
+   grants (an uploaded file without them). The database's owner, its `ALTER DATABASE ... SET`
+   values and the grants on the database itself are carried over to it. Only when the load ended and the tables are counted are the
    two renamed, in one transaction, and the old one is dropped. The live database is not touched
    before that, so there is nothing to put back. The server needs room for both.
 4. **The others** are emptied (MySQL and MariaDB: `app`; MongoDB: every database but `admin`,
@@ -243,8 +244,11 @@ same engine and version, can go in.
    loaded, and the message names it.
 5. The database is stopped, joined to its networks and started again. Redis and Valkey restart once
    more in between, on the engine's own network only; their VPN port is open from that moment. A
-   restart of the controller in the middle also reconnects it, and the message names the safety
-   backup.
+   restart of the controller in the middle also reconnects it, drops the second database, and the
+   message names the safety backup. When it cannot be reconnected yet (the VPN address is missing,
+   no free subnet), the controller keeps running and tries again every minute; until it works the
+   restore stays `running` with the reason, and the database is listed with the backup problems
+   (kind `detached`).
 
 A load is stopped when the Docker root falls under `ENGINE_MIN_FREE_GB`. A plain SQL dump with a
 `\connect` line is refused.

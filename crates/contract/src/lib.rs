@@ -94,6 +94,8 @@ const LOCK_KEY: i64 = 0x656e_6769_6e65;
 pub async fn migrate(client: &mut Client) -> Result<i32, Error> {
     let transaction = client.transaction().await?;
     transaction.execute("SELECT pg_advisory_xact_lock($1)", &[&LOCK_KEY]).await?;
+    // A change that waits behind a long transaction would make every engine query wait behind it.
+    transaction.batch_execute("SET LOCAL lock_timeout = '5s'").await?;
     transaction
         .batch_execute(
             "CREATE SCHEMA IF NOT EXISTS engine;

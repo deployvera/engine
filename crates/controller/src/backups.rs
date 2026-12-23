@@ -816,6 +816,38 @@ fn drop_database(name: &str) -> String {
     format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")
 }
 
+/// What `pg_dump` leaves out without `-C`: the owner, `ALTER DATABASE ... SET` (also per role) and
+/// the grants on the database itself.
+pub fn carry_database_settings(live: &str, scratch: &str) -> String {
+    CARRY.replace("{live}", live).replace("{scratch}", scratch)
+}
+
+// The list settings are stored as SQL already (`pg_dump` treats them the same way).
+const CARRY: &str = r#"DO $$
+DECLARE live pg_database; r record;
+BEGIN
+  SELECT * INTO live FROM pg_database WHERE datname = '{live}';
+  EXECUTE format('ALTER DATABASE {scratch} OWNER TO %s', live.datdba::regrole);
+  FOR r IN SELECT s.setrole, split_part(c, '=', 1) AS name, substr(c, strpos(c, '=') + 1) AS value
+           FROM pg_db_role_setting s, unnest(s.setconfig) c WHERE s.setdatabase = live.oid LOOP
+    EXECUTE format('ALTER %s SET %I TO %s',
+      CASE WHEN r.setrole = 0 THEN 'DATABASE {scratch}'
+           ELSE format('ROLE %s IN DATABASE {scratch}', r.setrole::regrole) END,
+      r.name,
+      CASE WHEN lower(r.name) IN ('search_path', 'temp_tablespaces', 'session_preload_libraries',
+                                  'local_preload_libraries') AND r.value <> ''
+           THEN r.value ELSE quote_literal(r.value) END);
+  END LOOP;
+  IF live.datacl IS NOT NULL THEN
+    REVOKE ALL ON DATABASE {scratch} FROM PUBLIC;
+    FOR r IN SELECT * FROM aclexplode(live.datacl) LOOP
+      EXECUTE format('GRANT %s ON DATABASE {scratch} TO %s%s', r.privilege_type,
+        CASE WHEN r.grantee = 0 THEN 'PUBLIC' ELSE r.grantee::regrole::text END,
+        CASE WHEN r.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END);
+    END LOOP;
+  END IF;
+END $$;"#;
+
 /// Both renames in one transaction: there is never a moment without the live database.
 pub fn swap_databases(live: &str, scratch: &str, previous: &str) -> String {
     format!("ALTER DATABASE {live} RENAME TO {previous}; ALTER DATABASE {scratch} RENAME TO {live}")
@@ -1128,6 +1160,11 @@ async fn postgres_in_place<R: Runtime>(
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname IN \
              ('postgres', '{PG_SCRATCH}') AND pid <> pg_backend_pid()"
         );
+        let carry = format!(
+            "psql -XAtq -v ON_ERROR_STOP=1 -U postgres -d template1 <<'SQL'\n{}\nSQL",
+            carry_database_settings("postgres", PG_SCRATCH)
+        );
+        shell.run_long("carrying the database settings over", &carry).await?;
         let swap = swap_databases("postgres", PG_SCRATCH, PG_PREVIOUS);
         shell.run_long("swapping the databases", &on_server(&[end, swap])).await?;
         Ok(found)
@@ -1274,44 +1311,14 @@ pub async fn recover<R: Runtime>(ctx: &Ctx<'_, R>) -> Result<(), String> {
         ctx.runtime.remove_helper(&format!("engine-{}", backup_tag(id))).await;
         left.push((source.workload, backup_tag(id)));
     }
-    // Back on their networks before the row says the restore is over: if that fails, the start
-    // fails and it is tried again. A deleted database or a lost container has nothing to join.
-    for row in ctx
-        .client
-        .query(
-            "SELECT target_id FROM engine.database_restores WHERE in_place AND status = 'running'",
-            &[],
-        )
-        .await
-        .map_err(text)?
-    {
-        let id: &str = row.get(0);
-        match attach(ctx, id, true).await {
-            Ok((_, instance)) => {
-                ctx.runtime.resume(&Instance { running: false, ..instance }).await?;
-            }
-            Err(error) if error == "it was deleted" || error == "it has no container" => {}
-            Err(error) => return Err(format!("cannot put {id} back on its networks: {error}")),
-        }
-    }
-    let sql = "UPDATE engine.database_restores r SET status = 'failed', finished_at = now(),
-                   error = CASE
-                       WHEN NOT r.in_place THEN $1
-                       WHEN b.status IS DISTINCT FROM 'succeeded'
-                           THEN $1 || ': nothing was changed'
-                       WHEN b.spec -> 'database' ->> 'engine' = 'postgres'
-                           THEN $1 || ': the database holds either what it had or the whole \
-                                restored backup; what it had is also in backup ' || b.id
-                       ELSE $1 || ': the database may be half loaded; what was there is in \
-                           backup ' || b.id
-                   END
-               FROM engine.database_restores q
-               LEFT JOIN engine.database_backups b ON b.id = q.safety_backup
-               WHERE q.id = r.id AND r.status = 'running' RETURNING r.target_id, r.id";
+    let sql = "UPDATE engine.database_restores SET status = 'failed', finished_at = now(),
+                   error = $1 WHERE status = 'running' AND NOT in_place RETURNING target_id, id";
     for row in ctx.client.query(sql, &[&REASON]).await.map_err(text)? {
         ctx.runtime.remove_helper(&format!("engine-{}", restore_tag(row.get(1)))).await;
         left.push((row.get(0), restore_tag(row.get(1))));
     }
+    // One that cannot be reconnected yet stays for later: it must not stop the controller.
+    reattach(ctx, &HashSet::new()).await?;
     if left.is_empty() {
         return Ok(());
     }
@@ -1322,6 +1329,70 @@ pub async fn recover<R: Runtime>(ctx: &Ctx<'_, R>) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Ends the in-place restores nobody is working on (not in `busy`): the database goes back on its
+/// networks first. One that cannot yet stays `running` with the reason, is listed with the backup
+/// problems, and is tried again.
+pub async fn reattach<R: Runtime>(ctx: &Ctx<'_, R>, busy: &HashSet<String>) -> Result<(), String> {
+    let sql = "SELECT target_id, id FROM engine.database_restores
+               WHERE in_place AND status = 'running'";
+    for row in ctx.client.query(sql, &[]).await.map_err(text)? {
+        let (id, restore): (&str, i64) = (row.get(0), row.get(1));
+        if busy.contains(id) {
+            continue;
+        }
+        drop_leftovers(ctx, id).await;
+        let back = async {
+            match attach(ctx, id, true).await {
+                Ok((_, instance)) => {
+                    ctx.runtime.resume(&Instance { running: false, ..instance }).await.map(|_| ())
+                }
+                Err(error) if error == "it was deleted" || error == "it has no container" => Ok(()),
+                Err(error) => Err(error),
+            }
+        };
+        if let Err(error) = back.await {
+            eprintln!("cannot put {id} back on its networks, trying again later: {error}");
+            let sql = "UPDATE engine.database_restores SET error = $2 WHERE id = $1";
+            let note = format!("cannot put the database back on its networks: {error}");
+            ctx.client.execute(sql, &[&restore, &note]).await.map_err(text)?;
+            continue;
+        }
+        let sql = "UPDATE engine.database_restores r SET status = 'failed', finished_at = now(),
+                       error = CASE
+                           WHEN b.status IS DISTINCT FROM 'succeeded'
+                               THEN $2 || ': nothing was changed'
+                           WHEN b.spec -> 'database' ->> 'engine' = 'postgres'
+                               THEN $2 || ': the database holds either what it had or the whole \
+                                    restored backup; what it had is also in backup ' || b.id
+                           ELSE $2 || ': the database may be half loaded; what was there is in \
+                               backup ' || b.id
+                       END
+                   FROM engine.database_restores q
+                   LEFT JOIN engine.database_backups b ON b.id = q.safety_backup
+                   WHERE r.id = $1 AND q.id = r.id";
+        let reason = "interrupted by a controller restart";
+        ctx.client.execute(sql, &[&restore, &reason]).await.map_err(text)?;
+        ctx.runtime.remove_helper(&format!("engine-{}", restore_tag(restore))).await;
+    }
+    Ok(())
+}
+
+/// The second database an interrupted PostgreSQL restore left in the server. The live one is
+/// whichever is named `postgres`; the swap is one transaction.
+async fn drop_leftovers<R: Runtime>(ctx: &Ctx<'_, R>, id: &str) {
+    // Commands run in a container that is off its networks. A stopped one keeps them until the
+    // next restore, which drops them first.
+    let Ok((workload, instance)) = running(ctx, id, None).await else { return };
+    if workload.spec.database.is_none_or(|d| d.engine != DatabaseEngine::Postgres) {
+        return;
+    }
+    let command = on_server(&[drop_database(PG_SCRATCH), drop_database(PG_PREVIOUS)]);
+    let dropped = ctx.runtime.exec(&instance.id, &command, "leftovers", QUERY_TIMEOUT).await;
+    if let Err(error) = dropped.and_then(|ran| ended("removing the other database", ran)) {
+        eprintln!("{id}: {error}");
+    }
 }
 
 #[cfg(test)]

@@ -449,3 +449,29 @@ async fn version_fourteen_upgrades_to_the_coolify_inventory() {
     drop(client);
     admin.batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)")).await.unwrap();
 }
+
+/// Behind a long transaction the migration gives up, so that the engine's queries do not queue
+/// behind it.
+#[tokio::test]
+async fn a_migration_that_cannot_get_its_lock_gives_up() {
+    let Ok(url) = std::env::var("ENGINE_TEST_DATABASE_URL") else {
+        eprintln!("ENGINE_TEST_DATABASE_URL not set, skipped");
+        return;
+    };
+    let admin = contract::connect(&url).await.unwrap();
+    let name = format!("engine_lock_{}", std::process::id());
+    admin.batch_execute(&format!("CREATE DATABASE {name}")).await.unwrap();
+    let (server, _) = url.rsplit_once('/').unwrap();
+    let url = format!("{server}/{name}");
+    let holder = contract::connect(&url).await.unwrap();
+    let mut client = contract::connect(&url).await.unwrap();
+    contract::migrate(&mut client).await.unwrap();
+    holder.batch_execute("BEGIN; LOCK TABLE engine.schema_version").await.unwrap();
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        contract::migrate(&mut client).await.unwrap_err()
+    });
+    let error = waited.await.expect("it gives up");
+    assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE));
+    holder.batch_execute("ROLLBACK").await.unwrap();
+    contract::migrate(&mut client).await.unwrap();
+}

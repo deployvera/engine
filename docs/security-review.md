@@ -205,8 +205,8 @@ records request details of failed requests.
   address (not verified), so the database password protects it, plus the `DOCKER-USER` rule in
   [prod-install.md](prod-install.md#vpn-access-to-databases) (not run anywhere). Firewall the VPN
   interface to the operator's devices.
-- **Kept passwords:** a rotation that may have changed the server's password keeps the new one,
-  encrypted, on its failed job until a later rotation succeeds.
+- **Kept passwords:** a failed rotation keeps the new password, encrypted, on its job until a later
+  rotation succeeds.
 - **Uploaded dumps** are loaded by the database's superuser inside its container: a crafted SQL dump
   can run whatever that user can there, `COPY ... TO PROGRAM` included. Upload only trusted files.
   The container has the usual hardening and no other customer's network.

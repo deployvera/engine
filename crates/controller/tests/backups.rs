@@ -48,6 +48,7 @@ struct Fake {
     /// Network changes and starts, and the commands run between them.
     events: Mutex<Vec<String>>,
     password_exit: Mutex<i64>,
+    resume_fails: Mutex<bool>,
 }
 
 fn exec(exit: i64, output: &str) -> Result<Exec, String> {
@@ -74,6 +75,9 @@ impl Runtime for Fake {
         Ok(())
     }
     async fn resume(&self, instance: &Instance) -> Result<Instance, String> {
+        if *self.resume_fails.lock().unwrap() {
+            return Err("cannot assign requested address".into());
+        }
         self.events.lock().unwrap().push("start".into());
         Ok(Instance { running: true, ..instance.clone() })
     }
@@ -107,7 +111,11 @@ impl Runtime for Fake {
         _timeout: Duration,
     ) -> Result<Exec, String> {
         self.commands.lock().unwrap().push(command.to_owned());
-        if command.contains("-d template1") {
+        if command.contains("DO $$") {
+            self.events.lock().unwrap().push("carry".into());
+            return exec(0, "");
+        }
+        if command.contains("-d template1") && !command.contains("DO $$") {
             let step = if command.contains("RENAME TO") { "swap" } else { "beside" };
             self.events.lock().unwrap().push(step.into());
             return exec(0, "");
@@ -736,7 +744,7 @@ async fn an_in_place_restore_of_postgres_loads_beside_the_live_database_and_is_c
     // Off the networks before the safety backup, back on them after the swap.
     assert_eq!(
         events(),
-        ["cut_off", "dump", "beside", "swap", "beside", "halt", "join engine", "start"]
+        ["cut_off", "dump", "beside", "carry", "swap", "beside", "halt", "join engine", "start"]
     );
     let safety = safety_of(&bench, done.id).await;
     assert_eq!(bench.backup("db", safety).await.trigger, "safety");
@@ -810,8 +818,21 @@ async fn a_restart_during_an_in_place_restore_reconnects_and_names_the_safety_ba
         .await
         .unwrap();
     bench.fake.events.lock().unwrap().clear();
+    // The VPN address is missing: the controller still starts, and says so.
+    *bench.fake.resume_fails.lock().unwrap() = true;
     bench.with_ctx(async |ctx| jobs::recover(ctx).await).await.unwrap();
-    assert_eq!(*bench.fake.events.lock().unwrap(), ["halt", "join engine", "start"]);
+    let problems = backups::problems(&bench.client).await.unwrap();
+    assert_eq!((problems[0].workload.as_str(), problems[0].kind), ("db", "detached"));
+    *bench.fake.resume_fails.lock().unwrap() = false;
+    bench.fake.events.lock().unwrap().clear();
+    // Not while somebody works on it.
+    let busy = HashSet::from(["db".to_owned()]);
+    bench.with_ctx(async |ctx| jobs::reattach(ctx, &busy).await).await.unwrap();
+    assert!(bench.fake.events.lock().unwrap().is_empty());
+    bench.with_ctx(async |ctx| jobs::reattach(ctx, &HashSet::new()).await).await.unwrap();
+    // The second database goes first.
+    assert_eq!(*bench.fake.events.lock().unwrap(), ["beside", "halt", "join engine", "start"]);
+    assert!(backups::problems(&bench.client).await.unwrap().is_empty());
     let all = backups::restores(&bench.client, "db").await.unwrap();
     let error = all.into_iter().find(|r| r.id == asked.id).unwrap().error.unwrap();
     assert!(error.ends_with(&format!("also in backup {}", safety.id)), "{error}");
@@ -849,6 +870,25 @@ async fn a_password_of_unknown_fate_is_kept_and_tried_by_the_next_rotation() {
     *bench.fake.password_exit.lock().unwrap() = 0;
     assert_eq!(rotate("third3").await, "third3 first1 second2\n");
     assert_eq!(kept().await, 0, "known to be unused now");
+
+    // Requeued after a crash, and the database is not up yet: the password may be the server's.
+    *bench.fake.password_exit.lock().unwrap() = 0;
+    let kind = contract::dbjobs::Kind::Rotate;
+    contract::dbjobs::request(&bench.client, &db, kind, Some("fourth4")).await.unwrap().unwrap();
+    let jobs = contract::dbjobs::claim(&bench.client, &HashSet::new()).await.unwrap();
+    bench
+        .client
+        .execute("UPDATE engine.workloads SET current_release = NULL WHERE id = 'db'", &[])
+        .await
+        .unwrap();
+    bench
+        .with_ctx(async |ctx| {
+            for job in jobs {
+                controller::dbjobs::run(ctx, job).await;
+            }
+        })
+        .await;
+    assert_eq!(kept().await, 1);
 
     // A job whose password cannot be opened fails alone.
     bench
@@ -960,6 +1000,38 @@ async fn vpn_ports_are_stable_and_never_shared() {
     assert_eq!(contract::dbjobs::published_vpn(&bench.client, "one").await.unwrap(), None);
     contract::dbjobs::close_vpn(&bench.client, "two").await.unwrap();
     assert_eq!(open("two").await, Some(20000));
+}
+
+/// What a dump without `-C` leaves out, carried as the server stores it.
+#[tokio::test]
+async fn the_settings_and_grants_of_a_database_are_carried_over() {
+    let Some(bench) = bench("carry").await else { return };
+    let tag = std::process::id();
+    let [live, scratch, role] = ["live", "scratch", "role"].map(|n| format!("cs_{n}_{tag}"));
+    let run = async |sql: String| bench.client.batch_execute(&sql).await.unwrap();
+    for name in [&live, &scratch] {
+        run(format!("CREATE DATABASE {name}")).await;
+    }
+    run(format!("CREATE ROLE {role}")).await;
+    run(format!("ALTER DATABASE {live} SET search_path TO shop, \"$user\"")).await;
+    run(format!("ALTER DATABASE {live} SET application_name TO 'it''s=here'")).await;
+    run(format!("ALTER ROLE {role} IN DATABASE {live} SET work_mem TO '8MB'")).await;
+    run(format!("REVOKE CONNECT ON DATABASE {live} FROM PUBLIC")).await;
+    run(format!("GRANT CONNECT ON DATABASE {live} TO {role} WITH GRANT OPTION")).await;
+    run(jobs::carry_database_settings(&live, &scratch)).await;
+    let of = async |name: &str| {
+        let sql = "SELECT concat(array(SELECT a::text FROM unnest(d.datacl) a ORDER BY 1), (SELECT string_agg(concat(s.setrole, s.setconfig), \
+             ' ' ORDER BY s.setrole) FROM pg_db_role_setting s WHERE s.setdatabase = d.oid)) \
+             FROM pg_database d WHERE d.datname = $1";
+        bench.client.query_one(sql, &[&name]).await.unwrap().get::<_, String>(0)
+    };
+    let carried = of(&scratch).await;
+    assert_eq!(carried, of(&live).await);
+    assert!(carried.contains("work_mem=8MB"), "{carried}");
+    for name in [live, scratch] {
+        run(format!("DROP DATABASE {name}")).await;
+    }
+    run(format!("DROP ROLE {role}")).await;
 }
 
 /// The swap as the server runs it: both renames or neither.

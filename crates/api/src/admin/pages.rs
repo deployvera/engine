@@ -178,7 +178,9 @@ pub fn status(report: &Value) -> String {
         let rows: String = late
             .map(|problem| {
                 let id = esc(problem["workload"].as_str().unwrap_or(""));
-                let word = if problem["kind"] == "failed" {
+                let word = if problem["kind"] == "detached" {
+                    "Veritabanı ağdan kopuk"
+                } else if problem["kind"] == "failed" {
                     "Yedek başarısız"
                 } else {
                     "Yedek gecikti"

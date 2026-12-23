@@ -177,7 +177,7 @@ pub async fn claim(client: &Client, busy: &HashSet<String>) -> Result<Vec<Claime
         let secret = match stored.map(|s| secret::open(&workload, SECRET, &s)).transpose() {
             Ok(secret) => secret,
             Err(error) => {
-                finish(client, id, Err(error), true).await?;
+                finish(client, id, Err(error)).await?;
                 continue;
             }
         };
@@ -196,13 +196,12 @@ pub async fn claim(client: &Client, busy: &HashSet<String>) -> Result<Vec<Claime
     Ok(claimed)
 }
 
-/// `keep_secret`: the server may have taken the new password, so this may be its only copy. It is
-/// kept until a rotation of the database succeeds.
+/// A failed rotation keeps its password: an earlier run of the job may already have given it to the
+/// server, so it may be the only copy. It is emptied when a rotation of the database succeeds.
 pub async fn finish(
     client: &Client,
     id: i64,
     outcome: Result<Option<Stats>, String>,
-    keep_secret: bool,
 ) -> Result<(), Error> {
     let (status, result, error) = match outcome {
         Ok(stats) => ("succeeded", stats.and_then(|s| serde_json::to_value(s).ok()), None),
@@ -213,12 +212,13 @@ pub async fn finish(
         .execute(
             "WITH job AS (
                  UPDATE engine.database_jobs SET status = $2, result = $3, error = $4,
-                     secret = CASE WHEN $5 THEN secret END, finished_at = now()
+                     secret = CASE WHEN $2 = 'failed' AND kind = 'rotate' THEN secret END,
+                     finished_at = now()
                  WHERE id = $1 RETURNING workload_uid, kind)
              UPDATE engine.database_jobs o SET secret = NULL FROM job
-             WHERE $6 AND job.kind = 'rotate' AND o.kind = 'rotate'
+             WHERE $5 AND job.kind = 'rotate' AND o.kind = 'rotate'
                AND o.workload_uid = job.workload_uid AND o.id <> $1",
-            &[&id, &status, &result, &error, &keep_secret, &done],
+            &[&id, &status, &result, &error, &done],
         )
         .await?;
     Ok(())
