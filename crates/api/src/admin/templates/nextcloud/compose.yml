@@ -1,0 +1,43 @@
+services:
+  nextcloud:
+    image: nextcloud:35.0.4-apache
+    mem_limit: 1g
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: "db"
+      POSTGRES_DB: "nextcloud"
+      POSTGRES_USER: "nextcloud"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?}"
+      NEXTCLOUD_ADMIN_USER: "${ADMIN_USER:?}"
+      NEXTCLOUD_ADMIN_PASSWORD: "${ADMIN_PASSWORD:?}"
+      NEXTCLOUD_TRUSTED_DOMAINS: "${DOMAIN:?}"
+      OVERWRITEPROTOCOL: "https"
+      OVERWRITECLIURL: "${URL:?}"
+    volumes:
+      - html:/var/www/html
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "-H", "Host: ${DOMAIN:?}", "http://127.0.0.1/status.php"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 240s
+  db:
+    image: postgres:18.7-alpine
+    mem_limit: 512m
+    environment:
+      POSTGRES_USER: nextcloud
+      POSTGRES_DB: nextcloud
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    volumes:
+      - db-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "nextcloud", "-d", "nextcloud"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+volumes:
+  html:
+  db-data:

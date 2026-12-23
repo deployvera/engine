@@ -39,4 +39,6 @@ x509-cert = "0.2"
 
 [dev-dependencies]
 controller = { path = "../controller" }
+# Test only: the ready services' Compose files are read the way the policy sees them.
+serde_yaml_ng = "0.10"
 tempfile.workspace = true

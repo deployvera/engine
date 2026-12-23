@@ -52,9 +52,13 @@ impl Tab {
                 Tab::Traffic
             }
             (Some("git"), _) => Tab::Git,
-            (None, Some("service_created" | "service_saved" | "file_saved" | "file_removed")) => {
-                Tab::Service
-            }
+            (
+                None,
+                Some(
+                    "service_created" | "service_saved" | "template_installed" | "file_saved"
+                    | "file_removed",
+                ),
+            ) => Tab::Service,
             (
                 None,
                 Some(

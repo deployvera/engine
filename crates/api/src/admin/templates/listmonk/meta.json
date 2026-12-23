@@ -1,0 +1,40 @@
+{
+  "name": "Listmonk",
+  "category": "Web sitesi",
+  "summary": "Kendi e-posta listeni yönetip toplu bülten gönderir.",
+  "site": "https://listmonk.app",
+  "service": "listmonk",
+  "port": 9000,
+  "vars": [
+    {
+      "name": "POSTGRES_PASSWORD",
+      "kind": "generated"
+    },
+    {
+      "name": "ADMIN_USER",
+      "kind": "asked",
+      "label": "Yönetici kullanıcı adı",
+      "input": "text",
+      "min": 3
+    },
+    {
+      "name": "ADMIN_PASSWORD",
+      "kind": "asked",
+      "label": "Yönetici parolan",
+      "input": "password",
+      "min": 8
+    }
+  ],
+  "notes": [
+    "https://{domain} adresine yazdığın kullanıcı adı ve parolayla gir.",
+    "Ayarlardan site adresini https://{domain} yap, e-posta sunucunu ekle ve dosya klasörünü /listmonk/uploads olarak ayarla.",
+    "Yedekle: db-data ve uploads diskleri."
+  ],
+  "sources": [
+    "https://raw.githubusercontent.com/knadh/listmonk/v6.2.0/docker-compose.yml",
+    "https://raw.githubusercontent.com/knadh/listmonk/v6.2.0/cmd/install.go",
+    "https://raw.githubusercontent.com/knadh/listmonk/v6.2.0/cmd/handlers.go",
+    "https://hub.docker.com/r/listmonk/listmonk/tags?name=v6.2.0"
+  ],
+  "checked": "2026-12-23"
+}

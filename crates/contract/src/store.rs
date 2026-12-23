@@ -174,8 +174,11 @@ pub async fn create_workload_with_env(
     new: &NewWorkload,
     env: &[(String, String)],
 ) -> Result<Workload, Error> {
-    let (keys, values): (Vec<&str>, Vec<&str>) =
-        env.iter().map(|(key, value)| (key.as_str(), value.as_str())).unzip();
+    let keys: Vec<&str> = env.iter().map(|(key, _)| key.as_str()).collect();
+    let values = env
+        .iter()
+        .map(|(key, value)| secret::seal(&new.id, key, value).map_err(Error::Data))
+        .collect::<Result<Vec<_>, _>>()?;
     let spec = to_json(&new.spec)?;
     let source = new.source.as_ref().map(to_json).transpose()?;
     let sql = format!(

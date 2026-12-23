@@ -140,10 +140,10 @@ async fn a_stored_compose_text_and_its_files_belong_to_the_admin() {
     assert!(page.contains("/app/a.yml") && !page.contains("files/save"));
 
     let cookie = login(TOKEN.into()).await;
-    let path = "/workloads/new/service?template=glitchtip".to_owned();
+    let path = "/workloads/new/service?template=glitchtip&metin=1".to_owned();
     let (status, page) = get(path, cookie.clone()).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(page.contains("glitchtip/glitchtip:6"));
+    assert!(page.contains("glitchtip/glitchtip:7.0.3"));
     let csrf = csrf_of(&page);
     let ui = format!("ui-{n}");
     let host = format!("{ui}.example.com");

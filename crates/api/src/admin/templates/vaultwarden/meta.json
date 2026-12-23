@@ -1,0 +1,41 @@
+{
+  "name": "Vaultwarden",
+  "category": "Güvenlik",
+  "summary": "Ekibin parolalarını saklar; Bitwarden uygulamalarıyla kullanılır.",
+  "site": "https://github.com/dani-garcia/vaultwarden",
+  "service": "vaultwarden",
+  "port": 80,
+  "vars": [
+    {
+      "name": "ADMIN_TOKEN",
+      "kind": "asked",
+      "label": "Yönetim sayfası parolası",
+      "input": "password",
+      "min": 16
+    },
+    {
+      "name": "URL",
+      "kind": "fixed",
+      "value": "https://{domain}"
+    },
+    {
+      "name": "SIGNUPS_ALLOWED",
+      "kind": "fixed",
+      "value": "false"
+    }
+  ],
+  "notes": [
+    "Herkese açık kayıt kapalı. https://{domain}/admin adresine yazdığın yönetim parolasıyla gir ve kendi e-postanı davet et.",
+    "Sonra https://{domain}/#/signup adresinde o e-postayla hesabını oluştur. E-posta ayarlanmadığı için davet postası gelmez.",
+    "Yedekle: data diski. Bütün parolalar oradadır."
+  ],
+  "sources": [
+    "https://raw.githubusercontent.com/dani-garcia/vaultwarden/1.38.0/README.md",
+    "https://raw.githubusercontent.com/dani-garcia/vaultwarden/1.38.0/.env.template",
+    "https://raw.githubusercontent.com/dani-garcia/vaultwarden/1.38.0/docker/healthcheck.sh",
+    "https://github.com/dani-garcia/vaultwarden/wiki/Disable-registration-of-new-users",
+    "https://github.com/dani-garcia/vaultwarden/wiki/Enabling-admin-page",
+    "https://hub.docker.com/r/vaultwarden/server/tags?name=1.38.0"
+  ],
+  "checked": "2026-12-23"
+}

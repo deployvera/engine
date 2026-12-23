@@ -695,12 +695,28 @@ a reload does not repeat it.
 - **Shared variables:** server-wide sets, attached per workload on its "Ortam değişkenleri" tab
   (engine workloads belong to no project). Applied at the next deploy or restart.
 
-## Yeni servis and the Servis tab (contract 25)
+## Hazır servisler, Yeni servis and the Servis tab (contract 25)
 
-`/workloads/new/service`, linked from Projeler, makes a Compose workload from a text instead of a
-repository; it needs the `admin` scope. The form has a name, the text, the addresses (one
-`service:port host host` per line) and the variables (`NAME=value` per line). Two ready texts fill it
-in: GlitchTip and Uptime Kuma. Saving does not deploy: add the files, then press Yayınla.
+`/workloads/new/service`, linked from Projeler, is the gallery of ready services; it needs the
+`admin` scope. Cards (name, one sentence, memory, the project's site, a licence note where the
+licence restricts offering it to customers) can be searched (`q`) and narrowed to a category
+(`kat`). "Kur" (`?template=id`) asks for a name, a domain and only what a person must choose, such
+as an admin e-mail and password. "Kur ve yayınla" (`POST /workloads/new/service/{template}`) makes a
+stored-text Compose workload with its variables in one statement and queues a deploy. Generated
+secrets are 64 random hex digits and are never shown. A template with any secret is refused while
+`ENGINE_SECRET_KEY_FILE` is not set. The installed text starts with `# hazır servis: <id>`; while it
+does, the Servis tab shows the "Kurulumdan sonra" notes (first login, what to back up). Compose
+volumes are **not** covered by the engine's backups.
+
+A template is a folder of `crates/api/src/admin/templates/`: `compose.yml` (named volumes only,
+exact image tags, `mem_limit` and a health check on every service) and `meta.json` (card, routed
+service and port, variables as `generated`, `asked` or `fixed`, notes, source URLs and the date they
+were read). A new folder is also added to the list in `admin/gallery.rs`; its unit test runs every
+template through the compose policy. Changing a template does not touch installed services.
+
+The raw form (`?template=bos`, or `?template=id&metin=1` pre-filled from a template) has a name, the
+text, the addresses (one `service:port host host` per line) and the variables (`NAME=value` per
+line). Saving it does not deploy: add the files, then press Yayınla.
 
 Such a workload has a "Servis" tab with the text, the addresses and the files. Everyone who can sign
 in reads the text and the names and sizes of the files; changes need `admin`. Changing the addresses

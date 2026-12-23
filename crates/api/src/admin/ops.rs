@@ -122,6 +122,9 @@ pub fn notice(code: &str) -> Option<&'static str> {
             "Bağlantı kaldırıldı. Değişken, bir sonraki yayında veya yeniden başlatmada kalkar."
         }
         "service_created" => "Servis oluşturuldu. Dosya gerekiyorsa ekle, sonra yayınla.",
+        "template_installed" => {
+            "Servis kuruldu ve yayın sıraya alındı. Aşağıdaki \"Kurulumdan sonra\" notlarını oku."
+        }
         "service_saved" | "file_saved" => "Kaydedildi. Bir sonraki yayında geçerli olur.",
         "file_removed" => "Dosya silindi. Bir sonraki yayında geçerli olur.",
         "edited" => "Kaydedildi. Bir sonraki yayında veya yeniden başlatmada geçerli olur.",

@@ -1,0 +1,29 @@
+{
+  "name": "Metabase",
+  "category": "Veri ve analiz",
+  "summary": "Veritabanındaki verilerden kod yazmadan grafik ve rapor çıkarır.",
+  "site": "https://www.metabase.com",
+  "service": "metabase",
+  "port": 3000,
+  "vars": [
+    {
+      "name": "POSTGRES_PASSWORD",
+      "kind": "generated"
+    },
+    {
+      "name": "URL",
+      "kind": "fixed",
+      "value": "https://{domain}"
+    }
+  ],
+  "notes": [
+    "İlk açılış birkaç dakika sürebilir. Hemen https://{domain} adresinde kurulumu tamamla: ilk tamamlayan kişi yönetici olur.",
+    "Yedekle: db-data diski."
+  ],
+  "sources": [
+    "https://raw.githubusercontent.com/metabase/metabase/v0.66.3/docs/installation-and-operation/running-metabase-on-docker.md",
+    "https://raw.githubusercontent.com/metabase/metabase/v0.66.3/Dockerfile",
+    "https://hub.docker.com/r/metabase/metabase/tags?name=v0.66.3"
+  ],
+  "checked": "2026-12-23"
+}

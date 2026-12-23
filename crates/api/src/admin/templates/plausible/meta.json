@@ -1,0 +1,39 @@
+{
+  "name": "Plausible",
+  "category": "Veri ve analiz",
+  "summary": "Çerez kullanmayan, gizliliğe saygılı site istatistikleri.",
+  "site": "https://plausible.io",
+  "service": "plausible",
+  "port": 8000,
+  "vars": [
+    {
+      "name": "POSTGRES_PASSWORD",
+      "kind": "generated"
+    },
+    {
+      "name": "SECRET_KEY_BASE",
+      "kind": "generated"
+    },
+    {
+      "name": "URL",
+      "kind": "fixed",
+      "value": "https://{domain}"
+    },
+    {
+      "name": "DISABLE_REGISTRATION",
+      "kind": "fixed",
+      "value": "invite_only"
+    }
+  ],
+  "notes": [
+    "Hemen https://{domain} adresini aç ve ilk hesabı oluştur. İlk hesabı kim açarsa sistem onundur; sonrası yalnız davetle.",
+    "Yedekle: db-data, event-data ve data diskleri."
+  ],
+  "sources": [
+    "https://raw.githubusercontent.com/plausible/community-edition/v3.2.2/compose.yml",
+    "https://github.com/plausible/community-edition/wiki/Configuration",
+    "https://github.com/plausible/community-edition/pkgs/container/community-edition",
+    "https://hub.docker.com/r/clickhouse/clickhouse-server/tags?name=24.12-alpine"
+  ],
+  "checked": "2026-12-23"
+}

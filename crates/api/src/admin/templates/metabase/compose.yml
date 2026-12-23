@@ -1,0 +1,38 @@
+services:
+  metabase:
+    image: metabase/metabase:v0.66.3
+    mem_limit: 2g
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      MB_DB_TYPE: "postgres"
+      MB_DB_HOST: "db"
+      MB_DB_PORT: "5432"
+      MB_DB_DBNAME: "metabase"
+      MB_DB_USER: "metabase"
+      MB_DB_PASS: "${POSTGRES_PASSWORD:?}"
+      MB_SITE_URL: "${URL:?}"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 200s
+  db:
+    image: postgres:16.16-alpine
+    mem_limit: 512m
+    environment:
+      POSTGRES_USER: metabase
+      POSTGRES_DB: metabase
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "metabase", "-d", "metabase"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+volumes:
+  db-data:

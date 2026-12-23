@@ -472,10 +472,22 @@ fn check_shadow_source(source: Option<&Source>) -> Result<(), ApiError> {
 }
 
 pub async fn create(
+    state: State<AppState>,
+    actor: Extension<Actor>,
+    runtime: Option<Extension<RuntimeOnly>>,
+    body: Json<CreateBody>,
+) -> Result<(StatusCode, Json<Workload>), ApiError> {
+    create_with_env(state, actor, runtime, body, Vec::new()).await
+}
+
+/// [`create`] with runtime variables the engine made itself (a ready service), stored in the same
+/// statement: a crash never leaves the workload without them.
+pub(crate) async fn create_with_env(
     State(app): State<AppState>,
     Extension(actor): Extension<Actor>,
     runtime: Option<Extension<RuntimeOnly>>,
     Json(mut body): Json<CreateBody>,
+    extra: Vec<(String, String)>,
 ) -> Result<(StatusCode, Json<Workload>), ApiError> {
     if runtime.is_some() && !body.id.starts_with(RUNTIME_PREFIX) {
         return Err(ApiError::forbidden_because(
@@ -506,7 +518,8 @@ pub async fn create(
     check_commands(&body.spec, body.source.as_ref())?;
     let hosts = check_hosts(body.hosts)?;
     check_database(&body.spec, &mut body.source, &hosts, &mut body.port)?;
-    let env = database_env(&body.spec, body.password)?;
+    let mut env = database_env(&body.spec, body.password)?;
+    env.extend(extra);
     check_compose(&mut body.spec, body.source.as_ref(), &hosts, body.port)?;
     check_noindex_hosts(&body.spec, &hosts)?;
     check_redirects(&body.spec, &hosts)?;
