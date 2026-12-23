@@ -54,8 +54,8 @@ impl Tab {
             (
                 None,
                 Some(
-                    "env_set" | "env_removed" | "env_bulk" | "database_linked"
-                    | "database_unlinked",
+                    "env_set" | "env_removed" | "env_bulk" | "env_locked" | "unchanged"
+                    | "database_linked" | "database_unlinked",
                 ),
             ) => Tab::Environment,
             (None, Some("deploy" | "restart" | "rollback")) => Tab::Deployments,
@@ -236,7 +236,13 @@ fn general(can: Can, w: &Workload) -> String {
     } else {
         String::new()
     };
-    let mut out = card("Özet", "", &format!("{edit}{}", facts(&rows)));
+    let report = format!(
+        "<div class=\"acts\"><a class=\"btn\" href=\"/workloads/{}/report.txt\">Rapor indir</a></div>\
+         <p class=\"hint\">Durum, son hata ve son kayıt satırları tek dosyada; destek kişisine \
+         veya yapay zekâya yapıştır. Gizli değerler maskelenir, göndermeden önce bir göz at.</p>",
+        esc(&w.id)
+    );
+    let mut out = card("Özet", "", &format!("{edit}{}{report}", facts(&rows)));
     let none = || "Sınır yok".to_owned();
     let mut limits = vec![
         ("Bellek", spec.limits.memory_mb.map_or_else(none, |mb| format!("{mb} MB"))),
@@ -251,12 +257,18 @@ fn general(can: Can, w: &Workload) -> String {
     }
     out.push_str(&card("Kaynak sınırları", "", &facts(&limits)));
     let more = facts(&[
-        ("İmaj", mono(&w.image)),
-        ("Sürüm sayacı", format!("{} (uygulanan {})", w.generation, w.observed_generation)),
-        ("Kapanış bekleme süresi", format!("{} saniye", spec.drain_seconds)),
-        ("Salt okunur dosya sistemi", (if spec.read_only { "Evet" } else { "Hayır" }).to_owned()),
-        ("Ziyaretçi IP modu", esc(&format!("{:?}", spec.client_ip_mode).to_lowercase())),
-        ("Kullanıcı", spec.user.as_deref().map_or_else(|| "Varsayılan".to_owned(), esc)),
+        ("Çalışan paket (imaj)", mono(&w.image)),
+        ("Ayar sürümü", format!("{} (sunucuya uygulanan {})", w.generation, w.observed_generation)),
+        ("Eski kopya kapanmadan beklenen süre", format!("{} saniye", spec.drain_seconds)),
+        ("Dosyalar salt okunur", (if spec.read_only { "Evet" } else { "Hayır" }).to_owned()),
+        (
+            "Ziyaretçi IP adresi nereden okunur",
+            esc(&format!("{:?}", spec.client_ip_mode).to_lowercase()),
+        ),
+        (
+            "Çalıştıran sistem kullanıcısı",
+            spec.user.as_deref().map_or_else(|| "Varsayılan".to_owned(), esc),
+        ),
     ]);
     let _ = write!(
         out,
@@ -314,6 +326,8 @@ fn env_form(csrf: &str, id: &str, known: Option<(&str, EnvScope)>) -> String {
         "{name}<label>Yeni değer (en çok 3,5 KB)<textarea class=\"secret\" name=\"value\" rows=\"3\" \
          required autocomplete=\"off\" spellcheck=\"false\"></textarea></label>\
          <label>Ne zaman kullanılsın<select name=\"scope\">{options}</select></label>\
+         <label class=\"tick\"><input type=\"checkbox\" name=\"lock\"> Kilitle: değer bir daha \
+         gösterilmez (geri alınamaz)</label>\
          <button class=\"primary\">Kaydet</button>"
     );
     form(csrf, &format!("/workloads/{}/env/set", esc(id)), &inner)
@@ -323,14 +337,29 @@ fn bulk_form(csrf: &str, id: &str) -> String {
     let inner = "<label>.env metni (en çok 64 KB)<textarea class=\"secret\" name=\"value\" rows=\"10\" \
          required autocomplete=\"off\" spellcheck=\"false\"></textarea></label>\
          <button class=\"primary\">Kaydet</button>";
+    let inner = format!("{inner}{}", super::envedit::preview_controls(id));
     format!(
         "<p>Her satır AD=değer. Yazılan adlar eklenir veya değişir, diğerleri kalır. Tırnaksız \
          değerde boşluktan sonra gelen # yorum sayılır.</p>{}",
-        form(csrf, &format!("/workloads/{}/env/bulk", esc(id)), inner)
+        form(csrf, &format!("/workloads/{}/env/bulk", esc(id)), &inner)
     )
 }
 
-fn environment(csrf: &str, can: Can, w: &Workload, env: &[(String, EnvScope)]) -> String {
+/// What the environment tab needs to know beyond the names.
+#[derive(Clone, Copy, Default)]
+pub struct EnvExtra<'a> {
+    pub locked: &'a [String],
+    /// The session may open the values (admin, and the variables are the operator's to change).
+    pub reveal: bool,
+}
+
+fn environment(
+    csrf: &str,
+    can: Can,
+    w: &Workload,
+    env: &[(String, EnvScope)],
+    extra: EnvExtra,
+) -> String {
     let editable = can.write && !ops::is_automation(&w.id);
     let mut out = String::new();
     if editable {
@@ -346,13 +375,26 @@ fn environment(csrf: &str, can: Can, w: &Workload, env: &[(String, EnvScope)]) -
         );
         let paste =
             dialog("env-bulk", "", "Toplu yapıştır", "Toplu yapıştır", &bulk_form(csrf, &w.id));
-        let _ = write!(out, "<div class=\"acts\">{add}{paste}</div>");
+        let show = if extra.reveal {
+            form(
+                csrf,
+                &format!("/workloads/{}/env/reveal", esc(&w.id)),
+                "<button>Değerleri göster ve düzenle</button>",
+            )
+        } else {
+            String::new()
+        };
+        let _ = write!(out, "<div class=\"acts\">{add}{paste}{show}</div>");
     }
     if env.is_empty() {
         out.push_str(&empty("Bu uygulamada ortam değişkeni yok."));
     } else {
-        out.push_str("<ul class=\"rows\">");
+        out.push_str(
+            "<input type=\"search\" data-filter=\"#env-rows\" placeholder=\"Ad ara\" \
+             aria-label=\"Değişken adı ara\" hidden><ul class=\"rows\" id=\"env-rows\">",
+        );
         for (index, (key, scope)) in env.iter().enumerate() {
+            let locked = extra.locked.contains(key);
             let mut buttons = String::new();
             if editable {
                 buttons.push_str(&dialog(
@@ -377,11 +419,21 @@ fn environment(csrf: &str, can: Can, w: &Workload, env: &[(String, EnvScope)]) -
                     &format!("{key} silinsin mi?"),
                     &form(csrf, &format!("/workloads/{}/env/remove", esc(&w.id)), &remove),
                 ));
+                if !locked && w.spec.database.is_none() {
+                    buttons.push_str(&dialog(
+                        &format!("env-lock-{index}"),
+                        "quiet",
+                        "Kilitle",
+                        &format!("{key} kilitlensin mi?"),
+                        &super::envedit::lock_form(csrf, &w.id, key),
+                    ));
+                }
             }
             let _ = write!(
                 out,
-                "<li><span class=\"mono grow\">{}</span><span class=\"tag\">{}</span>{buttons}</li>",
+                "<li><span class=\"mono grow\">{}</span>{}<span class=\"tag\">{}</span>{buttons}</li>",
                 esc(key),
+                if locked { "<span class=\"tag\">kilitli</span>" } else { "" },
                 scope_word(*scope)
             );
         }
@@ -389,7 +441,7 @@ fn environment(csrf: &str, can: Can, w: &Workload, env: &[(String, EnvScope)]) -
     }
     card(
         "Ortam değişkenleri",
-        "Değerler güvenlik için hiçbir zaman gösterilmez. Değişiklik bir sonraki yayında veya yeniden başlatmada geçerli olur.",
+        "Değerler gizlidir. Yönetici açıp bakabilir (işlem geçmişine yazılır); kilitli olanlar hiç gösterilmez. Değişiklik bir sonraki yayında veya yeniden başlatmada geçerli olur.",
         &out,
     )
 }
@@ -579,9 +631,18 @@ pub fn workload_page(
     tab: Tab,
     notes: &publish::Notes,
     now: i64,
+    extra: EnvExtra,
 ) -> String {
     let content = match tab {
-        Tab::Environment => environment(csrf, can, w, env) + section,
+        Tab::Environment => {
+            let pending = if notes.changed.is_empty() {
+                ""
+            } else {
+                "<p class=\"hint\"><a href=\"#unpublished\">Yayınlanmamış değişiklik var: \
+                 yukarıdan yayınla.</a></p>"
+            };
+            format!("{pending}{}{section}", environment(csrf, can, w, env, extra))
+        }
         Tab::Danger => danger(csrf, can, w),
         Tab::Deployments => deployments(csrf, can, w, releases, commits, now),
         Tab::Tasks | Tab::Backups | Tab::Service | Tab::Git | Tab::Traffic => section.to_owned(),
@@ -638,7 +699,19 @@ mod tests {
     fn draw(can: Can, id: &str, env: &[(String, EnvScope)], tab: Tab) -> String {
         let w = workload(id);
         let notes = publish::Notes::default();
-        workload_page("tok", can, &w, env, &[], &HashMap::new(), "", tab, &notes, 0)
+        workload_page(
+            "tok",
+            can,
+            &w,
+            env,
+            &[],
+            &HashMap::new(),
+            "",
+            tab,
+            &notes,
+            0,
+            EnvExtra::default(),
+        )
     }
 
     const ALL: Can = Can { deploy: true, write: true };
@@ -669,7 +742,19 @@ mod tests {
         let slice = "deployvera-dv0123456789abcdef0123456789abcdef.slice";
         let page = |app: &Workload| {
             let notes = publish::Notes::default();
-            workload_page("tok", ALL, app, &[], &[], &HashMap::new(), "", Tab::General, &notes, 0)
+            workload_page(
+                "tok",
+                ALL,
+                app,
+                &[],
+                &[],
+                &HashMap::new(),
+                "",
+                Tab::General,
+                &notes,
+                0,
+                EnvExtra::default(),
+            )
         };
         assert!(!page(&app).contains("Ortak kaynak havuzu"));
         app.spec.cgroup_parent = Some(slice.into());

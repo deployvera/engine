@@ -311,7 +311,7 @@ pub fn workloads_page(
          <select name=\"kind\">{}{}{}{}{}</select><select name=\"status\">{}{}{}{}</select>\
          <input name=\"q\" value=\"{}\" maxlength=\"80\" placeholder=\"ad, alan adı, etiket, müşteri veya e-posta ara\">\
          <input type=\"hidden\" name=\"sort\" value=\"{}\"><input type=\"hidden\" name=\"dir\" value=\"{}\">\
-         <button>Süz</button> <a class=\"btn\" href=\"/access\">Erişim</a></form>",
+         <button>Süz</button> <a class=\"btn\" href=\"/access\">Ziyaretçiler</a></form>",
         option("", "tüm türler", &filter.kind),
         option("engine", "motor", &filter.kind),
         option("app", "uygulama", &filter.kind),

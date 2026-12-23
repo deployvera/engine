@@ -320,7 +320,17 @@ fn push(csrf: &str, can: Can, id: &str, branch: Option<&str>, view: &View) -> St
                 post("rotate", "<button class=\"danger\">Yenile ve göster</button>")
             ),
         );
-        let off = post("push-off", "<button class=\"quiet\">Otomatik yayını kapat</button>");
+        let off = dialog(
+            "push-off",
+            "quiet",
+            "Otomatik yayını kapat",
+            "Otomatik yayın kapatılsın mı?",
+            &format!(
+                "<p>Depoya gönderdiğin kod artık kendiliğinden yayınlanmaz. Yeniden açarsan depoya \
+                 yeni adresi ve anahtarı girmen gerekir.</p>{}",
+                post("push-off", "<button class=\"danger\">Kapat</button>")
+            ),
+        );
         let _ = write!(
             out,
             "{}<div class=\"acts d5git-test\">{rotate}{off}</div>",

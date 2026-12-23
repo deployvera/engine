@@ -187,7 +187,7 @@ pub async fn verify_page(
         if matches!(found, super::coolify::Fetched::Loading) {
             body.push_str(RELOAD_WHILE_LOADING);
         }
-        return Ok(page(&me, "verify", "Doğrulama", &body));
+        return Ok(page(&me, "verify", "Taşıma kontrolü", &body));
     };
     let (snapshot, age) = current(&admin).await?;
     if age.is_none_or(|secs| secs > store::STALE_SECS) {
@@ -217,7 +217,7 @@ pub async fn verify_page(
     let owners = (resolved.status == Lookup::Ok).then_some(&resolved.owners);
     let input = super::verify::Inputs { data: &data, snapshot: &snapshot, owners, now };
     findings.extend(super::verify::findings(&input));
-    Ok(page(&me, "verify", "Doğrulama", &super::verify::page(&findings, &notes)))
+    Ok(page(&me, "verify", "Taşıma kontrolü", &super::verify::page(&findings, &notes)))
 }
 
 pub async fn server_page(

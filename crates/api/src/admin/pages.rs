@@ -90,9 +90,9 @@ pub fn layout(title: &str, viewer: Option<Viewer>, body: &str) -> String {
         "{head}<body><div class=\"shell\"><aside class=\"side\"><a class=\"brand\" href=\"/suan\">\
          <span class=\"logo\"></span>DeployVera motoru</a>{}</aside><div class=\"col\"><header class=\"top\">\
          <form method=\"get\" action=\"/search\" class=\"gsearch\"><input name=\"q\" type=\"search\" maxlength=\"80\" placeholder=\"Müşteri, alan adı veya uygulama ara\" aria-label=\"Her yerde ara\"></form>\
-         <div id=\"now\" class=\"now\" hidden></div>\
+         <button type=\"button\" id=\"pal-open\" title=\"Ctrl+K veya Cmd+K\" hidden>Ara</button><div id=\"now\" class=\"now\" hidden></div>\
          <span class=\"who\">{}</span><form method=\"post\" action=\"/logout\">{}\
-         <button class=\"quiet\">{} Çıkış</button></form></header><main>{heading}{body}</main></div></div><script src=\"/static/now.js\" defer></script></body></html>",
+         <button class=\"quiet\">{} Çıkış</button></form></header><main>{heading}{body}</main></div></div><script src=\"/static/now.js\" defer></script><script src=\"/static/kolay.js\" defer></script></body></html>",
         ui::nav(viewer.active),
         esc(viewer.name),
         csrf_field(viewer.csrf),
@@ -246,6 +246,53 @@ pub fn without_userinfo(url: &str) -> String {
         None => authority,
     };
     format!("{scheme}://{host}{tail}")
+}
+
+/// Which input a refusal is about, told by the words of its message. Order matters: the first
+/// match wins. An unknown message is shown above the form.
+fn field_of(why: &str) -> Option<&'static str> {
+    const WORDS: [(&str, &str); 33] = [
+        ("onay eksik", "confirm"),
+        ("küme adı", "name"),
+        ("kanal adı", "confirm"),
+        ("bu adda", "name"),
+        ("task name", "name"),
+        ("ad 1-40", "name"),
+        ("kapsam", "scope"),
+        ("variable name", "key"),
+        ("build variable", "key"),
+        ("values may be", "value"),
+        ("satır", "value"),
+        ("cron", "cron"),
+        ("schedule", "cron"),
+        ("timeout", "timeout"),
+        ("command", "command"),
+        ("e-posta", "target"),
+        ("webhook", "target"),
+        ("Telegram", "extra"),
+        ("imza", "extra"),
+        ("sohbet", "extra"),
+        ("bot anahtar", "target"),
+        ("adres", "target"),
+        ("Parola", "auth_password"),
+        ("alan adı", "hosts"),
+        ("host", "hosts"),
+        ("port", "port"),
+        ("memory", "memory_mb"),
+        ("cpu", "cpus"),
+        ("replica", "replicas"),
+        ("health", "health_path"),
+        ("imaj", "image"),
+        ("image", "image"),
+        ("git", "url"),
+    ];
+    WORDS.iter().find(|(word, _)| why.contains(word)).map(|(_, field)| *field)
+}
+
+/// The refusal of a form: `kolay.js` puts it next to the input named by `data-field`.
+pub fn alert(why: &str) -> String {
+    let field = field_of(why).map_or_else(String::new, |f| format!(" data-field=\"{f}\""));
+    format!("<p class=\"bad\" role=\"alert\"{field}>{}</p>", esc(why))
 }
 
 pub fn source_line(source: Option<&Source>) -> String {

@@ -4,6 +4,7 @@
 use super::ops;
 use super::ops_view::{Can, confirm_input, form, release_look};
 use super::pages::esc;
+use super::publish::follow_while;
 use super::ui::{card, dialog, dot, empty, icon};
 use contract::tasks::{Run, Task};
 use std::fmt::Write;
@@ -76,6 +77,8 @@ pub fn section(csrf: &str, can: Can, id: &str, tasks: &[Task], runs: &[Run]) -> 
     }
     let mut out = card("Zamanlanmış görevler", "", &list);
     if runs.is_empty() {
+        // Kept empty, so that the first run has a place to appear in.
+        out.push_str("<div data-follow=\"runs\"></div>");
         return out;
     }
     let mut last = String::from("<ul class=\"rows\">");
@@ -103,7 +106,9 @@ pub fn section(csrf: &str, can: Can, id: &str, tasks: &[Task], runs: &[Run]) -> 
         );
     }
     last.push_str("</ul>");
-    out.push_str(&card("Son çalışmalar", "", &last));
+    let runs_card = card("Son çalışmalar", "", &last);
+    let busy = runs.iter().any(|r| matches!(r.status.as_str(), "queued" | "running"));
+    let _ = write!(out, "<div data-follow=\"runs\">{runs_card}</div>{}", follow_while(busy));
     out
 }
 

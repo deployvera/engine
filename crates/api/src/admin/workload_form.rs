@@ -654,7 +654,7 @@ fn advanced_fields(form: &WorkloadForm, open: bool) -> String {
             area("Diskler", "volumes", &form.volumes),
         ),
         section(
-            "Erişim",
+            "Siteye parola koruması",
             "Parolayı değil özetini yapıştır: htpasswd -nBC 10 kullanici çıktısında ':' sonrası. \
              Kayıtlı özet gösterilmez, boş bırakırsan aynı kalır. Kullanıcı adını silersen şifre kalkar.",
             access.concat(),
@@ -711,7 +711,7 @@ fn refused(form: &WorkloadForm, what: &str, wrong: Option<&str>) -> String {
     if [&form.url, &form.image].into_iter().any(|text| without_userinfo(text) != *text) {
         why.push_str(". Adresteki kullanıcı ve parolayı yeniden yaz");
     }
-    format!("<p class=\"bad\" role=\"alert\">{what}: {}</p>", esc(&why))
+    super::pages::alert(&format!("{what}: {why}"))
 }
 
 /// The empty form, or the refused one with what was typed.

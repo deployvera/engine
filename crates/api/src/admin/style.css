@@ -336,3 +336,22 @@ button,.btn{min-height:40px}
 .charts .chart svg{display:block;width:100%;height:72px;margin-top:4px;border-bottom:1px solid var(--line2)}
 .charts .chart polyline{fill:none;stroke:var(--ok);stroke-width:1.5;vector-effect:non-scaling-stroke}
 .charts .chart line{stroke:var(--warn);stroke-width:1;stroke-dasharray:4 4;vector-effect:non-scaling-stroke}
+
+/* d6kolay */
+#pal-open{flex:none}
+dialog.pal{width:min(620px,calc(100vw - 16px));max-height:min(560px,85vh);margin:8vh auto auto;padding:12px;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:10px;flex-direction:column;gap:8px}
+dialog.pal[open]{display:flex}
+dialog.pal::backdrop{background:rgba(0,0,0,.55)}
+.pal ul{list-style:none;margin:0;padding:0;overflow-y:auto;min-height:0;flex:1}
+.pal li{display:flex;justify-content:space-between;gap:12px;padding:9px 10px;border-radius:6px;cursor:pointer}
+.pal li span{overflow-wrap:anywhere}.pal li small{color:var(--mute);white-space:nowrap}
+.pal li[aria-selected="true"],.pal li:hover{background:var(--line)}
+.pal-count{margin:0;color:var(--mute);font-size:12px}
+.form-err{margin:4px 0}
+[aria-invalid="true"]{border-color:#e5604f!important}
+input[data-filter]{margin:0 0 8px;width:100%;max-width:320px}
+.env-diff{border:1px solid var(--line);border-radius:8px;padding:8px 12px}
+.env-diff p{margin:4px 0;overflow-wrap:anywhere}
+.scroll{overflow-x:auto}.envval{white-space:pre-wrap;overflow-wrap:anywhere}
+@media (max-width:760px){dialog.pal{margin:8px auto auto;max-height:92vh}}
+.rows li[hidden]{display:none}

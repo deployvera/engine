@@ -146,7 +146,7 @@ pub fn notice(code: &str) -> Option<&'static str> {
         "task_enabled" => "Görev açıldı.",
         "task_disabled" => "Görev kapatıldı.",
         "task_removed" => "Görev silindi. Şu an çalışan varsa durmaz.",
-        "task_run" => "Görev sıraya alındı. Sonucu görmek için sayfayı yenile.",
+        "task_run" => "Görev sıraya alındı. Sonuç aşağıda kendiliğinden görünür.",
         "git_key" => "Anahtar oluşturuldu. Şimdi aşağıdaki anahtarı depoya ekle.",
         "git_key_removed" => {
             "Anahtar silindi. Depo ayarlarındaki açık yarısını da kaldırabilirsin."
@@ -158,13 +158,13 @@ pub fn notice(code: &str) -> Option<&'static str> {
         "git_push_off" => "Otomatik yayın kapatıldı. Gönderilen kodu elle yayınlaman gerekir.",
         "git_resumed" => "Otomatik yayın devam ediyor. Bir sonraki gönderim yayınlanır.",
         "git_paths" => "İzlenen yollar kaydedildi.",
-        "backup_run" => "Yedek sıraya alındı. Sonucu görmek için sayfayı yenile.",
+        "backup_run" => "Yedek sıraya alındı. Sonuç aşağıda kendiliğinden görünür.",
         "backup_scheduled" => "Otomatik yedek kaydedildi.",
         "backup_unscheduled" => "Otomatik yedek kaldırıldı. Alınmış yedekler duruyor.",
         "backup_restored" => "Geri yükleme sıraya alındı. Sonuç bu sayfada görünür.",
         "backup_deleted" => "Yedek silindi.",
         "backup_uploaded" => {
-            "Dosya alındı, geri yükleme sıraya girdi. Sonucu aşağıda görmek için sayfayı yenile."
+            "Dosya alındı, geri yükleme sıraya girdi. Sonuç aşağıda kendiliğinden görünür."
         }
         "database_rotate" => {
             "Parola değiştiriliyor. Sonra sayfayı yenile: yeniden başlatılması gereken uygulamalar burada çıkar."
@@ -179,7 +179,10 @@ pub fn notice(code: &str) -> Option<&'static str> {
         "rule_saved" => "Kural kaydedildi. Birkaç saniye içinde geçerli olur.",
         "rule_removed" => "Kural silindi.",
         "rechecked" => "Alan adları yeniden kontrol edildi.",
-        "channel_added" => "Kanal eklendi. Test gönder ile dene.",
+        "channel_added" => "Kanal eklendi. Deneme gönder ile dene.",
+        "env_locked" => "Değişken kilitlendi. Değeri bir daha gösterilmeyecek.",
+        "muted" => "Bu uygulama için bildirimler kapatıldı.",
+        "unmuted" => "Bu uygulama için bildirimler açıldı.",
         "channel_saved" => "Kanal kaydedildi.",
         "channel_removed" => "Kanal silindi.",
         "channel_tested" => "Deneme bildirimi gönderildi.",

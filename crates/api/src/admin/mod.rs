@@ -29,6 +29,7 @@ mod dbtools_view;
 mod disk;
 mod domains;
 mod dotenv;
+mod envedit;
 mod explain;
 mod geomap;
 mod git_routes;
@@ -47,8 +48,10 @@ mod ops_routes;
 mod ops_view;
 mod owners;
 mod pages;
+mod palette;
 mod projects;
 mod publish;
+mod report;
 mod resource;
 mod rules_view;
 mod runlog;
@@ -379,7 +382,7 @@ pub fn router(
         .route("/events", get(history::all))
         .route("/workloads/{id}/events", get(history::workload))
         .route("/audit", get(audit_view::page))
-        .route("/tokens", get(tokens_view::page))
+        .route("/tokens", get(tokens_view::page).post(tokens_view::create))
         .route("/tokens/{id}/revoke", post(tokens_view::revoke))
         .route("/static/canvas.js", get(canvas_js))
         .route("/static/topology.js", get(topology_js))
@@ -455,6 +458,14 @@ pub fn router(
             post(rules_view::verb).layer(DefaultBodyLimit::max(TASK_FORM_LIMIT)),
         )
         .route("/static/clip.js", get(rules_view::clip_js))
+        .route("/workloads/{id}/env/reveal", post(envedit::reveal))
+        .route("/workloads/{id}/env/preview", post(envedit::preview))
+        .route("/workloads/{id}/env/edit", post(envedit::edit))
+        .route("/workloads/{id}/env/lock", post(envedit::lock))
+        .route("/workloads/{id}/mute", post(settings_routes::mute))
+        .route("/workloads/{id}/report.txt", get(report::download))
+        .route("/palette.json", get(palette::json_index))
+        .route("/static/kolay.js", get(kolay_js))
         .route("/workloads/{id}/env/set", post(ops_routes::env_set))
         .route(
             "/workloads/{id}/env/bulk",
@@ -615,6 +626,10 @@ async fn require_csrf(request: Request, next: Next) -> Response {
     let path = parts.uri.path();
     let limit = if path.starts_with("/workloads/coolify/") && path.ends_with("/env") {
         control::ENV_FORM_LIMIT
+    } else if path.starts_with("/workloads/")
+        && ["/env/bulk", "/env/edit", "/env/preview"].iter().any(|end| path.ends_with(end))
+    {
+        BULK_ENV_LIMIT
     } else if path == "/workloads/new"
         || (path.starts_with("/workloads/") && path.ends_with("/edit"))
     {
@@ -628,8 +643,6 @@ async fn require_csrf(request: Request, next: Next) -> Response {
         && (path.ends_with("/tasks") || path.contains("/rules/") || path.ends_with("/git/paths"))
     {
         TASK_FORM_LIMIT
-    } else if path.starts_with("/workloads/") && path.ends_with("/env/bulk") {
-        BULK_ENV_LIMIT
     } else {
         FORM_LIMIT
     };
@@ -759,7 +772,7 @@ async fn logout(State(admin): State<Admin>, Extension(me): Extension<Signed>) ->
 
 async fn index(State(admin): State<Admin>, Extension(me): Extension<Signed>) -> Response {
     let (_, axum::Json(report)) = crate::status::status(State(admin.app)).await;
-    page(&me, "status", "Motor durumu", &pages::status(&report))
+    page(&me, "status", "Motor sağlığı", &pages::status(&report))
 }
 
 async fn favicon() -> Response {
@@ -828,6 +841,10 @@ async fn topology_layout_js() -> Response {
 
 async fn logview_js() -> Response {
     ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], LOGVIEW_JS).into_response()
+}
+
+async fn kolay_js() -> Response {
+    ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("kolay.js")).into_response()
 }
 
 async fn follow_js() -> Response {
@@ -909,6 +926,9 @@ async fn workload(
         let (snapshot, age) = host_routes::current(&admin).await?;
         section = admin.dns.card(&found, &me.csrf, inventory_routes::now()).await
             + &ops_view::containers(&found, &snapshot, age);
+        let muted = contract::notify::mutes(&client).await.map_err(failed)?.contains(&id);
+        let may = me.actor.allows(Scope::Admin) && !ops::is_automation(&id);
+        section.push_str(&settings_routes::mute_card(&me.csrf, may, &id, muted));
         section = dbtools::general(&admin, &me, &client, &found).await.map_err(failed)? + &section;
     }
     let writer = ops_view::Can { write: can.write && !ops::is_automation(&id), ..can };
@@ -925,8 +945,13 @@ async fn workload(
     let commits = commits(&client, &id).await.map_err(failed)?;
     let now = inventory_routes::now();
     let notes = publish::notes(&client, &found, &releases).await.map_err(failed)?;
+    let locked = store::env_locks(&client, &id).await.map_err(failed)?;
+    let extra = ops_view::EnvExtra {
+        locked: &locked,
+        reveal: me.actor.allows(Scope::Admin) && found.spec.database.is_none(),
+    };
     body.push_str(&ops_view::workload_page(
-        &me.csrf, can, &found, &env, &releases, &commits, &section, tab, &notes, now,
+        &me.csrf, can, &found, &env, &releases, &commits, &section, tab, &notes, now, extra,
     ));
     Ok(page(&me, "projects", &found.id, &body))
 }

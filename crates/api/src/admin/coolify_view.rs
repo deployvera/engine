@@ -80,7 +80,7 @@ pub fn page(data: &Data, snapshot: &Snapshot, query: &str, notes: &[String]) -> 
     let _ = write!(
         out,
         "<form method=\"get\" action=\"/coolify\" class=\"find\"><input name=\"q\" value=\"{}\" maxlength=\"80\" placeholder=\"ad, uuid, alan adı veya durum ara\">\
-         <button>Ara</button> <a class=\"btn\" href=\"/coolify?refresh=1\">Coolify'dan yenile</a> <a class=\"btn\" href=\"/verify\">Doğrulama</a></form>",
+         <button>Ara</button> <a class=\"btn\" href=\"/coolify?refresh=1\">Coolify'dan yenile</a> <a class=\"btn\" href=\"/verify\">Taşıma kontrolü</a></form>",
         esc(&query)
     );
     table(

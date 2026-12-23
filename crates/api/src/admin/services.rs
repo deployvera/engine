@@ -147,8 +147,7 @@ fn text_fields(text: &str, routes: &str) -> String {
 fn create_view(csrf: &str, filled: &ServiceForm, wrong: Option<&str>) -> String {
     let mut out = String::from("<h1>Yeni servis</h1>");
     if let Some(why) = wrong {
-        let _ =
-            write!(out, "<p class=\"bad\" role=\"alert\">Servis oluşturulmadı: {}</p>", esc(why));
+        out.push_str(&super::pages::alert(&format!("Servis oluşturulmadı: {why}")));
     }
     out.push_str("<p>Hazır metin:");
     for ready in &TEMPLATES {

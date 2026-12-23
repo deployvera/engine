@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
-//! "API anahtarları": the tokens of `GET /v1/tokens` with a revoke button, `admin` only. Tokens
-//! are not created here, and neither a token nor its hash is ever read.
+//! "API anahtarları": the tokens of `GET /v1/tokens` with create and revoke, `admin` only. A new
+//! token is on the answer of its own creation and nowhere else; no hash is ever read.
 
 use super::ops_routes::audit;
 use super::ops_view::{confirm_input, form};
-use super::pages::esc;
-use super::ui::{dialog, dot, empty};
+use super::pages::{alert, esc};
+use super::ui::{dialog, dot, empty, icon};
 use super::{Admin, Signed, failed, ops, page as shell};
 use crate::access::Scope;
+use crate::error::ApiError;
 use crate::tokens;
+use axum::Json;
 use axum::extract::{Extension, Form, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
@@ -97,11 +99,102 @@ pub async fn revoke(
     Ok(Redirect::to("/tokens?done=token_revoked").into_response())
 }
 
+const SCOPES: [(&str, &str); 4] = [
+    ("read", "Yalnız okuma"),
+    ("deploy", "Yayınlama ve yeniden başlatma"),
+    ("write", "Ayar ve değişken değiştirme"),
+    ("admin", "Her şey (yönetici)"),
+];
+
+fn create_dialog(csrf: &str) -> String {
+    let scopes: String = SCOPES
+        .iter()
+        .map(|(value, label)| format!("<option value=\"{value}\">{label}</option>"))
+        .collect();
+    let inner = format!(
+        "<label>Ad (küçük harf, rakam, tire)<input name=\"name\" required maxlength=\"64\" \
+         autocomplete=\"off\" placeholder=\"yedek-betigi\"></label>\
+         <label>Ne yapabilsin<select name=\"scope\">{scopes}</select></label>\
+         <label>Kaç gün geçerli olsun (boş: süresiz)<input name=\"days\" inputmode=\"numeric\" \
+         value=\"90\" autocomplete=\"off\"></label><button class=\"primary\">Oluştur</button>"
+    );
+    let add = dialog(
+        "token-new",
+        "primary",
+        &format!("{} Anahtar oluştur", icon("plus")),
+        "Anahtar oluştur",
+        &format!(
+            "<p>Anahtar yalnız bir kez gösterilir. Gereken en az yetkiyi seç.</p>{}",
+            form(csrf, "/tokens", &inner)
+        ),
+    );
+    format!("<div class=\"acts\">{add}</div>")
+}
+
+#[derive(Deserialize)]
+pub struct CreateFields {
+    name: String,
+    scope: String,
+    #[serde(default)]
+    days: String,
+}
+
+/// `POST /tokens`: the answer is the only page that ever holds the token (`no-store`).
+pub async fn create(
+    State(admin): State<Admin>,
+    Extension(me): Extension<Signed>,
+    Form(fields): Form<CreateFields>,
+) -> Response {
+    let path = "/tokens";
+    if !me.actor.allows(Scope::Admin) {
+        audit(&admin, &me, path, 403).await;
+        return not_admin(&me);
+    }
+    let outcome = async {
+        let days = match fields.days.trim() {
+            "" => None,
+            text => Some(text.parse().map_err(|_| ApiError::bad_request("gün sayısı 1-3650"))?),
+        };
+        let body = tokens::CreateToken::new(
+            fields.name.trim().to_owned(),
+            vec![fields.scope.clone()],
+            days,
+        );
+        let actor = Extension(me.actor.clone());
+        tokens::create(State(admin.app.clone()), actor, Json(body)).await
+    }
+    .await;
+    match outcome {
+        Ok(made) => {
+            audit(&admin, &me, path, 201).await;
+            let answered = made.into_response();
+            let bytes = axum::body::to_bytes(answered.into_body(), 4096).await.unwrap_or_default();
+            let value: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            let Some(token) = value["token"].as_str() else {
+                return failed("token missing from the answer");
+            };
+            let body = format!(
+                "<p class=\"flash good\" role=\"status\">Anahtar oluşturuldu.</p>\
+                 <p>Şimdi kopyala: bu sayfadan çıkınca bir daha gösterilmez.</p>\
+                 <pre class=\"code\">{}</pre><p><a href=\"/tokens\">&larr; {TITLE}</a></p>",
+                esc(token)
+            );
+            answer(&me, StatusCode::OK, &body)
+        }
+        Err(error) => {
+            audit(&admin, &me, path, error.status().as_u16()).await;
+            let body =
+                format!("<p><a href=\"/tokens\">&larr; {TITLE}</a></p>{}", alert(error.detail()));
+            answer(&me, error.status(), &body)
+        }
+    }
+}
+
 fn render(csrf: &str, own: &str, tokens: &[Value]) -> String {
     let mut out = String::from(
-        "<p class=\"hint\">Yeni anahtar buradan oluşturulmaz; komut satırından veya API ile \
-         oluşturulur.</p>",
+        "<p class=\"hint\">Bir anahtar, bir programın motora senin adına bağlanmasını sağlar.</p>",
     );
+    out.push_str(&create_dialog(csrf));
     if tokens.is_empty() {
         out.push_str(&empty("Kayıtlı anahtar yok."));
         return out;
@@ -122,7 +215,11 @@ fn render(csrf: &str, own: &str, tokens: &[Value]) -> String {
         let state = if revoked {
             dot("mute", &format!("İptal: {}", time(&token["revoked_at"])))
         } else {
-            dot("ok", "Geçerli")
+            match token["expires_at"].as_str() {
+                None => dot("ok", "Geçerli, süresiz"),
+                Some(_) if token["expired"] == true => dot("mute", "Süresi doldu"),
+                Some(_) => dot("ok", &format!("Geçerli, bitiş {}", time(&token["expires_at"]))),
+            }
         };
         let button = if revoked {
             String::new()

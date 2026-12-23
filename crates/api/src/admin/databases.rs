@@ -74,8 +74,7 @@ fn create_body(form: &CreateForm) -> Result<Value, &'static str> {
 fn create_view(csrf: &str, filled: &CreateForm, wrong: Option<&str>) -> String {
     let mut out = String::from("<h1>Yeni veritabanı</h1>");
     if let Some(why) = wrong {
-        let why = esc(why);
-        let _ = write!(out, "<p class=\"bad\" role=\"alert\">Veritabanı oluşturulmadı: {why}</p>");
+        out.push_str(&super::pages::alert(&format!("Veritabanı oluşturulmadı: {why}")));
     }
     let mut options = String::new();
     for engine in DatabaseEngine::ALL {

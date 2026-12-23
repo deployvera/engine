@@ -17,6 +17,11 @@ use tokio_postgres::Client;
 
 pub const FOLLOW_JS: &str = include_str!("follow.js");
 pub const FOLLOW_SCRIPT: &str = "<script src=\"/static/follow.js\" defer></script>";
+
+/// While `busy`, `follow.js` refreshes the page's `data-follow` parts.
+pub(super) fn follow_while(busy: bool) -> String {
+    if busy { format!("<span data-busy></span>{FOLLOW_SCRIPT}") } else { String::new() }
+}
 /// After this long a build gets a notice with a cancel button.
 const LONG_BUILD_SECONDS: i64 = 10 * 60;
 
@@ -233,7 +238,8 @@ pub fn banner(
             body.push_str(&form(csrf, &format!("/workloads/{id}/actions/deploy"), &inner));
             body.push_str(&hint(what));
         }
-        out.push_str(&card("Yayınlanmamış değişiklik var", "", &body));
+        let pending = card("Yayınlanmamış değişiklik var", "", &body);
+        let _ = write!(out, "<div id=\"unpublished\">{pending}</div>");
     }
     out
 }

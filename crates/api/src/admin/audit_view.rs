@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
-//! "Kayıt defteri": `engine.audit_log`, newest first, `admin` only and read only. The rows come
+//! "İşlem geçmişi": `engine.audit_log`, newest first, `admin` only and read only. The rows come
 //! from the query behind `GET /v1/audit`.
 
 use super::host::url_encode;
@@ -36,8 +36,8 @@ pub async fn page(
     Query(query): Query<AuditQuery>,
 ) -> Result<Response, Response> {
     if !me.actor.allows(Scope::Admin) {
-        let body = "<p>Kayıt defterini yalnız admin yetkili anahtar görebilir.</p>";
-        let answer = shell(&me, "audit", "Kayıt defteri", body);
+        let body = "<p>İşlem geçmişini yalnız admin yetkili anahtar görebilir.</p>";
+        let answer = shell(&me, "audit", "İşlem geçmişi", body);
         return Ok((StatusCode::FORBIDDEN, answer).into_response());
     }
     let q: String = query.q.unwrap_or_default().trim().chars().take(80).collect();
@@ -58,7 +58,7 @@ pub async fn page(
             status: row.get(5),
         })
         .collect();
-    Ok(shell(&me, "audit", "Kayıt defteri", &render(&q, &entries)))
+    Ok(shell(&me, "audit", "İşlem geçmişi", &render(&q, &entries)))
 }
 
 fn render(q: &str, entries: &[Entry]) -> String {

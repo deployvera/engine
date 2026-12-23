@@ -5,6 +5,7 @@ use super::appinfo::when;
 use super::ops;
 use super::ops_view::{Can, confirm_input, form, release_look};
 use super::pages::{csrf_field, esc};
+use super::publish::follow_while;
 use super::ui::{card, dialog, dot, empty};
 use super::verify::{Finding, Severity};
 use contract::backups::{Backup, Problem, Restore, Schedule};
@@ -73,8 +74,17 @@ fn schedule_card(
             ),
         );
         let off = if schedule.is_some() {
-            let button = "<button class=\"quiet\">Zamanlamayı kaldır</button>";
-            form(csrf, &format!("{base}/unschedule"), button)
+            let button = "<button class=\"danger\">Kaldır</button>";
+            dialog(
+                "backup-unschedule",
+                "quiet",
+                "Zamanlamayı kaldır",
+                "Otomatik yedek kaldırılsın mı?",
+                &format!(
+                    "<p>Bundan sonra kendiliğinden yedek alınmaz. Eldeki yedekler durur.</p>{}",
+                    form(csrf, &format!("{base}/unschedule"), button)
+                ),
+            )
         } else {
             String::new()
         };
@@ -318,11 +328,16 @@ pub fn section(csrf: &str, can: Can, id: &str, shown: &Shown) -> String {
             .collect();
         format!("<ul class=\"rows\">{rows}</ul>")
     };
-    out.push_str(&card("Yedekler", "", &list));
+    let under_way = |status: &str| matches!(status, "queued" | "running");
+    let busy = shown.backups.iter().any(|b| under_way(&b.status))
+        || shown.restores.iter().any(|r| under_way(&r.status));
+    out.push_str(&follow_while(busy));
+    let _ = write!(out, "<div data-follow=\"backups\">{}</div>", card("Yedekler", "", &list));
     if admin && !shown.volumes {
         out.push_str(&upload_card(csrf, id, &base));
     }
     if shown.restores.is_empty() {
+        out.push_str("<div data-follow=\"restores\"></div>");
         return out;
     }
     let mut rows = String::from("<ul class=\"rows\">");
@@ -353,7 +368,8 @@ pub fn section(csrf: &str, can: Can, id: &str, shown: &Shown) -> String {
         );
     }
     rows.push_str("</ul>");
-    out.push_str(&card("Geri yüklemeler", "", &rows));
+    let restores = card("Geri yüklemeler", "", &rows);
+    let _ = write!(out, "<div data-follow=\"restores\">{restores}</div>");
     out
 }
 

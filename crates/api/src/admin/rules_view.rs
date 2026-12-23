@@ -204,6 +204,11 @@ fn maintenance_card(csrf: &str, editable: bool, w: &Workload) -> String {
     card("Bakım modu", "Uygulamayı durdurmadan siteyi ziyaretçilere kapatır.", &out)
 }
 
+/// "Sil" with its consequence written over the button that does it.
+fn sure(id: &str, title: &str, consequence: &str, form: &str) -> String {
+    super::ui::dialog(id, "quiet", "Sil", title, &format!("<p>{consequence}</p>{form}"))
+}
+
 fn redirect_card(csrf: &str, editable: bool, w: &Workload) -> String {
     let rules = &w.spec.edge.redirects;
     let mut out = String::new();
@@ -211,10 +216,15 @@ fn redirect_card(csrf: &str, editable: bool, w: &Workload) -> String {
         out.push_str(&empty("Yönlendirme yok."));
     } else {
         out.push_str("<ul class=\"rows\">");
-        for rule in rules {
+        for (index, rule) in rules.iter().enumerate() {
             let remove = if editable {
-                let inner = hidden("from", &rule.from) + "<button>Sil</button>";
-                post(csrf, &w.id, "redirect-remove", &inner)
+                let inner = hidden("from", &rule.from) + "<button class=\"danger\">Sil</button>";
+                sure(
+                    &format!("redirect-del-{index}"),
+                    &format!("{} yönlendirmesi silinsin mi?", rule.from),
+                    "Bu adrese gelenler artık yönlendirilmez.",
+                    &post(csrf, &w.id, "redirect-remove", &inner),
+                )
             } else {
                 String::new()
             };
@@ -256,10 +266,15 @@ fn header_card(csrf: &str, editable: bool, w: &Workload) -> String {
     let mut out = String::new();
     if !headers.is_empty() {
         out.push_str("<ul class=\"rows\">");
-        for header in headers {
+        for (index, header) in headers.iter().enumerate() {
             let remove = if editable {
-                let inner = hidden("name", &header.name) + "<button>Sil</button>";
-                post(csrf, &w.id, "header-remove", &inner)
+                let inner = hidden("name", &header.name) + "<button class=\"danger\">Sil</button>";
+                sure(
+                    &format!("header-del-{index}"),
+                    &format!("{} başlığı silinsin mi?", header.name),
+                    "Site yanıtlarına bu başlık artık eklenmez.",
+                    &post(csrf, &w.id, "header-remove", &inner),
+                )
             } else {
                 String::new()
             };

@@ -145,13 +145,13 @@ pub async fn access(
             "Trafik servisi tanımlı değil (adresi DEPLOYVERA_OWNER_LOOKUP_URL'den gelir)."
                 .to_owned(),
         ];
-        return Ok(page(&me, "access", "Erişim", &loading_body(&note, false)));
+        return Ok(page(&me, "access", "Ziyaretçiler", &loading_body(&note, false)));
     }
     let found = admin.coolify.get_now(false).await;
     let mut notes = coolify_notes(&found);
     let mut loading = matches!(found, super::coolify::Fetched::Loading);
     let Some(data) = coolify_data(&found) else {
-        return Ok(page(&me, "access", "Erişim", &loading_body(&notes, loading)));
+        return Ok(page(&me, "access", "Ziyaretçiler", &loading_body(&notes, loading)));
     };
     let report = match admin.traffic.get_now(&web_uuids(&data), days) {
         Traffic::Ok(report) => {
@@ -160,12 +160,12 @@ pub async fn access(
         }
         Traffic::Loading => {
             notes.push("Coolify'dan ve istek sayaçlarından yükleniyor…".to_owned());
-            return Ok(page(&me, "access", "Erişim", &loading_body(&notes, true)));
+            return Ok(page(&me, "access", "Ziyaretçiler", &loading_body(&notes, true)));
         }
         Traffic::Failed(error) => {
             notes.push(format!("{error}."));
             loading = false;
-            return Ok(page(&me, "access", "Erişim", &loading_body(&notes, loading)));
+            return Ok(page(&me, "access", "Ziyaretçiler", &loading_body(&notes, loading)));
         }
         Traffic::Disabled => return Err(not_found(&me)),
     };
@@ -177,7 +177,7 @@ pub async fn access(
         .filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_uppercase()));
     let server = admin.server_location;
     body.push_str(&access::access_page(days, &report, &data, &resolved.owners, server, country));
-    Ok(page(&me, "access", "Erişim", &body))
+    Ok(page(&me, "access", "Ziyaretçiler", &body))
 }
 
 /// Everything the customer pages join: the Coolify cache, the host snapshot, owners, traffic.
@@ -276,6 +276,20 @@ pub async fn customer(
         now(),
     ));
     Ok(page(&me, "customers", &code, &body))
+}
+
+/// Coolify's resources and the customers for the command palette: the same join as `/search`.
+pub(super) async fn palette_rows(
+    admin: &Admin,
+    list: &[contract::model::Workload],
+) -> Result<(Vec<inventory::Row>, Vec<[String; 2]>), Response> {
+    let j = join(admin).await?;
+    let rows = inventory::rows(list, j.data.as_deref(), &j.owners, None);
+    let customers = super::customers::collect(&j.snapshot, &j.owners)
+        .into_values()
+        .map(|c| [c.code, c.email])
+        .collect();
+    Ok((rows, customers))
 }
 
 #[derive(Deserialize)]

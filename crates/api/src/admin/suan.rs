@@ -111,7 +111,7 @@ fn engine(input: &Input, out: &mut Vec<Problem>) {
             continue;
         }
         let text = format!("{name} çalışmıyor ya da yanıt vermiyor.");
-        out.push(problem(rank::ENGINE, None, text, "Motor durumunu aç", "/status".into()));
+        out.push(problem(rank::ENGINE, None, text, "Motor sağlığını aç", "/status".into()));
     }
 }
 
@@ -259,7 +259,7 @@ pub fn find(input: &Input, can: Can, now: i64) -> Vec<Problem> {
         && input.workloads.iter().any(|w| w.replicas > 0)
     {
         let text = "Uygulamaların çalışıp çalışmadığı okunamıyor.".to_owned();
-        out.push(problem(rank::ENGINE, None, text, "Motor durumunu aç", "/status".into()));
+        out.push(problem(rank::ENGINE, None, text, "Motor sağlığını aç", "/status".into()));
     }
     for w in &input.workloads {
         workload(input, w, can, now, &mut out);

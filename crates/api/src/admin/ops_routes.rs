@@ -40,7 +40,7 @@ fn refusal(me: &Signed, status: StatusCode, why: &str, id: &str) -> Response {
     } else {
         "<a href=\"/workloads\">&larr; Tüm kaynaklar</a>".to_owned()
     };
-    let body = format!("<p>{back}</p><p class=\"bad\">{}</p>", pages::esc(why));
+    let body = format!("<p>{back}</p>{}", pages::alert(why));
     (status, Html(pages::layout("Reddedildi", Some(super::viewer(me, "workloads")), &body)))
         .into_response()
 }
@@ -355,6 +355,7 @@ pub struct EnvForm {
     value: String,
     scope: String,
     confirm: String,
+    lock: Option<String>,
 }
 
 fn env_path(id: &str, verb: &str, key: &str) -> String {
@@ -386,6 +387,10 @@ pub async fn env_set(
         // Browsers send the line breaks of a text area as CRLF; a key file with those is broken.
         let value = form.value.replace("\r\n", "\n");
         releases::env_set_one(&admin.app, &id, key.clone(), value, scope).await?;
+        if form.lock.is_some() {
+            let client = admin.app.pool.get().await?;
+            contract::store::lock_env(&client, &id, &key).await?;
+        }
         Ok::<_, ApiError>("env_set")
     }
     .await;
