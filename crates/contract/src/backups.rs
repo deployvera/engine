@@ -73,7 +73,8 @@ impl Schedule {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Backup {
     pub id: i64,
-    /// `schedule`, `manual` or `upload` (a dump an operator brought).
+    /// `schedule`, `manual`, `upload` (a dump an operator brought) or `safety` (made by the engine
+    /// just before an in-place restore).
     pub trigger: String,
     /// `queued`, `running`, `succeeded` or `failed`.
     pub status: String,
@@ -346,24 +347,25 @@ pub async fn next_id(client: &Client) -> Result<i64, Error> {
 }
 
 /// Records an uploaded dump as a backup of `workload`. It is never counted as one of the
-/// database's own backups: retention keeps it until it is deleted by hand.
+/// database's own backups: retention keeps it until it is deleted by hand. `false`: the workload
+/// is gone (or another one has its id), nothing was recorded.
 pub async fn record_upload(
     client: &Client,
     id: i64,
     workload: &Workload,
     bytes: i64,
     sha256: &str,
-) -> Result<(), Error> {
-    client
+) -> Result<bool, Error> {
+    let rows = client
         .execute(
             "INSERT INTO engine.database_backups (id, workload_id, workload_uid, spec, trigger,
                  status, started_at, finished_at, bytes, sha256, items)
              SELECT $1, id, uid, spec, 'upload', 'succeeded', now(), now(), $3, $4, 0
-             FROM engine.workloads WHERE id = $2",
-            &[&id, &workload.id, &bytes, &sha256],
+             FROM engine.workloads WHERE id = $2 AND uid = $5::text::uuid",
+            &[&id, &workload.id, &bytes, &sha256, &workload.uid],
         )
         .await?;
-    Ok(())
+    Ok(rows == 1)
 }
 
 /// Where the file of a backup is, from its record.
@@ -393,7 +395,7 @@ pub async fn mark_removed(
          WHERE b.workload_id = $1 AND b.id = $2 AND b.status = 'succeeded' AND b.removed_at IS NULL
            AND NOT EXISTS (SELECT 1 FROM engine.database_restores r
                            WHERE r.backup_id = b.id AND r.status IN ('queued', 'running'))
-           AND ($3 OR b.trigger = 'upload' OR EXISTS (
+           AND ($3 OR b.trigger = 'upload' OR b.trigger <> 'safety' AND EXISTS (
                SELECT 1 FROM engine.database_backups o
                WHERE o.workload_uid = b.workload_uid AND o.id <> b.id AND o.status = 'succeeded'
                  AND o.removed_at IS NULL AND o.trigger <> 'upload'))";
@@ -421,11 +423,11 @@ pub async fn problems(client: &Client) -> Result<Vec<Problem>, Error> {
          LEFT JOIN LATERAL (
              SELECT status, error FROM engine.database_backups
              WHERE workload_uid = w.uid AND status IN ('succeeded', 'failed')
-               AND trigger <> 'upload'
+               AND trigger IN ('schedule', 'manual')
              ORDER BY id DESC LIMIT 1) last ON true
          LEFT JOIN LATERAL (
              SELECT requested_at, finished_at FROM engine.database_backups
-             WHERE workload_uid = w.uid AND status = 'succeeded' AND trigger <> 'upload'
+             WHERE workload_uid = w.uid AND status = 'succeeded' AND trigger IN ('schedule', 'manual')
              ORDER BY id DESC LIMIT 1) good ON true
          WHERE s.enabled AND w.replicas > 0 ORDER BY w.id",
         utc("good.finished_at")

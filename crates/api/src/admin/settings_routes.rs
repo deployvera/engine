@@ -34,10 +34,10 @@ const KINDS: [(&str, &str); 5] = [
 
 #[derive(Deserialize)]
 pub struct Done {
-    done: Option<String>,
+    pub(super) done: Option<String>,
 }
 
-fn flash(done: &Done) -> String {
+pub(super) fn flash(done: &Done) -> String {
     done.done
         .as_deref()
         .and_then(ops::notice)
@@ -46,12 +46,12 @@ fn flash(done: &Done) -> String {
 }
 
 /// Every change needs `admin`; a refusal is audited.
-async fn admin_only(admin: &Admin, me: &Signed, path: &str) -> Result<(), Response> {
+pub(super) async fn admin_only(admin: &Admin, me: &Signed, path: &str) -> Result<(), Response> {
     gate(admin, me, "", Scope::Admin, Confirm::NotNeeded, path).await
 }
 
 /// The audit row, then back to the page with a notice or to a page that says why not.
-async fn done(
+pub(super) async fn done(
     admin: &Admin,
     me: &Signed,
     path: &str,

@@ -7,6 +7,8 @@
 use crate::runtime::{
     ComposeContainer, ContainerSpec, Exec, Helper, Instance, PinnedImage, Runtime,
 };
+use contract::registries::Login;
+use contract::requests::{Part, PartAction};
 use std::collections::HashSet;
 use std::fmt::Display;
 use std::future::Future;
@@ -148,6 +150,16 @@ impl<R: Runtime> Runtime for Watched<R> {
         watched("docker list of the Compose containers", SLOW_CALL, self.0.compose_containers())
             .await
     }
+    async fn part(&self, container: &ComposeContainer) -> Result<Part, String> {
+        let what = format!("docker inspect of {}", container.id);
+        watched(what, SLOW_CALL, self.0.part(container)).await
+    }
+    async fn act(&self, id: &str, action: PartAction) -> Result<(), String> {
+        watched(format!("docker {action:?} of {id}"), SLOW_CALL, self.0.act(id, action)).await
+    }
+    async fn fetch(&self, image: &str, login: Option<&Login>) -> Result<(), String> {
+        watched(format!("docker pull of {image}"), SLOW_CALL, self.0.fetch(image, login)).await
+    }
     async fn pin_image(&self, image: &str) -> Result<PinnedImage, String> {
         watched(format!("docker pull of {image}"), SLOW_CALL, self.0.pin_image(image)).await
     }
@@ -160,6 +172,10 @@ impl<R: Runtime> Runtime for Watched<R> {
     }
     async fn link_networks(&self) -> Result<Vec<String>, String> {
         watched("docker list of link networks", SLOW_CALL, self.0.link_networks()).await
+    }
+    async fn cut_off(&self, container: &str) -> Result<(), String> {
+        let what = format!("docker disconnect of {container}");
+        watched(what, SLOW_CALL, self.0.cut_off(container)).await
     }
     async fn join(&self, container: &str, network: &str, alias: &str) -> Result<(), String> {
         let what = format!("docker connect of {container} to {network}");

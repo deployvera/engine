@@ -19,6 +19,7 @@ use contract::notify;
 use contract::store;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
+use std::net::IpAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -563,6 +564,7 @@ async fn build<R: Runtime>(
         let names: Vec<&str> = secrets.iter().map(|(key, _)| key.as_str()).collect();
         let _ = log.send(format!("build variables: {}", names.join(", ")));
     }
+    let registry_auth = crate::registries::build_auth(ctx, &workload.id).await?;
     let build_limits = &workload.spec.build;
     let no_cache = store::no_cache(ctx.client, pending.id).await.map_err(text)?;
     let request = Build {
@@ -583,6 +585,7 @@ async fn build<R: Runtime>(
             memory_mb: build_limits.memory_mb,
             cpus: build_limits.cpus,
             no_cache,
+            registry_auth: registry_auth.as_deref(),
             ..BuildOptions::default()
         },
     };
@@ -836,6 +839,17 @@ async fn deploy_phase<R: Runtime>(
             .await
             .map_err(text)?;
     }
+    if database.is_none()
+        && let Err(reason) = crate::registries::fetch(ctx, &workload.id, &image).await
+    {
+        return fail_release(ctx.client, pending.id, &reason).await;
+    }
+    let publish_at = vpn_binding(ctx.runtime, workload).await;
+    if database.is_some() {
+        contract::dbjobs::record_vpn(ctx.client, pending.id, publish_at.map(|(_, port)| port))
+            .await
+            .map_err(text)?;
+    }
     let plan = Plan {
         spec: ContainerSpec {
             name: format!("engine-{}-r{}", workload.id, pending.id),
@@ -862,11 +876,7 @@ async fn deploy_phase<R: Runtime>(
             entrypoint: workload.spec.start_command.as_deref().map(start_entrypoint),
             shm_bytes: database.map(|_| DATABASE_SHM_BYTES),
             publish: database.is_none(),
-            publish_at: workload.spec.vpn_port.and_then(|port| {
-                // Checked at the start of the daemon; unset publishes nothing.
-                let address = contract::bind::vpn_address_from_env().ok().flatten()?;
-                Some((address, port))
-            }),
+            publish_at,
             networks,
             cgroup_parent: workload.spec.cgroup_parent.clone(),
         },
@@ -1149,6 +1159,46 @@ async fn converge<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &str) -> Result<(),
     Ok(())
 }
 
+/// Where a database with VPN access is published. A database starts without it, with a warning,
+/// rather than not at all.
+async fn vpn_binding<R: Runtime>(runtime: &R, workload: &Workload) -> Option<(IpAddr, u16)> {
+    let port = workload.spec.vpn_port?;
+    // Checked at the start of the daemon; unset publishes nothing.
+    let address = contract::bind::vpn_address_from_env().ok().flatten()?;
+    let skip = |why: String| {
+        eprintln!("{}: not published on the VPN address {address}: {why}", workload.id);
+        None
+    };
+    // The VPN interface may not be up.
+    if let Err(error) = std::net::TcpListener::bind((address, 0)) {
+        return skip(format!("this node does not have the address ({error})"));
+    }
+    // Containers of that network would reach the port.
+    match runtime.network_subnets().await {
+        Ok(networks) => match networks.iter().find(|(_, subnet)| in_subnet(address, subnet)) {
+            Some((name, _)) => skip(format!("it is inside the Docker network {name}")),
+            None => Some((address, port)),
+        },
+        Err(error) => skip(format!("cannot read the Docker networks: {error}")),
+    }
+}
+
+fn in_subnet(address: IpAddr, subnet: &str) -> bool {
+    let Some((base, bits)) = subnet.split_once('/') else { return false };
+    let (Ok(base), Ok(bits)) = (base.parse::<IpAddr>(), bits.parse::<u32>()) else { return false };
+    match (address, base) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => {
+            let shift = 32u32.saturating_sub(bits);
+            (u32::from(a) ^ u32::from(b)).checked_shr(shift).unwrap_or(0) == 0
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            let shift = 128u32.saturating_sub(bits);
+            (u128::from(a) ^ u128::from(b)).checked_shr(shift).unwrap_or(0) == 0
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use contract::git::Credential;
@@ -1262,5 +1312,12 @@ mod tests {
         assert_eq!(log_tail("one\ntwo\nthree\n", 9), "three\n");
         assert_eq!(log_tail("ğğğğ", 3), "ğ");
         assert_eq!(log_tail("0123456789\n", 5), "6789\n");
+    }
+
+    #[test]
+    fn a_vpn_address_inside_a_docker_network_is_recognised() {
+        let inside = |ip: &str, net| super::in_subnet(ip.parse().unwrap(), net);
+        assert!(inside("172.18.0.1", "172.18.0.0/16") && inside("fd00::1", "fd00::/64"));
+        assert!(!inside("172.19.0.1", "172.18.0.0/16") && !inside("10.0.0.1", "fd00::/8"));
     }
 }

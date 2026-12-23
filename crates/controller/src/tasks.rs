@@ -6,7 +6,7 @@
 //! replayed. One statement claims it, and a unique index allows one queued or running run per
 //! task.
 
-use crate::runtime::Runtime;
+use crate::runtime::{ComposeContainer, Instance, Runtime};
 use crate::work::{Ctx, text};
 use contract::cron::Cron;
 use contract::store;
@@ -24,6 +24,8 @@ pub struct Due {
     run: i64,
     task: i64,
     workload: String,
+    /// Compose workloads: whose container runs it.
+    service: Option<String>,
     command: String,
     timeout: Duration,
 }
@@ -69,7 +71,7 @@ pub async fn start_queued(client: &Client) -> Result<Vec<Due>, String> {
                  LIMIT (SELECT greatest($1 - count(*), 0) FROM engine.task_runs
                         WHERE status = 'running')
                  FOR UPDATE SKIP LOCKED)
-             RETURNING r.id, t.id, t.workload_id, t.command, t.timeout_seconds",
+             RETURNING r.id, t.id, t.workload_id, t.command, t.timeout_seconds, t.service",
             &[&MAX_RUNNING],
         )
         .await
@@ -80,6 +82,7 @@ pub async fn start_queued(client: &Client) -> Result<Vec<Due>, String> {
             run: row.get(0),
             task: row.get(1),
             workload: row.get(2),
+            service: row.get(5),
             command: row.get(3),
             timeout: Duration::from_secs(row.get::<_, i32>(4).unsigned_abs().into()),
         })
@@ -97,7 +100,7 @@ pub async fn pass(client: &Client) -> Result<Pass, String> {
              FROM engine.scheduled_tasks t,
                   (SELECT now() AT TIME ZONE 'UTC' AS utc,
                           floor(extract(epoch FROM now()) / 60)::bigint AS tick) n
-             WHERE t.enabled",
+             WHERE t.enabled AND t.cron <> ''",
             &[],
         )
         .await
@@ -184,12 +187,25 @@ async fn execute<R: Runtime>(ctx: &Ctx<'_, R>, due: &Due) -> Result<crate::runti
         .await
         .map_err(text)?
         .and_then(|workload| workload.current_release);
-    let instances = ctx.runtime.list().await?;
-    let instance = instances
-        .iter()
-        .find(|i| i.running && i.workload == due.workload && Some(i.release) == current)
-        .ok_or("no running container")?;
-    ctx.runtime.exec(&instance.id, &due.command, &tag(due.task), due.timeout).await
+    let id = match &due.service {
+        // A stack is replaced in place: whatever runs under this name is the current one.
+        Some(service) => {
+            let stack = ctx.runtime.compose_containers().await?;
+            let mine = |c: &ComposeContainer| {
+                c.running && c.workload == due.workload && &c.service == service
+            };
+            let found = stack.into_iter().find(mine);
+            found.ok_or_else(|| format!("the service {service} has no running container"))?.id
+        }
+        None => {
+            let instances = ctx.runtime.list().await?;
+            let mine = |i: &Instance| {
+                i.running && i.workload == due.workload && Some(i.release) == current
+            };
+            instances.into_iter().find(mine).ok_or("no running container")?.id
+        }
+    };
+    ctx.runtime.exec(&id, &due.command, &tag(due.task), due.timeout).await
 }
 
 /// Runs a stopped controller left open cannot be picked up again: they are closed, and what may
@@ -211,10 +227,17 @@ pub async fn recover<R: Runtime>(ctx: &Ctx<'_, R>) -> Result<(), String> {
         return Ok(());
     }
     let instances = ctx.runtime.list().await.unwrap_or_default();
+    let stacks = ctx.runtime.compose_containers().await.unwrap_or_default();
+    let running: Vec<(&str, &str)> = instances
+        .iter()
+        .filter(|i| i.running)
+        .map(|i| (i.workload.as_str(), i.id.as_str()))
+        .chain(stacks.iter().filter(|c| c.running).map(|c| (c.workload.as_str(), c.id.as_str())))
+        .collect();
     for row in rows {
         let (task, workload): (i64, String) = (row.get(0), row.get(1));
-        for instance in instances.iter().filter(|i| i.running && i.workload == workload) {
-            ctx.runtime.kill_tagged(&instance.id, &tag(task)).await;
+        for (_, container) in running.iter().filter(|(of, _)| *of == workload) {
+            ctx.runtime.kill_tagged(container, &tag(task)).await;
         }
     }
     Ok(())

@@ -537,7 +537,7 @@ same variable makes `cargo test -p api --lib` drive the real reader from the Rus
 
 ## The corner of every page
 
-`/now.json` (`admin/now.rs`, drawn by `/static/now.js` every 5 s while the tab is visible): load,
+`/now.json` (`admin/now.rs`, drawn by `/static/now.js` every 5 s while the tab is visible): how busy the cores were since the last look (never above 100 %; the load is in the tooltip),
 memory and disks of the host `engine-api` runs on, and the queued or running builds of the engine
 and of Coolify (`GET /deployments`, 3 s at most; no answer is said, not hidden). All tabs share one
 answer of at most 4 s. No log text and no owner.
@@ -704,7 +704,8 @@ in: GlitchTip and Uptime Kuma. Saving does not deploy: add the files, then press
 
 Such a workload has a "Servis" tab with the text, the addresses and the files. Everyone who can sign
 in reads the text and the names and sizes of the files; changes need `admin`. Changing the addresses
-or deleting a file asks for the workload's name. The content of a file is never shown, only replaced.
+or deleting a file asks for the workload's name. "Aç ve düzenle" (`/workloads/{id}/files/open`) shows
+one file's content in a form, to `admin` only; every opening is an audit row.
 When the live release runs another text (after an edit or a rollback), the tab shows that one too.
 Its general tab has no "Ayarları düzenle"; limits and other fields of the spec are changed through
 `PATCH /v1/workloads/{id}`. The handlers are those of [management-api.md](management-api.md), and
@@ -771,6 +772,23 @@ container count as unhealthy.
 **Rapor indir.** `GET /workloads/{id}/report.txt`: state, hosts, variable names, last release, error
 explanation, last 60 build and 100 run log lines. Every value the workload is given (4 characters or
 more) is blanked, then the log masker runs. A Compose application's run log is not included.
+
+## Parçalar, Komutlar, Diskler and İmaj depoları (contract 32)
+
+- **Parçalar** (`/workloads/{id}?tab=parts`, Compose workloads): state, image, uptime and restart count
+  of each service, a link to its log, and Başlat, Durdur, Yeniden başlat (`deploy` scope). Each dialog
+  says what will happen. Stopping a part with an address asks for the workload's name. The page asks
+  the controller once when it opens, at most 6 s, and does not refresh itself.
+- **Çalışma kaydı** of a Compose workload has one link per part (`/workloads/{id}/logs?service=web`).
+- **Görevler ve komutlar** (`?tab=tasks`): "Komutlar" are saved commands with a "Şimdi çalıştır" button,
+  "Zamanlanmış görevler" also have a time. In a Compose workload the form asks which part runs it.
+  A name belongs to one of the two lists: saving a command cannot replace a task's schedule.
+- **Diskler** (`?tab=volumes`): place, size and last backup of each volume. "Dosyalara bak"
+  (`/workloads/{id}/volumes/{volume}`, `admin`) lists directories and downloads one file at a time.
+- **İmaj depoları** (`/settings/registries`, `admin`): add, test and delete registry logins. Without
+  `ENGINE_SECRET_KEY_FILE` there is no form, only the reason.
+
+There is no terminal. [security-review.md](security-review.md) says what one would need.
 
 ## Licence note
 

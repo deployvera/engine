@@ -56,7 +56,7 @@
         list.append(row);
       });
     }
-    if (last.load) parts.push(meter('İşlemci', last.load.percent, 'Son 1 dakikanın yükü ' + last.load.one + ', ' + last.load.cpus + ' çekirdek'));
+    if (last.load) parts.push(meter('İşlemci', last.load.percent, last.load.cpus + ' çekirdeğin dolu olan kısmı. Son 1 dakikada ortalama ' + last.load.one + ' iş çalışıyor ya da sıra bekliyordu'));
     if (last.memory) parts.push(meter('Bellek', last.memory.percent, gb(last.memory.used) + ' / ' + gb(last.memory.total)));
     (last.disks || []).forEach(function (d) {
       parts.push(meter(d.mount === '/' ? 'Disk' : 'Docker diski', d.percent, d.mount + ': ' + gb(d.used) + ' / ' + gb(d.total)));

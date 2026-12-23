@@ -17,6 +17,8 @@ pub mod host;
 pub mod model;
 pub mod notify;
 pub mod push;
+pub mod registries;
+pub mod requests;
 pub mod secret;
 pub mod shared;
 pub mod snapshot;
@@ -80,7 +82,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (29, include_str!("../schema/0029_database_tools.sql")),
     (30, include_str!("../schema/0030_traffic.sql")),
     (31, include_str!("../schema/0031_events_usage.sql")),
-    // 32 belongs to another branch.
+    (32, include_str!("../schema/0032_service_console.sql")),
     (33, include_str!("../schema/0033_kolay.sql")),
 ];
 

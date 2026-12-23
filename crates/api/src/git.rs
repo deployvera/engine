@@ -22,8 +22,9 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio_postgres::Client;
 
-/// Questions to git servers in progress: each is a process of up to 20 seconds.
-static ASKING: Semaphore = Semaphore::const_new(2);
+/// The question to a git server in progress, of up to 20 seconds. One at a time: git runs inside
+/// the memory limit of this daemon (`builder::ls_remote` bounds what it takes).
+static ASKING: Semaphore = Semaphore::const_new(1);
 const SHOWN_DELIVERIES: i64 = 20;
 
 /// The git address of a workload, what it needs and what is stored.
@@ -210,7 +211,7 @@ fn tools(app: &AppState) -> Tools {
 }
 
 fn busy() -> ApiError {
-    ApiError::unavailable("other connection checks are running; try again in a few seconds")
+    ApiError::unavailable("another connection check is running; try again in a few seconds")
 }
 
 /// The branches of `url`, read with what the workload `id` has stored for that host.

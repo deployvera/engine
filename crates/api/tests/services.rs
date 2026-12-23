@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 //! Compose workloads whose text the engine stores, and their files, through the API and the admin
-//! UI: who may make them, what is refused, and that no file content comes back.
+//! UI: who may make them, what is refused, and that no list or service page holds file content
+//! (opening one file is in `service_console.rs`).
 
 use reqwest::{Client, Method, RequestBuilder, StatusCode, redirect::Policy};
 use serde_json::{Value, json};

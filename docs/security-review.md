@@ -200,9 +200,13 @@ records request details of failed requests.
 
 - **Reveal** shows a stored database password to an `admin` session. A stolen admin session now
   reads database passwords; before, it could not.
-- **VPN port:** published on one private address. Other containers on the host can very likely
-  connect to a port bound to a private host address (not verified), so the database password is what
-  protects it. Firewall the VPN interface to the operator's devices.
+- **VPN port:** published on one private address. An address inside a Docker network is refused.
+  Other containers on the host can very likely still connect to a port bound to a private host
+  address (not verified), so the database password protects it, plus the `DOCKER-USER` rule in
+  [prod-install.md](prod-install.md#vpn-access-to-databases) (not run anywhere). Firewall the VPN
+  interface to the operator's devices.
+- **Kept passwords:** a rotation that may have changed the server's password keeps the new one,
+  encrypted, on its failed job until a later rotation succeeds.
 - **Uploaded dumps** are loaded by the database's superuser inside its container: a crafted SQL dump
   can run whatever that user can there, `COPY ... TO PROGRAM` included. Upload only trusted files.
   The container has the usual hardening and no other customer's network.
@@ -218,18 +222,55 @@ records request details of failed requests.
 | A stored key or token leaks through the database, an answer, a log or the image | Sealed and bound to the workload; refused while there is no encryption key. git gets a token through a credential helper that reads an environment variable of the git process, and a key as a file in a `0700` directory that exists only while git runs. Neither is in an argument, in `.git/config`, or in the build's environment. git's output is masked | `api/tests/git.rs`, `contract/tests/secrets.rs`, `builder` lib tests |
 | A row copied to another workload | It does not open: the workload is part of the sealing | `access_belongs_to_one_workload_and_one_host_and_never_comes_back` |
 | The source address is changed to a server of the attacker, to receive the token | A token is given only to the `host:port` it was stored for | the same test |
+| git asks for the token for another address during a fetch (an LFS server named in the repository) | The credential helper is configured for the token's `https://host:port` only; LFS files are not downloaded | `a_git_token_is_given_to_the_host_of_the_repository_only`, `no_git_command_downloads_lfs_files` |
+| A killed process leaves a deploy key in the temporary directory | `engine-api` and `engine-controller` remove such directories at start: own name, own user, process gone | `key_directories_of_dead_processes_are_removed_and_nothing_else` |
+| A git server answers the branch list with endless names | git runs with 16 MiB of data per process, 512 KiB of output, 20 seconds, one question at a time | `a_question_cannot_use_up_the_memory_of_the_api` |
 | An ssh address smuggles an option (`-oProxyCommand`) or a shell command | Strict characters for user, host, port and path; no part starts with `-`; ssh runs with the engine's own config file and none of the user's or the system's | `an_ssh_address_carries_no_option_and_the_short_form_is_accepted`, `builder` lib tests |
 | ssh is used to reach inner services | The same address check as for https, and ssh connects to the address that was checked | `builder/src/guard.rs`, the same API test |
 | Someone in the middle poses as the git server | The keys of github.com, gitlab.com and bitbucket.org are built in; for other hosts a person confirms the fingerprint, and a build refuses any other key | `builder/tests/ssh.rs` |
 | A forged push | HMAC over the body, or GitLab's token, compared in constant time | `only_a_signed_new_push_to_the_branch_is_built` |
-| Finding out which workloads exist | One answer for unknown, switched off and wrongly signed; the signature is computed in every case. The database query itself is not constant in time | the same test |
-| A captured push sent again | The delivery id and the body hash are unique per workload. Only the branch's newest commit is ever built, so a repeat cannot bring an old one back. Once a delivery is older than the last 200, a repeat queues one build of the newest commit | the same test |
-| Flooding | Limits on size, time, simultaneous requests, calls and accepted pushes; the listener has no other path | `the_hook_listener_serves_nothing_else_and_limits_what_it_reads` |
+| Finding out which workloads exist | One answer for unknown, switched off, wrongly signed and a stored secret that does not open; the signature is computed in every case. The database query itself is not constant in time | the same test, `a_secret_that_does_not_open_answers_like_an_unknown_workload` |
+| A captured push sent again | The delivery id and the body hash of a deployed push are refused for good. One that deployed nothing can be sent again and then deploys once. Only the branch's newest commit is ever built, so a repeat cannot bring an old one back. Once a delivery is older than the last 200, a repeat queues one build of the newest commit | the same test |
+| Flooding | Limits on size, time, simultaneous requests, calls and accepted pushes; the listener has no other path. Bodies are kept in memory only for a workload that has deploy on push | `the_hook_listener_serves_nothing_else_and_limits_what_it_reads`, `a_body_takes_memory_only_when_it_can_be_of_use` |
+| Someone uses the limits up so that real pushes are refused | Calls without a signature count nowhere; wrong ones count per address (IPv6: per `/64`); an address that signed rightly in the last day has its own limit and places. Needs `ENGINE_TRUSTED_PROXIES` behind another proxy (prod-install.md, step 23) | `a_flood_does_not_shut_a_forge_out`, `unfinished_calls_of_one_address_do_not_hold_up_another` |
+| A signed payload that grows in memory (hundreds of thousands of empty commits) | Reading stops storing at 2048 commits and 2000 files; the file list then counts as incomplete | `a_payload_cannot_grow_in_memory` |
 
 Accepted: root on the host can read the key while git runs. GitLab's header carries the secret itself, so
 anything that ends TLS in front of the engine sees it. Whoever may push to the branch may deploy it:
 that is the purpose. A deploy key made for one workload can be added to several GitLab projects by its
-owner; the engine cannot see that.
+owner; the engine cannot see that. More than 100 addresses sending wrong signatures at full speed can
+still keep out a forge's address that has not signed rightly in the last day; the forge's "Redeliver"
+or a deploy by hand makes up for it.
+
+## Parts, volumes and registry logins (contract 32)
+
+The API still has no Docker socket. It asks the controller through rows of `engine.node_requests`, a
+fixed list of questions. The controller checks each one again.
+
+| Risk | What holds it | Test |
+|---|---|---|
+| A request reaches a container of another workload, of the engine or of the host | the controller looks only among containers labelled `engine.compose=true` with this workload's id | `only_the_workloads_own_parts_are_touched_...` |
+| An action during a deploy fights the deploy | refused while a release is `deploying`; the whole workload's stop still wins | same test |
+| Path tricks in the volume browser | `..`, absolute paths and control characters refused twice; the path reaches the shell as octal digits; the real path must equal the wanted one, so no link is followed | `a_path_cannot_leave_the_volume`, `a_path_reaches_the_shell_as_digits_only`, `a_real_volume_is_listed_...` (Docker) |
+| A link swapped in during the read | the reader is a throwaway container: no network, read-only root, this one volume read-only, `DAC_READ_SEARCH` only. The link leads into that container | - |
+| Stored HTML runs in the admin UI | downloads are `application/octet-stream`, `attachment`, `nosniff`; names are escaped | `parts_disks_files_commands_and_registries` |
+| Reading customers' data unseen | contents need `admin`; each downloaded or opened file is an audit row with its path | same test |
+| Registry password leaks | encrypted at rest or refused; pulls get it through the Docker API, builds and the login test in `DOCKER_AUTH_CONFIG`, so not in an argument or a file of ours; never returned | `contract` secrets tests, same test |
+| A customer's Dockerfile pulls the operator's private images | a login serves `dv-*` only with `for_customers`; without it the registry is asked anonymously even for a local image | `contract::registries` tests |
+
+Open: directory listings are not audited, only file contents. Layers of a private base image stay in
+the shared build cache. A downloaded file passes through the database, in an unlogged table, in clear
+text, until the API has read it. Audit rows are written after the read; a failed write is logged and
+does not stop it.
+
+**Console, not built.** A saved command covers routine work without a shell. An interactive terminal
+into a container needs all of this before it ships: off unless `ENGINE_CONSOLE=true`; `admin` only;
+the same container lookup as above, never `engine-*` or a host container; a ticket for one connection,
+made by a CSRF-checked POST and gone after seconds; an `Origin` check at the WebSocket; the
+container's own user, no added capability; an idle limit, a session limit and a cap on open sessions; the
+process killed when the browser leaves; start and end audited, not what is typed. The API has no
+Docker socket, so the bytes must go through the controller. `node_requests` is made for one question
+and one answer, not for a stream.
 
 ## Kolay kullanım in the admin UI (contract 33, not reviewed)
 

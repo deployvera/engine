@@ -117,7 +117,8 @@ pub async fn remove(
         > 0)
 }
 
-/// The files with their content, for the controller. Never expose them through an API.
+/// The files with their content: for the controller, and one at a time for an administrator who
+/// opens it (audited).
 pub async fn contents(client: &Client, workload: &str) -> Result<Vec<ServiceFile>, Error> {
     let rows = client
         .query(

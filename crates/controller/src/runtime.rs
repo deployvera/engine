@@ -7,6 +7,7 @@
 use crate::pool;
 use crate::work::log_tail;
 use bollard::Docker;
+use bollard::auth::DockerCredentials;
 use bollard::container::LogOutput;
 use bollard::errors::Error as DockerError;
 use bollard::exec::{StartExecOptions, StartExecResults};
@@ -21,10 +22,12 @@ use bollard::query_parameters::{
     CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectContainerOptions,
     InspectImageOptions, InspectNetworkOptions, ListContainersOptionsBuilder,
     ListImagesOptionsBuilder, ListVolumesOptionsBuilder, LogsOptionsBuilder,
-    RemoveContainerOptionsBuilder, RemoveImageOptions, StartContainerOptions,
-    StopContainerOptionsBuilder,
+    RemoveContainerOptionsBuilder, RemoveImageOptions, RestartContainerOptionsBuilder,
+    StartContainerOptions, StopContainerOptionsBuilder,
 };
 use contract::model::{ClientIpMode, VOLUME_PREFIX, is_engine_image, within};
+use contract::registries::Login;
+use contract::requests::{Part, PartAction};
 use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -39,6 +42,10 @@ pub use contract::{LABEL_COMPOSE, LABEL_MANAGED, LABEL_RELEASE, LABEL_UID, LABEL
 /// Containers publish their port on the loopback address only; the edge runs on the same host.
 const HOST_ADDRESS: &str = "127.0.0.1";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Docker's own default: how long a part of a stack has to end before it is killed (seconds).
+const PART_GRACE: i32 = 10;
+/// On everything Compose creates.
+const LABEL_PROJECT: &str = "com.docker.compose.project";
 
 /// The bridge network every managed container joins. Containers on it cannot talk to each other
 /// (`enable_icc=false`) but can reach the internet; the edge reaches them through the published
@@ -339,6 +346,19 @@ pub trait Runtime {
     async fn compose_containers(&self) -> Result<Vec<ComposeContainer>, String> {
         Ok(Vec::new())
     }
+    /// What Docker says about one container of a stack.
+    async fn part(&self, _container: &ComposeContainer) -> Result<Part, String> {
+        Err("this runtime has no parts".into())
+    }
+    /// Starts, stops or restarts one container of a stack, which stays.
+    async fn act(&self, _id: &str, _action: PartAction) -> Result<(), String> {
+        Err("this runtime has no parts".into())
+    }
+    /// Pulls the image with this login, unless it is here. Without a login it is pulled even when
+    /// it is here: the registry says whether everybody may have it.
+    async fn fetch(&self, _image: &str, _login: Option<&Login>) -> Result<(), String> {
+        Ok(())
+    }
     /// Pulls the image when it is not here and returns what it resolved to.
     async fn pin_image(&self, _image: &str) -> Result<PinnedImage, String> {
         Err("this runtime has no images".into())
@@ -352,6 +372,11 @@ pub trait Runtime {
         Ok(Vec::new())
     }
     /// Attaches a container to a link network under `alias`; succeeds when it already is.
+    /// Takes the container off every network: nothing reaches it and it publishes nothing, while
+    /// commands still run in it. [`Runtime::join`] puts it back.
+    async fn cut_off(&self, _container: &str) -> Result<(), String> {
+        Err("this runtime cannot disconnect containers".into())
+    }
     async fn join(&self, _container: &str, _network: &str, _alias: &str) -> Result<(), String> {
         Err("this runtime has no link networks".into())
     }
@@ -495,12 +520,18 @@ impl DockerRuntime {
         if let Some(refusal) = refuse_pull(image) {
             return Err(refusal);
         }
-        self.pull(image).await
+        self.pull(image, None).await
     }
 
-    async fn pull(&self, image: &str) -> Result<(), String> {
+    async fn pull(&self, image: &str, login: Option<&Login>) -> Result<(), String> {
+        let credentials = login.map(|login| DockerCredentials {
+            username: Some(login.username.clone()),
+            password: Some(login.password.clone()),
+            serveraddress: Some(login.key().to_owned()),
+            ..Default::default()
+        });
         let options = CreateImageOptionsBuilder::new().from_image(image).build();
-        let mut pull = self.docker.create_image(Some(options), None, None);
+        let mut pull = self.docker.create_image(Some(options), None, credentials);
         while let Some(progress) = pull.next().await {
             progress.map_err(|error| format!("pulling {image}: {error}"))?;
         }
@@ -550,6 +581,9 @@ impl DockerRuntime {
             } else {
                 // Mounting a missing volume would create it, without the labels.
                 match self.docker.inspect_volume(volume).await {
+                    // Compose made it, for the project of this workload.
+                    Ok(found)
+                        if found.labels.get(LABEL_PROJECT) == Some(&format!("dv-{workload}")) => {}
                     Ok(found) => check_owner(volume, &found.labels, workload, uid)?,
                     Err(error) if is_not_found(&error) => {
                         return Err(format!("volume {volume} does not exist: never deployed?"));
@@ -1129,7 +1163,7 @@ impl Runtime for DockerRuntime {
         if let Some(refusal) = refuse_pull(image) {
             return Err(refusal);
         }
-        self.pull(image).await?;
+        self.pull(image, None).await?;
         Ok(self.pin_image(image).await?.reference)
     }
 
@@ -1172,6 +1206,62 @@ impl Runtime for DockerRuntime {
                 })
             })
             .collect())
+    }
+
+    async fn part(&self, container: &ComposeContainer) -> Result<Part, String> {
+        let info = self
+            .docker
+            .inspect_container(&container.id, None::<InspectContainerOptions>)
+            .await
+            .map_err(describe)?;
+        let state = info.state.unwrap_or_default();
+        // Docker's "never".
+        let time = |at: Option<String>| at.filter(|at| !at.starts_with("0001-"));
+        let status = state.status.map(|status| status.to_string());
+        let running = state.running == Some(true);
+        Ok(Part {
+            service: container.service.clone(),
+            image: info.config.and_then(|config| config.image).unwrap_or_default(),
+            release: container.release,
+            state: status.unwrap_or_default(),
+            health: state
+                .health
+                .and_then(|health| health.status)
+                .map(|status| status.to_string())
+                .filter(|status| !matches!(status.as_str(), "" | "none")),
+            started_at: time(state.started_at),
+            finished_at: time(state.finished_at).filter(|_| !running),
+            exit_code: state.exit_code.filter(|_| !running),
+            restarts: info.restart_count.unwrap_or(0),
+        })
+    }
+
+    async fn act(&self, id: &str, action: PartAction) -> Result<(), String> {
+        let done = match action {
+            PartAction::Start => {
+                self.docker.start_container(id, None::<StartContainerOptions>).await.map(drop)
+            }
+            PartAction::Stop => {
+                let options = StopContainerOptionsBuilder::new().t(PART_GRACE).build();
+                self.docker.stop_container(id, Some(options)).await.map(drop)
+            }
+            PartAction::Restart => {
+                let options = RestartContainerOptionsBuilder::new().t(PART_GRACE).build();
+                self.docker.restart_container(id, Some(options)).await.map(drop)
+            }
+        };
+        done.map_err(describe)
+    }
+
+    async fn fetch(&self, image: &str, login: Option<&Login>) -> Result<(), String> {
+        let here = || self.docker.inspect_image(image, None::<InspectImageOptions>);
+        if login.is_some() && here().await.is_ok() {
+            return Ok(());
+        }
+        if let Some(refusal) = refuse_pull(image) {
+            return Err(refusal);
+        }
+        self.pull(image, login).await
     }
 
     async fn pin_image(&self, image: &str) -> Result<PinnedImage, String> {
@@ -1245,6 +1335,25 @@ impl Runtime for DockerRuntime {
             .filter(|n| n.labels.as_ref().is_some_and(|labels| labels.contains_key(LABEL_LINK)))
             .filter_map(|n| n.name)
             .collect())
+    }
+
+    async fn cut_off(&self, container: &str) -> Result<(), String> {
+        let info = self
+            .docker
+            .inspect_container(container, None::<InspectContainerOptions>)
+            .await
+            .map_err(describe)?;
+        let networks = info.network_settings.and_then(|settings| settings.networks);
+        for name in networks.unwrap_or_default().into_keys() {
+            let request =
+                NetworkDisconnectRequest { container: container.into(), force: Some(true) };
+            match self.docker.disconnect_network(&name, request).await {
+                Ok(()) => {}
+                Err(error) if is_not_found(&error) => {}
+                Err(error) => return Err(format!("leaving the network {name}: {error}")),
+            }
+        }
+        Ok(())
     }
 
     async fn join(&self, container: &str, network: &str, alias: &str) -> Result<(), String> {

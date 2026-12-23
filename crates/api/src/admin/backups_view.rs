@@ -152,18 +152,24 @@ fn tools(csrf: &str, id: &str, base: &str, backup: &Backup, tools: &Tools) -> St
             "Bu veritabanına yükle",
             &format!("{number} numaralı yedek bu veritabanının üstüne yüklensin mi?"),
             &format!(
-                "<p>Şu anki veriler silinip yedektekiler gelir. Önce otomatik bir güvenlik yedeği \
-                 alınır; o alınamazsa hiçbir şeye dokunulmaz. Yükleme sırasında uygulamalar hata \
-                 alır.</p>{}",
+                "<p>Şu anki verilerin yerine yedektekiler gelir. İş bitene kadar veritabanı ağdan \
+                 ayrılır: uygulamalar bağlanamaz ve hata alır. Önce otomatik bir güvenlik yedeği \
+                 alınır; o alınamazsa hiçbir şeye dokunulmaz.</p>{}",
                 form(csrf, &action("inplace"), &inner)
             ),
         ));
     }
-    let only = if tools.last {
-        "<label class=\"tick\"><input type=\"checkbox\" name=\"only\" value=\"yes\">Bu tek sağlam \
-         yedek, yine de sil</label>"
+    let why = if backup.trigger == "safety" {
+        "Bu bir güvenlik yedeği, yine de sil"
     } else {
-        ""
+        "Bu tek sağlam yedek, yine de sil"
+    };
+    let only = if tools.last {
+        format!(
+            "<label class=\"tick\"><input type=\"checkbox\" name=\"only\" value=\"yes\">{why}</label>"
+        )
+    } else {
+        String::new()
     };
     let inner = format!("{only}{}<button class=\"danger\">Sil</button>", confirm_input(id));
     out.push_str(&dialog(
@@ -185,8 +191,8 @@ fn upload_card(csrf: &str, id: &str, base: &str) -> String {
          <p><label>Yeni veritabanının adı (yeni seçtiysen)<input name=\"name\" maxlength=\"40\" autocomplete=\"off\"></label></p>\
          <p><label>Üstüne yüklüyorsan <b class=\"mono\">{}</b> yaz<input name=\"confirm\" autocomplete=\"off\"></label></p>\
          <p><label>Dosya<input type=\"file\" name=\"file\" required></label></p>\
-         <p class=\"hint\">Üstüne yüklersen şu anki veriler silinir; önce otomatik bir güvenlik yedeği \
-         alınır. PostgreSQL için en sorunsuzu <code>pg_dump -Fc</code>; düz .sql dosyasını \
+         <p class=\"hint\">Üstüne yüklersen şu anki verilerin yerine dosyadakiler gelir ve iş bitene \
+         kadar uygulamalar bağlanamaz; önce otomatik bir güvenlik yedeği alınır. PostgreSQL için en sorunsuzu <code>pg_dump -Fc</code>; düz .sql dosyasını \
          <code>--no-owner --no-acl</code> ile al. Yalnız güvendiğin bir kaynaktan dosya yükle.</p>\
          <button class=\"primary\">Yükle ve geri yükle</button></form>",
         csrf_field(csrf),
@@ -211,6 +217,7 @@ fn backup_row(
     let trigger = match backup.trigger.as_str() {
         "schedule" => "zamanlayıcı",
         "upload" => "yüklenen dosya",
+        "safety" => "geri yükleme öncesi güvenlik yedeği",
         _ => "elle",
     };
     let line = details(&[
@@ -321,8 +328,8 @@ pub fn section(csrf: &str, can: Can, id: &str, shown: &Shown) -> String {
             .backups
             .iter()
             .map(|b| {
-                let tools =
-                    admin.then(|| Tools { last: own(b) && owned == 1, volumes: shown.volumes });
+                let last = own(b) && owned == 1 || b.trigger == "safety";
+                let tools = admin.then_some(Tools { last, volumes: shown.volumes });
                 backup_row(csrf, can, id, &base, b, tools)
             })
             .collect();

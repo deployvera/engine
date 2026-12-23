@@ -5,13 +5,42 @@
 
 use std::io::Write;
 use std::net::IpAddr;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 use tempfile::TempDir;
 use tokio::process::Command;
 
 const CONFIG_ENV: &str = "ENGINE_SSH_CONFIG";
 /// The name the pinned host keys are stored under, whatever the server is called.
 const ALIAS: &str = "engine-git-host";
+/// Followed by the id of the process that made the directory.
+const DIR_PREFIX: &str = "engine-ssh-";
+
+/// Removes the key directories that a killed engine process left behind. Call it at start.
+pub fn sweep_leftovers() {
+    sweep(&std::env::temp_dir());
+}
+
+/// A directory goes when it is ours by name and owner and its process is gone. Another daemon may
+/// share the temporary directory, and the key it uses right now must stay. Our own process id can
+/// only be a leftover: nothing was made yet.
+fn sweep(dir: &Path) {
+    let Ok(me) = std::fs::metadata("/proc/self") else { return }; // not Linux: cannot tell
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let pid = name.to_str().and_then(|name| name.strip_prefix(DIR_PREFIX)?.split('-').next());
+        let Some(pid) = pid.and_then(|pid| pid.parse::<u32>().ok()) else { continue };
+        // Not followed when it is a link.
+        let ours = entry.metadata().is_ok_and(|found| found.is_dir() && found.uid() == me.uid());
+        let alive = pid != std::process::id() && Path::new(&format!("/proc/{pid}")).exists();
+        if ours
+            && !alive
+            && let Err(error) = std::fs::remove_dir_all(entry.path())
+        {
+            eprintln!("cannot remove the leftover {}: {error}", entry.path().display());
+        }
+    }
+}
 
 /// Splits `ssh://user@host[:port]/path` and refuses everything that ssh, git or the remote shell
 /// could read as something else. The host itself is checked by `guard::host_and_port`.
@@ -62,7 +91,7 @@ impl Session {
     pub(crate) fn new(purpose: &Purpose<'_>, address: Option<IpAddr>) -> Result<Self, String> {
         let text = |error: std::io::Error| format!("cannot prepare the ssh key: {error}");
         let dir = tempfile::Builder::new()
-            .prefix("engine-ssh-")
+            .prefix(&format!("{DIR_PREFIX}{}-", std::process::id()))
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
             .map_err(text)?;
@@ -142,6 +171,42 @@ fn config(purpose: &Purpose<'_>, dir: &str, address: Option<IpAddr>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn key_directories_of_dead_processes_are_removed_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        gone.wait().unwrap();
+        let mut running = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let make = |name: String| {
+            std::fs::create_dir(dir.path().join(&name)).unwrap();
+            std::fs::write(dir.path().join(&name).join("key"), "KEY").unwrap();
+            name
+        };
+        let dead = make(format!("engine-ssh-{}-a1", gone.id()));
+        let own = make(format!("engine-ssh-{}-a2", std::process::id()));
+        let live = make(format!("engine-ssh-{}-a3", running.id()));
+        let other = make(format!("other-ssh-{}-a4", gone.id()));
+        let odd = make("engine-ssh-notes".into());
+        let foreign = make(format!("engine-ssh-{}-a5", gone.id()));
+        // Only root can give a directory away; elsewhere it is one more leftover.
+        let given = std::os::unix::fs::chown(dir.path().join(&foreign), Some(12345), None).is_ok();
+        let link = format!("engine-ssh-{}-a6", gone.id());
+        std::os::unix::fs::symlink(dir.path().join(&other), dir.path().join(&link)).unwrap();
+
+        sweep(dir.path());
+        running.kill().unwrap();
+        running.wait().unwrap();
+        let there = |name: &str| dir.path().join(name).join("key").exists();
+        assert!(!there(&dead) && !there(&own));
+        assert!(there(&live) && there(&other) && there(&odd) && there(&link));
+        assert_eq!(there(&foreign), given);
+        // What the sweep looks for is what a session makes.
+        let session = Session::new(&Purpose::ReadHostKey, None).unwrap();
+        let name = session.dir.path().file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with(&format!("engine-ssh-{}-", std::process::id())));
+    }
 
     #[test]
     fn only_plain_ssh_addresses_pass() {

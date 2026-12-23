@@ -68,6 +68,7 @@ async fn main() {
         eprintln!("{error}");
         std::process::exit(2);
     }
+    builder::sweep_leftovers();
     let protected = match contract::host::protected_from_env() {
         Ok(protected) => protected,
         Err(error) => {
@@ -97,6 +98,7 @@ async fn main() {
             // Never ends; lives and dies with the converge loop (same thread, own connection).
             () = controller::host::run(&config.database_url, &protected) => {}
             () = controller::stats::run(&config.database_url) => {}
+            () = controller::requests::run(&config.database_url, &runtime, &config.tools) => {}
             _ = tokio::signal::ctrl_c() => return,
         }
         tokio::time::sleep(RESTART_DELAY).await;

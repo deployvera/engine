@@ -76,6 +76,9 @@ private network or behind the edge).
 | `POST .../backups/{backup}/restore` | `{"id": "new-id"}`: creates a new database and restores into it (`write`, 202 with `restore` and `workload`; 409 when the id is taken or the backup has no file). See [databases.md](databases.md#restoring). For a volume backup `id` is an existing stopped workload with volumes of the same names (404 unknown, 400 a volume is missing or it is a database, 409 running or a target before; a runtime token only `dv-*`); non-empty volumes fail the restore. See [volume backups](databases.md#volume-backups). |
 | `POST .../databases/{database}/move` | `{"to": "new-id"}` on an application: its link now names a database restored from `{database}` (`write`; 409 when it is not one). |
 | `POST .../tasks/{name}/run`, `GET .../tasks/{name}/runs?limit=` | Run now (`deploy` scope, 202 with the queued run) and the run history, newest first (read). |
+| `GET .../parts`, `POST .../parts/{service}/{start\|stop\|restart}` | The parts of a Compose workload (read) and one part's button (`deploy`). See [Parts](#parts-of-a-compose-workload). |
+| `GET .../volumes`, `.../volumes/{volume}/files?path=`, `.../volumes/{volume}/file?path=` | Size and place of each volume (read); one directory and one file (`admin`). See [Volumes](#volumes). |
+| `GET /v1/registries`, `PUT/DELETE /v1/registries/{host}`, `POST /v1/registries/{host}/test` | Logins for private image registries, `admin` only. See [Private registries](#private-registries). |
 | `GET .../logs?tail=&follow=` | Container output as text, or server-sent events with `follow=true`. 503 "not available" when the API process has no access to Docker (the demo install runs it without the docker group, which is root-equivalent; logs would then have to come through the controller, not built yet). |
 
 | `GET/POST /v1/tokens`, `DELETE /v1/tokens/{id}` | Admin. `POST {"name", "scopes", "expires_in_days"?}` (1 to 3650; absent: no expiry; an expired token is answered 401) returns the token **once** (`enk_` plus 64 hex characters; only its SHA-256 is stored). `GET` lists names, scopes, creator, last use and revocation, never the token. `DELETE` revokes at once; the row stays so the audit log stays attributable. |
@@ -193,7 +196,9 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
   services of a workload with `spec.compose.text` (400 for any other). `PUT {"service", "path",
   "content"}` adds one or replaces the one at that place and answers with the list; `DELETE
   ?service=<name>&path=<path>` removes one; both need `admin`. `GET` (`read`) lists `service`, `path`
-  and `bytes`. The content is sealed like a variable and never returned or logged. At most 10 files,
+  and `bytes`. `GET .../files/content?service=<name>&path=<path>` (`admin`, `Cache-Control: no-store`)
+  returns one with its `content`; each such read is an audit row. The content is sealed like a
+  variable and never logged. At most 10 files,
   64 KiB each and 256 KiB together, text only. `path` is absolute and follows the rules of
   `spec.volumes` (nothing in `/proc`, `/sys`, `/dev`, `/etc`, `/run`, `/var/run`; no `:`) and has no
   `$`. A file for a service the text does not have, or on top of one of its mounts, fails the release.
@@ -305,7 +310,8 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
 
 A git source is an `https://` URL or an ssh one, `ssh://git@host[:port]/owner/repo.git`. The short form
 `git@host:owner/repo.git` is accepted and stored as the `ssh://` address. An ssh URL has no password and
-no character that a shell or ssh could read as an option.
+no character that a shell or ssh could read as an option. Files in Git LFS are not downloaded: the build
+sees their pointer files.
 
 All calls are under `/v1/workloads/{id}/git`: `read` scope for `GET`, `write` for the rest. They
 answer 409 for a workload without a git source. Whatever stores a secret answers 409 while
@@ -319,7 +325,7 @@ answer 409 for a workload without a git source. Whatever stores a secret answers
 | `DELETE .../git/key`, `.../git/token` | 204, or 404 when there is none. |
 | `POST .../git/scan` | Asks the ssh server for its key: `{"host_key", "fingerprint"}`. Stores nothing. |
 | `PUT .../git/host-key` | `{"host_key"}`: accept this key and no other from the current host. 409 for github.com, gitlab.com and bitbucket.org, whose keys are built in. Without a confirmed key a build over ssh is refused. |
-| `POST .../git/test` | `git ls-remote` with the stored access: `{"default", "branches"}`, at most 500 names. 20 seconds at most; two such questions at a time engine-wide (503). 409 with the reason when the server refuses. |
+| `POST .../git/test` | `git ls-remote` with the stored access: `{"default", "branches"}`, at most 500 names. 20 seconds at most; one question to a git server at a time engine-wide, `scan` included (503). git may use 16 MiB per process for it, because it runs inside the memory limit of `engine-api`: a repository with a very long list of branches, tags and pull requests (rust-lang/rust, for example) gets 409 here and still builds. 409 with the reason when the server refuses. |
 | `PUT .../git/push` | `{"enabled"?, "watch_paths"?, "paused"?}`, answers `{"secret", "url"}`. `secret` is filled only by the first `enabled: true`. |
 | `POST .../git/push/rotate` | A new hook secret, `{"secret", "url"}`. The old one stops working at once. |
 
@@ -329,16 +335,28 @@ The one-off `git_token` of a deploy still works and wins over stored access.
 unset; `ENGINE_HOOK_URL` must be set with it). It accepts `X-Hub-Signature-256` (GitHub, Gitea,
 Forgejo), `X-Gitea-Signature`, `X-Forgejo-Signature`, or GitLab's `X-Gitlab-Token` ("Secret token"; the
 "signing token" GitLab makes itself is not supported). An unknown workload, one that is switched off
-and a wrong signature all get 401 `refused`. Limits: 1 MiB body (413), 5 seconds to send it, 8
-requests at once, 30 calls a minute per address and 600 in all, 30 accepted pushes a minute per
-workload (429). A push with a payload above 1 MiB has to be deployed by hand.
+and a wrong signature all get 401 `refused`, and so does a workload whose stored secret does not open
+(the reason is in the log of `engine-api`). Limits:
+
+- 1 MiB body (413) and 5 seconds to send it (408); 12 MiB of bodies in memory at once (429).
+- Two calls of one address in progress; more of them wait up to 5 seconds, then get 429.
+- 30 calls a minute per address without a right signature, 3000 for all addresses together (429). A right
+  signature does not count. An address that signed rightly in the last 24 hours (a forge's) has its own
+  limit of 300 and its own places, so calls from other addresses cannot use them up. The engine forgets
+  these addresses at a restart. A whole IPv6 `/64` counts as one address.
+- 30 accepted pushes a minute per workload (429).
+- A call without any signature header gets its 401 before the body is read and counts nowhere.
+
+"Address" is what the edge reports. Behind another proxy that is the proxy itself until
+`ENGINE_TRUSTED_PROXIES` is set, and then everyone shares one limit
+([prod-install.md](prod-install.md), step 23). A push with a payload above 1 MiB has to be deployed by hand.
 
 The answer is `{"result"}`, 202 for `deployed` and 200 otherwise (400 for `not_json`):
 
 | `result` | Meaning |
 |---|---|
 | `deployed` | A build of the branch's newest commit is queued; an older queued release is replaced as with any deploy. |
-| `duplicate` | The delivery id or the same body was seen before. |
+| `duplicate` | A delivery with this id or the same body was deployed before. One that deployed nothing (`paused`, `stopped`, ...) is judged again when the forge sends it again. |
 | `other_branch`, `tag`, `deleted`, `ping`, `other_event` | Not a push to the workload's branch (`source.ref`, or the default branch the payload names). |
 | `skip_marker` | The newest commit's message has `[skip ci]` or `[ci skip]`. |
 | `watch_paths` | No changed file matches `watch_paths`. |
@@ -367,7 +385,11 @@ data stays changed.
 
 **Tasks.** `PUT .../tasks/{name}` creates or replaces
 `{"cron": "0 3 * * *", "command": "...", "timeout_seconds": 300, "enabled": true}`. The name
-follows the rule of workload ids; at most 10 tasks per workload; not for Compose workloads. `cron`
+follows the rule of workload ids; at most 20 tasks per workload. A Compose workload's task also needs
+`"service"`, a service of the live release's file (400 otherwise; before the first good deploy only
+the form of the name is checked); other workloads must not send it. Without `cron` (or with an
+empty one) the task is a **saved command**: it runs only through `POST .../run`, and its output and
+history are kept like any run's. `cron`
 has five fields in UTC (minute, hour, day of month, month, day of week with 0 or 7 as Sunday),
 each `*`, a number, a range, a step (`*/15`, `10-40/10`) or a list; no names. When both day
 fields are restricted, either one matching is enough. The smallest interval is one minute.
@@ -387,6 +409,36 @@ the command's processes are killed. A deploy or stop during a run ends it with t
 controller restart ends it `failed` and kills what was left of it. Output is stored as printed:
 a command that prints a secret shows it to every `read` token.
 
+### Parts of a Compose workload
+
+`GET .../parts` (contract 32) lists one entry per container of the newest release: `service`, `image`,
+`release`, `state` (Docker's word, or `absent` for a service of the live release without a container),
+`health`, `started_at`, `finished_at`, `exit_code` and `restarts` (by Docker's restart policy). 400 for
+a workload that is not Compose.
+
+`POST .../parts/{service}/{start|stop|restart}` answers 204 when Docker is done. Stop and restart give
+the container 10 s to end by itself. The other parts keep running, and the routes follow within a pass.
+409 while a release is `deploying`, for start and restart of a stopped workload, or with Docker's
+reason; 404 for a part that has no container. A stopped part starts again at the next deploy, and
+when every part is stopped the controller starts the stack again: use `POST .../stop` for that.
+
+The API has no access to Docker. It writes a row into `engine.node_requests`, the controller answers,
+and the API waits: 6 s for parts, 15 s for volumes, 30 s for an action. 503 says whether
+nothing was done or the outcome is unknown. At most 20 requests wait at once. `GET .../logs?service=`
+goes the same way when the API cannot reach Docker (the last lines only; `follow=true` stays 503).
+
+### Private registries
+
+`PUT /v1/registries/{host}` takes `{"username", "password", "for_customers": false}` and adds or
+replaces the login of one host (`ghcr.io`, `registry.example.com:5000`, `docker.io` for Docker Hub).
+At most 20. The password is stored only encrypted: 409 without `ENGINE_SECRET_KEY_FILE`. It is
+never returned. `POST .../test` signs in with the stored login: 204, or 409 with the registry's answer.
+
+The controller uses the login for the images of workloads, for the images of a Compose file and for
+`FROM` lines. A change counts from the next deploy. **`for_customers` is off by default**, because
+whoever writes a `dv-*` workload's Dockerfile could use every private image the login opens. For such
+a workload the registry is asked again without a login, even when the image is already on the node.
+
 ### Volumes
 
 Each entry of `spec.volumes` is a Docker named volume, `engine_<workload>_<name>`, labelled
@@ -394,6 +446,13 @@ Each entry of `spec.volumes` is a Docker named volume, `engine_<workload>_<name>
 never changes, is never reused and is not part of any API body. The controller mounts no volume
 whose two labels do not match.
 
+- **Looking at them** (contract 32). `GET .../volumes` returns `name`, `places` (`service: path` in a
+  Compose workload), `bytes` (`null` when `du` needs more than 8 s) and `last_backup`. Volumes of a
+  Compose workload are listed too, as `dv-<id>_<name>` in Docker; they have no backups. With `admin`,
+  `.../volumes/{volume}/files?path=` lists at most 500 entries of one directory (`more` says there
+  were more) and `.../file?path=` returns one file of at most 5 MiB as an attachment, with an audit
+  row. `path` is relative, without `.` or `..`; links are never followed (409), and nothing can be
+  written. One volume is read at a time.
 - **The name is the data.** Changing `path` keeps it. Renaming a volume mounts a new, empty one;
   the old one stays on the node. Because `PATCH` replaces `spec`, a `spec` without `volumes`
   detaches them at the next deploy (nothing is deleted; sending the same name brings it back).
@@ -503,7 +562,7 @@ metrics, domains and volumes as separate resources, move, backups, exec, OpenAPI
 | | `POST /v1/workloads/{id}/promote` | Database replica promotion (used by moves) |
 | Access | `GET/POST/DELETE /v1/tokens` | API tokens with scopes |
 | | `GET /v1/audit` | Who changed what and when |
-| Terminal | `GET /v1/workloads/{id}/exec` (WebSocket) | Shell in an instance; admin scope only, always audited |
+| Terminal | `GET /v1/workloads/{id}/exec` (WebSocket) | Shell in an instance; admin scope only, always audited (not built, see [security-review.md](security-review.md)) |
 | Meta | `GET /v1/info`, `GET /v1/openapi.json` | Versions, capabilities, schema version |
 
 Webhooks for Git pushes are a separate, minimal endpoint on a listener of its own

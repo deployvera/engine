@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 //! "Yeni servis" and the "Servis" tab: a Compose text stored in the engine, its routes and its
 //! files. Every change needs the `admin` scope and goes through the `/v1` handlers, which stay the
-//! only place that validates. A file's content is only ever sent in, never drawn.
+//! only place that validates. A file's content is drawn on its own page only, for an administrator,
+//! and every such look is an audit row.
 
 use super::ops::{self, Confirm};
-use super::ops_routes::{audit, finish, gate, typed};
+use super::ops_routes::{audit, finish, gate, refusal, typed};
 use super::ops_view::{confirm_input, form};
 use super::pages::{csrf_field, esc};
 use super::ui::{card, dialog, empty, icon};
 use super::{Admin, Signed, not_found, page};
-use crate::access::Scope;
+use crate::access::{Scope, record};
 use crate::error::ApiError;
 use crate::{files, releases, workloads};
 use axum::Json;
 use axum::extract::{Extension, Form, Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use contract::files::{FileEntry, MAX_FILE_BYTES, MAX_FILES};
 use contract::model::{
@@ -352,10 +353,52 @@ pub async fn file(
     finish(&admin, &me, &id, &path, outcome).await
 }
 
-/// The fields of one file; the content is never filled in.
-fn file_form(csrf: &str, id: &str, known: Option<&FileEntry>) -> String {
+/// `GET /workloads/{id}/files/open?service=&path=`: one file, ready to edit.
+pub async fn open_file(
+    State(admin): State<Admin>,
+    Extension(me): Extension<Signed>,
+    Path(id): Path<String>,
+    Query(place): Query<files::Place>,
+) -> Response {
+    if !valid_workload_id(&id) {
+        return not_found(&me);
+    }
+    if !me.actor.allows(Scope::Admin) {
+        let path = format!("/workloads/{id}/files/open");
+        record(&admin.app, &me.actor.name, &Method::GET, &path, 403).await;
+        let why = "Dosya içeriğini görmek için admin yetkisi gerekir.";
+        return refusal(&me, StatusCode::FORBIDDEN, why, &id);
+    }
+    let file = match files::read(&admin.app, &me.actor, &id, &place).await {
+        Ok(file) => file,
+        Err(error) if error.status() == StatusCode::NOT_FOUND => {
+            return refusal(&me, error.status(), "Böyle bir dosya yok.", &id);
+        }
+        Err(error) => return refusal(&me, error.status(), error.detail(), &id),
+    };
+    let entry = FileEntry { service: file.service, path: file.path, bytes: 0 };
+    let body = format!(
+        "<p><a href=\"/workloads/{}?tab=service\">&larr; Servis</a></p>{}",
+        esc(&id),
+        card(
+            &format!("<span class=\"mono\">{}</span>", esc(&entry.path)),
+            &format!(
+                "{} parçasının dosyası. Kaydedilen içerik bir sonraki yayında geçerli olur.",
+                esc(&entry.service)
+            ),
+            &format!(
+                "<div class=\"fileedit\">{}</div>",
+                file_form(&me.csrf, &id, Some((&entry, &file.content)))
+            ),
+        )
+    );
+    page(&me, "projects", &format!("{id}: {}", entry.path), &body)
+}
+
+/// The fields of one file; `known` is the one that is open, with its content.
+fn file_form(csrf: &str, id: &str, known: Option<(&FileEntry, &str)>) -> String {
     let place = match known {
-        Some(file) => hidden_place(file),
+        Some((file, _)) => hidden_place(file),
         None => "<label>Servis (metindeki adı)<input name=\"service\" required maxlength=\"63\" \
              autocomplete=\"off\" placeholder=\"web\"></label><label>Konteynerdeki yol\
              <input name=\"path\" required maxlength=\"255\" autocomplete=\"off\" \
@@ -363,10 +406,12 @@ fn file_form(csrf: &str, id: &str, known: Option<&FileEntry>) -> String {
             .to_owned(),
     };
     let inner = format!(
-        "{place}<label>Yeni içerik (en çok {} KB)<textarea class=\"code\" name=\"content\" rows=\"8\" \
-         autocomplete=\"off\" spellcheck=\"false\"></textarea></label>\
+        "{place}<label>İçerik (en çok {} KB)<textarea class=\"code\" name=\"content\" rows=\"{}\" \
+         autocomplete=\"off\" spellcheck=\"false\">\n{}</textarea></label>\
          <button class=\"primary\">Kaydet</button>",
-        MAX_FILE_BYTES / 1024
+        MAX_FILE_BYTES / 1024,
+        if known.is_some() { 24 } else { 8 },
+        esc(known.map_or("", |(_, content)| content)),
     );
     form(csrf, &format!("/workloads/{}/files/save", esc(id)), &inner)
 }
@@ -395,16 +440,13 @@ fn files_card(csrf: &str, can: bool, id: &str, list: &[FileEntry]) -> String {
     for (index, file) in list.iter().enumerate() {
         let mut buttons = String::new();
         if can {
-            buttons.push_str(&dialog(
-                &format!("file-{index}"),
-                "quiet",
-                "Değiştir",
-                &format!("{} içeriğini değiştir", file.path),
-                &format!(
-                    "<p>Şu anki içerik burada gösterilmez.</p>{}",
-                    file_form(csrf, id, Some(file))
-                ),
-            ));
+            let _ = write!(
+                buttons,
+                "<a class=\"btn quiet\" href=\"/workloads/{}/files/open?service={}&amp;path={}\">Aç ve düzenle</a>",
+                esc(id),
+                esc(&file.service),
+                super::disks_view::query(&file.path)
+            );
             let remove = format!(
                 "{}{}<button class=\"danger\">Sil</button>",
                 hidden_place(file),
@@ -432,7 +474,7 @@ fn files_card(csrf: &str, can: bool, id: &str, list: &[FileEntry]) -> String {
     }
     card(
         "Dosyalar",
-        "Konteynere salt okunur bağlanır. İçerik güvenlik için hiçbir zaman gösterilmez. Değişiklik bir sonraki yayında geçerli olur.",
+        "Konteynere salt okunur bağlanır. İçeriği yalnız admin açabilir ve her açılış kayıt defterine yazılır. Değişiklik bir sonraki yayında geçerli olur.",
         &out,
     )
 }

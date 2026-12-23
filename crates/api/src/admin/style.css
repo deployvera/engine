@@ -355,3 +355,8 @@ input[data-filter]{margin:0 0 8px;width:100%;max-width:320px}
 .scroll{overflow-x:auto}.envval{white-space:pre-wrap;overflow-wrap:anywhere}
 @media (max-width:760px){dialog.pal{margin:8px auto auto;max-height:92vh}}
 .rows li[hidden]{display:none}
+/* d6servis: parts, the look inside a volume, an open file. */
+.trail{margin:0 0 10px;overflow-wrap:anywhere}.trail a{text-decoration:underline;text-decoration-color:var(--line2);text-underline-offset:3px}
+.sec .fileedit form.act{flex-direction:column;align-items:stretch}.sec .fileedit form.act label{flex:none}.fileedit button{align-self:flex-start}
+.pager a.on{color:var(--text);font-weight:600;text-decoration:underline;text-underline-offset:4px}
+@media (max-width:860px){.parts .grow{flex-basis:100%}}
