@@ -3,7 +3,9 @@
 //! them waits for Coolify or the traffic endpoint: a cold cache shows a loading note with a 3 s
 //! reload while the fetch runs in the background (see `coolify::get_now`, `traffic::get_now`).
 
+use super::bulk;
 use super::host_routes::{RELOAD_WHILE_LOADING, coolify_data, coolify_notes, current};
+use super::organize::{chips, query_value};
 use super::pages::{self, esc};
 use super::traffic::{self, Fetched as Traffic};
 use super::{Admin, Signed, access, failed, inventory, not_found, page};
@@ -21,6 +23,8 @@ pub struct ListQuery {
     q: Option<String>,
     sort: Option<String>,
     dir: Option<String>,
+    tag: Option<String>,
+    pick: Option<String>,
 }
 
 pub(super) fn now() -> i64 {
@@ -106,7 +110,19 @@ pub async fn workloads(
         q: capped(query.q, 80),
         sort: capped(query.sort, 10),
         desc: query.dir.as_deref() == Some("desc"),
+        tag: capped(query.tag, 40),
     };
+    let base = format!(
+        "/workloads?kind={}&status={}&q={}&customer={}&",
+        query_value(&filter.kind),
+        query_value(&filter.status),
+        query_value(&filter.q),
+        query_value(&filter.customer),
+    );
+    let chips = chips(list.iter().flat_map(|w| &w.spec.tags), &filter.tag, &base);
+    let picks = me.actor.allows(crate::access::Scope::Deploy).then(|| {
+        bulk::Picks::new(list.iter(), query.pick.as_deref() == Some("all"), &admin.protected)
+    });
     let shown = inventory::apply(rows, &filter);
     let mut body = loading_body(&notes, matches!(found, super::coolify::Fetched::Loading));
     if me.actor.allows(crate::access::Scope::Write) {
@@ -115,12 +131,14 @@ pub async fn workloads(
              <a class=\"btn\" href=\"/workloads/new/database\">Yeni veritabanı</a></p>",
         );
     }
+    body.push_str(&chips);
     body.push_str(&inventory::workloads_page(
         &shown,
         &customers,
         &filter,
         now(),
         traffic.is_some(),
+        picks.as_ref().map(|picks| (me.csrf.as_str(), picks)),
     ));
     body.push_str(&pages::shadow_section(&shadow));
     Ok(page(&me, "workloads", "Tüm kaynaklar", &body))

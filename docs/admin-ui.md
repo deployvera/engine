@@ -396,7 +396,11 @@ cut off anywhere. Five failures in a row end a run; the next one carries on.
   `ops/coolify-logs/import.sh [days]` (0 is all) reads them from `coolify-db` on the server and pipes
   them to `engine-api import-coolify-logs`, which scrubs and stores them. It only fills copied
   deployments that ended and have no log, so it can be repeated; `engine-coolify-logs.timer` runs it
-  hourly. Both go away with Coolify.
+  hourly. `engine-coolify-follow.service` (`follow.sh`) feeds the same command without end: every
+  two seconds the deployments that changed, running ones included, with the names (never the values)
+  of their application's variables. While it is alive (`run`/`deployments` in `engine.admin_copy`,
+  under a minute old) the pages read the history from the copy and do not ask Coolify's API, which
+  sends megabytes of logs along. All of it goes away with Coolify.
 - A log is stored without the entries Coolify marks as hidden, capped at 2 MiB (its first part and
   its last 256 KB), and scrubbed (`admin/scrub.rs`): private keys, passwords in URLs, the values of
   `UPPER_CASE=` assignments and of the application's own variables by name, `Bearer` values, known
@@ -695,12 +699,28 @@ a reload does not repeat it.
 - **Shared variables:** server-wide sets, attached per workload on its "Ortam değişkenleri" tab
   (engine workloads belong to no project). Applied at the next deploy or restart.
 
-## Yeni servis and the Servis tab (contract 25)
+## Hazır servisler, Yeni servis and the Servis tab (contract 25)
 
-`/workloads/new/service`, linked from Projeler, makes a Compose workload from a text instead of a
-repository; it needs the `admin` scope. The form has a name, the text, the addresses (one
-`service:port host host` per line) and the variables (`NAME=value` per line). Two ready texts fill it
-in: GlitchTip and Uptime Kuma. Saving does not deploy: add the files, then press Yayınla.
+`/workloads/new/service`, linked from Projeler, is the gallery of ready services; it needs the
+`admin` scope. Cards (name, one sentence, memory, the project's site, a licence note where the
+licence restricts offering it to customers) can be searched (`q`) and narrowed to a category
+(`kat`). "Kur" (`?template=id`) asks for a name, a domain and only what a person must choose, such
+as an admin e-mail and password. "Kur ve yayınla" (`POST /workloads/new/service/{template}`) makes a
+stored-text Compose workload with its variables in one statement and queues a deploy. Generated
+secrets are 64 random hex digits and are never shown. A template with any secret is refused while
+`ENGINE_SECRET_KEY_FILE` is not set. The installed text starts with `# hazır servis: <id>`; while it
+does, the Servis tab shows the "Kurulumdan sonra" notes (first login, what to back up). Compose
+volumes are **not** covered by the engine's backups.
+
+A template is a folder of `crates/api/src/admin/templates/`: `compose.yml` (named volumes only,
+exact image tags, `mem_limit` and a health check on every service) and `meta.json` (card, routed
+service and port, variables as `generated`, `asked` or `fixed`, notes, source URLs and the date they
+were read). A new folder is also added to the list in `admin/gallery.rs`; its unit test runs every
+template through the compose policy. Changing a template does not touch installed services.
+
+The raw form (`?template=bos`, or `?template=id&metin=1` pre-filled from a template) has a name, the
+text, the addresses (one `service:port host host` per line) and the variables (`NAME=value` per
+line). Saving it does not deploy: add the files, then press Yayınla.
 
 Such a workload has a "Servis" tab with the text, the addresses and the files. Everyone who can sign
 in reads the text and the names and sizes of the files; changes need `admin`. Changing the addresses
@@ -794,6 +814,16 @@ more) is blanked, then the log masker runs. A Compose application's run log is n
   (`/workloads/{id}/volumes/{volume}`, `admin`) lists directories and downloads one file at a time.
 - **İmaj depoları** (`/settings/registries`, `admin`): add, test and delete registry logins. Without
   `ENGINE_SECRET_KEY_FILE` there is no form, only the reason.
+- **Çöp kutusu** (`/settings/trash`): applications, services and databases deleted here in the last 7
+  days. "Geri al" (`POST /workloads/{id}/trash/{entry}/restore`, `write`, and `admin` for a service with
+  a stored Compose text) brings back settings, variables, files, tasks, the backup schedule, links
+  and git access under the same name, and deploys what was live: the last image, or for a Compose
+  workload the last live commit. A workload that was stopped stays stopped. The page after a delete
+  has the same button. A domain, link, shared variable set or VPN port that is no longer free is left
+  out and named on the answer page. A name in use, or a node without room, refuses the restore and
+  the entry stays. "Kalıcı sil" (`.../purge`) needs the name typed. No volume is deleted, here or
+  after the 7 days. `cf-*` workloads do not go to the trash, and their delete dialog says so. While
+  a database's password is being changed, it cannot be deleted.
 
 There is no terminal. [security-review.md](security-review.md) says what one would need.
 
@@ -846,3 +876,39 @@ exists, never what it is; commands are read from the application's own page and 
 the inventory copy. Coolify returns commands only to tokens that may read sensitive values (seen in
 `ApplicationsController::removeSensitiveData` of its `v4.x` branch), so with a `read` token they
 are missing: the page says so and the engine's fields are left as they are.
+
+## Projects, tags, bulk actions and copies (contract 35)
+
+`admin/organize.rs`, `admin/bulk.rs`, `admin/clone.rs`. Engine workloads only; Coolify projects
+are shown as before.
+
+**Projects.** `/projects` has "Projelerim"; `/projects/own/{id}` groups a project's workloads by
+environment ("Canlı" first). Creating, renaming, deleting and moving need `write`. A workload is
+moved from its general tab; an empty environment means "Canlı", any name up to 30 characters works,
+and an environment exists while something is in it. Only an empty project can be deleted. A
+`dv-*` workload cannot be moved: its project belongs to the DeployVera platform, which the engine
+has no name for, so the card only says so.
+
+**Tags.** `?tag=` on `/workloads` and on a project's page, with one chip per tag; no script needed.
+The general tab edits the tags of any workload, including a stored Compose service (which needs
+`admin`, like every change of one). The platform replaces the whole spec when it updates a `dv-*`
+workload, so tags set here can be lost there.
+
+**Bulk actions** (`deploy` scope): "Yeniden yayınla", "Yeniden başlat", "Durdur", "Başlat" on
+ticked rows. "Hepsini seç" (`?pick=all`) leaves customers' workloads, databases and protected ones
+(`cf-<uuid>` of `ENGINE_PROTECTED_RESOURCES`, and names like `engine-*`) unticked. `/bulk/review`
+lists what will be affected and changes nothing; `/bulk/run` does it, one result line each. At most
+20. Databases are never stopped in bulk, and a stop needs "durdur" typed. Each item has its own
+audit row, the same as its single button. A deploy only queues a release, so the build slots limit
+what builds at once; a resent confirmation reuses the releases of the first (`client_request_id`).
+
+**Kopyala** (`/workloads/{id}/clone`, `write`; "Hemen yayınla" also needs `deploy`): a new workload
+with the source and settings. Not taken: domains (new ones can be typed; a Compose route without
+one is dropped), disk and database data, git access and push deploy, backup schedules, notification
+mute, maintenance mode, www redirect, `cgroup_parent`, VPN port, a user name or password inside the
+source address. Variables, locks, shared sets (`admin`), Compose files and database links come only
+when ticked. Scheduled tasks come switched off. A database gets a new password. Without
+`ENGINE_SECRET_KEY_FILE` nothing secret is copied, so a database cannot be copied either. The copy
+is made with 0 replicas; if filling it fails it is removed. `dv-*` workloads cannot be copied, and a
+new id cannot start with `dv-` or `shadow-`. A crash in the middle leaves a stopped copy: delete it
+and copy again.

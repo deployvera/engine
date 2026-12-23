@@ -1,0 +1,18 @@
+services:
+  grafana:
+    image: grafana/grafana:13.4.1
+    mem_limit: 512m
+    environment:
+      GF_SERVER_ROOT_URL: "${URL:?}"
+      GF_SECURITY_ADMIN_PASSWORD: "${ADMIN_PASSWORD:?}"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - data:/var/lib/grafana
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+volumes:
+  data:

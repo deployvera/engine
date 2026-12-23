@@ -1,0 +1,37 @@
+{
+  "name": "n8n",
+  "category": "Otomasyon",
+  "summary": "Uygulamaları birbirine bağlayıp tekrarlayan işleri kendiliğinden yaptırır.",
+  "site": "https://n8n.io",
+  "service": "n8n",
+  "port": 5678,
+  "vars": [
+    {
+      "name": "N8N_ENCRYPTION_KEY",
+      "kind": "generated"
+    },
+    {
+      "name": "DOMAIN",
+      "kind": "fixed",
+      "value": "{domain}"
+    },
+    {
+      "name": "URL",
+      "kind": "fixed",
+      "value": "https://{domain}/"
+    }
+  ],
+  "notes": [
+    "Hemen https://{domain} adresini aç ve yönetici hesabını oluştur. Siteyi ilk açan kişi yönetici olur.",
+    "Yedekle: data diski (iş akışların ve kayıtlı bağlantı parolaların). N8N_ENCRYPTION_KEY değişkeni kaybolursa o parolalar açılamaz."
+  ],
+  "licence": "Sustainable Use License: yalnız kendi iç işin veya kişisel kullanım için. Müşterine ücretli hizmet olarak sunamazsın.",
+  "sources": [
+    "https://docs.n8n.io/hosting/installation/docker/",
+    "https://docs.n8n.io/hosting/configuration/configuration-examples/webhook-url/",
+    "https://raw.githubusercontent.com/n8n-io/n8n/n8n@3.7.5/docker/images/n8n/Dockerfile",
+    "https://raw.githubusercontent.com/n8n-io/n8n/n8n@3.7.5/LICENSE.md",
+    "https://hub.docker.com/r/n8nio/n8n/tags?name=3.7.5"
+  ],
+  "checked": "2026-12-23"
+}

@@ -26,6 +26,7 @@ pub mod smtp;
 mod status;
 mod tasks;
 mod tokens;
+mod trash;
 mod workloads;
 
 use axum::middleware;

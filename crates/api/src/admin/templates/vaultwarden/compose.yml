@@ -1,0 +1,18 @@
+services:
+  vaultwarden:
+    image: vaultwarden/server:1.38.0
+    mem_limit: 512m
+    environment:
+      DOMAIN: "${URL:?}"
+      SIGNUPS_ALLOWED: "${SIGNUPS_ALLOWED:?}"
+      ADMIN_TOKEN: "${ADMIN_TOKEN:?}"
+    volumes:
+      - data:/data
+    healthcheck:
+      test: ["CMD", "/healthcheck.sh"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+volumes:
+  data:

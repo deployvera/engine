@@ -318,6 +318,17 @@ and one answer, not for a stream.
 - **Script.** `kolay.js` is same-origin under the unchanged CSP; it inserts server text with
   `textContent` or by importing nodes of a parsed same-origin answer.
 
+## Trash in the admin UI (contract 34, not reviewed)
+
+- **Secrets live 7 days longer.** Variables, files, git access and the hook secret of a workload
+  deleted in the admin UI stay in `engine.trash.snapshot`, exactly as they were stored: sealed with
+  a key, in clear without one. "Kalıcı sil" removes them at once. The page never reads or shows them.
+- **Nothing is taken from others.** A restore checks every domain, linked database (by `uid`, not by
+  name) and VPN port again under the same lock as a create. Volumes are matched by `uid`; for Compose,
+  whose volumes have none, a name used again blocks the restore.
+- **Scope.** Restore and purge need `write`, like the delete; a stored Compose text needs `admin`.
+  Both are audited under the workload's name. `DELETE /v1/workloads/{id}` writes nothing here.
+
 ## How the review closes
 
 1. Write the missing tests first (isolation, hostile builds) so each finding is reproducible.

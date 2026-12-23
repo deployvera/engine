@@ -1345,3 +1345,151 @@ async fn a_failed_deploy_is_explained_and_unpublished_changes_are_named_but_neve
     let (status, _) = env.call("POST", &path, Some(json!({"no_cache": true}))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+/// Deletes `id` in the UI and returns the address of the "Geri al" button on the answer.
+async fn delete_in_ui(env: &Env, cookie: &str, csrf: &str, id: &str) -> String {
+    let path = format!("/workloads/{id}/actions/delete");
+    let (status, page) =
+        seen(env.ui.post(&path, cookie, Some(csrf), &[("confirm", id)]).await).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let from = page.find(&format!("/workloads/{id}/trash/")).expect("a way back");
+    page[from..].split('"').next().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn a_deleted_app_comes_back_without_what_others_took_meanwhile() {
+    let Some(env) = setup("127.0.0.71").await else { return };
+    let (id, other, db) =
+        (format!("t{:x}", nonce()), format!("u{:x}", nonce()), format!("d{:x}", nonce()));
+    let database = json!({"id": db, "spec": {"database": {"engine": "postgres", "version": "18"}}});
+    let (status, text) = env.call("POST", "/v1/workloads", Some(database.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let (kept, lost) = (format!("{id}.example.com"), format!("{id}.example.org"));
+    env.make(
+        &id,
+        json!({"hosts": [kept, lost], "spec": {"databases": [{"id": db, "env": "DATABASE_URL"}],
+               "edge": {"noindex_hosts": [lost]}}}),
+    )
+    .await;
+    let value = json!({"vars": {"TOKEN": SECRET}});
+    let (status, text) = env.call("PUT", &format!("/v1/workloads/{id}/env"), Some(value)).await;
+    assert!(status.is_success(), "{text}");
+    let (name, cookie, csrf) = env.session("tr", json!(["read", "write"])).await;
+
+    // The page tells the truth about the delete.
+    let danger = format!("/workloads/{id}?tab=danger");
+    let page = env.ui.get(&danger, &cookie).await.text().await.unwrap();
+    assert!(page.contains("7 gün içinde") && !page.contains("Bu işlem geri alınamaz"));
+
+    let restore = delete_in_ui(&env, &cookie, &csrf, &id).await;
+    assert_eq!(env.workload(&id).await.0, StatusCode::NOT_FOUND);
+    let trash = env.ui.get("/settings/trash", &cookie).await.text().await.unwrap();
+    assert!(trash.contains(&restore) && trash.contains(&name) && trash.contains("7 gün"));
+    assert!(!trash.contains(SECRET));
+    let (_, reader, reader_csrf) = env.session("trr", json!(["read"])).await;
+    let seen_by_reader = env.ui.get("/settings/trash", &reader).await.text().await.unwrap();
+    assert!(seen_by_reader.contains(&id) && !seen_by_reader.contains(&restore));
+    let refused = env.ui.post(&restore, &reader, Some(&reader_csrf), &[]).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+
+    // Meanwhile: the domain goes to another app, the database is replaced by a new one.
+    env.make(&other, json!({"hosts": [lost]})).await;
+    for (method, path, body) in [
+        ("DELETE", format!("/v1/workloads/{db}"), None),
+        ("POST", "/v1/workloads".to_owned(), Some(database)),
+    ] {
+        assert!(env.call(method, &path, body).await.0.is_success());
+    }
+
+    // An entry answers only under its own name.
+    let strange = restore.replace(&id, &other);
+    let answer = env.ui.post(&strange, &cookie, Some(&csrf), &[]).await;
+    assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+
+    let (status, page) = seen(env.ui.post(&restore, &cookie, Some(&csrf), &[]).await).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(page.contains("Geri gelmeyenler") && page.contains(&lost) && page.contains(&db));
+    let (_, back) = env.workload(&id).await;
+    assert_eq!(back["hosts"], json!([kept]));
+    assert!(back["spec"]["databases"].as_array().is_none_or(Vec::is_empty), "{back}");
+    let sql = "SELECT count(*) FROM engine.workload_env WHERE workload_id = $1 AND key = 'TOKEN'";
+    assert_eq!(env.db.query_one(sql, &[&id]).await.unwrap().get::<_, i64>(0), 1);
+    assert_eq!(env.workload(&other).await.1["hosts"], json!([lost]));
+    assert_eq!(env.audit(&name, &restore, 200).await, 1);
+
+    let again = env.ui.post(&restore, &cookie, Some(&csrf), &[]).await;
+    assert_eq!(again.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_name_in_use_again_is_refused_and_a_purge_needs_the_name() {
+    let Some(env) = setup("127.0.0.72").await else { return };
+    let id = format!("p{:x}", nonce());
+    let (_, cookie, csrf) = env.session("pu", json!(["read", "write"])).await;
+    env.make(&id, json!({})).await;
+    let restore = delete_in_ui(&env, &cookie, &csrf, &id).await;
+    env.make(&id, json!({"port": 4000})).await;
+    let post = |path: String, confirm: String| {
+        let (env, cookie, csrf) = (&env, &cookie, &csrf);
+        async move { env.ui.post(&path, cookie, Some(csrf), &[("confirm", &confirm)]).await }
+    };
+    assert_eq!(post(restore.clone(), String::new()).await.status(), StatusCode::CONFLICT);
+    assert_eq!(env.workload(&id).await.1["port"], 4000, "the new one is untouched");
+    let trash = env.ui.get("/settings/trash", &cookie).await.text().await.unwrap();
+    assert!(trash.contains("Bu adda yeni bir uygulama var") && !trash.contains(&restore));
+
+    let purge = restore.replace("/restore", "/purge");
+    assert_eq!(post(purge.clone(), "x".into()).await.status(), StatusCode::BAD_REQUEST);
+    let gone = post(purge.clone(), id.clone()).await;
+    assert_eq!(location(&gone), "/settings/trash?done=trash_purged");
+    assert_eq!(post(purge, id.clone()).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(env.workload(&id).await.0, StatusCode::OK);
+
+    // Imported workloads and deletes through the management API leave nothing here.
+    let imported = format!("cf-{:x}", nonce());
+    env.make(&imported, json!({})).await;
+    let page = env
+        .ui
+        .get(&format!("/workloads/{imported}?tab=danger"), &cookie)
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("Bu işlem geri alınamaz"));
+    let path = format!("/workloads/{imported}/actions/delete");
+    let (_, page) =
+        seen(env.ui.post(&path, &cookie, Some(&csrf), &[("confirm", &imported)]).await).await;
+    assert!(page.contains("silindi") && !page.contains("/trash/"));
+    env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
+    let sql = "SELECT count(*) FROM engine.trash WHERE workload_id = ANY($1)";
+    let left: i64 = env.db.query_one(sql, &[&vec![id, imported]]).await.unwrap().get(0);
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn a_service_whose_name_was_used_again_stays_deleted() {
+    let Some(env) = setup("127.0.0.73").await else { return };
+    let id = format!("c{:x}", nonce());
+    let (_, cookie, csrf) = env.session("se", json!(["read", "write", "admin"])).await;
+    let host = format!("{id}.example.com");
+    let service = json!({"id": id, "spec": {"strategy": "compose", "compose": {
+        "text": "services:\n  web:\n    image: busybox:1\n",
+        "routes": [{"service": "web", "port": 80, "hosts": [host]}]}}});
+    let make = async || {
+        let (status, text) = env.call("POST", "/v1/workloads", Some(service.clone())).await;
+        assert_eq!(status, StatusCode::CREATED, "{text}");
+    };
+    make().await;
+    let restore = delete_in_ui(&env, &cookie, &csrf, &id).await;
+
+    // Its text needs admin, as when it was made.
+    let (_, writer, writer_csrf) = env.session("sw", json!(["read", "write"])).await;
+    let refused = env.ui.post(&restore, &writer, Some(&writer_csrf), &[]).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+
+    make().await;
+    env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
+    let refused = env.ui.post(&restore, &cookie, Some(&csrf), &[]).await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert_eq!(env.workload(&id).await.0, StatusCode::NOT_FOUND);
+}

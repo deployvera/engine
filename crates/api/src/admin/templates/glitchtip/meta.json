@@ -1,0 +1,47 @@
+{
+  "name": "GlitchTip",
+  "category": "İzleme",
+  "summary": "Uygulamalarındaki hataları toplar ve haber verir (Sentry benzeri).",
+  "site": "https://glitchtip.com",
+  "service": "web",
+  "port": 8000,
+  "vars": [
+    {
+      "name": "POSTGRES_PASSWORD",
+      "kind": "generated"
+    },
+    {
+      "name": "SECRET_KEY",
+      "kind": "generated"
+    },
+    {
+      "name": "GLITCHTIP_DOMAIN",
+      "kind": "fixed",
+      "value": "https://{domain}"
+    },
+    {
+      "name": "DOMAIN",
+      "kind": "fixed",
+      "value": "{domain}"
+    },
+    {
+      "name": "ENABLE_USER_REGISTRATION",
+      "kind": "fixed",
+      "value": "true"
+    }
+  ],
+  "notes": [
+    "Hemen https://{domain} adresinde hesabını oluştur.",
+    "Sonra Ortam değişkenleri sekmesinde ENABLE_USER_REGISTRATION değerini false yap ve Yayınla. Yoksa herkes hesap açabilir.",
+    "E-posta göndermesi için EMAIL_URL ve DEFAULT_FROM_EMAIL değişkenlerini ekle.",
+    "Yedekle: pg-data ve uploads diskleri."
+  ],
+  "sources": [
+    "https://gitlab.com/glitchtip/glitchtip-backend/-/raw/v7.0.3/bin/start.sh",
+    "https://glitchtip.com/assets/compose.sample.yml",
+    "https://glitchtip.com/blog/2026-11-09-glitchtip-7-0-release",
+    "https://hub.docker.com/r/glitchtip/glitchtip/tags?name=7.0.3",
+    "https://hub.docker.com/r/valkey/valkey/tags?name=9.2.2-alpine"
+  ],
+  "checked": "2026-12-23"
+}

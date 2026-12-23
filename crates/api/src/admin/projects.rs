@@ -323,6 +323,10 @@ pub async fn projects_page(
         body,
         "<header class=\"head\"><h1>Projeler</h1><div class=\"acts\">{new}</div></header>"
     );
+    let client = admin.app.pool.get().await.map_err(failed)?;
+    let own = contract::projects::list(&client).await.map_err(failed)?;
+    drop(client);
+    body.push_str(&super::organize::section(&me.csrf, me.actor.allows(Scope::Write), &own));
     let q: String = query.q.unwrap_or_default().chars().take(80).collect();
     let data = coolify_data(&found);
     if let Some(data) = &data {

@@ -1,0 +1,46 @@
+services:
+  directus:
+    image: directus/directus:12.8.0
+    mem_limit: 1g
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      SECRET: "${SECRET:?}"
+      PUBLIC_URL: "${URL:?}"
+      DB_CLIENT: "pg"
+      DB_HOST: "db"
+      DB_PORT: "5432"
+      DB_DATABASE: "directus"
+      DB_USER: "directus"
+      DB_PASSWORD: "${POSTGRES_PASSWORD:?}"
+      ADMIN_EMAIL: "${ADMIN_EMAIL:?}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:?}"
+    volumes:
+      - uploads:/directus/uploads
+      - extensions:/directus/extensions
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8055/server/ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 120s
+  db:
+    image: postgres:18.7-alpine
+    mem_limit: 512m
+    environment:
+      POSTGRES_USER: directus
+      POSTGRES_DB: directus
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    volumes:
+      - db-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "directus", "-d", "directus"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+volumes:
+  uploads:
+  extensions:
+  db-data:

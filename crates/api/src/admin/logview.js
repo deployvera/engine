@@ -1,5 +1,5 @@
 // Every log on the site ([data-log]): starts at its end, search, colours, copy, download, full
-// screen. data-live: asks this page again every 4 s and adds the new lines. data-stream: follows a
+// screen. data-live: asks this page again every 2 s and adds the new lines. data-stream: follows a
 // server-sent stream. data-refresh: a build log that still grows. "Daha eski satırlar" is fetched
 // while scrolling up. The server has escaped every line; here text only becomes text nodes.
 (function () {
@@ -197,8 +197,8 @@
         }, ms);
       })();
     }
-    if (root.hasAttribute('data-live')) every(4000, 'Canlı', live);
-    if (root.hasAttribute('data-refresh')) every(3000, 'Sürüyor', grown);
+    if (root.hasAttribute('data-live')) every(2000, 'Canlı', live);
+    if (root.hasAttribute('data-refresh')) every(2000, 'Sürüyor', grown);
     if (root.dataset.stream && window.EventSource) {
       var source = new EventSource(root.dataset.stream);
       source.onopen = function () { list.replaceChildren(); open = false; state.textContent = 'Canlı'; };

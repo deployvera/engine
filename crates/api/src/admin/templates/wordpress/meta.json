@@ -1,0 +1,26 @@
+{
+  "name": "WordPress",
+  "category": "Web sitesi",
+  "summary": "Blog ve kurumsal site kurmak için en yaygın içerik sistemi.",
+  "site": "https://wordpress.org",
+  "service": "wordpress",
+  "port": 80,
+  "vars": [
+    {
+      "name": "DB_PASSWORD",
+      "kind": "generated"
+    }
+  ],
+  "notes": [
+    "ÖNEMLİ: hemen https://{domain} adresini aç ve kurulum sihirbazını bitir. Sihirbazı ilk bitiren kişi yönetici olur.",
+    "Yedekle: site ve db-data diskleri."
+  ],
+  "sources": [
+    "https://raw.githubusercontent.com/docker-library/docs/master/wordpress/compose.yaml",
+    "https://raw.githubusercontent.com/docker-library/docs/master/wordpress/content.md",
+    "https://raw.githubusercontent.com/MariaDB/mariadb-docker/master/healthcheck.sh",
+    "https://hub.docker.com/_/wordpress/tags?name=7.2.0-php8.4-apache",
+    "https://hub.docker.com/_/mariadb/tags?name=11.8.10"
+  ],
+  "checked": "2026-12-23"
+}

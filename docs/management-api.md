@@ -513,6 +513,9 @@ whose two labels do not match.
 - **Nothing deletes a volume**: not a deploy, stop, sleep, cleanup or restart, and not deleting the
   workload (the controller logs the kept names). There is no endpoint for it; an operator uses
   `docker volume rm`.
+- **`DELETE` is final.** The 7-day trash is only for deletes made in the admin UI
+  ([admin-ui.md](admin-ui.md)). The platform deletes for its customers, and their variables must not
+  stay behind; it also does not expect a workload to come back.
 - **A reused id gets none of it.** A new workload with a deleted workload's id and the same volume
   name has another `uid`: its deploy fails before any container is touched ("belongs to an earlier
   workload"). An operator decides: remove the volume, rename it in `spec.volumes`, or copy the

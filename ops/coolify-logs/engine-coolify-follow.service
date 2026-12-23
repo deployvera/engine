@@ -1,0 +1,16 @@
+[Unit]
+Description=Keeps the engine's copy of Coolify's deployments and build logs up to date
+After=docker.service engine-api.service
+# Restarted with the API, so it runs the same version.
+PartOf=engine-api.service
+
+[Service]
+ExecStart=/opt/engine/ops/coolify-logs/follow.sh
+Restart=always
+RestartSec=5
+Nice=5
+MemoryMax=192M
+CPUQuota=50%
+
+[Install]
+WantedBy=engine-api.service

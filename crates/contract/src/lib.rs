@@ -17,6 +17,7 @@ pub mod host;
 pub mod model;
 pub mod notify;
 pub mod previews;
+pub mod projects;
 pub mod push;
 pub mod registries;
 pub mod requests;
@@ -27,6 +28,7 @@ pub mod store;
 pub mod tasks;
 mod tls;
 pub mod traffic;
+pub mod trash;
 
 pub use tls::{TlsSettings, connect, connect_with, https_config, listen, tls_connector};
 
@@ -85,6 +87,8 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (31, include_str!("../schema/0031_events_usage.sql")),
     (32, include_str!("../schema/0032_service_console.sql")),
     (33, include_str!("../schema/0033_kolay.sql")),
+    (34, include_str!("../schema/0034_trash.sql")),
+    (35, include_str!("../schema/0035_projects.sql")),
     (36, include_str!("../schema/0036_previews.sql")),
 ];
 

@@ -1,0 +1,49 @@
+{
+  "name": "Directus",
+  "category": "Web sitesi",
+  "summary": "Bir veritabanının üstüne yönetim paneli ve API koyan içerik sistemi.",
+  "site": "https://directus.com",
+  "service": "directus",
+  "port": 8055,
+  "vars": [
+    {
+      "name": "POSTGRES_PASSWORD",
+      "kind": "generated"
+    },
+    {
+      "name": "SECRET",
+      "kind": "generated"
+    },
+    {
+      "name": "ADMIN_EMAIL",
+      "kind": "asked",
+      "label": "Yönetici e-postan",
+      "input": "email",
+      "min": 3
+    },
+    {
+      "name": "ADMIN_PASSWORD",
+      "kind": "asked",
+      "label": "Yönetici parolan",
+      "input": "password",
+      "min": 8
+    },
+    {
+      "name": "URL",
+      "kind": "fixed",
+      "value": "https://{domain}"
+    }
+  ],
+  "notes": [
+    "https://{domain} adresine yazdığın e-posta ve parolayla gir.",
+    "Yedekle: db-data ve uploads diskleri."
+  ],
+  "licence": "Monospace Sustainable Core License: Directus'un kendi ücretli hizmetiyle yarışacak şekilde başkasına sunamazsın. Müşteriye kurmadan önce lisansı oku.",
+  "sources": [
+    "https://directus.com/docs/self-hosting/deploying",
+    "https://raw.githubusercontent.com/directus/directus/v12.8.0/Dockerfile",
+    "https://raw.githubusercontent.com/directus/directus/v12.8.0/license",
+    "https://hub.docker.com/r/directus/directus/tags?name=12.8.0"
+  ],
+  "checked": "2026-12-23"
+}

@@ -292,7 +292,7 @@ fn compose_hosts(spec: &Spec) -> Vec<String> {
 
 /// A Compose text stored in the engine and its files are the operator's: whoever changes the spec
 /// or the source of such a workload, or makes one, needs `admin`. Runtime tokens never have it.
-fn check_text_scope(actor: &Actor, specs: [Option<&Spec>; 2]) -> Result<(), ApiError> {
+pub(crate) fn check_text_scope(actor: &Actor, specs: [Option<&Spec>; 2]) -> Result<(), ApiError> {
     if specs.into_iter().flatten().any(|spec| spec.compose_text().is_some())
         && !actor.allows(Scope::Admin)
     {
@@ -479,10 +479,22 @@ fn check_shadow_source(source: Option<&Source>) -> Result<(), ApiError> {
 }
 
 pub async fn create(
+    state: State<AppState>,
+    actor: Extension<Actor>,
+    runtime: Option<Extension<RuntimeOnly>>,
+    body: Json<CreateBody>,
+) -> Result<(StatusCode, Json<Workload>), ApiError> {
+    create_with_env(state, actor, runtime, body, Vec::new()).await
+}
+
+/// [`create`] with runtime variables the engine made itself (a ready service), stored in the same
+/// statement: a crash never leaves the workload without them.
+pub(crate) async fn create_with_env(
     State(app): State<AppState>,
     Extension(actor): Extension<Actor>,
     runtime: Option<Extension<RuntimeOnly>>,
     Json(mut body): Json<CreateBody>,
+    extra: Vec<(String, String)>,
 ) -> Result<(StatusCode, Json<Workload>), ApiError> {
     if runtime.is_some() && !body.id.starts_with(RUNTIME_PREFIX) {
         return Err(ApiError::forbidden_because(
@@ -518,7 +530,8 @@ pub async fn create(
     check_commands(&body.spec, body.source.as_ref())?;
     let hosts = check_hosts(body.hosts)?;
     check_database(&body.spec, &mut body.source, &hosts, &mut body.port)?;
-    let env = database_env(&body.spec, body.password)?;
+    let mut env = database_env(&body.spec, body.password)?;
+    env.extend(extra);
     check_compose(&mut body.spec, body.source.as_ref(), &hosts, body.port)?;
     check_noindex_hosts(&body.spec, &hosts)?;
     check_redirects(&body.spec, &hosts)?;
@@ -676,13 +689,7 @@ pub async fn remove(
 ) -> Result<StatusCode, ApiError> {
     let client = app.pool.get().await?;
     let _room = app.admission_lock.lock().await; // no link can be added while we look
-    let linked = store::linked_by(&client, &id).await?;
-    if !linked.is_empty() {
-        return Err(ApiError::conflict(format!(
-            "this database is linked from {}: remove it from their spec.databases first",
-            linked.join(", ")
-        )));
-    }
+    ensure_unlinked(&client, &id).await?;
     if query.purge {
         load(&client, &id).await?;
         store::request_compose_purge(&client, &id).await?;
@@ -692,6 +699,17 @@ pub async fn remove(
     } else {
         Err(ApiError::not_found(format!("no workload {id:?}")))
     }
+}
+
+pub(crate) async fn ensure_unlinked(client: &Client, id: &str) -> Result<(), ApiError> {
+    let linked = store::linked_by(client, id).await?;
+    if linked.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::conflict(format!(
+        "this database is linked from {}: remove it from their spec.databases first",
+        linked.join(", ")
+    )))
 }
 
 #[cfg(test)]

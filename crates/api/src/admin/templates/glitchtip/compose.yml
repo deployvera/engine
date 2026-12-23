@@ -1,0 +1,53 @@
+services:
+  web:
+    image: glitchtip/glitchtip:7.0.3
+    mem_limit: 768m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "postgres://postgres:${POSTGRES_PASSWORD:?}@postgres:5432/postgres"
+      VALKEY_URL: "redis://valkey:6379"
+      SECRET_KEY: "${SECRET_KEY:?}"
+      GLITCHTIP_DOMAIN: "${GLITCHTIP_DOMAIN:?}"
+      EMAIL_URL: "${EMAIL_URL:-consolemail://}"
+      DEFAULT_FROM_EMAIL: "${DEFAULT_FROM_EMAIL:-email@example.com}"
+      ENABLE_USER_REGISTRATION: "${ENABLE_USER_REGISTRATION:?}"
+    volumes:
+      - uploads:/code/uploads
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8000/_health/', headers={'Host': '${DOMAIN:?}'}))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 180s
+  postgres:
+    image: postgres:18.7-alpine
+    mem_limit: 512m
+    command: ["-c", "max_locks_per_transaction=512"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    volumes:
+      - pg-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+  valkey:
+    image: valkey/valkey:9.2.2-alpine
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+volumes:
+  pg-data:
+  uploads:
