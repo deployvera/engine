@@ -28,12 +28,14 @@ const BATCH: i64 = 5;
 const MAX_TARGET: usize = 2000;
 
 /// What the loop and the test button need to know about this server.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Config {
     /// The controller's disk warning level (`ENGINE_WARN_FREE_GB`, `ENGINE_MIN_FREE_GB`).
     pub warn_free_bytes: i64,
     /// `http://host:port` of the admin UI, for the link in a message.
     pub admin: Option<String>,
+    /// `ENGINE_SMTP_*`; `None`: no e-mail channel can be added or sent to.
+    pub smtp: Option<crate::smtp::Smtp>,
 }
 
 // --- what may be saved ----------------------------------------------------------------------
@@ -44,6 +46,11 @@ pub fn validate(secrets: &Secrets) -> Result<(), &'static str> {
     let Secrets { kind, target, extra } = secrets;
     if target.len() > MAX_TARGET || extra.len() > 200 {
         return Err("değer çok uzun");
+    }
+    if kind == "email" {
+        return crate::smtp::valid_address(target)
+            .then_some(())
+            .ok_or("adres bir e-posta adresi olmalı (ornek@alanadi.com)");
     }
     if kind == "telegram" {
         let token = target.split_once(':').is_some_and(|(id, key)| {
@@ -234,8 +241,13 @@ async fn post(request: &Request) -> Result<(), String> {
 
 // --- messages -------------------------------------------------------------------------------
 
-fn label(event: &str) -> &str {
-    EVENTS.iter().find(|e| e.0 == event).map_or(event, |e| e.1)
+fn label(event: &str) -> String {
+    let named =
+        |event: &str| EVENTS.iter().find(|e| e.0 == event).map_or(event, |e| e.1).to_owned();
+    match event.strip_prefix(notify::RECOVERED) {
+        Some(failure) => format!("Düzeldi (önceki uyarı: {})", named(failure)),
+        None => named(event),
+    }
 }
 
 /// Workload, event, release, time and a link: never a value, a log line or an address of anyone.
@@ -244,7 +256,7 @@ fn message(config: &Config, due: &Due) -> (String, Value) {
         "" => format!("{base}/server"),
         id => format!("{base}/workloads/{id}"),
     });
-    let mut text = label(&due.event).to_owned();
+    let mut text = label(&due.event);
     if !due.subject.is_empty() {
         let name = due.host.as_ref().map(|host| format!(" ({host})")).unwrap_or_default();
         text.push_str(&format!("\nUygulama: {}{name}", due.subject));
@@ -263,6 +275,21 @@ fn message(config: &Config, due: &Due) -> (String, Value) {
     (text, fields)
 }
 
+/// One message to one channel, by its kind.
+async fn dispatch(
+    config: &Config,
+    secrets: &Secrets,
+    text: &str,
+    fields: Value,
+) -> Result<(), String> {
+    if secrets.kind != "email" {
+        return post(&request(secrets, text, fields)?).await;
+    }
+    let smtp = config.smtp.as_ref().ok_or("sunucuda e-posta (SMTP) ayarı yok")?;
+    let subject = text.lines().next().unwrap_or_default();
+    smtp.send(&secrets.target, &format!("[DeployVera] {subject}"), text).await
+}
+
 /// The test button: sends now and says what happened, in words that are safe to show.
 pub(crate) async fn test(app: &AppState, config: &Config, channel: i64) -> Result<(), String> {
     let database = |_| "veritabanı hatası".to_owned();
@@ -275,7 +302,7 @@ pub(crate) async fn test(app: &AppState, config: &Config, channel: i64) -> Resul
     if let Some(base) = &config.admin {
         text.push_str(&format!("\n{base}/settings/notifications"));
     }
-    let outcome = async { post(&request(&secrets, &text, json!({"event": "test"}))?).await }.await;
+    let outcome = dispatch(config, &secrets, &text, json!({"event": "test"})).await;
     notify::note(&client, channel, outcome.as_ref().err().map(String::as_str))
         .await
         .map_err(database)?;
@@ -294,6 +321,7 @@ pub async fn scan(app: &AppState, config: &Config) -> Result<(), String> {
     for event in &notify::happened(&client, config.warn_free_bytes).await.map_err(text)? {
         notify::enqueue(&client, event).await.map_err(text)?;
     }
+    notify::recover(&client, config.warn_free_bytes).await.map_err(text)?;
     notify::trim(&client).await.map_err(text)
 }
 
@@ -307,7 +335,7 @@ async fn deliver(app: &AppState, config: &Config) -> Result<(), String> {
                 .map_err(|_| "kanal okunamadı".to_owned())?
                 .ok_or_else(|| "kanal silinmiş".to_owned())?;
             let (message, fields) = message(config, &due);
-            post(&request(&secrets, &message, fields)?).await
+            dispatch(config, &secrets, &message, fields).await
         }
         .await;
         notify::delivered(&client, &due, outcome.err().as_deref()).await.map_err(text)?;
@@ -431,7 +459,8 @@ mod tests {
 
     #[test]
     fn a_message_names_the_workload_and_links_to_it() {
-        let config = Config { warn_free_bytes: 0, admin: Some("http://10.0.0.5:8081".into()) };
+        let config =
+            Config { warn_free_bytes: 0, admin: Some("http://10.0.0.5:8081".into()), smtp: None };
         let due = Due {
             id: 1,
             channel: 1,

@@ -19,6 +19,7 @@ mod logs;
 pub mod notify;
 mod releases;
 mod shadow;
+pub mod smtp;
 mod status;
 mod tasks;
 mod tokens;

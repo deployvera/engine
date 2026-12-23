@@ -17,6 +17,11 @@ pub const EVENTS: [(&str, &str, bool, i32); 6] = [
     ("unhealthy", "Yayındaki uygulama çöktü veya sağlıksız", true, 60),
 ];
 pub const MAX_CHANNELS: i64 = 20;
+/// Failures that go on until something recovers: one message, then silence (for a day at most)
+/// until "düzeldi". A failed deploy is each time somebody's own action and is not among them.
+const ONGOING: [&str; 4] = ["unhealthy", "backup", "task_failed", "disk_low"];
+/// Prefix of the event of a recovery message.
+pub const RECOVERED: &str = "recovered:";
 /// Deliveries tried before a message is given up (after 2, 4, 8 and 16 minutes).
 const MAX_ATTEMPTS: i32 = 5;
 const KEPT_DAYS: i32 = 7;
@@ -146,7 +151,8 @@ pub async fn update(
         .execute(
             "WITH dropped AS (
                  DELETE FROM engine.notifications
-                 WHERE channel_id = $1 AND status = 'queued' AND NOT ($3 AND event = ANY($2)))
+                 WHERE channel_id = $1 AND status = 'queued'
+                   AND NOT ($3 AND (event = ANY($2) OR event LIKE 'recovered:%')))
              UPDATE engine.notify_channels SET events = $2, enabled = $3 WHERE id = $1",
             &[&id, &events, &enabled],
         )
@@ -182,6 +188,12 @@ pub async fn happened(client: &Client, warn_free_bytes: i64) -> Result<Vec<Event
              FROM engine.releases
              WHERE kind = 'normal' AND source_ref = 'recovery'
                AND created_at > now() - interval '1 hour'
+             UNION ALL
+             -- A crash loop: Docker restarts it, so no recovery release is queued.
+             SELECT 'unhealthy', workload_id, 'crash:' || id, NULL,
+                    extract(epoch FROM last_at)::float8
+             FROM engine.workload_events
+             WHERE count >= 3 AND last_at > now() - interval '1 hour'
              UNION ALL
              SELECT 'backup', workload_id, 'backup:' || id, NULL,
                     extract(epoch FROM finished_at)::float8
@@ -234,10 +246,12 @@ pub async fn happened(client: &Client, warn_free_bytes: i64) -> Result<Vec<Event
     Ok(events)
 }
 
-/// Queues `event` for every channel that wants it. A repeat of the same thing is ignored; another
-/// one about the same workload too soon is recorded as suppressed and never sent.
+/// Queues `event` for every channel that wants it, unless the workload is muted. A repeat of the
+/// same thing is ignored; another one about the same workload too soon, or while the last message
+/// about an ongoing failure has not been followed by a recovery, is recorded as suppressed.
 pub async fn enqueue(client: &Client, event: &Event) -> Result<(), Error> {
     let minutes = EVENTS.iter().find(|e| e.0 == event.event).map_or(60, |e| e.3);
+    let ongoing = ONGOING.contains(&event.event);
     client
         .execute(
             "INSERT INTO engine.notifications
@@ -248,13 +262,110 @@ pub async fn enqueue(client: &Client, event: &Event) -> Result<(), Error> {
                         WHERE n.channel_id = c.id AND n.event = $1 AND n.subject = $2
                           AND n.status <> 'suppressed'
                           AND n.created_at > now() - make_interval(mins => $6))
+                      OR ($7 AND EXISTS (
+                        SELECT 1 FROM engine.notifications n
+                        WHERE n.channel_id = c.id AND n.event = $1 AND n.subject = $2
+                          AND n.status IN ('queued', 'sent')
+                          AND n.created_at > now() - interval '24 hours'
+                          AND NOT EXISTS (
+                              SELECT 1 FROM engine.notifications r
+                              WHERE r.channel_id = c.id AND r.ref = 'recovered:' || n.id)))
                     THEN 'suppressed' ELSE 'queued' END
              FROM engine.notify_channels c
              WHERE c.enabled AND $1 = ANY(c.events) AND c.created_at <= to_timestamp($5)
+               AND NOT EXISTS (SELECT 1 FROM engine.notify_mutes m WHERE m.workload_id = $2)
              ON CONFLICT (channel_id, ref) DO NOTHING",
-            &[&event.event, &event.subject, &event.reference, &event.release, &event.at, &minutes],
+            &[
+                &event.event,
+                &event.subject,
+                &event.reference,
+                &event.release,
+                &event.at,
+                &minutes,
+                &ongoing,
+            ],
         )
         .await?;
+    Ok(())
+}
+
+/// Queues "düzeldi" for the newest delivered failure of each workload once what failed has worked
+/// again. Once per failure (the `ref` is unique), never for a muted workload.
+pub async fn recover(client: &Client, warn_free_bytes: i64) -> Result<(), Error> {
+    client
+        .execute(
+            "INSERT INTO engine.notifications (channel_id, event, subject, ref, status)
+             SELECT n.channel_id, 'recovered:' || n.event, n.subject, 'recovered:' || n.id,
+                    'queued'
+             FROM engine.notifications n
+             JOIN engine.notify_channels c ON c.id = n.channel_id AND c.enabled
+             WHERE n.status = 'sent' AND n.created_at > now() - interval '2 days'
+               AND NOT EXISTS (
+                   SELECT 1 FROM engine.notifications later
+                   WHERE later.channel_id = n.channel_id AND later.event = n.event
+                     AND later.subject = n.subject AND later.status = 'sent' AND later.id > n.id)
+               AND NOT EXISTS (
+                   SELECT 1 FROM engine.notify_mutes m WHERE m.workload_id = n.subject)
+               AND CASE n.event
+                   WHEN 'deploy_failed' THEN EXISTS (
+                       SELECT 1 FROM engine.releases r
+                       WHERE r.workload_id = n.subject AND r.kind = 'normal'
+                         AND r.status IN ('live', 'superseded') AND r.finished_at > n.created_at)
+                   WHEN 'backup' THEN EXISTS (
+                       SELECT 1 FROM engine.database_backups b
+                       WHERE b.workload_id = n.subject AND b.status = 'succeeded'
+                         AND b.finished_at > n.created_at)
+                   WHEN 'task_failed' THEN EXISTS (
+                       SELECT 1 FROM engine.task_runs ok
+                       JOIN engine.task_runs bad ON bad.task_id = ok.task_id
+                       WHERE n.ref = 'task:' || bad.id AND ok.status = 'succeeded'
+                         AND ok.finished_at > n.created_at)
+                   -- Ten quiet minutes, and the workload has a live release again.
+                   WHEN 'unhealthy' THEN n.created_at < now() - interval '10 minutes'
+                       AND EXISTS (
+                           SELECT 1 FROM engine.workloads w
+                           JOIN engine.releases r ON r.id = w.current_release
+                           WHERE w.id = n.subject AND w.replicas > 0 AND r.status = 'live')
+                       AND NOT EXISTS (
+                           SELECT 1 FROM engine.releases r
+                           WHERE r.workload_id = n.subject AND r.source_ref = 'recovery'
+                             AND (r.created_at > now() - interval '10 minutes'
+                                  OR r.status IN ('queued', 'building', 'deploying')))
+                       AND NOT EXISTS (
+                           SELECT 1 FROM engine.workload_events e
+                           WHERE e.workload_id = n.subject
+                             AND e.last_at > now() - interval '10 minutes')
+                   WHEN 'disk_low' THEN EXISTS (
+                           SELECT 1 FROM engine.nodes
+                           WHERE last_seen_at > now() - interval '10 minutes')
+                       AND NOT EXISTS (
+                           SELECT 1 FROM engine.nodes
+                           WHERE disk_free_bytes < $1
+                             AND last_seen_at > now() - interval '10 minutes')
+                   ELSE false END
+             ON CONFLICT (channel_id, ref) DO NOTHING",
+            &[&warn_free_bytes],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Workloads nothing is sent about.
+pub async fn mutes(client: &Client) -> Result<Vec<String>, Error> {
+    let sql = "SELECT workload_id FROM engine.notify_mutes ORDER BY 1";
+    Ok(client.query(sql, &[]).await?.iter().map(|row| row.get(0)).collect())
+}
+
+/// Muting also drops what was waiting to be sent.
+pub async fn set_mute(client: &Client, workload_id: &str, on: bool) -> Result<(), Error> {
+    let sql = if on {
+        "WITH dropped AS (
+             DELETE FROM engine.notifications WHERE subject = $1 AND status = 'queued')
+         INSERT INTO engine.notify_mutes (workload_id) VALUES ($1) ON CONFLICT DO NOTHING"
+    } else {
+        "DELETE FROM engine.notify_mutes WHERE workload_id = $1"
+    };
+    client.execute(sql, &[&workload_id]).await?;
     Ok(())
 }
 

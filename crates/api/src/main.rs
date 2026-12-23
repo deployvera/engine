@@ -23,6 +23,9 @@
 //!   what the running workloads' limits may add up to; a change beyond it answers 409.
 //! - `ENGINE_WARN_FREE_GB` (25), `ENGINE_MIN_FREE_GB` (15): below the larger of them the "disk"
 //!   notification is sent. Give the same values as `engine-controller`.
+//! - `ENGINE_SMTP_HOST`, `ENGINE_SMTP_USER`, `ENGINE_SMTP_PASSWORD`, `ENGINE_SMTP_FROM` (all or
+//!   none), `ENGINE_SMTP_PORT` (465: TLS from the start; any other port: `STARTTLS`): the e-mail
+//!   notification channel. Unset: it cannot be added.
 //! - `ENGINE_ALLOW_LOCAL_SOURCES=true`: accept `file://` repositories (local trials only).
 //! - `ENGINE_ADMIN_LISTEN`: socket address of the read-only admin UI, the VPN address only (for
 //!   example `10.0.0.5:8081`). Unset: no admin listener. `0.0.0.0` and `::` are refused.
@@ -177,6 +180,7 @@ async fn serve() -> Result<(), String> {
     let notices = api::notify::Config {
         warn_free_bytes: warn_free_bytes(),
         admin: admin.as_ref().map(api::admin::Settings::base_url),
+        smtp: api::smtp::Smtp::from_env()?,
     };
     tokio::spawn(api::notify::run(state.clone(), notices.clone()));
     if let Some(settings) = admin {

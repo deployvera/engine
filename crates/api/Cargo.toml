@@ -12,6 +12,8 @@ path = "src/main.rs"
 [dependencies]
 # `multipart`: a dump is uploaded from a plain HTML form and streamed to disk.
 axum = { workspace = true, features = ["multipart"] }
+# Already in the tree (contract): `AUTH PLAIN` and the body of a notification e-mail.
+base64.workspace = true
 # Basic auth passwords typed in the admin UI become the bcrypt hash Caddy checks. RustCrypto's
 # blowfish underneath; writing bcrypt by hand is not an option.
 bcrypt = "0.19"

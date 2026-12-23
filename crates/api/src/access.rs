@@ -206,7 +206,8 @@ pub(crate) async fn identify_hash(app: &AppState, hash: &str) -> Result<Option<A
     let found = client
         .query_opt(
             "SELECT id, name, scopes FROM engine.api_tokens
-             WHERE token_hash = $1 AND revoked_at IS NULL",
+             WHERE token_hash = $1 AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at > now())",
             &[&hash],
         )
         .await?;

@@ -31,7 +31,7 @@ use tokio_postgres::{Client, Error};
 
 /// Schema version this build of the engine expects. Newer schemas are accepted: within one
 /// contract version changes are additive.
-pub const SCHEMA_VERSION: i32 = 31;
+pub const SCHEMA_VERSION: i32 = 33;
 
 /// Channel that fires on every change of `engine.routes`.
 pub const ROUTES_CHANNEL: &str = "engine_routes";
@@ -80,6 +80,8 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (29, include_str!("../schema/0029_database_tools.sql")),
     (30, include_str!("../schema/0030_traffic.sql")),
     (31, include_str!("../schema/0031_events_usage.sql")),
+    // 32 belongs to another branch.
+    (33, include_str!("../schema/0033_kolay.sql")),
 ];
 
 /// Arbitrary constant: serializes concurrent `migrate` calls.

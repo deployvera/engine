@@ -569,6 +569,44 @@ pub async fn env_entries(
         .collect()
 }
 
+/// The workload's own variables with their values, for the operator who asks to see them.
+pub async fn own_env(client: &Client, workload_id: &str) -> Result<Vec<EnvVar>, Error> {
+    let rows = client
+        .query(
+            "SELECT key, value, scope FROM engine.workload_env WHERE workload_id = $1 ORDER BY key",
+            &[&workload_id],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| {
+            let key: String = row.get(0);
+            let scope: String = row.get(2);
+            let scope = EnvScope::parse(&scope)
+                .ok_or_else(|| Error::Data(format!("unknown environment scope {scope:?}")))?;
+            let value = secret::open(workload_id, &key, row.get(1)).map_err(Error::Data)?;
+            Ok(EnvVar { key, value, scope })
+        })
+        .collect()
+}
+
+/// Names whose values are never shown again.
+pub async fn env_locks(client: &Client, workload_id: &str) -> Result<Vec<String>, Error> {
+    let sql = "SELECT key FROM engine.env_locks WHERE workload_id = $1 ORDER BY key";
+    Ok(client.query(sql, &[&workload_id]).await?.iter().map(|row| row.get(0)).collect())
+}
+
+/// There is no unlock.
+pub async fn lock_env(client: &Client, workload_id: &str, key: &str) -> Result<(), Error> {
+    client
+        .execute(
+            "INSERT INTO engine.env_locks (workload_id, key) VALUES ($1, $2)
+             ON CONFLICT DO NOTHING",
+            &[&workload_id, &key],
+        )
+        .await?;
+    Ok(())
+}
+
 /// The workload's own variables and those of its shared sets (`crate::shared`): an own name wins
 /// over a shared one whatever their scopes, and of two sets the first by name.
 async fn pairs_where(
