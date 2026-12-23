@@ -84,7 +84,7 @@ pub fn access_page(
         ),
         None => ("En yoğun kaynaklar".to_owned(), String::new()),
     };
-    busiest.push_str("<table><tr><th>Kaynak</th><th>Sahibi</th><th>İstek</th><th></th><th>4xx</th><th>5xx</th><th>Ortalama</th><th>Son istek</th></tr>");
+    busiest.push_str("<table><tr><th>Kaynak</th><th>Sahibi</th><th>İstek</th><th></th><th>4xx</th><th>5xx</th><th>Ortalama</th><th>Son istek (UTC)</th></tr>");
     for (uuid, s, n) in ranked.iter().take(20) {
         let (name, kind) = names.get(uuid.as_str()).copied().unwrap_or((uuid.as_str(), "?"));
         let _ = write!(
@@ -99,7 +99,10 @@ pub fn access_page(
             rate(s.s4xx, s.requests),
             rate(s.s5xx, s.requests),
             s.avg_ms,
-            esc(s.last_request_at.as_deref().unwrap_or("-"))
+            esc(&s
+                .last_request_at
+                .as_deref()
+                .map_or("-".into(), |at| at.get(..16).unwrap_or(at).replace('T', " ")))
         );
     }
     busiest.push_str("</table>");
