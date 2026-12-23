@@ -214,6 +214,8 @@ pub fn state(workload: &Workload) -> String {
 pub fn state_look(workload: &Workload) -> (&'static str, String) {
     if workload.replicas == 0 {
         ("mute", "Durmuş".into())
+    } else if workload.spec.edge.maintenance.is_some() {
+        ("warn", "Bakım modunda".into())
     } else if workload.current_release.is_none() {
         ("warn", "Henüz yayınlanmadı".into())
     } else if workload.observed_generation < workload.generation {

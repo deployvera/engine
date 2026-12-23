@@ -42,6 +42,7 @@ mod owners;
 mod pages;
 mod projects;
 mod resource;
+mod rules_view;
 mod runlog;
 mod scrub;
 mod server;
@@ -327,7 +328,7 @@ pub fn router(
         notices: settings.notices.clone(),
         app_logs: Arc::new(app_logs::AppLogs::new(settings.app_logs.clone())),
         now: Arc::default(),
-        dns: Arc::default(),
+        dns: Arc::new(domains::Dns::from_env()),
     };
     // Refresh now (the first click after a start is instant) and then every few minutes, so the
     // stored copy stays recent.
@@ -422,6 +423,11 @@ pub fn router(
         .route("/workloads/{id}/tasks/{name}/{verb}", post(ops_routes::task_verb))
         .route("/workloads/{id}/backups/{verb}", post(backups_routes::verb))
         .route("/workloads/{id}/backups/{backup}/restore", post(backups_routes::restore))
+        .route(
+            "/workloads/{id}/rules/{verb}",
+            post(rules_view::verb).layer(DefaultBodyLimit::max(TASK_FORM_LIMIT)),
+        )
+        .route("/static/clip.js", get(rules_view::clip_js))
         .route("/workloads/{id}/env/set", post(ops_routes::env_set))
         .route(
             "/workloads/{id}/env/bulk",
@@ -581,7 +587,9 @@ async fn require_csrf(request: Request, next: Next) -> Response {
             && (path.ends_with("/compose") || path.ends_with("/files/save")))
     {
         services::SERVICE_FORM_LIMIT
-    } else if path.starts_with("/workloads/") && path.ends_with("/tasks") {
+    } else if path.starts_with("/workloads/")
+        && (path.ends_with("/tasks") || path.contains("/rules/"))
+    {
         TASK_FORM_LIMIT
     } else if path.starts_with("/workloads/") && path.ends_with("/env/bulk") {
         BULK_ENV_LIMIT
@@ -850,9 +858,13 @@ async fn workload(
             section = databases::link_card(&me.csrf, can_link, &found, &list) + &section;
         }
     }
+    if tab == ops_view::Tab::Traffic && found.spec.database.is_none() {
+        section = rules_view::section(&client, &me.csrf, can, &found).await.map_err(failed)?;
+    }
     if tab == ops_view::Tab::General {
         let (snapshot, age) = host_routes::current(&admin).await?;
-        section = admin.dns.card(&found).await + &ops_view::containers(&found, &snapshot, age);
+        section = admin.dns.card(&found, &me.csrf, inventory_routes::now()).await
+            + &ops_view::containers(&found, &snapshot, age);
         if let Some(database) = &found.spec.database {
             let apps = store::linked_by(&client, &id).await.map_err(failed)?;
             section = databases::connection(&id, database, &apps) + &section;

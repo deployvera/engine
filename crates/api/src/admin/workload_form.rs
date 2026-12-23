@@ -64,8 +64,8 @@ pub struct WorkloadForm {
     /// One `name:/path` per line.
     pub volumes: String,
     pub auth_user: String,
-    /// A bcrypt hash, write-only: empty keeps the stored one and no page ever shows it.
-    pub auth_hash: String,
+    /// The password, write-only: hashed here, empty keeps the stored one, no page ever shows it.
+    pub auth_password: String,
     /// `on` or empty.
     pub noindex: String,
 }
@@ -184,15 +184,28 @@ fn volumes_of(text: &str) -> Result<Vec<Volume>, String> {
         .collect()
 }
 
-/// `spec.edge`: the hosts hidden one by one are not in the form and are kept.
+/// bcrypt work factor of a password typed here. The edge computes one hash per request with
+/// credentials, so it stays at the usual minimum.
+const AUTH_COST: u32 = 10;
+
+/// bcrypt reads no more than 72 bytes: a longer password would silently be cut.
+fn password_hash(password: &str) -> Result<String, String> {
+    if !(8..=72).contains(&password.len()) {
+        return Err("Parola en az 8, en çok 72 bayt olmalı".to_owned());
+    }
+    bcrypt::hash(password, AUTH_COST).map_err(|_| "Parola özetlenemedi".to_owned())
+}
+
+/// `spec.edge`: what the form does not have (the hosts hidden one by one, the traffic rules) is
+/// kept.
 fn edge_of(form: &WorkloadForm, current: &Edge) -> Result<Edge, String> {
-    let (user, hash) = (form.auth_user.trim(), form.auth_hash.trim());
-    let basic_auth = match (user, hash, &current.basic_auth) {
+    let (user, password) = (form.auth_user.trim(), form.auth_password.as_str());
+    let basic_auth = match (user, password, &current.basic_auth) {
         ("", "", _) => None,
-        ("", _, _) => return Err("Parola özeti için kullanıcı adı gerekli".to_owned()),
-        (_, "", None) => return Err("Şifreli giriş için parola özeti gerekli".to_owned()),
+        ("", _, _) => return Err("Parola için kullanıcı adı gerekli".to_owned()),
+        (_, "", None) => return Err("Şifreli giriş için parola gerekli".to_owned()),
         (_, "", Some(stored)) => Some(stored.password_hash.clone()),
-        _ => Some(hash.to_owned()),
+        _ => Some(password_hash(password)?),
     }
     .map(|password_hash| BasicAuth { username: user.to_owned(), password_hash });
     Ok(Edge { noindex: form.noindex == "on", basic_auth, ..current.clone() })
@@ -612,8 +625,9 @@ fn advanced_fields(form: &WorkloadForm, open: bool) -> String {
     ];
     let access = [
         field("Şifreli giriş: kullanıcı adı", "auth_user", &form.auth_user, "kullanici"),
-        "<p><label>Parola özeti (bcrypt)<br><input type=\"password\" name=\"auth_hash\" \
-         autocomplete=\"new-password\" maxlength=\"60\"></label></p>"
+        "<p><label>Parola (en az 8 karakter; boş bırakılırsa mevcut parola kalır)<br>\
+         <input type=\"password\" name=\"auth_password\" autocomplete=\"new-password\" \
+         maxlength=\"72\"></label></p>"
             .to_owned(),
         choice(
             "noindex",
@@ -684,8 +698,8 @@ fn body_fields(form: &WorkloadForm, open: bool) -> String {
 fn refused(form: &WorkloadForm, what: &str, wrong: Option<&str>) -> String {
     let Some(why) = wrong else { return String::new() };
     let mut why = why.to_owned();
-    if !form.auth_hash.is_empty() {
-        why.push_str(". Parola özetini yeniden yaz");
+    if !form.auth_password.is_empty() {
+        why.push_str(". Parolayı yeniden yaz");
     }
     if [&form.url, &form.image].into_iter().any(|text| without_userinfo(text) != *text) {
         why.push_str(". Adresteki kullanıcı ve parolayı yeniden yaz");
@@ -790,6 +804,8 @@ mod tests {
             ..WorkloadForm::default()
         }
     }
+
+    const PASSWORD: &str = "correct horse battery";
 
     #[test]
     fn create_turns_fields_into_the_api_body() {
@@ -966,7 +982,7 @@ mod tests {
             build_memory_mb: "2048".into(),
             volumes: "data:/var/data\r\n\r\n up : /srv/up \r\n".into(),
             auth_user: "ali".into(),
-            auth_hash: HASH.into(),
+            auth_password: PASSWORD.into(),
             noindex: "on".into(),
             read_only: "on".into(),
             user: "1000:1000".into(),
@@ -982,7 +998,8 @@ mod tests {
             spec["volumes"],
             json!([{"name": "data", "path": "/var/data"}, {"name": "up", "path": "/srv/up"}])
         );
-        assert_eq!(spec["edge"]["basic_auth"]["password_hash"], HASH);
+        let hash = spec["edge"]["basic_auth"]["password_hash"].as_str().unwrap().to_owned();
+        assert!(bcrypt::verify(PASSWORD, &hash).unwrap());
         assert_eq!((&spec["drain_seconds"], &spec["read_only"]), (&json!(30), &json!(true)));
         let typed: Spec = serde_json::from_value(spec).unwrap();
         typed.validate().unwrap();
@@ -997,7 +1014,7 @@ mod tests {
         changed.volumes = String::new();
         let patch = edit_body(&changed, &current).unwrap().patch;
         let edge = &patch["spec"]["edge"];
-        assert_eq!(edge["basic_auth"], json!({"username": "veli", "password_hash": HASH}));
+        assert_eq!(edge["basic_auth"], json!({"username": "veli", "password_hash": hash}));
         assert_eq!(edge["noindex_hosts"], json!(["a.example.com"]), "kept");
         assert!(patch["spec"].get("volumes").is_none() && patch.get("source").is_none());
         changed.auth_user = String::new();
@@ -1011,7 +1028,11 @@ mod tests {
             |f: &mut WorkloadForm| f.cpus = "nan".into(),
             |f: &mut WorkloadForm| f.volumes = "data".into(),
             |f: &mut WorkloadForm| f.auth_user = "ali".into(),
-            |f: &mut WorkloadForm| f.auth_hash = HASH.into(),
+            |f: &mut WorkloadForm| f.auth_password = PASSWORD.into(),
+            |f: &mut WorkloadForm| {
+                f.auth_user = "ali".into();
+                f.auth_password = "short".into();
+            },
             |f: &mut WorkloadForm| f.health_timeout = "-1".into(),
         ] {
             let mut form = WorkloadForm { id: "x".into(), ..WorkloadForm::default() };
@@ -1024,7 +1045,7 @@ mod tests {
         assert!(!edit_form("c0ffee", &current, None).contains(HASH));
         let typed = WorkloadForm {
             url: "https://u:hunter2@example.com/a.git".into(),
-            auth_hash: HASH.into(),
+            auth_password: PASSWORD.into(),
             volumes: "data:/d".into(),
             ..WorkloadForm::default()
         };
@@ -1035,6 +1056,7 @@ mod tests {
             assert!(html.contains("data:/d</textarea>") && html.contains("&lt;x&gt;"));
             assert!(html.contains("<details class=\"more\" open>"));
             assert!(!html.contains(HASH) && !html.contains("hunter2"));
+            assert!(!html.contains(PASSWORD));
         }
     }
 }

@@ -2,6 +2,7 @@
 //! Translates the routing table into Caddy's JSON configuration and loads it.
 
 use crate::hop::{self, Link};
+use crate::rules;
 use contract::model::{ClientIpMode, Edge};
 use serde_json::{Value, json};
 use std::cmp::Ordering;
@@ -189,7 +190,8 @@ pub fn render(routes: &[Route], options: &Options) -> (Value, Vec<String>) {
                     "terminal": true
                 });
             }
-            // Headers first, so that the 401 of the authentication carries them too.
+            // Headers first, so that the 401 of the authentication carries them too. Maintenance
+            // comes before the password: nothing behind it is reachable anyway.
             let mut handle: Vec<Value> = Vec::new();
             if route.edge.hides(&route.host) {
                 handle.push(json!({
@@ -197,6 +199,8 @@ pub fn render(routes: &[Route], options: &Options) -> (Value, Vec<String>) {
                     "response": { "set": { "X-Robots-Tag": ["noindex, nofollow"] } }
                 }));
             }
+            handle.extend(rules::headers(&route.edge));
+            handle.extend(route.edge.maintenance.as_ref().map(rules::maintenance));
             if let Some(auth) = &route.edge.basic_auth {
                 handle.push(json!({
                     "handler": "authentication",
@@ -207,6 +211,7 @@ pub fn render(routes: &[Route], options: &Options) -> (Value, Vec<String>) {
                     }}
                 }));
             }
+            handle.extend(rules::redirects(&route.edge));
             handle.push(proxy_handler(route, options));
             json!({
                 "match": [{ "host": [route.host] }],
@@ -221,6 +226,7 @@ pub fn render(routes: &[Route], options: &Options) -> (Value, Vec<String>) {
         "apps": { "http": { "servers": { "engine": {
             "listen": options.listen,
             "routes": routes,
+            "errors": rules::error_pages(),
             "automatic_https": {
                 "disable": !options.automatic_https,
                 "disable_certificates": on_demand.is_some()
@@ -253,6 +259,41 @@ pub fn render(routes: &[Route], options: &Options) -> (Value, Vec<String>) {
 /// with scale to zero; hosts without a route of their own are counted under one `_other` label.
 pub fn enable_host_metrics(document: &mut Value) {
     document["apps"]["http"]["metrics"] = json!({ "per_host": true });
+}
+
+/// Sends one JSON line per request to the edge's traffic listener ([`crate::traffic`]) over UDP,
+/// so a slow or stopped listener never holds a request up. The visitor's address, every header and
+/// the query string are removed by Caddy before the line leaves it.
+pub fn enable_access_log(document: &mut Value, listener: std::net::SocketAddr) {
+    const NAME: &str = "http.log.access.traffic";
+    document["apps"]["http"]["servers"]["engine"]["logs"] =
+        json!({ "default_logger_name": "traffic" });
+    let delete = json!({ "filter": "delete" });
+    document["logging"] = json!({ "logs": {
+        "default": { "exclude": [NAME] },
+        "traffic": {
+            "include": [NAME],
+            "writer": {
+                "output": "net",
+                "address": format!("udp/{listener}"),
+                "soft_start": true
+            },
+            "encoder": {
+                "format": "filter",
+                "wrap": { "format": "json" },
+                "fields": {
+                    "request>remote_ip": delete,
+                    "request>remote_port": delete,
+                    "request>client_ip": delete,
+                    "request>headers": delete,
+                    "request>tls": delete,
+                    "request>uri": { "filter": "regexp", "regexp": "[?#].*", "value": "" },
+                    "resp_headers": delete,
+                    "user_id": delete
+                }
+            }
+        }
+    }});
 }
 
 /// Loads a configuration through Caddy's admin API (`POST /load`).

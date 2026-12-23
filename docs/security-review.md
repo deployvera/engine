@@ -182,6 +182,20 @@ created by the same call. The files are not encrypted at rest and their number i
 `keep` and the free-space floor. "Back up now" without a schedule removes nothing, so it can fill
 the disk down to that floor.
 
+## Traffic rules, domain checks and traffic figures (contract 30)
+
+| Risk | What holds it | Test |
+|---|---|---|
+| Caddy expands `{env.*}` and `{file.*}` in bodies, headers, `Location` and matchers | braces refused in redirect and header fields; encoded in the maintenance message | `contract::edge` tests, `edge::rules` tests |
+| Header injection or a response that sets cookies | names from a small alphabet with a deny list, values printable ASCII | `dangerous_headers_and_values_are_denied` |
+| SSRF through a customer's DNS | the certificate check dials only `ENGINE_EDGE_PROBE`; DNS answers are compared only | `the_probe_goes_to_the_configured_address_only` |
+| Visitor data in traffic figures | Caddy removes addresses, headers and the query before the line leaves it; paths are stored cut to 120 bytes | `upstream_errors_get_a_page_...`, `statuses_are_counted_...` |
+| Forged figures | the UDP listener is loopback only; any local process can still send to it, and figures are all it can change | - |
+
+Open: a path itself can hold a secret (a reset token as a path segment) and then appears in the
+failing-path list for up to 8 days, visible to `read`. Caddy's error log, unchanged by this, still
+records request details of failed requests.
+
 ## How the review closes
 
 1. Write the missing tests first (isolation, hostile builds) so each finding is reproducible.

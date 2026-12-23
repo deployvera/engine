@@ -28,6 +28,7 @@ pub enum Tab {
     Backups,
     Service,
     Logs,
+    Traffic,
 }
 
 impl Tab {
@@ -40,6 +41,10 @@ impl Tab {
             (Some("tasks"), _) => Tab::Tasks,
             (Some("backups"), _) => Tab::Backups,
             (Some("service"), _) => Tab::Service,
+            (Some("traffic"), _) => Tab::Traffic,
+            (None, Some(code)) if code.starts_with("maintenance_") || code.starts_with("rule_") => {
+                Tab::Traffic
+            }
             (None, Some("service_created" | "service_saved" | "file_saved" | "file_removed")) => {
                 Tab::Service
             }
@@ -150,6 +155,9 @@ fn shell(csrf: &str, can: Can, w: &Workload, tab: Tab, content: &str) -> String 
     }
     if w.spec.database.is_some() || contract::backups::backs_up_volumes(&w.spec) {
         top.push((at("backups"), "Yedekler", tab == Tab::Backups));
+    }
+    if w.spec.database.is_none() {
+        top.push((at("traffic"), "Trafik", tab == Tab::Traffic));
     }
     out.push_str(&links("tabbar", "Bölümler", &top));
     if !tab.is_setting() {
@@ -575,7 +583,7 @@ pub fn workload_page(
         Tab::Environment => environment(csrf, can, w, env) + section,
         Tab::Danger => danger(csrf, can, w),
         Tab::Deployments => deployments(csrf, can, w, releases, commits, now),
-        Tab::Tasks | Tab::Backups | Tab::Service => section.to_owned(),
+        Tab::Tasks | Tab::Backups | Tab::Service | Tab::Traffic => section.to_owned(),
         Tab::General | Tab::Logs => general(can, w) + section,
     };
     shell(csrf, can, w, tab, &content)

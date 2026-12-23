@@ -261,6 +261,18 @@ fn check_target(spec: &Spec, source: Option<&Source>) -> Result<(), ApiError> {
 }
 
 /// Hosts of a Compose workload's routes.
+/// `Spec::validate` finds loops between paths; only here are the workload's own names known, so
+/// that `https://<own host>/x` is seen to lead back too.
+fn check_redirects(spec: &Spec, hosts: &[String]) -> Result<(), ApiError> {
+    let own: Vec<String> = hosts.iter().cloned().chain(compose_hosts(spec)).collect();
+    match contract::edge::redirect_loop(&spec.edge.redirects, &own) {
+        Some(from) => {
+            Err(ApiError::bad_request(format!("edge.redirects: {from:?} redirects back to itself")))
+        }
+        None => Ok(()),
+    }
+}
+
 fn compose_hosts(spec: &Spec) -> Vec<String> {
     spec.compose.as_ref().map(|compose| compose.hosts()).unwrap_or_default()
 }
@@ -483,6 +495,7 @@ pub async fn create(
     let env = database_env(&body.spec, body.password)?;
     check_compose(&mut body.spec, body.source.as_ref(), &hosts, body.port)?;
     check_noindex_hosts(&body.spec, &hosts)?;
+    check_redirects(&body.spec, &hosts)?;
     check_www_redirect(&body.spec, &hosts)?;
     check_target(&body.spec, body.source.as_ref())?;
 
@@ -580,6 +593,7 @@ pub async fn update(
         check_commands(&spec, source)?;
         check_compose(&mut spec, source, hosts_now, port)?;
         check_noindex_hosts(&spec, hosts_now)?;
+        check_redirects(&spec, hosts_now)?;
         if spec.www_redirect != current.spec.www_redirect {
             check_www_redirect(&spec, hosts_now)?;
         }

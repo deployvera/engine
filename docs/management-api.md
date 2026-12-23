@@ -223,6 +223,29 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
   colon, quote or backslash. The hash is part of `spec` and so visible to `read` tokens: it is a
   hash, but treat it as a secret. Other hosts and workloads get none of it, and a route whose edge
   options cannot be read is not served at all (it never falls back to "no password").
+- `spec.edge.maintenance` `{"message"?, "allow"?}` (left out when off): every host answers 503 with
+  `Retry-After: 300` and `Cache-Control: no-store` while the container keeps running. A request
+  whose `Accept` names `text/html` gets a small page with the message (plain text, at most 300
+  characters, escaped), any other the line `Under maintenance.`. `allow`: at most 20 IP addresses
+  or CIDR ranges (not `/0`) that still reach the application, matched against the visitor's address
+  (`client_ip`, so also behind `ENGINE_TRUSTED_PROXIES`). Webhooks and API clients are refused too.
+- `spec.edge.redirects` `[{"from", "to", "status"}]`, at most 50, first match wins: `from` is a path
+  or a prefix ending in `/*` (letters, digits and `-_.~!$&'()+,;=:@/`; matched without regard to
+  case), `to` a path or an `https://` URL used as it is (the rest of a prefix is not carried over;
+  the request's query is, unless `to` has its own), `status` 301, 302, 307 or 308. A set of rules
+  in which one leads back to itself (also through `https://<own host>/...`) is a 400.
+- `spec.edge.headers` `[{"name", "value"}]`, at most 20: set on every response, over the
+  application's own. Names are letters, digits and `-`; refused are `Set-Cookie`, `Server`,
+  `Location`, `Content-Type`, `Content-Length`, `Content-Encoding`, `Date`, `Via`, `Alt-Svc`,
+  `Retry-After`, `WWW-Authenticate`, `X-Robots-Tag`, the hop-by-hop headers and anything starting
+  with `Proxy-`, `Sec-WebSocket-` or `X-Engine-`. Values are 1 to 1024 printable ASCII characters
+  without braces (Caddy would expand `{...}`).
+- These rules and `basic_auth` reach the edge within seconds (a database trigger announces a change
+  of `spec.edge`); no container is restarted. `PATCH` replaces the whole `spec`: a client that
+  writes a spec of its own must carry `spec.edge` over, or it removes them.
+- When the application does not answer (no upstream, refused, timed out: 502, 503, 504 from the
+  edge itself), a browser gets a small page without any detail and other clients one plain line,
+  with `Retry-After: 30`. A 5xx the application sends itself passes through unchanged.
 - `spec.client_ip_mode`: `"header"` (default) or `"transparent"`; anything else is a 400. In header
   mode the container's peer address is the host and the visitor is in `X-Forwarded-For`, which holds
   the visitor's address only: the edge deletes whatever the client sent (Caddy runs with no trusted
