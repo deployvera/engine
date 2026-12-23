@@ -9,6 +9,7 @@
 #          (default: all of them in that order; release only if the checkout's ci.yml has the job)
 #
 #   GATE_REPEAT=N     run each selected step N times (flaky-test hunting)
+#   GATE_TEST_ARGS    extra arguments of the test step, e.g. "--test compose" for one test file
 #   GATE_EVENTS=1     capture `docker events` of the gate's Docker daemon into the log directory
 #   GATE_PG_IMAGE     Postgres image of the services (default postgres:18-trixie)
 #   GATE_LOG_DIR      where logs go (default /tmp/gate-logs)
@@ -149,7 +150,7 @@ start_runner() { # name image platform archdir
   # --pid: the controller reads /proc/<pid>/net/tcp of the containers the gate's daemon starts, so the
   # pids that daemon reports must exist in the runner's /proc (on a real host they do).
   docker run -d --name "$1" --platform "$3" --network container:gate-dind --pid container:gate-dind \
-    -e DOCKER_HOST=tcp://127.0.0.1:2375 -e "GATE_PG_IMAGE=$pg_image" -e "GATE_SHA=$sha" \
+    -e DOCKER_HOST=tcp://127.0.0.1:2375 -e "GATE_PG_IMAGE=$pg_image" -e "GATE_SHA=$sha" -e "GATE_TEST_ARGS=${GATE_TEST_ARGS:-}" \
     -e CARGO_HOME=/gate-cargo -e "CARGO_TARGET_DIR=/target/$4" -e "PATH=/gate-cargo/tools/bin:/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin" \
     -v "$src":/src:ro -v "$here/gate":/gate:ro ${history:+-v "$history/history.git":/history.git:ro} \
     -v gate-work:/work -v gate-target:/target -v gate-cargo:/gate-cargo -v gate-share:/gate-share -v gate-sock:/gate-sock:ro \

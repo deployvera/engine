@@ -139,7 +139,7 @@ the JSON those functions take and refuse what is not even a number.
 | Environment | Names and scopes are listed, **values are never rendered**. "Save variable" adds or replaces one (write-only password input), "Remove variable" drops one (**type the id**). Both read the stored variables inside the handler, change one, and call `env_replace`, so the others are kept; values live only in that request's memory. | `write` |
 | Scheduled tasks (workload page) | List with cron, command, timeout and state; a form that creates or replaces a task by name (a replaced one stays enabled or disabled); enable, disable, remove (**type the workload id**); the last 10 runs with exit code and output. Not shown for Compose workloads. The post-deploy command is shown with the workload's details and set through the API. | `write` |
 | Run now | Queues one run of a task. | `deploy` |
-| Backups (page of a managed database) | The schedule, "back up now", the list with state, size, duration and error, and the restores. Restoring into a new database and moving an application's link **need the database's id typed**. Problems also show on `/status` and `/verify`. | `write` |
+| Backups (page of a managed database, or of a single-container workload with volumes) | The schedule, "back up now", the list with state, size, duration and error, and the restores. Restoring into a new database, or into a stopped workload's empty volumes, and moving an application's link **need the source's id typed**. For volumes the tab says that a copy of a running application is not one moment in time. Problems also show on `/status` and `/verify`. | `write` |
 | `/workloads/{id}/logs` (tab "Çalışma kaydı") | With Docker access: the last 200 lines as text; `/static/logs.js` replaces them with the server-sent event stream `/workloads/{id}/logs/stream` (the `/v1` follow path, same origin). Without a script the page still shows the tail. Without Docker (production) a `dv-` workload shows the collected log instead ([below](#çalışma-kaydı-runtime-logs)). | `read` (collected log: `admin`) |
 
 **Rules, enforced by the server (`admin/ops.rs::check`), not by what a page shows:**
@@ -615,6 +615,21 @@ a reload does not repeat it.
   to. No redirects; only the status line of the answer is read.
 - **Shared variables:** server-wide sets, attached per workload on its "Ortam değişkenleri" tab
   (engine workloads belong to no project). Applied at the next deploy or restart.
+
+## Yeni servis and the Servis tab (contract 25)
+
+`/workloads/new/service`, linked from Projeler, makes a Compose workload from a text instead of a
+repository; it needs the `admin` scope. The form has a name, the text, the addresses (one
+`service:port host host` per line) and the variables (`NAME=value` per line). Two ready texts fill it
+in: GlitchTip and Uptime Kuma. Saving does not deploy: add the files, then press Yayınla.
+
+Such a workload has a "Servis" tab with the text, the addresses and the files. Everyone who can sign
+in reads the text and the names and sizes of the files; changes need `admin`. Changing the addresses
+or deleting a file asks for the workload's name. The content of a file is never shown, only replaced.
+When the live release runs another text (after an edit or a rollback), the tab shows that one too.
+Its general tab has no "Ayarları düzenle"; limits and other fields of the spec are changed through
+`PATCH /v1/workloads/{id}`. The handlers are those of [management-api.md](management-api.md), and
+every attempt is in the audit log.
 
 ## Licence note
 

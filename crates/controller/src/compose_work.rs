@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
-//! The jobs of Compose workloads: build (clone, resolve, validate, build, pin), deploy (`up` in
+//! The jobs of Compose workloads: build (clone or write the text, resolve, validate, build, pin), deploy (`up` in
 //! place, then routes), converge (stop, start, routes) and removal. The pure parts are in
 //! [`crate::compose`] and [`crate::compose_policy`]; the engine runs only the file it wrote.
 
 use crate::compose::{desired_routes, pick_subnet, pool_range, project_name};
-use crate::compose_policy::{self, Policy};
+use crate::compose_policy::{self, FileMount, Policy};
 use crate::plan::WorkloadView;
 use crate::runtime::Runtime;
 use crate::work::{Ctx, fail_release, logged, prune_images, set_status, sync_route_table, text};
 use builder::compose as dc;
 use builder::{Build, BuildOptions, Log, Strategy};
-use contract::model::{ComposeSpec, Source, Workload, valid_build_key};
-use contract::store;
+use contract::model::{ComposeSpec, DEFAULT_COMPOSE_FILE, Source, Workload, valid_build_key};
+use contract::{files, store};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -37,7 +37,13 @@ fn interpolation(pairs: Vec<(String, String)>) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Clones, resolves, validates, builds and pins. Returns the marker stored as the release's image.
+/// Where the Compose file of a build comes from.
+enum Origin<'a> {
+    Git { url: &'a str, requested: Option<&'a str> },
+    Text(&'a str),
+}
+
+/// Fetches, resolves, validates, builds and pins. Returns the marker stored as the release's image.
 pub async fn build<R: Runtime>(
     ctx: &Ctx<'_, R>,
     workload: &Workload,
@@ -45,42 +51,39 @@ pub async fn build<R: Runtime>(
     source_ref: Option<&str>,
     log: &Log,
 ) -> Result<String, String> {
-    let (Some(spec), Some(Source::Git { url, git_ref, .. })) =
-        (&workload.spec.compose, &workload.source)
-    else {
-        return Err("a Compose workload needs a git source".into());
+    let Some(spec) = &workload.spec.compose else {
+        return Err("the workload has no Compose settings".into());
+    };
+    let origin = match (&spec.text, &workload.source) {
+        (Some(text), None) => Origin::Text(text),
+        (None, Some(Source::Git { url, git_ref, .. })) => {
+            Origin::Git { url, requested: source_ref.or(git_ref.as_deref()) }
+        }
+        _ => return Err("a Compose workload needs a git source or a stored text".into()),
     };
     let dir = root(ctx, &workload.id).join(release.to_string());
     let _ = tokio::fs::remove_dir_all(&dir).await;
-    let outcome =
-        build_in(ctx, workload, spec, (url, source_ref.or(git_ref.as_deref())), &dir, release, log)
-            .await;
+    let outcome = build_in(ctx, workload, spec, origin, &dir, release, log).await;
     if outcome.is_err() {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
     outcome
 }
 
-async fn build_in<R: Runtime>(
+/// Clones the commit into `source` and records it on the release.
+async fn clone<R: Runtime>(
     ctx: &Ctx<'_, R>,
-    workload: &Workload,
-    spec: &ComposeSpec,
-    (url, requested): (&str, Option<&str>),
-    dir: &Path,
+    url: &str,
+    requested: Option<&str>,
+    source: &Path,
     release: i64,
     log: &Log,
-) -> Result<String, String> {
-    let scratch = tempfile::Builder::new()
-        .prefix("build-")
-        .tempdir_in(&ctx.config.work_dir)
-        .map_err(|error| format!("cannot create a build directory: {error}"))?;
-    let source = dir.join("src");
-    tokio::fs::create_dir_all(dir).await.map_err(text)?;
+) -> Result<(), String> {
     let token = store::git_token(ctx.client, release).await.map_err(text)?;
     let fetched = builder::fetch_git_with_token(
         url,
         requested,
-        &source,
+        source,
         token.as_deref(),
         &ctx.config.tools,
         log,
@@ -97,6 +100,79 @@ async fn build_in<R: Runtime>(
         .map_err(text)?;
     // Nothing needs the history, and the sandbox must not receive it.
     let _ = tokio::fs::remove_dir_all(source.join(".git")).await;
+    Ok(())
+}
+
+/// Writes the workload's files below the release's directory and mounts them in `file`. They live
+/// as long as the release's checkout, so a restart, a recovery and a rollback find them again. The
+/// directory is the controller's alone; the files are readable for whatever user a container runs
+/// as.
+async fn add_files<R: Runtime>(
+    ctx: &Ctx<'_, R>,
+    workload: &str,
+    dir: &Path,
+    file: &mut Value,
+    log: &Log,
+) -> Result<(), String> {
+    let wanted = files::contents(ctx.client, workload).await.map_err(text)?;
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let dir = tokio::fs::canonicalize(dir).await.map_err(text)?.join("files");
+    let mounts: Vec<FileMount> = wanted
+        .iter()
+        .enumerate()
+        .map(|(index, wanted)| FileMount {
+            service: wanted.service.clone(),
+            target: wanted.path.clone(),
+            source: dir.join(index.to_string()).to_string_lossy().into_owned(),
+        })
+        .collect();
+    compose_policy::mount_files(file, &mounts)?;
+    create_private_dir(&dir).await?;
+    for (mount, wanted) in mounts.iter().zip(&wanted) {
+        write_mode(Path::new(&mount.source), &wanted.content, 0o444).await?;
+        let _ = log.send(format!(
+            "file {} for {} ({} bytes)",
+            mount.target,
+            mount.service,
+            wanted.content.len()
+        ));
+    }
+    Ok(())
+}
+
+async fn create_private_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    tokio::fs::create_dir(dir).await.map_err(text)?;
+    let private = std::fs::Permissions::from_mode(0o700);
+    tokio::fs::set_permissions(dir, private).await.map_err(text)
+}
+
+async fn build_in<R: Runtime>(
+    ctx: &Ctx<'_, R>,
+    workload: &Workload,
+    spec: &ComposeSpec,
+    origin: Origin<'_>,
+    dir: &Path,
+    release: i64,
+    log: &Log,
+) -> Result<String, String> {
+    let scratch = tempfile::Builder::new()
+        .prefix("build-")
+        .tempdir_in(&ctx.config.work_dir)
+        .map_err(|error| format!("cannot create a build directory: {error}"))?;
+    let source = dir.join("src");
+    tokio::fs::create_dir_all(dir).await.map_err(text)?;
+    match origin {
+        Origin::Git { url, requested } => {
+            clone(ctx, url, requested, &source, release, log).await?;
+        }
+        Origin::Text(text_of) => {
+            tokio::fs::create_dir_all(&source).await.map_err(text)?;
+            tokio::fs::write(source.join(DEFAULT_COMPOSE_FILE), text_of).await.map_err(text)?;
+        }
+    }
     let checkout = tokio::fs::canonicalize(&source).await.map_err(text)?;
 
     let project = project_name(&workload.id);
@@ -124,6 +200,7 @@ async fn build_in<R: Runtime>(
         cpus_total: workload.spec.limits.cpus,
         default_memory_mb: ctx.config.policy.default_memory_mb,
         pids_limit: ctx.config.policy.pids_limit,
+        stored_text: spec.text.is_some(),
     };
     let mut sanitized = compose_policy::sanitize(&model, &policy)
         .map_err(|errors| format!("the Compose file was refused:\n- {}", errors.join("\n- ")))?;
@@ -133,6 +210,9 @@ async fn build_in<R: Runtime>(
         sanitized.builds.len(),
         sanitized.pulls.len()
     ));
+    if spec.text.is_some() {
+        add_files(ctx, &workload.id, dir, &mut sanitized.file, log).await?;
+    }
 
     let build_limits = &workload.spec.build;
     for service in &sanitized.builds {
@@ -183,12 +263,15 @@ async fn build_in<R: Runtime>(
         images.insert(service, json!({ "ref": pinned.reference, "id": pinned.id }));
     }
     let hash = dc::model_hash(&sanitized.file);
-    let stored = json!({
+    let mut stored = json!({
         "hash": hash,
         "checkout": release.to_string(),
         "images": images,
         "file": sanitized.file,
     });
+    if let Some(text) = &spec.text {
+        stored["text"] = json!(text);
+    }
     store::set_release_compose(ctx.client, &workload.id, release, &stored).await.map_err(text)?;
     Ok(format!("compose:{}", &hash[..16]))
 }
@@ -221,7 +304,7 @@ pub async fn deploy<R: Runtime>(
         let project = project_name(&workload.id);
         prepare(ctx, &mut file, &project, release).await?;
         let path = workload_root.join("engine.compose.json");
-        write_private(&path, &file.to_string()).await?;
+        write_mode(&path, &file.to_string(), 0o600).await?;
         if !spec.routes.is_empty() {
             ctx.runtime.ensure_edge_network().await?;
         }
@@ -289,9 +372,10 @@ async fn prepare<R: Runtime>(
     Ok(())
 }
 
-/// The file holds interpolated values, so only the controller may read it.
-async fn write_private(path: &Path, text: &str) -> Result<(), String> {
-    use std::os::unix::fs::OpenOptionsExt;
+/// Writes a file that is never readable for more than `mode`: the Compose file holds interpolated
+/// values, an operator's file may hold a secret.
+async fn write_mode(path: &Path, text: &str, mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let (path, text) = (path.to_path_buf(), text.to_owned());
     tokio::task::spawn_blocking(move || {
         use std::io::Write;
@@ -301,11 +385,13 @@ async fn write_private(path: &Path, text: &str) -> Result<(), String> {
             .truncate(true)
             .mode(0o600)
             .open(&path)?;
-        file.write_all(text.as_bytes())
+        file.write_all(text.as_bytes())?;
+        // Set, not asked for at creation: the umask would narrow it.
+        file.set_permissions(std::fs::Permissions::from_mode(mode))
     })
     .await
     .map_err(|error| error.to_string())?
-    .map_err(|error| format!("cannot write the Compose file: {error}"))
+    .map_err(|error| format!("cannot write a file of the stack: {error}"))
 }
 
 /// Runs a Compose command outside a release and prints what it says.
@@ -434,6 +520,18 @@ pub async fn housekeeping<R: Runtime>(ctx: &Ctx<'_, R>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_file_is_readable_in_a_container_and_its_directory_only_by_the_controller() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("files");
+        create_private_dir(&dir).await.unwrap();
+        write_mode(&dir.join("0"), "secret", 0o444).await.unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&dir), mode(&dir.join("0"))), (0o700, 0o444));
+        assert_eq!(std::fs::read_to_string(dir.join("0")).unwrap(), "secret");
+    }
 
     #[test]
     fn every_service_runs_in_the_workloads_pool_and_none_without_one() {

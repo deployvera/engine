@@ -16,6 +16,7 @@ fn policy(routed: &[String]) -> Policy<'_> {
         cpus_total: None,
         default_memory_mb: 512,
         pids_limit: 512,
+        stored_text: false,
     }
 }
 
@@ -325,4 +326,62 @@ fn dns_names_and_aliases_are_checked() {
         ))
         .is_empty()
     );
+}
+
+#[test]
+fn a_stored_text_takes_prebuilt_images_and_named_volumes_only() {
+    let stored = |service: Value| {
+        let mut model = one(service);
+        model["volumes"] = json!({ "data": { "name": "dv-w_data" } });
+        sanitize(&model, &Policy { stored_text: true, ..policy(&[]) })
+    };
+    let volume = json!([{ "type": "volume", "source": "data", "target": "/data" }]);
+    assert!(stored(json!({ "image": "nginx", "volumes": volume })).is_ok());
+    for (service, why) in [
+        (json!({ "build": { "context": "/p" } }), "build"),
+        (json!({ "image": "nginx", "build": { "context": "/p" } }), "build"),
+        (
+            json!({ "image": "nginx", "volumes": [{ "type": "bind", "source": "/p/data", "target": "/x" }] }),
+            "named volume",
+        ),
+        // Everything a repository's file is refused for is refused here too.
+        (json!({ "image": "nginx", "privileged": true }), "privileged"),
+        (json!({ "image": "engine/other:3" }), "image"),
+        (json!({ "image": "nginx", "ports": [{ "target": 80, "published": "80" }] }), "ports"),
+        (
+            json!({ "image": "nginx", "volumes": [{ "type": "bind", "source": "/var/run/docker.sock", "target": "/s" }] }),
+            "volumes",
+        ),
+    ] {
+        let errors = stored(service).expect_err(why);
+        assert!(errors.iter().any(|e| e.contains("service web") && e.contains(why)), "{errors:?}");
+    }
+}
+
+#[test]
+fn files_are_mounted_read_only_and_never_over_another_mount() {
+    let volume = json!([{ "type": "tmpfs", "target": "/data/" }]);
+    let model = file(json!({
+        "web": { "image": "nginx", "volumes": volume }, "db": { "image": "postgres" },
+    }));
+    let accepted = accepted(&model, &[]).file;
+    let mount = |service: &str, target: &str| FileMount {
+        service: service.into(),
+        target: target.into(),
+        source: "/work/compose/w/7/files/0".into(),
+    };
+    let mut good = accepted.clone();
+    mount_files(&mut good, &[mount("web", "/data/a.yml"), mount("db", "/a.yml")]).unwrap();
+    let expected = json!({
+        "type": "bind", "source": "/work/compose/w/7/files/0", "target": "/a.yml",
+        "read_only": true, "bind": { "create_host_path": false },
+    });
+    assert_eq!(good["services"]["db"]["volumes"], json!([expected]));
+    assert_eq!(good["services"]["web"]["volumes"].as_array().unwrap().len(), 2);
+    for (service, target, why) in
+        [("cache", "/a", "no service cache"), ("web", "/data", "already mounts")]
+    {
+        let error = mount_files(&mut accepted.clone(), &[mount(service, target)]).unwrap_err();
+        assert!(error.contains(why), "{error}");
+    }
 }

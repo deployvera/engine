@@ -15,6 +15,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 use tokio::task::{LocalSet, spawn_local};
 
+/// One controller at a time: with two on one database, each takes the other test's jobs.
+static CONTROLLER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn dockerfile(version: u32) -> String {
     format!(
         "FROM busybox\nRUN mkdir /www && echo version-{version} > /www/index.html\n\
@@ -105,6 +108,7 @@ async fn a_two_service_stack_routes_only_web_refuses_privileged_stops_starts_and
         eprintln!("ENGINE_TEST_DATABASE_URL or DOCKER_TESTS not set, skipped");
         return;
     };
+    let _alone = CONTROLLER.lock().await;
     let mut client = contract::connect(&url).await.unwrap();
     contract::migrate(&mut client).await.unwrap();
     let nonce =
@@ -120,6 +124,7 @@ async fn a_two_service_stack_routes_only_web_refuses_privileged_stops_starts_and
         strategy: Some("compose".into()),
         compose: Some(ComposeSpec {
             file: "docker-compose.yml".into(),
+            text: None,
             routes: vec![ComposeRoute {
                 service: "web".into(),
                 port: 8080,
@@ -258,4 +263,112 @@ async fn a_two_service_stack_routes_only_web_refuses_privileged_stops_starts_and
     {
         let _ = docker(&["rmi", "--force", image]);
     }
+}
+
+/// A stored text without a repository: the files are there, read-only, after a restart, and a
+/// rollback brings the text and the files of its release back.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stored_text_runs_with_its_files_and_a_rollback_restores_both() {
+    let (Ok(url), Ok(_)) =
+        (std::env::var("ENGINE_TEST_DATABASE_URL"), std::env::var("DOCKER_TESTS"))
+    else {
+        eprintln!("ENGINE_TEST_DATABASE_URL or DOCKER_TESTS not set, skipped");
+        return;
+    };
+    let _alone = CONTROLLER.lock().await;
+    let mut client = contract::connect(&url).await.unwrap();
+    contract::migrate(&mut client).await.unwrap();
+    let nonce =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let id = format!("s{nonce:x}");
+    // An unprivileged user must be able to read the file.
+    let text = |mark: &str| {
+        format!(
+            "services:\n  web:\n    image: busybox:1.37\n    user: \"5000\"\n    \
+             environment: {{ MARK: {mark} }}\n    command: sleep 3600\n"
+        )
+    };
+    let spec = |mark: &str| Spec {
+        strategy: Some("compose".into()),
+        compose: Some(ComposeSpec {
+            file: "docker-compose.yml".into(),
+            text: Some(text(mark)),
+            routes: vec![],
+        }),
+        ..Spec::default()
+    };
+    let workload = NewWorkload {
+        id: id.clone(),
+        source: None,
+        port: None,
+        hosts: vec![],
+        spec: spec("one"),
+        replicas: 1,
+        node_id: None,
+    };
+    store::create_workload(&client, &workload).await.unwrap();
+    let file = |content: &str| contract::files::ServiceFile {
+        service: "web".into(),
+        path: "/app/conf/a.txt".into(),
+        content: content.into(),
+    };
+    contract::files::put(&client, &id, &file("content-1")).await.unwrap();
+
+    // Docker mounts files from here, so its daemon must see the same path.
+    let shared = std::env::var_os("ENGINE_TEST_SHARED_DIR").map(std::path::PathBuf::from);
+    let work_dir = tempfile::tempdir_in(shared.unwrap_or_else(std::env::temp_dir)).unwrap();
+    let config = Config {
+        database_url: url.clone(),
+        work_dir: work_dir.path().to_path_buf(),
+        build_concurrency: 1,
+        resync: Duration::from_secs(2),
+        tools: Tools::default(),
+        policy: controller::config::Policy::default(),
+    };
+    let controller_runtime = DockerRuntime::connect().unwrap();
+    let runtime = DockerRuntime::connect().unwrap();
+    let seen = || async {
+        let web = stack(&runtime, &id).await.remove(0);
+        docker(&["exec", &web.id, "sh", "-c", "echo $MARK; cat /app/conf/a.txt"]).1
+    };
+
+    LocalSet::new()
+        .run_until(async {
+            let controller = spawn_local(async move {
+                let result = controller::run(&config, &controller_runtime).await;
+                eprintln!("the controller stopped: {result:?}");
+            });
+            let first = store::enqueue_build(&client, &id, None).await.unwrap();
+            wait_for_status(&client, &id, first.id, "live").await;
+            assert_eq!(seen().await, "one\ncontent-1");
+            let web = stack(&runtime, &id).await.remove(0);
+            let (written, _) =
+                docker(&["exec", "--user", "0", &web.id, "sh", "-c", "echo x > /app/conf/a.txt"]);
+            assert!(!written, "the file must be read-only");
+            assert!(docker(&["restart", "-t", "0", &web.id]).0);
+            assert_eq!(seen().await, "one\ncontent-1");
+
+            // Both change; the release keeps the text it ran with.
+            let patch = WorkloadPatch { spec: Some(spec("two")), ..WorkloadPatch::default() };
+            store::update_workload(&client, &id, &patch).await.unwrap();
+            contract::files::put(&client, &id, &file("content-2")).await.unwrap();
+            let second = store::enqueue_build(&client, &id, None).await.unwrap();
+            wait_for_status(&client, &id, second.id, "live").await;
+            assert_eq!(seen().await, "two\ncontent-2");
+            let kept = store::release_compose_text(&client, first.id).await.unwrap();
+            assert_eq!(kept, Some(text("one")));
+
+            let back = store::enqueue_compose_copy(&client, &id, first.id, "rollback").await;
+            let back = back.unwrap().unwrap();
+            wait_for_status(&client, &id, back.id, "live").await;
+            assert_eq!(seen().await, "one\ncontent-1");
+
+            assert!(store::delete_workload(&client, &id).await.unwrap());
+            eventually("the project to go", 90, || async {
+                stack(&runtime, &id).await.is_empty().then_some(())
+            })
+            .await;
+            controller.abort();
+        })
+        .await;
 }

@@ -40,6 +40,7 @@ mod resource;
 mod runlog;
 mod scrub;
 mod server;
+mod services;
 mod session;
 mod settings_routes;
 mod tasks_view;
@@ -373,6 +374,20 @@ pub fn router(
                 .post(ops_routes::create)
                 .layer(DefaultBodyLimit::max(WORKLOAD_FORM_LIMIT)),
         )
+        .route(
+            "/workloads/new/service",
+            get(services::create_page)
+                .post(services::create)
+                .layer(DefaultBodyLimit::max(services::SERVICE_FORM_LIMIT)),
+        )
+        .route(
+            "/workloads/{id}/compose",
+            post(services::save).layer(DefaultBodyLimit::max(services::SERVICE_FORM_LIMIT)),
+        )
+        .route(
+            "/workloads/{id}/files/{verb}",
+            post(services::file).layer(DefaultBodyLimit::max(services::SERVICE_FORM_LIMIT)),
+        )
         .route("/workloads/{id}", get(workload))
         .route(
             "/workloads/{id}/edit",
@@ -537,6 +552,11 @@ async fn require_csrf(request: Request, next: Next) -> Response {
         || (path.starts_with("/workloads/") && path.ends_with("/edit"))
     {
         WORKLOAD_FORM_LIMIT
+    } else if path == "/workloads/new/service"
+        || (path.starts_with("/workloads/")
+            && (path.ends_with("/compose") || path.ends_with("/files/save")))
+    {
+        services::SERVICE_FORM_LIMIT
     } else if path.starts_with("/workloads/") && path.ends_with("/tasks") {
         TASK_FORM_LIMIT
     } else {
@@ -773,15 +793,26 @@ async fn workload(
             contract::tasks::runs(&client, &id, None, TASK_RUN_ROWS).await.map_err(failed)?;
         section = tasks_view::section(&me.csrf, can, &id, &list, &runs);
     }
-    if tab == ops_view::Tab::Backups && found.spec.database.is_some() {
+    let volumes = contract::backups::backs_up_volumes(&found.spec);
+    if tab == ops_view::Tab::Backups && (volumes || found.spec.database.is_some()) {
         let schedule = contract::backups::schedule(&client, &id).await.map_err(failed)?;
         let shown = backups_view::Shown {
             schedule: schedule.as_ref(),
             backups: &contract::backups::backups(&client, &id).await.map_err(failed)?,
             restores: &contract::backups::restores(&client, &id).await.map_err(failed)?,
             apps: &store::linked_by(&client, &id).await.map_err(failed)?,
+            volumes,
         };
         section = backups_view::section(&me.csrf, can, &id, &shown);
+    }
+    if tab == ops_view::Tab::Service && found.spec.compose_text().is_some() {
+        let list = contract::files::list(&client, &id).await.map_err(failed)?;
+        let live = match found.current_release {
+            Some(release) => store::release_compose_text(&client, release).await.map_err(failed)?,
+            None => None,
+        };
+        let admin_scope = me.actor.allows(Scope::Admin) && !ops::is_automation(&found.id);
+        section = services::section(&me.csrf, admin_scope, &found, &list, live.as_deref());
     }
     if tab == ops_view::Tab::Environment && found.spec.database.is_none() {
         let sets = contract::shared::list(&client).await.map_err(failed)?;

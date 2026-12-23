@@ -13,7 +13,7 @@ use bollard::exec::{StartExecOptions, StartExecResults};
 use bollard::models::{
     ContainerCreateBody, ContainerInspectResponse, ContainerSummaryNetworkSettings,
     ContainerSummaryStateEnum, EndpointSettings, ExecConfig, HostConfig, HostConfigLogConfig, Ipam,
-    IpamConfig, Mount, MountType, NetworkConnectRequest, NetworkCreateRequest,
+    IpamConfig, Mount, MountType, MountVolumeOptions, NetworkConnectRequest, NetworkCreateRequest,
     NetworkDisconnectRequest, PortBinding, RestartPolicy, RestartPolicyNameEnum,
     SystemInfoCgroupDriverEnum, VolumeCreateRequest,
 };
@@ -49,6 +49,17 @@ pub const NETWORK: &str = "engine";
 /// Name prefix of the private network of one application and one database.
 pub const LINK_PREFIX: &str = "engine-link_";
 const LABEL_LINK: &str = "engine.link";
+/// `read` or `write` on a [`Helper`]. A helper carries no [`LABEL_MANAGED`]: it is no workload.
+const LABEL_HELPER: &str = "engine.helper";
+/// What a [`Helper`] runs: GNU tar with extended attributes, on the Debian of the engine's own
+/// Postgres. Pulled when it is not on the node.
+const HELPER_IMAGE: &str = "postgres:18-trixie";
+/// The image declares a volume here; a tmpfs keeps Docker from making an anonymous one.
+const HELPER_IMAGE_VOLUME: &str = "/var/lib/postgresql";
+const HELPER_MEMORY: i64 = 512 << 20;
+const HELPER_PIDS: i64 = 128;
+/// It ends by itself should nothing remove it (seconds). Longer than any job.
+const HELPER_LIFE: &str = "86400";
 
 const ICC_OPTION: &str = "com.docker.network.bridge.enable_icc";
 /// One health command inside a container.
@@ -127,6 +138,21 @@ pub struct ComposeContainer {
     pub running: bool,
     /// Address on the edge network; only routed services have one.
     pub edge_ip: Option<String>,
+}
+
+/// A throwaway container that holds volumes of one workload for a backup or a restore: no network,
+/// a read-only root, each volume at `/v/<directory>`.
+#[derive(Debug, Clone)]
+pub struct Helper {
+    /// Container name.
+    pub name: String,
+    pub workload: String,
+    /// The volumes must carry it, as for [`ContainerSpec::uid`].
+    pub uid: String,
+    /// `(Docker volume name, directory below /v)`.
+    pub volumes: Vec<(String, String)>,
+    /// Restores create and fill volumes; backups mount existing ones read-only.
+    pub write: bool,
 }
 
 /// How a command run inside a container ended.
@@ -265,6 +291,12 @@ pub trait Runtime {
     ) -> Result<Exec, String> {
         Err("this runtime cannot run commands".into())
     }
+    /// Creates and starts a [`Helper`] and returns its id, to [`Runtime::pipe`] into.
+    async fn start_helper(&self, _helper: &Helper) -> Result<String, String> {
+        Err("this runtime cannot read volumes".into())
+    }
+    /// Removes a helper by name or id; succeeds when there is none. Its volumes stay.
+    async fn remove_helper(&self, _name: &str) {}
     /// Kills what an earlier [`Runtime::exec`] or [`Runtime::pipe`] with this tag left running.
     async fn kill_tagged(&self, _id: &str, _tag: &str) {}
     /// Runs `command` inside the container; healthy means it ran and exited 0.
@@ -502,16 +534,88 @@ impl DockerRuntime {
             }
             Err(error) => return Err(describe(error)),
         };
-        if volume.labels.get(LABEL_WORKLOAD).map(String::as_str) != Some(workload) {
-            return Err(format!("volume {name} exists and does not belong to {workload}"));
+        check_owner(name, &volume.labels, workload, uid)
+    }
+
+    async fn helper(&self, helper: &Helper) -> Result<String, String> {
+        let Helper { name, workload, uid, volumes, write } = helper;
+        self.ensure_image(HELPER_IMAGE).await?;
+        self.remove(name).await?;
+        for (volume, _) in volumes {
+            if *write {
+                self.ensure_volume(volume, workload, uid).await?;
+                self.ensure_unused(volume, "").await?;
+            } else {
+                // Mounting a missing volume would create it, without the labels.
+                match self.docker.inspect_volume(volume).await {
+                    Ok(found) => check_owner(volume, &found.labels, workload, uid)?,
+                    Err(error) if is_not_found(&error) => {
+                        return Err(format!("volume {volume} does not exist: never deployed?"));
+                    }
+                    Err(error) => return Err(describe(error)),
+                }
+            }
         }
-        if volume.labels.get(LABEL_UID).map(String::as_str) != Some(uid) {
-            return Err(format!(
-                "volume {name} belongs to an earlier workload named {workload}: it is not \
-                 mounted, and an operator must decide what happens to it"
-            ));
+        let mounts = volumes
+            .iter()
+            .map(|(volume, directory)| Mount {
+                typ: Some(MountType::VOLUME),
+                source: Some(volume.clone()),
+                target: Some(format!("/v/{directory}")),
+                read_only: Some(!write),
+                volume_options: Some(MountVolumeOptions {
+                    no_copy: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .collect();
+        // To read other users' files, or to write them with their owners, modes and attributes.
+        let capabilities: &[&str] = if *write {
+            &["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETFCAP"]
+        } else {
+            &["DAC_READ_SEARCH"]
+        };
+        let access = if *write { "write" } else { "read" };
+        let body = ContainerCreateBody {
+            image: Some(HELPER_IMAGE.into()),
+            labels: Some(HashMap::from([
+                (LABEL_HELPER.to_owned(), access.to_owned()),
+                (LABEL_WORKLOAD.to_owned(), workload.clone()),
+            ])),
+            user: Some("0:0".into()),
+            entrypoint: Some(vec!["sleep".into(), HELPER_LIFE.into()]),
+            host_config: Some(HostConfig {
+                mounts: Some(mounts),
+                network_mode: Some("none".into()),
+                cap_drop: Some(vec!["ALL".into()]),
+                cap_add: Some(capabilities.iter().map(|it| (*it).to_owned()).collect()),
+                security_opt: Some(vec!["no-new-privileges".into()]),
+                privileged: Some(false),
+                readonly_rootfs: Some(true),
+                tmpfs: Some(HashMap::from([
+                    ("/tmp".to_owned(), TMPFS_TMP.to_owned()),
+                    (HELPER_IMAGE_VOLUME.to_owned(), TMPFS_TMP.to_owned()),
+                ])),
+                memory: Some(HELPER_MEMORY),
+                memory_swap: Some(HELPER_MEMORY),
+                pids_limit: Some(HELPER_PIDS),
+                // Behind the applications for the processor.
+                cpu_shares: Some(128),
+                init: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let options = CreateContainerOptionsBuilder::default().name(name).build();
+        let created = self.docker.create_container(Some(options), body).await.map_err(describe)?;
+        if let Err(error) =
+            self.docker.start_container(&created.id, None::<StartContainerOptions>).await
+        {
+            let _ = self.remove(&created.id).await;
+            return Err(format!("starting container: {error}"));
         }
-        Ok(())
+        Ok(created.id)
     }
 
     /// The last line of defence of the rule "a volume is mounted by one running container":
@@ -522,6 +626,9 @@ impl DockerRuntime {
         let containers = self.docker.list_containers(Some(options)).await.map_err(describe)?;
         let holder = containers.into_iter().find(|container| {
             container.id.as_deref() != Some(except)
+                // A backup reads; it blocks no deploy or restart.
+                && container.labels.as_ref().and_then(|l| l.get(LABEL_HELPER)).map(String::as_str)
+                    != Some("read")
                 && !matches!(
                     container.state,
                     Some(
@@ -611,6 +718,25 @@ impl DockerRuntime {
             Err(_) => (None, None),
         }
     }
+}
+
+/// A volume the engine made for this very workload, not one of the same name.
+fn check_owner(
+    name: &str,
+    labels: &HashMap<String, String>,
+    workload: &str,
+    uid: &str,
+) -> Result<(), String> {
+    if labels.get(LABEL_WORKLOAD).map(String::as_str) != Some(workload) {
+        return Err(format!("volume {name} exists and does not belong to {workload}"));
+    }
+    if labels.get(LABEL_UID).map(String::as_str) != Some(uid) {
+        return Err(format!(
+            "volume {name} belongs to an earlier workload named {workload}: it is not \
+             mounted, and an operator must decide what happens to it"
+        ));
+    }
+    Ok(())
 }
 
 /// The `engine` network must have inter-container communication switched off.
@@ -960,6 +1086,16 @@ impl Runtime for DockerRuntime {
                 self.kill_tagged(id, tag).await;
                 Ok(Exec { exit_code: None, output })
             }
+        }
+    }
+
+    async fn start_helper(&self, helper: &Helper) -> Result<String, String> {
+        self.helper(helper).await
+    }
+
+    async fn remove_helper(&self, name: &str) {
+        if let Err(error) = self.remove(name).await {
+            eprintln!("cannot remove the helper container {name}: {error}");
         }
     }
 

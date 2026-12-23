@@ -86,7 +86,8 @@ tool() { # binary crate [version]: installed once into the gate-cargo volume
 step_fmt() { cargo fmt --all --check && sh deploy/prod-demo/tests/place-route-code.sh && bash ops/transparent-ip/tests/apply-scope.sh; }
 step_clippy() { cargo clippy --workspace --all-targets --locked -- -D warnings; }
 # --no-fail-fast: same verdict as CI, but one failing test binary does not hide the others.
-step_test() { cargo test --workspace --locked --no-fail-fast; }
+# The tests that mount files into containers need a path the inner Docker daemon has as well.
+step_test() { ENGINE_TEST_SHARED_DIR=/gate-share cargo test --workspace --locked --no-fail-fast ${GATE_TEST_ARGS:-}; }
 step_reload() {
   cargo test -p edge --test reload --locked -- --nocapture
   docker stats --no-stream --format 'caddy memory after loading 5000 routes: {{.MemUsage}}' caddy

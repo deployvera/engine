@@ -110,6 +110,9 @@ pub fn check(id: &str, allowed: bool, needed: Scope, confirm: Confirm) -> Result
 pub fn notice(code: &str) -> Option<&'static str> {
     Some(match code {
         "created" => "Uygulama oluşturuldu. Çalışması için yayınla.",
+        "service_created" => "Servis oluşturuldu. Dosya gerekiyorsa ekle, sonra yayınla.",
+        "service_saved" | "file_saved" => "Kaydedildi. Bir sonraki yayında geçerli olur.",
+        "file_removed" => "Dosya silindi. Bir sonraki yayında geçerli olur.",
         "edited" => "Kaydedildi. Bir sonraki yayında veya yeniden başlatmada geçerli olur.",
         "unchanged" => "Değişen bir şey yok.",
         "deploy" => "Yayın sıraya alındı.",
@@ -131,9 +134,7 @@ pub fn notice(code: &str) -> Option<&'static str> {
         "backup_run" => "Yedek sıraya alındı. Sonucu görmek için sayfayı yenile.",
         "backup_scheduled" => "Otomatik yedek kaydedildi.",
         "backup_unscheduled" => "Otomatik yedek kaldırıldı. Alınmış yedekler duruyor.",
-        "backup_restored" => {
-            "Yeni veritabanı açılıyor, yedek ardından yüklenecek. Sonuç bu sayfada görünür."
-        }
+        "backup_restored" => "Geri yükleme sıraya alındı. Sonuç bu sayfada görünür.",
         "backup_moved" => "Bağlantı taşındı. Uygulamayı yeniden başlatınca geçerli olur.",
         "channel_added" => "Kanal eklendi. Test gönder ile dene.",
         "channel_saved" => "Kanal kaydedildi.",
