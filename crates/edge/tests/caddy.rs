@@ -92,6 +92,35 @@ async fn serves_routes_written_to_postgres_and_follows_notifications() {
     wait_until_served(&http, second).await;
     assert!(!served(&http, "unknown.edge-test.example").await, "unknown hosts must not be served");
 
+    // `spec.www_redirect`: a real Caddy answers 308 and keeps path and query.
+    let id = format!("redirect{}", std::process::id());
+    let bare = format!("{id}.edge-test.example");
+    let www = format!("www.{bare}");
+    db.execute(
+        "INSERT INTO engine.workloads (id, image, hosts, spec)
+         VALUES ($1, '', ARRAY[$2, $3]::text[], '{\"www_redirect\": \"www\"}')",
+        &[&id, &bare, &www],
+    )
+    .await
+    .unwrap();
+    let owned = "INSERT INTO engine.routes (host, upstreams, workload_id)
+                 VALUES ($1, ARRAY[$2]::text[], $3)";
+    db.execute(owned, &[&bare, &upstream, &id]).await.unwrap();
+    db.execute(owned, &[&www, &upstream, &id]).await.unwrap();
+    wait_until_served(&http, &www).await;
+    let still = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    let answer = still
+        .build()
+        .unwrap()
+        .get(format!("http://127.0.0.1:{LISTEN_PORT}/a/b?c=1&d=%20"))
+        .header("Host", &bare)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 308);
+    assert_eq!(answer.headers()["location"], format!("http://{www}/a/b?c=1&d=%20"));
+    db.execute("DELETE FROM engine.workloads WHERE id = $1", &[&id]).await.unwrap();
+
     db.execute("DELETE FROM engine.routes WHERE host = ANY($1)", &[&vec![first, second]])
         .await
         .unwrap();

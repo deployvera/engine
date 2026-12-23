@@ -157,6 +157,48 @@ async fn git_app_options_are_validated_stored_and_a_release_can_be_cancelled() {
     let (status, _) = call(&base, "DELETE", &format!("/v1/workloads/{sid}"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
+    // Deploy commands, www redirect, Dockerfile target and tags.
+    let nid = format!("n{nonce:x}");
+    let (bare, www) = (format!("n{nonce:x}.example.com"), format!("www.n{nonce:x}.example.com"));
+    let from_image = json!({"kind": "image", "image": "busybox:1"});
+    let with = |source: Value, hosts: Value, spec: Value| {
+        let mut body = create(&nid, source, spec);
+        body["hosts"] = hosts;
+        body
+    };
+    for (source, hosts, spec) in [
+        (git(json!({})), json!([bare]), json!({"www_redirect": "www"})),
+        (git(json!({})), json!([]), json!({"www_redirect": "www"})),
+        (git(json!({})), json!([bare, www]), json!({"www_redirect": "both"})),
+        (from_image, json!([]), json!({"dockerfile_target": "runner"})),
+        (git(json!({})), json!([]), json!({"dockerfile_target": "--load"})),
+        (git(json!({})), json!([]), json!({"strategy": "railpack", "dockerfile_target": "a"})),
+        (git(json!({})), json!([]), json!({"pre_deploy": {"command": ""}})),
+        (git(json!({})), json!([]), json!({"tags": ["a b"]})),
+    ] {
+        let body = with(source, hosts, spec.clone());
+        let (status, text) = call(&base, "POST", "/v1/workloads", Some(body)).await;
+        assert!(status.is_client_error(), "{spec}: {status} {text}");
+    }
+    let spec = json!({"www_redirect": "non-www", "dockerfile_target": "runner",
+        "pre_deploy": {"command": "./migrate", "timeout_seconds": 60}, "tags": ["prod"]});
+    let body = with(git(json!({})), json!([bare, www]), spec.clone());
+    let (status, text) = call(&base, "POST", "/v1/workloads", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let shown: Value = serde_json::from_str(&text).unwrap();
+    for name in ["www_redirect", "dockerfile_target", "pre_deploy", "tags"] {
+        assert_eq!(shown["spec"][name], spec[name], "{name}");
+    }
+    // A cutover changes hosts alone: the stored setting does not hold it back.
+    let path = format!("/v1/workloads/{nid}");
+    let (status, text) = call(&base, "PATCH", &path, Some(json!({"hosts": [bare]}))).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let patch = json!({"spec": {"www_redirect": "www"}});
+    let (status, _) = call(&base, "PATCH", &path, Some(patch)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(&base, "DELETE", &path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
     // Custom commands: stored as given, refused where nothing would run them.
     let cid = format!("c{nonce:x}");
     let from_image = json!({"kind": "image", "image": "busybox:1"});

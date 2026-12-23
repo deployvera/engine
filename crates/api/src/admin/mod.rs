@@ -77,6 +77,8 @@ const CLEAR_COOKIE: &str = "engine_admin=; HttpOnly; SameSite=Strict; Path=/; Ma
 const FORM_LIMIT: usize = 4096;
 /// A task's command (up to 2048 bytes) grows when it is urlencoded.
 const TASK_FORM_LIMIT: usize = 8 * 1024;
+/// The settings form holds five commands of that size.
+const WORKLOAD_FORM_LIMIT: usize = 48 * 1024;
 
 const CONTENT_SECURITY: &str = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; \
      form-action 'self'; frame-ancestors 'none'; connect-src 'self'; img-src 'self'";
@@ -334,9 +336,19 @@ pub fn router(
         .route("/customers", get(inventory_routes::customers))
         .route("/customers/{code}", get(inventory_routes::customer))
         .route("/search", get(inventory_routes::search))
-        .route("/workloads/new", get(ops_routes::create_page).post(ops_routes::create))
+        .route(
+            "/workloads/new",
+            get(ops_routes::create_page)
+                .post(ops_routes::create)
+                .layer(DefaultBodyLimit::max(WORKLOAD_FORM_LIMIT)),
+        )
         .route("/workloads/{id}", get(workload))
-        .route("/workloads/{id}/edit", get(ops_routes::edit_page).post(ops_routes::edit))
+        .route(
+            "/workloads/{id}/edit",
+            get(ops_routes::edit_page)
+                .post(ops_routes::edit)
+                .layer(DefaultBodyLimit::max(WORKLOAD_FORM_LIMIT)),
+        )
         .route("/workloads/{id}/actions/{action}", post(ops_routes::action))
         .route(
             "/workloads/{id}/tasks",
@@ -461,6 +473,10 @@ async fn require_csrf(request: Request, next: Next) -> Response {
     let path = parts.uri.path();
     let limit = if path.starts_with("/workloads/coolify/") && path.ends_with("/env") {
         control::ENV_FORM_LIMIT
+    } else if path == "/workloads/new"
+        || (path.starts_with("/workloads/") && path.ends_with("/edit"))
+    {
+        WORKLOAD_FORM_LIMIT
     } else if path.starts_with("/workloads/") && path.ends_with("/tasks") {
         TASK_FORM_LIMIT
     } else {

@@ -6,7 +6,7 @@
 
 use super::pages::{csrf_field, esc, source_line, without_userinfo};
 use super::ui::crumbs;
-use contract::model::{MAX_COMMAND_BYTES, Source, Workload};
+use contract::model::{DeployStep, MAX_COMMAND_BYTES, Source, Workload, WwwRedirect};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -29,6 +29,14 @@ pub struct WorkloadForm {
     pub install_command: String,
     pub build_command: String,
     pub start_command: String,
+    /// Deploy commands; empty means none. Textareas, so a multi-line one survives an edit.
+    pub pre_deploy: String,
+    pub post_deploy: String,
+    /// `www`, `non-www` or empty.
+    pub www_redirect: String,
+    pub dockerfile_target: String,
+    /// Space, comma or line separated.
+    pub tags: String,
     pub port: String,
     /// Space, comma or line separated.
     pub hosts: String,
@@ -92,6 +100,52 @@ fn current_commands(spec: &contract::model::Spec) -> [Option<&str>; 3] {
     [&spec.install_command, &spec.build_command, &spec.start_command].map(|c| c.as_deref())
 }
 
+/// A textarea's text as the command it stands for (a browser sends line breaks as CRLF).
+fn command_text(text: &str) -> String {
+    text.replace("\r\n", "\n").trim().to_owned()
+}
+
+/// `spec.pre_deploy` and `spec.post_deploy`, with what the form says and what is stored.
+fn steps_of<'a>(
+    form: &'a WorkloadForm,
+    spec: &'a contract::model::Spec,
+) -> [(&'static str, &'a str, Option<&'a DeployStep>); 2] {
+    [
+        ("pre_deploy", &form.pre_deploy, spec.pre_deploy.as_ref()),
+        ("post_deploy", &form.post_deploy, spec.post_deploy.as_ref()),
+    ]
+    .map(|(name, text, step)| (name, text.as_str(), step))
+}
+
+/// The other settings as `spec` has them; `Null` is unset. An untouched command keeps the stored
+/// text and its timeout.
+fn settings_of(form: &WorkloadForm, current: &contract::model::Spec) -> Vec<(&'static str, Value)> {
+    let text = |value: &str| {
+        let value = value.trim();
+        if value.is_empty() { Value::Null } else { json!(value) }
+    };
+    let mut out: Vec<_> = steps_of(form, current)
+        .into_iter()
+        .map(|(name, typed, step)| {
+            let typed = command_text(typed);
+            let value = match step {
+                Some(step) if command_text(&step.command) == typed => json!(step),
+                _ if typed.is_empty() => Value::Null,
+                Some(step) => {
+                    json!({"command": typed, "timeout_seconds": step.timeout_seconds})
+                }
+                None => json!({"command": typed}),
+            };
+            (name, value)
+        })
+        .collect();
+    out.push(("www_redirect", text(&form.www_redirect)));
+    out.push(("dockerfile_target", text(&form.dockerfile_target)));
+    let tags = hosts_of(&form.tags);
+    out.push(("tags", if tags.is_empty() { Value::Null } else { json!(tags) }));
+    out
+}
+
 /// The `POST /v1/workloads` body. Replicas default to 1 as in the API; the id is passed through
 /// untouched for the API to check.
 pub fn create_body(form: &WorkloadForm) -> Result<Value, String> {
@@ -118,6 +172,11 @@ pub fn create_body(form: &WorkloadForm) -> Result<Value, String> {
     for (name, command) in commands_of(form) {
         if let Some(command) = command {
             spec.insert(name.into(), json!(command));
+        }
+    }
+    for (name, value) in settings_of(form, &Default::default()) {
+        if !value.is_null() {
+            spec.insert(name.into(), value);
         }
     }
     if !spec.is_empty() {
@@ -161,12 +220,28 @@ pub fn edit_body(form: &WorkloadForm, current: &Workload) -> Result<Edit, String
     }
     let site = (current.spec.publish_directory.as_deref(), current.spec.spa);
     let commands = commands_of(form);
-    if strategy_of(form)? != current.spec.strategy.as_deref()
+    let settings = settings_of(form, &current.spec);
+    let stored = serde_json::to_value(&current.spec).map_err(|error| error.to_string())?;
+    let changed = settings.iter().any(|(name, value)| stored[*name] != *value);
+    if changed
+        || strategy_of(form)? != current.spec.strategy.as_deref()
         || site_of(form) != site
         || commands.map(|(_, command)| command) != current_commands(&current.spec)
     {
         // PATCH replaces the whole spec, so start from the current one.
-        let mut spec = serde_json::to_value(&current.spec).map_err(|error| error.to_string())?;
+        let mut spec = stored;
+        for (name, value) in settings {
+            // `tags` is a list: it is left out, not set to null.
+            match spec.as_object_mut() {
+                Some(map) if value.is_null() => {
+                    map.remove(name);
+                }
+                Some(map) => {
+                    map.insert(name.into(), value);
+                }
+                None => {}
+            }
+        }
         spec["strategy"] = strategy_of(form)?.map_or(Value::Null, |s| json!(s));
         let (publish, spa) = site_of(form);
         spec["publish_directory"] = publish.map_or(Value::Null, |p| json!(p));
@@ -275,6 +350,55 @@ fn command_fields(values: [Option<&str>; 3]) -> String {
         .collect()
 }
 
+/// The deploy commands, redirect, Dockerfile stage and tags.
+fn setting_fields(spec: &contract::model::Spec) -> String {
+    let area = |label: &str, name: &str, step: Option<&DeployStep>| {
+        format!(
+            "<p><label>{label}<br><textarea name=\"{name}\" rows=\"2\" autocomplete=\"off\" \
+             spellcheck=\"false\" maxlength=\"{MAX_COMMAND_BYTES}\">\n{}</textarea></label></p>",
+            esc(step.map_or("", |step| &step.command))
+        )
+    };
+    let mut out = area(
+        "Yayın öncesi komut (yeni imajla ayrı konteynerde, birimler bağlı değil; boş: yok)",
+        "pre_deploy",
+        spec.pre_deploy.as_ref(),
+    );
+    out.push_str(&area(
+        "Yayın sonrası komut (yeni konteynerde, trafik taşınmadan önce; boş: yok)",
+        "post_deploy",
+        spec.post_deploy.as_ref(),
+    ));
+    let redirect = match spec.www_redirect {
+        Some(WwwRedirect::Www) => "www",
+        Some(WwwRedirect::NonWww) => "non-www",
+        None => "",
+    };
+    out.push_str(&choice(
+        "www_redirect",
+        "www yönlendirmesi (iki alan adı da aşağıda olmalı)",
+        redirect,
+        &[
+            ("", "yok: ikisi de uygulamayı açar"),
+            ("www", "www'li adrese yönlendir"),
+            ("non-www", "www'siz adrese yönlendir"),
+        ],
+    ));
+    out.push_str(&field(
+        "Dockerfile hedef aşaması (yalnız Dockerfile; boş: son aşama)",
+        "dockerfile_target",
+        spec.dockerfile_target.as_deref().unwrap_or(""),
+        "runner",
+    ));
+    out.push_str(&field(
+        "Etiketler (en çok 10; boşluk veya virgülle ayır)",
+        "tags",
+        &spec.tags.join(" "),
+        "prod api",
+    ));
+    out
+}
+
 fn source_fields(kind: &str, url: &str, git_ref: &str, image: &str) -> String {
     let kinds = [("", "henüz yok"), ("git", "git deposu"), ("image", "hazır imaj")];
     let mut out = choice("kind", "Kaynak", kind, &kinds);
@@ -294,6 +418,7 @@ pub fn create_form(csrf: &str) -> String {
     out.push_str(&choice("strategy", "Derleme yöntemi", "", &STRATEGIES));
     out.push_str(&site_fields("", false));
     out.push_str(&command_fields([None; 3]));
+    out.push_str(&setting_fields(&Default::default()));
     out.push_str(&field("Uygulamanın dinlediği port", "port", "", "3000"));
     out.push_str(&field("Alan adları (boşluk veya virgülle ayır)", "hosts", "", "app.example.com"));
     out.push_str(&choice(
@@ -337,6 +462,7 @@ pub fn edit_form(csrf: &str, workload: &Workload) -> String {
     let publish = workload.spec.publish_directory.as_deref().unwrap_or("");
     out.push_str(&site_fields(publish, workload.spec.spa));
     out.push_str(&command_fields(current_commands(&workload.spec)));
+    out.push_str(&setting_fields(&workload.spec));
     out.push_str(&field(
         "Port",
         "port",
@@ -510,6 +636,37 @@ mod tests {
         assert_eq!(cleared["spec"]["build_command"], Value::Null);
         let html = edit_form("c0ffee", &current);
         assert!(html.contains("name=\"build_command\"") && html.contains("&quot;$(b)&quot;"));
+    }
+
+    #[test]
+    fn other_settings_are_sent_kept_and_cleared() {
+        let form = WorkloadForm {
+            id: "x".into(),
+            pre_deploy: "a\r\nb\r\n".into(),
+            www_redirect: "www".into(),
+            dockerfile_target: " runner ".into(),
+            tags: "prod, api".into(),
+            ..WorkloadForm::default()
+        };
+        assert_eq!(
+            create_body(&form).unwrap()["spec"],
+            json!({"pre_deploy": {"command": "a\nb"}, "www_redirect": "www",
+                   "dockerfile_target": "runner", "tags": ["prod", "api"]})
+        );
+        let mut current = workload();
+        current.spec.post_deploy = Some(DeployStep { command: "m\n".into(), timeout_seconds: 9 });
+        current.spec.tags = vec!["prod".into()];
+        let mut same = same_as_current();
+        same.post_deploy = "m\r\n".into();
+        same.tags = "prod".into();
+        assert_eq!(edit_body(&same, &current).unwrap().patch, json!({}));
+        same.post_deploy = "n".into();
+        same.tags = String::new();
+        let patch = edit_body(&same, &current).unwrap().patch;
+        assert_eq!(patch["spec"]["post_deploy"], json!({"command": "n", "timeout_seconds": 9}));
+        assert!(patch["spec"].get("tags").is_none());
+        let html = edit_form("c0ffee", &current);
+        assert!(html.contains("name=\"post_deploy\"") && html.contains("name=\"tags\""));
     }
 
     #[test]

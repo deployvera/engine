@@ -114,6 +114,10 @@ older binaries cannot read a workload that uses any of them (`spec` refuses unkn
 fields are not written). Set them only after every component is updated, and remove them before
 going back to an older version.
 
+`spec.pre_deploy`, `spec.www_redirect`, `spec.dockerfile_target` and `spec.tags` are JSON fields too,
+left out while unset, so no migration. A binary from before them refuses a workload that has one
+set (unknown field): unset them before a rollback of the engine.
+
 **Contract 20** (the admin UI's copy of Coolify, see [admin-ui.md](admin-ui.md)) is additive: the
 table `engine.admin_copy`. Older binaries ignore it. Migrate before starting the new API. Rollback
 notes are in the header of `0020_admin_copy.sql`. Version 19 is unused.

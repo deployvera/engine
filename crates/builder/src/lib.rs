@@ -662,6 +662,11 @@ async fn build_inner(request: &Build<'_>, tools: &Tools, log: &Log) -> Result<St
                 .into());
         }
     }
+    if options.target.is_some() && strategy != Strategy::Dockerfile {
+        return Err("a Dockerfile target is set, and this repository has no Dockerfile to \
+                    build: remove the target or add the Dockerfile"
+            .into());
+    }
     let context = base_dir.to_str().ok_or("source directory is not valid UTF-8")?;
     let builder = limited_builder(&options, tools, log).await?;
     let builder = builder.as_deref().or(tools.builder.as_deref());

@@ -168,20 +168,34 @@ fn grid(cards: &[Card], q: &str) -> String {
     out
 }
 
-fn engine_tiles(list: &[Workload]) -> String {
+/// The engine's own workloads that match the search: id, host names and tags.
+fn engine_tiles(list: &[Workload], q: &str) -> String {
+    let wanted = q.trim().to_lowercase();
     let mut out = String::from("<div class=\"tiles\">");
+    let mut shown = 0;
     for w in list {
+        let haystack = format!("{} {} {}", w.id, w.hosts.join(" "), w.spec.tags.join(" "));
+        if !haystack.to_lowercase().contains(&wanted) {
+            continue;
+        }
+        shown += 1;
+        let tags: String =
+            w.spec.tags.iter().map(|tag| format!("<small>#{}</small>", esc(tag))).collect();
         let (class, word) = pages::state_look(w);
         let _ = write!(
             out,
-            "<a class=\"tile\" href=\"/workloads/{0}\"><strong>{0}</strong><small>{1}</small>\
+            "<a class=\"tile\" href=\"/workloads/{0}\"><strong>{0}</strong><small>{1}</small>{3}\
              <span class=\"tf\">{2}</span></a>",
             esc(&w.id),
             esc(w.hosts.first().map_or("Alan adı yok", String::as_str)),
             dot(class, &word),
+            tags,
         );
     }
     out.push_str("</div>");
+    if shown == 0 {
+        return ui::empty("Aramaya uyan uygulama yok.");
+    }
     out
 }
 
@@ -297,14 +311,25 @@ pub async fn projects_page(
         body,
         "<header class=\"head\"><h1>Projeler</h1><div class=\"acts\">{new}</div></header>"
     );
-    if let Some(data) = coolify_data(&found) {
-        let owners = admin.owners.resolve(&resource_uuids(&data)).await.owners;
-        let q: String = query.q.unwrap_or_default().chars().take(80).collect();
-        body.push_str(&grid(&cards(&data, &owners), &q));
+    let q: String = query.q.unwrap_or_default().chars().take(80).collect();
+    let data = coolify_data(&found);
+    if let Some(data) = &data {
+        let owners = admin.owners.resolve(&resource_uuids(data)).await.owners;
+        body.push_str(&grid(&cards(data, &owners), &q));
     }
     if !list.is_empty() {
         body.push_str("<h2>Kendi motorumuzda çalışanlar</h2>");
-        body.push_str(&engine_tiles(&list));
+        // The Coolify grid above brings the search box; without it this list needs its own.
+        if data.is_none() {
+            let _ = write!(
+                body,
+                "<form method=\"get\" class=\"find\"><input type=\"search\" name=\"q\" \
+                 maxlength=\"80\" value=\"{}\" placeholder=\"ad, alan adı veya etiket\" \
+                 aria-label=\"Uygulama ara\"><button>Ara</button></form>",
+                esc(&q)
+            );
+        }
+        body.push_str(&engine_tiles(&list, &q));
     }
     Ok(page(&me, "projects", "Projeler", &body))
 }
@@ -358,6 +383,28 @@ mod tests {
             },
         ];
         data
+    }
+
+    #[test]
+    fn engine_tiles_show_and_filter_by_tag() {
+        let mut w = Workload {
+            id: "api".into(),
+            uid: String::new(),
+            image: String::new(),
+            replicas: 1,
+            node_id: None,
+            port: None,
+            hosts: vec![],
+            spec: Default::default(),
+            source: None,
+            generation: 1,
+            observed_generation: 1,
+            current_release: None,
+        };
+        w.spec.tags = vec!["Prod".into()];
+        let list = [w];
+        assert!(engine_tiles(&list, "prod").contains("<small>#Prod</small>"));
+        assert!(!engine_tiles(&list, "staging").contains("/workloads/api"));
     }
 
     #[test]

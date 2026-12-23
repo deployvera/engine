@@ -334,11 +334,13 @@ fn validate_volumes(volumes: &[Volume]) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs once in each new container after it is healthy and before traffic moves to it (database
-/// migrations). A non-zero exit or a timeout fails the release.
+/// A command of a deploy, run before traffic moves to the new release (database migrations). A
+/// non-zero exit or a timeout fails the release. `post_deploy` runs in each new container after
+/// it is healthy; `pre_deploy` before it starts, in a one-off container of the new image with the
+/// app's variables and database links but none of its volumes (the old container still has them).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PostDeploy {
+pub struct DeployStep {
     /// Given to the container's `/bin/sh -c` as one argument.
     pub command: String,
     #[serde(default = "default_command_timeout")]
@@ -362,6 +364,47 @@ pub fn check_command(command: &str, timeout_seconds: u64) -> Result<(), String> 
         return Err(format!("timeout_seconds must be between 1 and {MAX_COMMAND_TIMEOUT_SECS}"));
     }
     Ok(())
+}
+
+/// `spec.www_redirect`: which of `example.com` and `www.example.com` the workload is served on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WwwRedirect {
+    /// The bare name redirects to `www.`.
+    Www,
+    /// `www.` redirects to the bare name.
+    NonWww,
+}
+
+impl WwwRedirect {
+    /// The host `host` redirects to; `None` when it is served. Only between two names that are
+    /// both in `hosts`, so a redirect never points at a name that is not the workload's own.
+    pub fn target(self, host: &str, hosts: &[String]) -> Option<String> {
+        let other = match self {
+            Self::Www if !host.starts_with("www.") && !host.starts_with("*.") => {
+                format!("www.{host}")
+            }
+            Self::Www => return None,
+            Self::NonWww => host.strip_prefix("www.")?.to_owned(),
+        };
+        hosts.contains(&other).then_some(other)
+    }
+}
+
+pub const MAX_TAGS: usize = 10;
+pub const MAX_TAG_CHARS: usize = 32;
+const MAX_TARGET_BYTES: usize = 128;
+
+/// A Dockerfile stage name: a letter first, so it can never read as an option.
+fn valid_target(name: &str) -> bool {
+    name.len() <= MAX_TARGET_BYTES
+        && name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
+fn valid_tag(tag: &str) -> bool {
+    (1..=MAX_TAG_CHARS).contains(&tag.chars().count())
+        && tag.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c))
 }
 
 /// The engine of a managed database (`spec.database`).
@@ -582,9 +625,22 @@ pub struct Spec {
     /// volumes is deployed stop-then-start, never blue/green.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<Volume>,
+    /// Not with `compose` or a database.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_deploy: Option<DeployStep>,
     /// Not with `compose`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub post_deploy: Option<PostDeploy>,
+    pub post_deploy: Option<DeployStep>,
+    /// The edge answers the other of the bare and `www.` names with a permanent redirect. Not
+    /// with `compose` or a database.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub www_redirect: Option<WwwRedirect>,
+    /// `--target` of a Dockerfile build.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dockerfile_target: Option<String>,
+    /// Labels for the operator's lists; nothing else reads them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     /// Set for a managed database; fixed at creation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub database: Option<Database>,
@@ -624,7 +680,11 @@ impl Default for Spec {
             compose: None,
             client_ip_mode: ClientIpMode::default(),
             volumes: Vec::new(),
+            pre_deploy: None,
             post_deploy: None,
+            www_redirect: None,
+            dockerfile_target: None,
+            tags: Vec::new(),
             database: None,
             databases: Vec::new(),
         }
@@ -750,6 +810,37 @@ impl Spec {
         Ok(())
     }
 
+    fn validate_target(&self) -> Result<(), String> {
+        let Some(target) = &self.dockerfile_target else { return Ok(()) };
+        if !valid_target(target) {
+            return Err(format!(
+                "dockerfile_target must be a stage name: a letter, then letters, digits, '_', \
+                 '.' or '-', at most {MAX_TARGET_BYTES} bytes"
+            ));
+        }
+        if self.strategy.as_deref().is_some_and(|s| s != "dockerfile")
+            || self.publish_directory.is_some()
+            || self.database.is_some()
+        {
+            return Err("dockerfile_target is only for the dockerfile strategy".into());
+        }
+        Ok(())
+    }
+
+    fn validate_tags(&self) -> Result<(), String> {
+        let unique = |(index, tag): (usize, &String)| !self.tags[..index].contains(tag);
+        if self.tags.len() > MAX_TAGS
+            || !self.tags.iter().all(|tag| valid_tag(tag))
+            || !self.tags.iter().enumerate().all(unique)
+        {
+            return Err(format!(
+                "tags: at most {MAX_TAGS} different labels of 1 to {MAX_TAG_CHARS} letters, \
+                 digits, '-', '_' or '.'"
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !self.health.path.starts_with('/') || self.health.path.contains(char::is_whitespace) {
             return Err("health.path must start with / and contain no spaces".into());
@@ -827,6 +918,18 @@ impl Spec {
             check_command(&step.command, step.timeout_seconds)
                 .map_err(|error| format!("post_deploy.{error}"))?;
         }
+        if let Some(step) = &self.pre_deploy {
+            if self.compose.is_some() || self.database.is_some() {
+                return Err("pre_deploy is only for single-container applications".into());
+            }
+            check_command(&step.command, step.timeout_seconds)
+                .map_err(|error| format!("pre_deploy.{error}"))?;
+        }
+        if self.www_redirect.is_some() && (self.compose.is_some() || self.database.is_some()) {
+            return Err("www_redirect is only for single-container applications".into());
+        }
+        self.validate_target()?;
+        self.validate_tags()?;
         self.validate_commands()?;
         validate_volumes(&self.volumes)?;
         if self.user.as_deref().is_some_and(|user| !valid_user(user)) {
@@ -1430,6 +1533,61 @@ mod tests {
         assert_eq!(EnvScope::parse("both"), Some(EnvScope::Both));
         assert_eq!(EnvScope::parse("secret"), None);
         assert!(EnvScope::Build.at_build() && !EnvScope::Runtime.at_build());
+    }
+
+    #[test]
+    fn the_new_settings_are_optional_bounded_and_fit_the_workload() {
+        let plain = serde_json::to_value(Spec::default()).unwrap();
+        for name in ["pre_deploy", "www_redirect", "dockerfile_target", "tags"] {
+            assert!(plain.get(name).is_none(), "{name}");
+        }
+        let spec: Spec = serde_json::from_str(
+            r#"{"pre_deploy":{"command":"./migrate"},"www_redirect":"non-www",
+                "dockerfile_target":"runner","tags":["prod","müşteri-1"]}"#,
+        )
+        .unwrap();
+        assert!(spec.validate().is_ok());
+        assert_eq!(spec.www_redirect, Some(WwwRedirect::NonWww));
+        assert_eq!(spec.pre_deploy.unwrap().timeout_seconds, 300);
+        let eleven = serde_json::to_string(&(0..11).map(|n| n.to_string()).collect::<Vec<_>>());
+        for bad in [
+            r#"{"pre_deploy":{"command":" "}}"#.to_owned(),
+            r#"{"pre_deploy":{"command":"x","timeout_seconds":3601}}"#.to_owned(),
+            r#"{"strategy":"compose","compose":{},"pre_deploy":{"command":"x"}}"#.to_owned(),
+            r#"{"strategy":"compose","compose":{},"www_redirect":"www"}"#.to_owned(),
+            r#"{"dockerfile_target":"--push"}"#.to_owned(),
+            r#"{"dockerfile_target":"a b"}"#.to_owned(),
+            r#"{"dockerfile_target":""}"#.to_owned(),
+            r#"{"strategy":"railpack","dockerfile_target":"a"}"#.to_owned(),
+            r#"{"publish_directory":"dist","dockerfile_target":"a"}"#.to_owned(),
+            r#"{"tags":["a b"]}"#.to_owned(),
+            r#"{"tags":["<i>"]}"#.to_owned(),
+            r#"{"tags":["a","a"]}"#.to_owned(),
+            format!(r#"{{"tags":["{}"]}}"#, "x".repeat(33)),
+            format!(r#"{{"tags":{}}}"#, eleven.unwrap()),
+        ] {
+            let refused =
+                serde_json::from_str::<Spec>(&bad).map_or(true, |s| s.validate().is_err());
+            assert!(refused, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_www_redirect_only_joins_two_hosts_of_the_workload() {
+        let hosts: Vec<String> =
+            ["a.com", "www.a.com", "b.com", "www.c.com", "*.d.com"].map(str::to_owned).into();
+        let target = |mode: WwwRedirect, host| mode.target(host, &hosts);
+        assert_eq!(target(WwwRedirect::Www, "a.com").as_deref(), Some("www.a.com"));
+        assert_eq!(target(WwwRedirect::NonWww, "www.a.com").as_deref(), Some("a.com"));
+        for (mode, host) in [
+            (WwwRedirect::Www, "www.a.com"),
+            (WwwRedirect::NonWww, "a.com"),
+            (WwwRedirect::Www, "b.com"),
+            (WwwRedirect::NonWww, "www.c.com"),
+            (WwwRedirect::Www, "*.d.com"),
+        ] {
+            assert_eq!(target(mode, host), None, "{host}");
+        }
     }
 
     #[test]

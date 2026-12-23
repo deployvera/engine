@@ -10,7 +10,7 @@ use crate::link;
 use crate::plan::{self, RouteView, WorkloadView};
 use crate::runtime::{ComposeContainer, ContainerSpec, Instance, Runtime};
 use crate::stateful;
-use crate::swap::{Plan, Probe, retire, start_and_wait};
+use crate::swap::{Plan, Probe, pre_deploy, retire, start_and_wait};
 use crate::watch::watched;
 use builder::{Build, BuildOptions, Log, Strategy};
 use contract::model::{Source, Workload, volume_name};
@@ -531,6 +531,7 @@ async fn build<R: Runtime>(
             install_command: workload.spec.install_command.as_deref(),
             build_command: workload.spec.build_command.as_deref(),
             start_command: workload.spec.start_command.as_deref(),
+            target: workload.spec.dockerfile_target.as_deref(),
             memory_mb: build_limits.memory_mb,
             cpus: build_limits.cpus,
             ..BuildOptions::default()
@@ -820,11 +821,14 @@ async fn deploy_phase<R: Runtime>(
         interval: Duration::from_millis(health.interval_ms),
         retries: health.retries,
         start_period: Duration::from_secs(health.start_period_secs),
+        pre_deploy: workload.spec.pre_deploy.clone(),
         post_deploy: workload.spec.post_deploy.clone(),
     };
     let drain = Duration::from_secs(workload.spec.drain_seconds);
 
     let outcome = logged(ctx.client, pending.id, |log| async move {
+        // Before anything stops or moves: a failure leaves the old release as it is.
+        pre_deploy(ctx.runtime, &plan, &log).await?;
         if !plan.spec.volumes.is_empty() {
             return stateful::deploy(ctx, workload, pending.id, &image, &plan, &log).await;
         }

@@ -196,8 +196,12 @@ impl Waker {
             )
             .await
             .map_err(|error| error.to_string())?;
+        // A redirect is answered by Caddy: it is no activity and must wake nothing.
+        let redirected: HashSet<&str> =
+            routes.iter().filter(|r| r.redirect.is_some()).map(|r| r.host.as_str()).collect();
         let entries: HashMap<String, Entry> = rows
             .iter()
+            .filter(|row| !redirected.contains(row.get::<_, &str>(0)))
             .map(|row| {
                 let host: String = row.get(0);
                 let entry =

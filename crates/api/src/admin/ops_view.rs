@@ -6,7 +6,7 @@
 use super::pages::{self, csrf_field, esc};
 use super::ui::{card, crumbs, dialog, dot, empty, facts, icon, links};
 use super::{appinfo, customers, inventory, ops};
-use contract::model::{EnvScope, Release, Source, Workload};
+use contract::model::{EnvScope, Release, Source, Workload, WwwRedirect};
 use std::fmt::Write;
 
 /// What the session's token may do.
@@ -187,6 +187,25 @@ fn general(can: Can, w: &Workload) -> String {
         "Sağlık kontrolü",
         format!("{} (en çok {} saniye)", mono(&health.path), health.timeout_seconds),
     ));
+    if let Some(step) = &spec.pre_deploy {
+        rows.push((
+            "Yayın öncesi komut",
+            format!("{} (en çok {} saniye)", mono(&step.command), step.timeout_seconds),
+        ));
+    }
+    if let Some(mode) = spec.www_redirect {
+        let to = match mode {
+            WwwRedirect::Www => "www'li adrese",
+            WwwRedirect::NonWww => "www'siz adrese",
+        };
+        rows.push(("Yönlendirme", to.to_owned()));
+    }
+    if let Some(target) = &spec.dockerfile_target {
+        rows.push(("Dockerfile hedef aşaması", mono(target)));
+    }
+    if !spec.tags.is_empty() {
+        rows.push(("Etiketler", esc(&spec.tags.join(", "))));
+    }
     if let Some(step) = &spec.post_deploy {
         rows.push((
             "Yayın sonrası komut",

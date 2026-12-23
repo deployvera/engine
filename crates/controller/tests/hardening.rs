@@ -182,3 +182,40 @@ async fn image_cleanup_removes_only_unlisted_engine_tags() {
     assert!(docker(&["image", "inspect", "engine/prune-test:2"]).0, "the listed tag is gone");
     docker(&["rmi", "engine/prune-test:2"]);
 }
+
+/// `spec.pre_deploy`: the command runs in a throwaway container of the image with its variables,
+/// its failure fails the release, and the container is gone either way.
+#[tokio::test]
+async fn a_pre_deploy_command_runs_in_a_one_off_container() {
+    if std::env::var("DOCKER_TESTS").is_err() {
+        eprintln!("DOCKER_TESTS not set, skipped");
+        return;
+    }
+    build_image();
+    let runtime = DockerRuntime::connect().unwrap();
+    let plan = |command: &str| controller::swap::Plan {
+        spec: spec("harden-pre", false, None),
+        probe: controller::swap::Probe::Http("/".into()),
+        secrets: Vec::new(),
+        timeout: std::time::Duration::from_secs(10),
+        interval: std::time::Duration::from_millis(100),
+        retries: 0,
+        start_period: std::time::Duration::ZERO,
+        pre_deploy: Some(contract::model::DeployStep {
+            command: command.into(),
+            timeout_seconds: 20,
+        }),
+        post_deploy: None,
+    };
+    let (log, mut lines) = tokio::sync::mpsc::unbounded_channel();
+    controller::swap::pre_deploy(&runtime, &plan("echo port=$PORT"), &log).await.unwrap();
+    let failed = controller::swap::pre_deploy(&runtime, &plan("exit 7"), &log).await;
+    assert!(failed.unwrap_err().contains("exited with code 7"));
+    drop(log);
+    let mut text = String::new();
+    while let Some(line) = lines.recv().await {
+        text.push_str(&line);
+    }
+    assert!(text.contains("port=8080"), "{text}");
+    assert!(!docker(&["inspect", "engine-harden-pre-r1-pre"]).0, "removed");
+}

@@ -26,6 +26,8 @@ pub struct Deploy {
 pub struct Row {
     pub uuid: String,
     pub name: String,
+    /// `spec.tags` (engine workloads).
+    pub tags: Vec<String>,
     /// `engine`, `app`, `db` or `service`.
     pub kind: &'static str,
     pub customer: String,
@@ -99,6 +101,7 @@ pub fn rows(
         out.push(Row {
             uuid: String::new(),
             name: w.id.clone(),
+            tags: w.spec.tags.clone(),
             kind: "engine",
             customer: String::new(),
             email: String::new(),
@@ -144,6 +147,7 @@ pub fn rows(
                 s5xx: traffic.filter(|_| kind != "db").map(|_| stat.map_or(0, |s| s.s5xx)),
                 uuid: uuid.clone(),
                 name,
+                tags: Vec::new(),
                 kind,
                 customer,
                 email,
@@ -171,7 +175,9 @@ pub struct Filter {
 }
 
 fn haystack(row: &Row) -> String {
-    format!("{} {} {} {} {}", row.name, row.domains.join(" "), row.customer, row.email, row.source)
+    let tags = row.tags.join(" ");
+    let domains = row.domains.join(" ");
+    format!("{} {domains} {} {} {} {tags}", row.name, row.customer, row.email, row.source)
         .to_lowercase()
 }
 
@@ -299,7 +305,7 @@ pub fn workloads_page(
         "<form method=\"get\" action=\"/workloads\" class=\"find\">\
          <select name=\"customer\">{owners}</select>\
          <select name=\"kind\">{}{}{}{}{}</select><select name=\"status\">{}{}{}{}</select>\
-         <input name=\"q\" value=\"{}\" maxlength=\"80\" placeholder=\"ad, alan adı, müşteri veya e-posta ara\">\
+         <input name=\"q\" value=\"{}\" maxlength=\"80\" placeholder=\"ad, alan adı, etiket, müşteri veya e-posta ara\">\
          <input type=\"hidden\" name=\"sort\" value=\"{}\"><input type=\"hidden\" name=\"dir\" value=\"{}\">\
          <button>Süz</button> <a class=\"btn\" href=\"/access\">Erişim</a></form>",
         option("", "tüm türler", &filter.kind),
@@ -352,10 +358,11 @@ pub fn workloads_page(
         };
         let _ = write!(
             out,
-            "<tr><td><a class=\"mono nowrap\" href=\"{}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td class=\"mono\">{domains}</td>\
+            "<tr><td><a class=\"mono nowrap\" href=\"{}\">{}</a>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"mono\">{domains}</td>\
              <td>{}</td>{traffic}</tr>",
             esc(&r.href),
             esc(&r.name),
+            r.tags.iter().map(|t| format!(" <small>#{}</small>", esc(t))).collect::<String>(),
             kind_label(r.kind),
             esc(&r.owner),
             r.status_html,

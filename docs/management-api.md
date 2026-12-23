@@ -128,6 +128,25 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
     release ran with. Railpack also gets it at build time (`RAILPACK_START_CMD`), so after
     removing it a Railpack workload keeps running that command until its next deploy (a restart
     or rollback reuses an image).
+- `spec.pre_deploy`, `spec.post_deploy` (**deploy commands**): `{"command": "...",
+  "timeout_seconds": 300}`, command 1 to 2048 bytes, timeout 1 to 3600 s, run with `/bin/sh -c`.
+  A non-zero exit or a timeout fails the release and the previous one keeps serving. The output
+  goes to the release log, the command itself does not. Not for Compose.
+  `post_deploy` runs in each new container after it is healthy, before traffic moves.
+  `pre_deploy` (not for databases) runs before the new container starts (with volumes, before the
+  old one is stopped), in a one-off container of the new image with the app's variables, database
+  links, limits and user, **without its volumes** (two containers never share one; migrate a file
+  database in `post_deploy`) and without a port. The image needs `/bin/sh` and `sleep`. Both run
+  on every release, including restart and rollback.
+- `spec.www_redirect` (`"www"` or `"non-www"`, unset: both names serve): the edge answers the other
+  name with 308 to the same scheme, path and query. Setting it needs both `x` and `www.x` among the
+  workload's hosts; if one is removed later the remaining name is simply served. The redirect
+  wakes no sleeping app. Not for Compose or databases. Applied at the edge's next routing reload.
+- `spec.dockerfile_target`: `docker buildx build --target`, a stage name (a letter, then letters,
+  digits, `_.-`, at most 128 bytes). Git sources built with a Dockerfile only; otherwise refused,
+  by the API or, when the repository turns out to have no Dockerfile, by the build.
+- `spec.tags`: at most 10 different labels of 1 to 32 letters, digits, `-`, `_`, `.`. Shown and
+  searched in the admin UI; the engine does nothing else with them.
 - `spec.strategy`: `nixpacks` is accepted on input and **stored and shown as `railpack`** (Nixpacks
   apps are built with Railpack).
 - `spec.strategy: "compose"` with `spec.compose` (**Docker Compose apps**, contract 13):

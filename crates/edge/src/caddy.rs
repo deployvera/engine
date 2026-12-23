@@ -15,6 +15,9 @@ pub struct Route {
     pub edge: Edge,
     /// `spec.client_ip_mode` of the owning workload (`Header` for a hand-written route).
     pub client_ip: ClientIpMode,
+    /// Set for a host that only answers with a permanent redirect to this one
+    /// (`spec.www_redirect`); nothing is proxied and nothing is woken for it.
+    pub redirect: Option<String>,
 }
 
 impl Route {
@@ -24,6 +27,7 @@ impl Route {
             upstreams: upstreams.iter().map(|upstream| (*upstream).to_owned()).collect(),
             edge: Edge::default(),
             client_ip: ClientIpMode::Header,
+            redirect: None,
         }
     }
 }
@@ -59,6 +63,7 @@ pub fn is_valid(route: &Route) -> bool {
     contract::model::valid_host(&route.host)
         && !route.upstreams.is_empty()
         && route.upstreams.iter().all(|upstream| upstream_is_valid(upstream))
+        && route.redirect.as_deref().is_none_or(contract::model::valid_host)
         && route.edge.validate().is_ok()
 }
 
@@ -146,6 +151,7 @@ pub fn transparent_unavailable(routes: &[Route], options: &Options) -> Vec<Strin
     routes
         .iter()
         .filter(|route| is_valid(route) && route.client_ip == ClientIpMode::Transparent)
+        .filter(|route| route.redirect.is_none())
         .filter(|route| {
             !options.hop.as_ref().is_some_and(|link| link.group_for(&route.upstreams).is_some())
         })
@@ -170,6 +176,19 @@ pub fn render(routes: &[Route], options: &Options) -> (Value, Vec<String>) {
     let routes: Vec<Value> = valid
         .iter()
         .map(|route| {
+            // 308 keeps the method and body; `uri` is the path with the query.
+            if let Some(target) = &route.redirect {
+                let location = format!("{{http.request.scheme}}://{target}{{http.request.uri}}");
+                return json!({
+                    "match": [{ "host": [route.host] }],
+                    "handle": [{
+                        "handler": "static_response",
+                        "status_code": 308,
+                        "headers": { "Location": [location] }
+                    }],
+                    "terminal": true
+                });
+            }
             // Headers first, so that the 401 of the authentication carries them too.
             let mut handle: Vec<Value> = Vec::new();
             if route.edge.hides(&route.host) {
@@ -511,6 +530,25 @@ mod tests {
         let text = document.to_string();
         assert!(!text.contains("X-Robots-Tag") && !text.contains("authentication"));
         assert_eq!(handlers(&document, "a.example.com"), ["reverse_proxy"]);
+    }
+
+    #[test]
+    fn a_redirect_host_answers_308_with_path_and_query_and_proxies_nothing() {
+        let mut bare = with_edge("a.example.com", true, true);
+        bare.redirect = Some("www.a.example.com".into());
+        let www = route("www.a.example.com", &["10.0.0.1:80"]);
+        let (document, skipped) = render(&[bare.clone(), www], &options());
+        assert!(skipped.is_empty());
+        assert_eq!(handlers(&document, "a.example.com"), ["static_response"]);
+        assert_eq!(handlers(&document, "www.a.example.com"), ["reverse_proxy"]);
+        let answer = proxy_of(&document, "a.example.com");
+        assert_eq!(answer["status_code"], 308);
+        assert_eq!(
+            answer["headers"]["Location"],
+            json!(["{http.request.scheme}://www.a.example.com{http.request.uri}"])
+        );
+        bare.redirect = Some("evil.example.com/{env.KEY}".into());
+        assert_eq!(render(&[bare], &options()).1, ["a.example.com"]);
     }
 
     const KEY: &str = "0123456789abcdef0123456789abcdef-test-key";

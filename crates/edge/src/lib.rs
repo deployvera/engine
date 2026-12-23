@@ -14,7 +14,7 @@ pub mod waker;
 
 use ask::Hosts;
 use caddy::{Options, Route};
-use contract::model::ClientIpMode;
+use contract::model::{ClientIpMode, WwwRedirect};
 use std::time::Duration;
 use tokio_postgres::Client;
 use waker::Waker;
@@ -34,12 +34,24 @@ pub struct Config {
 pub async fn load_routes(client: &Client) -> Result<Vec<Route>, tokio_postgres::Error> {
     let rows = client
         .query(
-            "SELECT r.host, r.upstreams, w.spec -> 'edge', w.spec ->> 'client_ip_mode'
+            "SELECT r.host, r.upstreams, w.spec -> 'edge', w.spec ->> 'client_ip_mode',
+                    w.spec -> 'www_redirect', w.hosts
              FROM engine.routes r LEFT JOIN engine.workloads w ON w.id = r.workload_id",
             &[],
         )
         .await?;
-    Ok(rows.iter().map(|row| route_of(row.get(0), row.get(1), row.get(2), row.get(3))).collect())
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let mut route = route_of(row.get(0), row.get(1), row.get(2), row.get(3));
+            let mode = row.get::<_, Option<serde_json::Value>>(4);
+            let hosts = row.get::<_, Option<Vec<String>>>(5).unwrap_or_default();
+            route.redirect = mode
+                .and_then(|mode| serde_json::from_value::<WwwRedirect>(mode).ok())
+                .and_then(|mode| mode.target(&route.host, &hosts));
+            route
+        })
+        .collect())
 }
 
 /// A route with its `spec.edge` and `spec.client_ip_mode`. Options that cannot be read leave the
@@ -61,7 +73,7 @@ fn route_of(
         Some(other) => Err(format!("unknown client_ip_mode {other:?}")),
     };
     match edge.and_then(|edge| Ok((edge, client_ip?))) {
-        Ok((edge, client_ip)) => Route { host, upstreams, edge, client_ip },
+        Ok((edge, client_ip)) => Route { host, upstreams, edge, client_ip, redirect: None },
         Err(error) => {
             eprintln!(
                 "the edge options of {host} cannot be read, the route is not served: {error}"
@@ -71,6 +83,7 @@ fn route_of(
                 upstreams: Vec::new(),
                 edge: Default::default(),
                 client_ip: Default::default(),
+                redirect: None,
             }
         }
     }

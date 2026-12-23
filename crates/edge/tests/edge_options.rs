@@ -84,7 +84,31 @@ async fn only_the_hosts_of_a_workload_with_edge_options_get_them() {
         assert_eq!(json.contains("http_basic"), expect, "{host}");
     }
 
-    for id in [&locked, &open] {
+    // `spec.www_redirect` reaches the route of the other name only.
+    let id = format!("w{nonce:x}");
+    let pair = [format!("{id}.edge-opts.example"), format!("www.{id}.edge-opts.example")];
+    db.execute(
+        "INSERT INTO engine.workloads (id, image, hosts, spec)
+         VALUES ($1, '', $2, '{\"www_redirect\": \"non-www\"}')",
+        &[&id, &pair.to_vec()],
+    )
+    .await
+    .unwrap();
+    for host in &pair {
+        db.execute(
+            "INSERT INTO engine.routes (host, upstreams, workload_id)
+             VALUES ($1, ARRAY['127.0.0.1:9']::text[], $2)",
+            &[host, &id],
+        )
+        .await
+        .unwrap();
+    }
+    let routes = edge::load_routes(&db).await.unwrap();
+    let target = |host: &str| routes.iter().find(|r| r.host == host).unwrap().redirect.clone();
+    assert_eq!(target(&pair[0]), None);
+    assert_eq!(target(&pair[1]), Some(pair[0].clone()));
+
+    for id in [&locked, &open, &id] {
         assert!(store::delete_workload(&db, id).await.unwrap());
     }
 }

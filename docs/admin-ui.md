@@ -597,3 +597,17 @@ application (`/workloads/coolify/{uuid}`) asks the DeployVera API to make the ch
 
 The API side: `POST .../admin/unlock` and `.../admin/actions` next to the lookup's `/owners` URL,
 on the same internal address, with the engine's own secret as bearer token.
+
+## Application settings and tags
+
+The create and settings forms also have the two deploy commands, the www redirect, the Dockerfile
+target stage and tags ([management-api.md](management-api.md)). A command's timeout is kept; change
+it through the API. Tags show on the project list and on "Tüm kaynaklar", and both searches match
+them.
+
+The import also copies install, build, start, pre-deploy and post-deploy commands, the www redirect
+(only when Coolify has both names) and the Dockerfile target. The preview says that a command
+exists, never what it is; commands are read from the application's own page and are not stored in
+the inventory copy. Coolify returns commands only to tokens that may read sensitive values (seen in
+`ApplicationsController::removeSensitiveData` of its `v4.x` branch), so with a `read` token they
+are missing: the page says so and the engine's fields are left as they are.
