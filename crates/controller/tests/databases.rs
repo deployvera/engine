@@ -642,7 +642,9 @@ fn contents(database: &Database, container: &str) -> String {
         }
     };
     let text = docker(&["exec", container, "sh", "-c", &script]);
-    assert!(!text.to_lowercase().contains("err"), "{text}");
+    // What a MongoDB validator does with a wrong document; no failure.
+    let output = text.replace("\"validationAction\":\"error\"", "").to_lowercase();
+    assert!(!output.contains("err"), "{text}");
     text
 }
 
