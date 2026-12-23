@@ -24,9 +24,18 @@ mod coolify_view;
 mod copy;
 mod customers;
 mod databases;
+mod dbtools;
+mod dbtools_view;
+mod disk;
+mod disks_view;
 mod domains;
 mod dotenv;
+mod envedit;
+mod explain;
 mod geomap;
+mod git_routes;
+mod git_view;
+mod history;
 mod host;
 mod host_routes;
 mod import;
@@ -40,14 +49,21 @@ mod ops_routes;
 mod ops_view;
 mod owners;
 mod pages;
+mod palette;
+mod parts_view;
 mod projects;
+mod publish;
+mod registries_view;
+mod report;
 mod resource;
+mod rules_view;
 mod runlog;
 mod scrub;
 mod server;
 mod services;
 mod session;
 mod settings_routes;
+mod suan;
 mod tasks_view;
 mod throttle;
 mod tokens_view;
@@ -70,7 +86,9 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
+use contract::model::Source;
 use contract::store;
+pub use dbtools::Config as DatabaseTools;
 use serde::Deserialize;
 use session::{SESSION_LIFETIME, Sessions};
 use std::collections::HashMap;
@@ -124,6 +142,7 @@ pub struct Settings {
     actions: Option<control::Config>,
     notices: crate::notify::Config,
     app_logs: Option<std::path::PathBuf>,
+    database: DatabaseTools,
 }
 
 impl Settings {
@@ -182,6 +201,12 @@ impl Settings {
         self
     }
 
+    /// Backup files, uploads and the VPN address of database ports (`dbtools.rs`).
+    pub fn with_database_tools(mut self, tools: DatabaseTools) -> Self {
+        self.database = tools;
+        self
+    }
+
     /// Turns the on-demand owner lookup on (`DEPLOYVERA_OWNER_LOOKUP_URL` and `_TOKEN`); without
     /// it the Host pages say "sahibi bilinmiyor" and the engine contacts nobody.
     pub fn with_owner_lookup(mut self, url: &str, token: &str) -> Result<Self, String> {
@@ -236,6 +261,7 @@ pub fn settings(listen: &str, allowed_hosts: Option<&str>) -> Result<Settings, S
         actions: None,
         notices: crate::notify::Config::default(),
         app_logs: None,
+        database: DatabaseTools::default(),
     })
 }
 
@@ -256,6 +282,7 @@ struct Admin {
     app_logs: Arc<app_logs::AppLogs>,
     now: Arc<now::Now>,
     dns: Arc<domains::Dns>,
+    database: DatabaseTools,
 }
 
 /// A std mutex, never held across an await point.
@@ -327,7 +354,8 @@ pub fn router(
         notices: settings.notices.clone(),
         app_logs: Arc::new(app_logs::AppLogs::new(settings.app_logs.clone())),
         now: Arc::default(),
-        dns: Arc::default(),
+        dns: Arc::new(domains::Dns::from_env()),
+        database: settings.database.clone(),
     };
     // Refresh now (the first click after a start is instant) and then every few minutes, so the
     // stored copy stays recent.
@@ -353,8 +381,11 @@ pub fn router(
     let signed_in = Router::new()
         .route("/", get(canvas_page))
         .route("/status", get(index))
+        .route("/suan", get(suan::page))
+        .route("/events", get(history::all))
+        .route("/workloads/{id}/events", get(history::workload))
         .route("/audit", get(audit_view::page))
-        .route("/tokens", get(tokens_view::page))
+        .route("/tokens", get(tokens_view::page).post(tokens_view::create))
         .route("/tokens/{id}/revoke", post(tokens_view::revoke))
         .route("/static/canvas.js", get(canvas_js))
         .route("/static/topology.js", get(topology_js))
@@ -420,8 +451,24 @@ pub fn router(
             post(ops_routes::task_save).layer(DefaultBodyLimit::max(TASK_FORM_LIMIT)),
         )
         .route("/workloads/{id}/tasks/{name}/{verb}", post(ops_routes::task_verb))
+        .route("/workloads/{id}/git/{verb}", post(git_routes::verb))
+        .route("/git/branches", post(git_routes::branches))
+        .route("/static/git.js", get(git_routes::script))
         .route("/workloads/{id}/backups/{verb}", post(backups_routes::verb))
         .route("/workloads/{id}/backups/{backup}/restore", post(backups_routes::restore))
+        .route(
+            "/workloads/{id}/rules/{verb}",
+            post(rules_view::verb).layer(DefaultBodyLimit::max(TASK_FORM_LIMIT)),
+        )
+        .route("/static/clip.js", get(rules_view::clip_js))
+        .route("/workloads/{id}/env/reveal", post(envedit::reveal))
+        .route("/workloads/{id}/env/preview", post(envedit::preview))
+        .route("/workloads/{id}/env/edit", post(envedit::edit))
+        .route("/workloads/{id}/env/lock", post(envedit::lock))
+        .route("/workloads/{id}/mute", post(settings_routes::mute))
+        .route("/workloads/{id}/report.txt", get(report::download))
+        .route("/palette.json", get(palette::json_index))
+        .route("/static/kolay.js", get(kolay_js))
         .route("/workloads/{id}/env/set", post(ops_routes::env_set))
         .route(
             "/workloads/{id}/env/bulk",
@@ -436,12 +483,25 @@ pub fn router(
         .route("/settings/notifications/{id}/{verb}", post(settings_routes::channel_verb))
         .route("/settings/shared", get(settings_routes::shared_page).post(settings_routes::add_set))
         .route("/settings/shared/{set}/{verb}", post(settings_routes::set_verb))
+        .route(
+            "/settings/registries",
+            get(registries_view::list)
+                .post(registries_view::add)
+                .layer(DefaultBodyLimit::max(TASK_FORM_LIMIT)),
+        )
+        .route("/settings/registries/{host}/{verb}", post(registries_view::verb))
+        .route("/workloads/{id}/parts/{service}/{verb}", post(parts_view::act))
+        .route("/workloads/{id}/files/open", get(services::open_file))
+        .route("/workloads/{id}/volumes/{volume}", get(disks_view::browse))
+        .route("/workloads/{id}/volumes/{volume}/file", get(disks_view::download))
         .route("/workloads/{id}/logs", get(ops_routes::logs_page))
         .route("/workloads/{id}/logs/stream", get(ops_routes::logs_stream))
         .route("/static/logview.js", get(logview_js))
         .route("/static/now.js", get(now_js))
+        .route("/static/follow.js", get(follow_js))
         .route("/now.json", get(now::json))
         .route("/workloads/{id}/releases/{release}", get(release))
+        .merge(dbtools::routes())
         .route("/logout", post(logout))
         .route_layer(middleware::from_fn(require_csrf))
         .route_layer(middleware::from_fn_with_state(admin.clone(), require_session));
@@ -568,10 +628,22 @@ async fn require_csrf(request: Request, next: Next) -> Response {
         return refused();
     };
     let (parts, body) = request.into_parts();
+    // A dump is streamed: only the head is read for the token.
+    if parts.uri.path().starts_with("/workloads/") && parts.uri.path().ends_with("/backups/upload")
+    {
+        return match dbtools::upload_csrf(body, &csrf).await {
+            Some(body) => next.run(Request::from_parts(parts, body)).await,
+            None => refused(),
+        };
+    }
     // Only a resource's variable form may be larger than the rest.
     let path = parts.uri.path();
     let limit = if path.starts_with("/workloads/coolify/") && path.ends_with("/env") {
         control::ENV_FORM_LIMIT
+    } else if path.starts_with("/workloads/")
+        && ["/env/bulk", "/env/edit", "/env/preview"].iter().any(|end| path.ends_with(end))
+    {
+        BULK_ENV_LIMIT
     } else if path == "/workloads/new"
         || (path.starts_with("/workloads/") && path.ends_with("/edit"))
     {
@@ -581,10 +653,13 @@ async fn require_csrf(request: Request, next: Next) -> Response {
             && (path.ends_with("/compose") || path.ends_with("/files/save")))
     {
         services::SERVICE_FORM_LIMIT
-    } else if path.starts_with("/workloads/") && path.ends_with("/tasks") {
+    } else if path == "/settings/registries"
+        || (path.starts_with("/workloads/")
+            && (path.ends_with("/tasks")
+                || path.contains("/rules/")
+                || path.ends_with("/git/paths")))
+    {
         TASK_FORM_LIMIT
-    } else if path.starts_with("/workloads/") && path.ends_with("/env/bulk") {
-        BULK_ENV_LIMIT
     } else {
         FORM_LIMIT
     };
@@ -701,7 +776,7 @@ async fn login(
         "{COOKIE_NAME}={id}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
         SESSION_LIFETIME.as_secs()
     );
-    ([(SET_COOKIE, cookie)], Redirect::to("/projects")).into_response()
+    ([(SET_COOKIE, cookie)], Redirect::to("/suan")).into_response()
 }
 
 async fn logout(State(admin): State<Admin>, Extension(me): Extension<Signed>) -> Response {
@@ -714,7 +789,7 @@ async fn logout(State(admin): State<Admin>, Extension(me): Extension<Signed>) ->
 
 async fn index(State(admin): State<Admin>, Extension(me): Extension<Signed>) -> Response {
     let (_, axum::Json(report)) = crate::status::status(State(admin.app)).await;
-    page(&me, "status", "Motor durumu", &pages::status(&report))
+    page(&me, "status", "Motor sağlığı", &pages::status(&report))
 }
 
 async fn favicon() -> Response {
@@ -785,6 +860,14 @@ async fn logview_js() -> Response {
     ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], LOGVIEW_JS).into_response()
 }
 
+async fn kolay_js() -> Response {
+    ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("kolay.js")).into_response()
+}
+
+async fn follow_js() -> Response {
+    ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], publish::FOLLOW_JS).into_response()
+}
+
 async fn now_js() -> Response {
     ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], NOW_JS).into_response()
 }
@@ -813,21 +896,37 @@ async fn workload(
     let can = ops_routes::can(&me);
     let tab = ops_view::Tab::parse(done.tab.as_deref(), done.done.as_deref());
     let mut section = String::new();
-    if tab == ops_view::Tab::Tasks && found.spec.compose.is_none() {
+    if tab == ops_view::Tab::Tasks {
         let list = contract::tasks::list(&client, &id).await.map_err(failed)?;
         let runs =
             contract::tasks::runs(&client, &id, None, TASK_RUN_ROWS).await.map_err(failed)?;
-        section = tasks_view::section(&me.csrf, can, &id, &list, &runs);
+        let services =
+            crate::node::services(&client, &found).await.map_err(|e| failed(e.detail()))?;
+        let services = found.spec.compose.as_ref().map(|_| services.as_slice());
+        section = tasks_view::section(&me.csrf, can, &id, &list, &runs, services);
+    }
+    if tab == ops_view::Tab::Parts && found.spec.compose.is_some() {
+        let parts = crate::node::parts(State(admin.app.clone()), Path(id.clone())).await;
+        let now = inventory_routes::now();
+        section = parts_view::section(&me.csrf, can, &found, parts.map(|list| list.0), now);
+    }
+    if tab == ops_view::Tab::Volumes {
+        let list = crate::node::volumes(State(admin.app.clone()), Path(id.clone())).await;
+        let list = list.map_err(|error| failed(error.detail()))?;
+        section = disks_view::section(me.actor.allows(Scope::Admin), &found, &list.0);
     }
     let volumes = contract::backups::backs_up_volumes(&found.spec);
     if tab == ops_view::Tab::Backups && (volumes || found.spec.database.is_some()) {
         let schedule = contract::backups::schedule(&client, &id).await.map_err(failed)?;
+        let problem = dbtools::problem(&client, &id).await?;
         let shown = backups_view::Shown {
             schedule: schedule.as_ref(),
             backups: &contract::backups::backups(&client, &id).await.map_err(failed)?,
             restores: &contract::backups::restores(&client, &id).await.map_err(failed)?,
             apps: &store::linked_by(&client, &id).await.map_err(failed)?,
             volumes,
+            admin: me.actor.allows(Scope::Admin),
+            problem: problem.as_ref(),
         };
         section = backups_view::section(&me.csrf, can, &id, &shown);
     }
@@ -850,22 +949,39 @@ async fn workload(
             section = databases::link_card(&me.csrf, can_link, &found, &list) + &section;
         }
     }
+    if tab == ops_view::Tab::Traffic && found.spec.database.is_none() {
+        section = rules_view::section(&client, &me.csrf, can, &found).await.map_err(failed)?;
+    }
     if tab == ops_view::Tab::General {
         let (snapshot, age) = host_routes::current(&admin).await?;
-        section = admin.dns.card(&found).await + &ops_view::containers(&found, &snapshot, age);
-        if let Some(database) = &found.spec.database {
-            let apps = store::linked_by(&client, &id).await.map_err(failed)?;
-            section = databases::connection(&id, database, &apps) + &section;
-        }
+        section = admin.dns.card(&found, &me.csrf, inventory_routes::now()).await
+            + &ops_view::containers(&found, &snapshot, age);
+        let muted = contract::notify::mutes(&client).await.map_err(failed)?.contains(&id);
+        let may = me.actor.allows(Scope::Admin) && !ops::is_automation(&id);
+        section.push_str(&settings_routes::mute_card(&me.csrf, may, &id, muted));
+        section = dbtools::general(&admin, &me, &client, &found).await.map_err(failed)? + &section;
+    }
+    let writer = ops_view::Can { write: can.write && !ops::is_automation(&id), ..can };
+    if let (ops_view::Tab::Git, Some(Source::Git { git_ref, .. })) = (tab, &found.source) {
+        let view = crate::git::view(&admin.app, &id).await.map_err(|e| failed(e.detail()))?;
+        section = git_view::section(&me.csrf, writer, &id, git_ref.as_deref(), &view);
     }
     let notice = done.done.as_deref().and_then(ops::notice);
     let mut body = notice
         .map(|text| format!("<p class=\"flash good\" role=\"status\">{text}</p>"))
         .unwrap_or_default();
+    let push = contract::push::settings(&client, &id).await.map_err(failed)?;
+    body.push_str(&git_view::banner(&me.csrf, writer, &id, push.as_ref()));
     let commits = commits(&client, &id).await.map_err(failed)?;
     let now = inventory_routes::now();
+    let notes = publish::notes(&client, &found, &releases).await.map_err(failed)?;
+    let locked = store::env_locks(&client, &id).await.map_err(failed)?;
+    let extra = ops_view::EnvExtra {
+        locked: &locked,
+        reveal: me.actor.allows(Scope::Admin) && found.spec.database.is_none(),
+    };
     body.push_str(&ops_view::workload_page(
-        &me.csrf, can, &found, &env, &releases, &commits, &section, tab, now,
+        &me.csrf, can, &found, &env, &releases, &commits, &section, tab, &notes, now, extra,
     ));
     Ok(page(&me, "projects", &found.id, &body))
 }
@@ -879,9 +995,13 @@ async fn release(
     let Some(found) = store::get_release(&client, &id, number).await.map_err(failed)? else {
         return Ok(not_found(&me));
     };
-    let cancel = ops_view::cancel_button(&me.csrf, ops_routes::can(&me), &found);
+    let Some(workload) = store::get_workload(&client, &id).await.map_err(failed)? else {
+        return Ok(not_found(&me));
+    };
+    let changes = publish::changes_of(&client, &found).await.map_err(failed)?;
+    let top = publish::release_top(&me.csrf, ops_routes::can(&me), &workload, &found, &changes);
     let commits = commits(&client, &id).await.map_err(failed)?;
-    let body = pages::release(&found, ops_view::commit_of(&found, &commits), &cancel);
+    let body = pages::release(&found, ops_view::commit_of(&found, &commits), &top);
     Ok(page(&me, "projects", &format!("Sürüm {number}"), &body))
 }
 

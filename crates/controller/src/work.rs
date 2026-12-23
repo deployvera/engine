@@ -13,11 +13,13 @@ use crate::stateful;
 use crate::swap::{Plan, Probe, pre_deploy, retire, start_and_wait};
 use crate::watch::watched;
 use builder::{Build, BuildOptions, Log, Strategy};
+use contract::git::{self, Credential, Kind};
 use contract::model::{Source, Workload, volume_name};
 use contract::notify;
 use contract::store;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
+use std::net::IpAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -273,6 +275,12 @@ async fn process<R: Runtime>(
         let what = format!("{of} in state building (shadow build)");
         return watched(what, stuck, shadow_phase(ctx, &workload, &pending)).await;
     }
+    // What the release is made with, for "what changed since"; a failure to note it never
+    // holds a deploy back.
+    let image = pending.image.as_deref();
+    if let Err(error) = contract::snapshot::record(ctx.client, &workload, pending.id, image).await {
+        eprintln!("cannot record the settings of release {}: {error}", pending.id);
+    }
     if pending.status == "queued" {
         // This includes the wait for a free build slot.
         let what = format!("{of} in state queued/building (waiting for a build slot or building)");
@@ -483,6 +491,23 @@ async fn build_phase<R: Runtime>(
     }
 }
 
+/// What the clone of a release may use: the short-lived token sent with the deploy (then `true`),
+/// else the workload's stored access for this repository host. Never logged: the builder masks a
+/// token in git's output.
+pub(crate) async fn git_access(
+    client: &Client,
+    workload: &str,
+    release: i64,
+    url: &str,
+) -> Result<(Option<Credential>, bool), String> {
+    if let Some(token) = store::git_token(client, release).await.map_err(text)? {
+        return Ok((Some(Credential::Token(token)), true));
+    }
+    let Some(host) = builder::repository_host(url) else { return Ok((None, false)) };
+    let stored = git::credential(client, workload, Kind::of_url(url), &host).await;
+    Ok((stored.map_err(text)?, false))
+}
+
 async fn build<R: Runtime>(
     ctx: &Ctx<'_, R>,
     workload: &Workload,
@@ -507,21 +532,19 @@ async fn build<R: Runtime>(
     tokio::fs::create_dir_all(&scratch).await.map_err(text)?;
 
     let requested = pending.source_ref.as_deref().or(git_ref.as_deref());
-    // A release of a private repository carries a short-lived read token (never logged: the
-    // builder masks it in git's output).
-    let token = store::git_token(ctx.client, pending.id).await.map_err(text)?;
-    let fetched = builder::fetch_git_with_token(
+    let (access, one_off) = git_access(ctx.client, &workload.id, pending.id, url).await?;
+    let fetched = builder::fetch_git_with_access(
         url,
         requested,
         &source,
-        token.as_deref(),
+        access.as_ref(),
         &ctx.config.tools,
         log,
     )
     .await;
     // A customer build needs the token for the clone only. A shadow build may be stopped and
     // queued again before it ends, so its token stays until the release is over.
-    if token.is_some() && pending.kind != "shadow" {
+    if one_off && pending.kind != "shadow" {
         store::drop_git_token(ctx.client, pending.id).await.map_err(text)?;
     }
     let commit = fetched?;
@@ -541,7 +564,9 @@ async fn build<R: Runtime>(
         let names: Vec<&str> = secrets.iter().map(|(key, _)| key.as_str()).collect();
         let _ = log.send(format!("build variables: {}", names.join(", ")));
     }
+    let registry_auth = crate::registries::build_auth(ctx, &workload.id).await?;
     let build_limits = &workload.spec.build;
+    let no_cache = store::no_cache(ctx.client, pending.id).await.map_err(text)?;
     let request = Build {
         context: &source,
         tag: &tag,
@@ -559,6 +584,8 @@ async fn build<R: Runtime>(
             target: workload.spec.dockerfile_target.as_deref(),
             memory_mb: build_limits.memory_mb,
             cpus: build_limits.cpus,
+            no_cache,
+            registry_auth: registry_auth.as_deref(),
             ..BuildOptions::default()
         },
     };
@@ -812,6 +839,18 @@ async fn deploy_phase<R: Runtime>(
             .await
             .map_err(text)?;
     }
+    if database.is_none()
+        && let Err(reason) = crate::registries::fetch(ctx, &workload.id, &image).await
+    {
+        return fail_release(ctx.client, pending.id, &reason).await;
+    }
+    let image_id = ctx.runtime.image_id(&image).await.ok();
+    let publish_at = vpn_binding(ctx.runtime, workload).await;
+    if database.is_some() {
+        contract::dbjobs::record_vpn(ctx.client, pending.id, publish_at.map(|(_, port)| port))
+            .await
+            .map_err(text)?;
+    }
     let plan = Plan {
         spec: ContainerSpec {
             name: format!("engine-{}-r{}", workload.id, pending.id),
@@ -838,6 +877,7 @@ async fn deploy_phase<R: Runtime>(
             entrypoint: workload.spec.start_command.as_deref().map(start_entrypoint),
             shm_bytes: database.map(|_| DATABASE_SHM_BYTES),
             publish: database.is_none(),
+            publish_at,
             networks,
             cgroup_parent: workload.spec.cgroup_parent.clone(),
         },
@@ -852,17 +892,18 @@ async fn deploy_phase<R: Runtime>(
     };
     let drain = Duration::from_secs(workload.spec.drain_seconds);
 
+    let image = &image;
     let outcome = logged(ctx.client, pending.id, |log| async move {
         // Before anything stops or moves: a failure leaves the old release as it is.
         pre_deploy(ctx.runtime, &plan, &log).await?;
         if !plan.spec.volumes.is_empty() {
-            return stateful::deploy(ctx, workload, pending.id, &image, &plan, &log).await;
+            return stateful::deploy(ctx, workload, pending.id, image, &plan, &log).await;
         }
         let started = start_and_wait(ctx.runtime, &plan, &log).await?;
         let upstream = started
             .route_upstream(workload.spec.client_ip_mode)
             .ok_or("the container has no published port")?;
-        if let Err(error) = go_live(ctx.client, &workload.id, pending.id, &image, &upstream).await {
+        if let Err(error) = go_live(ctx.client, &workload.id, pending.id, image, &upstream).await {
             let _ = ctx.runtime.stop(&started.id, Duration::ZERO).await;
             return Err(error);
         }
@@ -878,6 +919,9 @@ async fn deploy_phase<R: Runtime>(
     .await;
     match outcome {
         Ok(()) => {
+            if !contract::model::is_engine_image(image) {
+                crate::registries::remember(ctx, pending.id, image, image_id).await;
+            }
             prune_images(ctx).await;
             Ok(())
         }
@@ -1120,8 +1164,110 @@ async fn converge<R: Runtime>(ctx: &Ctx<'_, R>, workload_id: &str) -> Result<(),
     Ok(())
 }
 
+/// Where a database with VPN access is published. A database starts without it, with a warning,
+/// rather than not at all.
+async fn vpn_binding<R: Runtime>(runtime: &R, workload: &Workload) -> Option<(IpAddr, u16)> {
+    let port = workload.spec.vpn_port?;
+    // Checked at the start of the daemon; unset publishes nothing.
+    let address = contract::bind::vpn_address_from_env().ok().flatten()?;
+    let skip = |why: String| {
+        eprintln!("{}: not published on the VPN address {address}: {why}", workload.id);
+        None
+    };
+    // The VPN interface may not be up.
+    if let Err(error) = std::net::TcpListener::bind((address, 0)) {
+        return skip(format!("this node does not have the address ({error})"));
+    }
+    // Containers of that network would reach the port.
+    match runtime.network_subnets().await {
+        Ok(networks) => match networks.iter().find(|(_, subnet)| in_subnet(address, subnet)) {
+            Some((name, _)) => skip(format!("it is inside the Docker network {name}")),
+            None => Some((address, port)),
+        },
+        Err(error) => skip(format!("cannot read the Docker networks: {error}")),
+    }
+}
+
+fn in_subnet(address: IpAddr, subnet: &str) -> bool {
+    let Some((base, bits)) = subnet.split_once('/') else { return false };
+    let (Ok(base), Ok(bits)) = (base.parse::<IpAddr>(), bits.parse::<u32>()) else { return false };
+    match (address, base) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => {
+            let shift = 32u32.saturating_sub(bits);
+            (u32::from(a) ^ u32::from(b)).checked_shr(shift).unwrap_or(0) == 0
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            let shift = 128u32.saturating_sub(bits);
+            (u128::from(a) ^ u128::from(b)).checked_shr(shift).unwrap_or(0) == 0
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use contract::git::Credential;
+
+    /// Needs `ENGINE_TEST_DATABASE_URL`. The encryption key is read once per process, so the test
+    /// runs itself again in a child that has one.
+    #[tokio::test]
+    async fn a_one_off_token_wins_over_the_stored_one_which_stays_with_its_workload_and_host() {
+        const TEST: &str = "work::tests::a_one_off_token_wins_over_the_stored_one_which_stays_with_its_workload_and_host";
+        let Ok(url) = std::env::var("ENGINE_TEST_DATABASE_URL") else { return };
+        if std::env::var_os("ENGINE_SECRET_KEY_FILE").is_none() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("key");
+            std::fs::write(&file, "5c".repeat(32)).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env("ENGINE_SECRET_KEY_FILE", file)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let mut client = contract::connect(&url).await.unwrap();
+        contract::migrate(&mut client).await.unwrap();
+        let (own, other) = ("git-access-own", "git-access-other");
+        for id in [own, other] {
+            client.execute("DELETE FROM engine.workloads WHERE id = $1", &[&id]).await.unwrap();
+            let sql = "INSERT INTO engine.workloads (id, image) VALUES ($1, '')";
+            client.execute(sql, &[&id]).await.unwrap();
+        }
+        contract::git::set_token(&client, own, "github.com:443", "stored-token").await.unwrap();
+        let repo = "https://github.com/o/a.git";
+        let access = async |id: &str, release, url: &str| {
+            let (access, one_off) = super::git_access(&client, id, release, url).await.unwrap();
+            let token = access.map(|access| match access {
+                Credential::Token(token) => token,
+                Credential::Ssh { .. } => panic!("no key was made"),
+            });
+            (token, one_off)
+        };
+        let plain = contract::store::enqueue_build(&client, own, None).await.unwrap().id;
+        assert_eq!(access(own, plain, repo).await, (Some("stored-token".into()), false));
+        assert_eq!(access(own, plain, "https://evil.example/a.git").await, (None, false));
+        assert_eq!(access(own, plain, "https://github.com:8443/a.git").await, (None, false));
+        assert_eq!(access(other, plain, repo).await, (None, false));
+        let with = contract::store::enqueue_build_with_token(
+            &client,
+            own,
+            None,
+            Some("once"),
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .id;
+        assert_eq!(access(own, with, repo).await, (Some("once".into()), true));
+        for id in [own, other] {
+            client.execute("DELETE FROM engine.workloads WHERE id = $1", &[&id]).await.unwrap();
+        }
+    }
+
     #[test]
     fn a_start_command_is_one_argument_of_the_containers_shell() {
         let command = r#"echo 'a b' "$(id)"; exec x"#;
@@ -1171,5 +1317,12 @@ mod tests {
         assert_eq!(log_tail("one\ntwo\nthree\n", 9), "three\n");
         assert_eq!(log_tail("ğğğğ", 3), "ğ");
         assert_eq!(log_tail("0123456789\n", 5), "6789\n");
+    }
+
+    #[test]
+    fn a_vpn_address_inside_a_docker_network_is_recognised() {
+        let inside = |ip: &str, net| super::in_subnet(ip.parse().unwrap(), net);
+        assert!(inside("172.18.0.1", "172.18.0.0/16") && inside("fd00::1", "fd00::/64"));
+        assert!(!inside("172.19.0.1", "172.18.0.0/16") && !inside("10.0.0.1", "fd00::/8"));
     }
 }

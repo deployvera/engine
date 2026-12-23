@@ -52,6 +52,9 @@ fn engine_status(entry: &Entry) -> &'static str {
     if entry.asleep {
         return "idle";
     }
+    if entry.workload.last_deploy_failed && entry.workload.replicas > 0 {
+        return "running:unhealthy";
+    }
     match state(&entry.workload).as_str() {
         "live" => "running:healthy",
         "stopped" => "exited",
@@ -452,6 +455,7 @@ mod tests {
                 generation: 1,
                 observed_generation: 1,
                 current_release: Some(1),
+                last_deploy_failed: false,
             },
             latest: None,
             asleep: false,

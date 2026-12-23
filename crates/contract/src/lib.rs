@@ -8,15 +8,24 @@ pub mod backups;
 pub mod bind;
 pub mod copy;
 pub mod cron;
+pub mod dbjobs;
+pub mod edge;
+pub mod events;
 pub mod files;
+pub mod git;
 pub mod host;
 pub mod model;
 pub mod notify;
+pub mod push;
+pub mod registries;
+pub mod requests;
 pub mod secret;
 pub mod shared;
+pub mod snapshot;
 pub mod store;
 pub mod tasks;
 mod tls;
+pub mod traffic;
 
 pub use tls::{TlsSettings, connect, connect_with, https_config, listen, tls_connector};
 
@@ -24,7 +33,7 @@ use tokio_postgres::{Client, Error};
 
 /// Schema version this build of the engine expects. Newer schemas are accepted: within one
 /// contract version changes are additive.
-pub const SCHEMA_VERSION: i32 = 26;
+pub const SCHEMA_VERSION: i32 = 33;
 
 /// Channel that fires on every change of `engine.routes`.
 pub const ROUTES_CHANNEL: &str = "engine_routes";
@@ -68,6 +77,13 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (24, include_str!("../schema/0024_notifications_shared_env.sql")),
     (25, include_str!("../schema/0025_service_files.sql")),
     (26, include_str!("../schema/0026_admin_sessions.sql")),
+    (27, include_str!("../schema/0027_release_snapshot.sql")),
+    (28, include_str!("../schema/0028_git_access.sql")),
+    (29, include_str!("../schema/0029_database_tools.sql")),
+    (30, include_str!("../schema/0030_traffic.sql")),
+    (31, include_str!("../schema/0031_events_usage.sql")),
+    (32, include_str!("../schema/0032_service_console.sql")),
+    (33, include_str!("../schema/0033_kolay.sql")),
 ];
 
 /// Arbitrary constant: serializes concurrent `migrate` calls.
@@ -78,6 +94,8 @@ const LOCK_KEY: i64 = 0x656e_6769_6e65;
 pub async fn migrate(client: &mut Client) -> Result<i32, Error> {
     let transaction = client.transaction().await?;
     transaction.execute("SELECT pg_advisory_xact_lock($1)", &[&LOCK_KEY]).await?;
+    // A change that waits behind a long transaction would make every engine query wait behind it.
+    transaction.batch_execute("SET LOCAL lock_timeout = '5s'").await?;
     transaction
         .batch_execute(
             "CREATE SCHEMA IF NOT EXISTS engine;

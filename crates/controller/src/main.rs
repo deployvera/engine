@@ -7,6 +7,8 @@
 //! - `ENGINE_SECRET_KEY_FILE`: file with the key (32 random bytes, hex or base64, mode 0600 or
 //!   0640) that encrypts environment values in the database. Unset: they are stored in clear text.
 //!   An unusable file stops the start. Give `engine-api` and `engine-controller` the same file.
+//! - `ENGINE_DATABASE_VPN_ADDRESS`: private address a database with "VPN üzerinden bağlan" is
+//!   published on (unset: no database port is published). Give `engine-api` the same value.
 //! - `ENGINE_WORK_DIR`: where sources are built (default: a directory under the system temp dir).
 //! - `ENGINE_BUILD_CONCURRENCY`: builds at the same time (default 1).
 //! - `ENGINE_RESYNC_SECONDS`: safety-net re-evaluation interval (default 30).
@@ -39,6 +41,7 @@
 //! - `ENGINE_PROTECTED_RESOURCES`: comma-separated Coolify resource uuids whose containers the
 //!   operator's start, stop and restart must never touch (unset: none). A malformed value stops
 //!   the start. Give `engine-api` the same value.
+//! - `ENGINE_USAGE_STATS=false`: no CPU and memory history (crashes are still recorded).
 //! - `ENGINE_ALLOW_LOCAL_SOURCES=true`: accept `file://` repositories (local trials only).
 
 use controller::config::Config;
@@ -61,6 +64,11 @@ async fn main() {
         eprintln!("{error}");
         std::process::exit(2);
     }
+    if let Err(error) = contract::bind::vpn_address_from_env() {
+        eprintln!("{error}");
+        std::process::exit(2);
+    }
+    builder::sweep_leftovers();
     let protected = match contract::host::protected_from_env() {
         Ok(protected) => protected,
         Err(error) => {
@@ -89,6 +97,8 @@ async fn main() {
             }
             // Never ends; lives and dies with the converge loop (same thread, own connection).
             () = controller::host::run(&config.database_url, &protected) => {}
+            () = controller::stats::run(&config.database_url) => {}
+            () = controller::requests::run(&config.database_url, &runtime, &config.tools) => {}
             _ = tokio::signal::ctrl_c() => return,
         }
         tokio::time::sleep(RESTART_DELAY).await;

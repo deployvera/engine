@@ -10,7 +10,13 @@ name = "engine-api"
 path = "src/main.rs"
 
 [dependencies]
-axum.workspace = true
+# `multipart`: a dump is uploaded from a plain HTML form and streamed to disk.
+axum = { workspace = true, features = ["multipart"] }
+# Already in the tree (contract): `AUTH PLAIN` and the body of a notification e-mail.
+base64.workspace = true
+# Basic auth passwords typed in the admin UI become the bcrypt hash Caddy checks. RustCrypto's
+# blowfish underneath; writing bcrypt by hand is not an option.
+bcrypt = "0.19"
 bollard.workspace = true
 builder.workspace = true
 contract.workspace = true
@@ -27,6 +33,9 @@ tokio.workspace = true
 # Already in the tree (tokio-postgres-rustls): the notification webhooks are HTTPS.
 tokio-rustls.workspace = true
 tokio-postgres.workspace = true
+# Already in the tree (tokio-postgres-rustls): reading the certificate our edge serves.
+rustls-native-certs.workspace = true
+x509-cert = "0.2"
 
 [dev-dependencies]
 controller = { path = "../controller" }

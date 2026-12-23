@@ -41,7 +41,12 @@ fn form(action: &str, label: &str, what: &str, csrf: &str) -> String {
     dialog(action, "", label, label, &inner)
 }
 
-pub fn page(facts_of: Option<&Facts>, age: Option<f64>, csrf: &str) -> String {
+pub fn page(
+    facts_of: Option<&Facts>,
+    age: Option<f64>,
+    csrf: &str,
+    names: &super::disk::Names,
+) -> String {
     const WHAT: &str = "sunucu bilgisi";
     let age_line = super::host::age_line_within(age, contract::host::FACTS_STALE_SECS, WHAT);
     let Some(f) = facts_of else {
@@ -103,21 +108,7 @@ pub fn page(facts_of: Option<&Facts>, age: Option<f64>, csrf: &str) -> String {
     }
     disks.push_str("</table>");
     out.push_str(&card("Diskler", "", &disks));
-    let mut usage = String::from(
-        "<table><tr><th>Tür</th><th>Adet</th><th>Boyut</th><th>Boşaltılabilir</th></tr>",
-    );
-    for r in &f.docker_df {
-        let _ = write!(
-            usage,
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            esc(&r.kind),
-            esc(&r.count),
-            esc(&r.size),
-            esc(&r.reclaimable)
-        );
-    }
-    usage.push_str("</table>");
-    out.push_str(&card("Docker disk kullanımı", "", &usage));
+    out.push_str(&super::disk::card(f, names));
     let mut units = String::from("<table><tr><th>Birim</th><th>Durum</th></tr>");
     for u in &f.units {
         let _ = write!(
@@ -144,7 +135,8 @@ pub fn page(facts_of: Option<&Facts>, age: Option<f64>, csrf: &str) -> String {
     ));
     maintenance.push_str(
         "</div><p class=\"note\">Burada başka işlem yok: yeniden başlatma, paket güncellemesi ve volume \
-         temizliği yapılmaz. Her çalıştırma <a href=\"/host/actions\">işlem geçmişine</a> yazılır.</p>",
+         temizliği yapılmaz. Geri dönüş için saklanan imajlar etiketlidir ve iki düğme de onlara \
+         dokunmaz. Her çalıştırma <a href=\"/host/actions\">işlem geçmişine</a> yazılır.</p>",
     );
     out.push_str(&card("Bakım", "", &maintenance));
     out
@@ -166,7 +158,7 @@ mod tests {
             units: vec![Unit { name: "docker".into(), state: "failed".into() }],
             ..Facts::default()
         };
-        let html = page(Some(&facts), Some(4.0), "c\"d");
+        let html = page(Some(&facts), Some(4.0), "c\"d", &Default::default());
         assert!(!html.contains("<b>") && !html.contains("<i>") && !html.contains("/<x>"));
         assert!(
             html.contains("%95")
@@ -178,17 +170,23 @@ mod tests {
             html.contains("name=\"csrf\" value=\"c&quot;d\"")
                 && html.contains("Onaylamak için <b class=\"mono\">onayla</b> yaz")
         );
-        assert!(page(None, None, "c").contains("Henüz sunucu bilgisi yok"));
+        assert!(page(None, None, "c", &Default::default()).contains("Henüz sunucu bilgisi yok"));
     }
 
     #[test]
     fn facts_are_judged_by_their_own_age_with_a_150_second_limit() {
         let facts = Facts { hostname: "h".into(), ..Facts::default() };
-        let fresh = page(Some(&facts), Some(100.0), "c");
+        let fresh = page(Some(&facts), Some(100.0), "c", &Default::default());
         assert!(fresh.contains("100 sn önce toplandı") && !fresh.contains("eski veri"), "{fresh}");
-        assert!(page(Some(&facts), Some(151.0), "c").contains("eski veri: 151 sn önce toplandı"));
+        assert!(
+            page(Some(&facts), Some(151.0), "c", &Default::default())
+                .contains("eski veri: 151 sn önce toplandı")
+        );
         // The container snapshot's 30 s limit does not apply to them.
-        assert!(page(Some(&facts), Some(33.0), "c").contains("33 sn önce toplandı"));
+        assert!(
+            page(Some(&facts), Some(33.0), "c", &Default::default())
+                .contains("33 sn önce toplandı")
+        );
         let stamped = Facts { collected_epoch: 1, ..Facts::default() };
         assert!(super::super::host::facts_age(Some(&stamped)).unwrap() > 150.0);
         assert_eq!(super::super::host::facts_age(Some(&Facts::default())), None);

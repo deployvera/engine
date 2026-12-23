@@ -352,6 +352,7 @@ async fn data_outlives_releases_restarts_crashes_and_the_workload() {
                 entrypoint: None,
                 shm_bytes: None,
                 publish: true,
+                publish_at: None,
                 networks: Vec::new(),
                 cgroup_parent: None,
             };

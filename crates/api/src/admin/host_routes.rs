@@ -187,7 +187,7 @@ pub async fn verify_page(
         if matches!(found, super::coolify::Fetched::Loading) {
             body.push_str(RELOAD_WHILE_LOADING);
         }
-        return Ok(page(&me, "verify", "Doğrulama", &body));
+        return Ok(page(&me, "verify", "Taşıma kontrolü", &body));
     };
     let (snapshot, age) = current(&admin).await?;
     if age.is_none_or(|secs| secs > store::STALE_SECS) {
@@ -217,7 +217,7 @@ pub async fn verify_page(
     let owners = (resolved.status == Lookup::Ok).then_some(&resolved.owners);
     let input = super::verify::Inputs { data: &data, snapshot: &snapshot, owners, now };
     findings.extend(super::verify::findings(&input));
-    Ok(page(&me, "verify", "Doğrulama", &super::verify::page(&findings, &notes)))
+    Ok(page(&me, "verify", "Taşıma kontrolü", &super::verify::page(&findings, &notes)))
 }
 
 pub async fn server_page(
@@ -226,7 +226,9 @@ pub async fn server_page(
 ) -> Result<Response, Response> {
     let (snapshot, _) = current(&admin).await?;
     let age = host::facts_age(snapshot.facts.as_ref());
-    let body = super::server::page(snapshot.facts.as_ref(), age, &me.csrf);
+    let names = super::disk::names(&admin, &snapshot.containers).await;
+    let mut body = super::server::page(snapshot.facts.as_ref(), age, &me.csrf, &names);
+    body.push_str(&super::history::server_charts(&admin).await?);
     Ok(page(&me, "server", "Sunucu", &body))
 }
 

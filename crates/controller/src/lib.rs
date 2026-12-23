@@ -17,15 +17,19 @@ pub mod compose;
 pub mod compose_policy;
 pub mod compose_work;
 pub mod config;
+pub mod dbjobs;
 pub mod disk;
 pub mod facts;
 pub mod host;
 pub mod link;
 pub mod plan;
 pub mod pool;
+pub mod registries;
+pub mod requests;
 pub mod runtime;
 pub mod sleep;
 mod stateful;
+pub mod stats;
 pub mod swap;
 pub mod tasks;
 pub mod watch;
@@ -118,6 +122,7 @@ pub async fn run_with<R: Runtime>(
     let ctx = Ctx { client: &client, runtime, config, builds: &builds };
     tasks::recover(&ctx).await?;
     backups::recover(&ctx).await?;
+    contract::dbjobs::recover(&client).await.map_err(|error| error.to_string())?;
     let mut in_flight: FuturesUnordered<Job<'_>> = FuturesUnordered::new();
     let mut busy: HashSet<String> = HashSet::new();
     let mut cooling: HashMap<String, Instant> = HashMap::new();
@@ -177,6 +182,10 @@ pub async fn run_with<R: Runtime>(
             if let Err(error) = alongside(&mut in_flight, &mut ended, sick).await {
                 eprintln!("cannot report unhealthy containers: {error}");
             }
+            let stranded = backups::reattach(&ctx, &busy);
+            if let Err(error) = alongside(&mut in_flight, &mut ended, stranded).await {
+                eprintln!("cannot finish an interrupted restore: {error}");
+            }
             next_node_refresh = Instant::now() + NODE_REFRESH_EVERY;
         }
         cooling.retain(|_, until| *until > Instant::now());
@@ -214,6 +223,26 @@ pub async fn run_with<R: Runtime>(
                 }
             }
             Err(error) => eprintln!("backup pass failed: {error}"),
+        }
+        let due = alongside(&mut in_flight, &mut ended, contract::dbjobs::claim(&client, &skip));
+        match watched("the database job pass", SLOW_CALL, due).await {
+            Ok(found) => {
+                for job in found {
+                    // A new password restarts the database: nothing else touches it meanwhile.
+                    let id = match job.kind {
+                        contract::dbjobs::Kind::Rotate => job.workload.clone(),
+                        contract::dbjobs::Kind::Stats => String::new(),
+                    };
+                    skip.insert(id.clone());
+                    busy.insert(id.clone());
+                    let ctx = &ctx;
+                    in_flight.push(Box::pin(async move {
+                        dbjobs::run(ctx, job).await;
+                        (id, false)
+                    }));
+                }
+            }
+            Err(error) => eprintln!("database job pass failed: {error}"),
         }
         if let Some(settings) = sleeping {
             let reading =

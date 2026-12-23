@@ -4,7 +4,8 @@
 use super::appinfo::when;
 use super::ops;
 use super::ops_view::{Can, confirm_input, form, release_look};
-use super::pages::esc;
+use super::pages::{csrf_field, esc};
+use super::publish::follow_while;
 use super::ui::{card, dialog, dot, empty};
 use super::verify::{Finding, Severity};
 use contract::backups::{Backup, Problem, Restore, Schedule};
@@ -73,8 +74,17 @@ fn schedule_card(
             ),
         );
         let off = if schedule.is_some() {
-            let button = "<button class=\"quiet\">Zamanlamayı kaldır</button>";
-            form(csrf, &format!("{base}/unschedule"), button)
+            let button = "<button class=\"danger\">Kaldır</button>";
+            dialog(
+                "backup-unschedule",
+                "quiet",
+                "Zamanlamayı kaldır",
+                "Otomatik yedek kaldırılsın mı?",
+                &format!(
+                    "<p>Bundan sonra kendiliğinden yedek alınmaz. Eldeki yedekler durur.</p>{}",
+                    form(csrf, &format!("{base}/unschedule"), button)
+                ),
+            )
         } else {
             String::new()
         };
@@ -97,18 +107,127 @@ fn schedule_card(
     card("Yedekleme", "", &out)
 }
 
-fn backup_row(csrf: &str, can: Can, id: &str, base: &str, backup: &Backup) -> String {
+fn good(backup: &Backup) -> bool {
+    backup.status == "succeeded" && backup.removed_at.is_none()
+}
+
+/// When the last good backup was made, and what is wrong with the schedule.
+fn last_good(shown: &Shown) -> String {
+    let found =
+        shown.backups.iter().find(|b| good(b) && b.trigger != "upload" && !b.earlier_workload);
+    let line = match found {
+        Some(backup) => {
+            let parts = details(&[
+                Some(format!("{} UTC", when(&backup.requested_at))),
+                backup.bytes.map(size),
+                seconds(backup.seconds),
+            ]);
+            format!("{} {parts}", dot("ok", "Son başarılı yedek"))
+        }
+        None => dot("warn", "Henüz başarılı bir yedek yok"),
+    };
+    let warning = shown
+        .problem
+        .map(|p| format!("<p class=\"bad\" role=\"alert\">Dikkat, {}</p>", esc(&problem_text(p))))
+        .unwrap_or_default();
+    format!("<p>{line}</p>{warning}")
+}
+
+struct Tools {
+    /// The only good backup of the database.
+    last: bool,
+    volumes: bool,
+}
+
+/// Download, restore into the same database, delete.
+fn tools(csrf: &str, id: &str, base: &str, backup: &Backup, tools: &Tools) -> String {
+    let action = |verb: &str| format!("{base}/{}/{verb}", backup.id);
+    let number = backup.id;
+    let mut out = form(csrf, &action("download"), "<button class=\"quiet\">İndir</button>");
+    if !tools.volumes && !backup.earlier_workload {
+        let inner = format!("{}<button class=\"danger\">Üstüne yükle</button>", confirm_input(id));
+        out.push_str(&dialog(
+            &format!("inplace-{number}"),
+            "quiet",
+            "Bu veritabanına yükle",
+            &format!("{number} numaralı yedek bu veritabanının üstüne yüklensin mi?"),
+            &format!(
+                "<p>Şu anki verilerin yerine yedektekiler gelir. İş bitene kadar veritabanı ağdan \
+                 ayrılır: uygulamalar bağlanamaz ve hata alır. Önce otomatik bir güvenlik yedeği \
+                 alınır; o alınamazsa hiçbir şeye dokunulmaz.</p>{}",
+                form(csrf, &action("inplace"), &inner)
+            ),
+        ));
+    }
+    let why = if backup.trigger == "safety" {
+        "Bu bir güvenlik yedeği, yine de sil"
+    } else {
+        "Bu tek sağlam yedek, yine de sil"
+    };
+    let only = if tools.last {
+        format!(
+            "<label class=\"tick\"><input type=\"checkbox\" name=\"only\" value=\"yes\">{why}</label>"
+        )
+    } else {
+        String::new()
+    };
+    let inner = format!("{only}{}<button class=\"danger\">Sil</button>", confirm_input(id));
+    out.push_str(&dialog(
+        &format!("delete-{number}"),
+        "quiet",
+        "Sil",
+        &format!("{number} numaralı yedek silinsin mi?"),
+        &format!("<p>Dosya geri getirilemez.</p>{}", form(csrf, &action("delete"), &inner)),
+    ));
+    out
+}
+
+/// A dump from outside, into a new database or over this one.
+fn upload_card(csrf: &str, id: &str, base: &str) -> String {
+    let body = format!(
+        "<form method=\"post\" action=\"{base}/upload\" enctype=\"multipart/form-data\" class=\"ops-form\">{}\
+         <p><label>Nereye<br><select name=\"target\"><option value=\"new\">Yeni bir veritabanına (güvenli)</option>\
+         <option value=\"same\">Bu veritabanının üstüne</option></select></label></p>\
+         <p><label>Yeni veritabanının adı (yeni seçtiysen)<input name=\"name\" maxlength=\"40\" autocomplete=\"off\"></label></p>\
+         <p><label>Üstüne yüklüyorsan <b class=\"mono\">{}</b> yaz<input name=\"confirm\" autocomplete=\"off\"></label></p>\
+         <p><label>Dosya<input type=\"file\" name=\"file\" required></label></p>\
+         <p class=\"hint\">Üstüne yüklersen şu anki verilerin yerine dosyadakiler gelir ve iş bitene \
+         kadar uygulamalar bağlanamaz; önce otomatik bir güvenlik yedeği alınır. PostgreSQL için en sorunsuzu <code>pg_dump -Fc</code>; düz .sql dosyasını \
+         <code>--no-owner --no-acl</code> ile al. Yalnız güvendiğin bir kaynaktan dosya yükle.</p>\
+         <button class=\"primary\">Yükle ve geri yükle</button></form>",
+        csrf_field(csrf),
+        esc(id)
+    );
+    card("Elindeki yedek dosyasını yükle", "", &body)
+}
+
+fn backup_row(
+    csrf: &str,
+    can: Can,
+    id: &str,
+    base: &str,
+    backup: &Backup,
+    extra: Option<Tools>,
+) -> String {
     let (class, word) = if backup.removed_at.is_some() {
         ("mute", "Dosyası silindi".to_owned())
     } else {
         release_look(&backup.status)
     };
-    let trigger = if backup.trigger == "schedule" { "zamanlayıcı" } else { "elle" };
+    let trigger = match backup.trigger.as_str() {
+        "schedule" => "zamanlayıcı",
+        "upload" => "yüklenen dosya",
+        "safety" => "geri yükleme öncesi güvenlik yedeği",
+        _ => "elle",
+    };
     let line = details(&[
         Some(format!("{} UTC", when(&backup.requested_at))),
         Some(trigger.to_owned()),
         backup.bytes.map(size),
-        backup.items.map(|items| count(&backup.engine, items)),
+        backup
+            .items
+            .filter(|_| backup.trigger != "upload")
+            .map(|items| count(&backup.engine, items)),
         seconds(backup.seconds),
         backup.earlier_workload.then(|| "aynı adlı eski veritabanının".to_owned()),
     ]);
@@ -146,8 +265,12 @@ fn backup_row(csrf: &str, can: Can, id: &str, base: &str, backup: &Backup) -> St
     } else {
         String::new()
     };
+    let extra = extra
+        .filter(|_| good(backup))
+        .map(|extra| tools(csrf, id, base, backup, &extra))
+        .unwrap_or_default();
     format!(
-        "<li>{}<span class=\"grow\"><b>{}</b> <small>{line}</small>{}{}</span>{restore}</li>",
+        "<li>{}<span class=\"grow\"><b>{}</b> <small>{line}</small>{}{}</span>{restore}{extra}</li>",
         dot(class, &word),
         backup.id,
         note.unwrap_or_default(),
@@ -185,21 +308,43 @@ pub struct Shown<'a> {
     pub apps: &'a [String],
     /// The workload is no database: its volumes are backed up.
     pub volumes: bool,
+    /// Download, delete, upload and restoring into the same database.
+    pub admin: bool,
+    pub problem: Option<&'a Problem>,
 }
 
 pub fn section(csrf: &str, can: Can, id: &str, shown: &Shown) -> String {
     let can = Can { write: can.write && !ops::is_automation(id), ..can };
     let base = format!("/workloads/{}/backups", esc(id));
-    let mut out = schedule_card(csrf, can, &base, shown.schedule, shown.volumes);
+    let admin = shown.admin && !ops::is_automation(id);
+    let mut out = last_good(shown);
+    out.push_str(&schedule_card(csrf, can, &base, shown.schedule, shown.volumes));
     let list = if shown.backups.is_empty() {
         empty("Henüz yedek yok.")
     } else {
-        let rows: String =
-            shown.backups.iter().map(|b| backup_row(csrf, can, id, &base, b)).collect();
+        let own = |b: &Backup| good(b) && b.trigger != "upload" && !b.earlier_workload;
+        let owned = shown.backups.iter().filter(|b| own(b)).count();
+        let rows: String = shown
+            .backups
+            .iter()
+            .map(|b| {
+                let last = own(b) && owned == 1 || b.trigger == "safety";
+                let tools = admin.then_some(Tools { last, volumes: shown.volumes });
+                backup_row(csrf, can, id, &base, b, tools)
+            })
+            .collect();
         format!("<ul class=\"rows\">{rows}</ul>")
     };
-    out.push_str(&card("Yedekler", "", &list));
+    let under_way = |status: &str| matches!(status, "queued" | "running");
+    let busy = shown.backups.iter().any(|b| under_way(&b.status))
+        || shown.restores.iter().any(|r| under_way(&r.status));
+    out.push_str(&follow_while(busy));
+    let _ = write!(out, "<div data-follow=\"backups\">{}</div>", card("Yedekler", "", &list));
+    if admin && !shown.volumes {
+        out.push_str(&upload_card(csrf, id, &base));
+    }
     if shown.restores.is_empty() {
+        out.push_str("<div data-follow=\"restores\"></div>");
         return out;
     }
     let mut rows = String::from("<ul class=\"rows\">");
@@ -210,6 +355,7 @@ pub fn section(csrf: &str, can: Can, id: &str, shown: &Shown) -> String {
             && !shown.volumes
             && restore.status == "succeeded"
             && restore.source == id
+            && restore.target != id
             && !shown.apps.is_empty();
         let button =
             if movable { move_dialog(csrf, id, &base, restore, shown.apps) } else { String::new() };
@@ -229,11 +375,16 @@ pub fn section(csrf: &str, can: Can, id: &str, shown: &Shown) -> String {
         );
     }
     rows.push_str("</ul>");
-    out.push_str(&card("Geri yüklemeler", "", &rows));
+    let restores = card("Geri yüklemeler", "", &rows);
+    let _ = write!(out, "<div data-follow=\"restores\">{restores}</div>");
     out
 }
 
 fn problem_text(problem: &Problem) -> String {
+    if problem.kind == "detached" {
+        let why = problem.error.as_deref().unwrap_or("?");
+        return format!("geri yükleme yarıda kaldı, motor yeniden deniyor: {why}");
+    }
     let good = problem.last_good_at.as_deref().map_or_else(
         || "sağlam yedek yok".to_owned(),
         |at| format!("son sağlam yedek {} UTC", when(at)),
@@ -292,6 +443,8 @@ mod tests {
             restores: &[restore],
             apps: &["shop".to_owned()],
             volumes: false,
+            admin: false,
+            problem: None,
         };
         let html = section("tok", Can { deploy: true, write: true }, "db", &shown);
         for needle in ["/backups/run", "/backups/schedule", "/backups/7/restore", "/backups/move"] {
@@ -305,6 +458,37 @@ mod tests {
     }
 
     #[test]
+    fn only_an_admin_downloads_deletes_and_uploads_and_the_last_backup_asks_twice() {
+        let one = Backup {
+            id: 7,
+            status: "succeeded".into(),
+            engine: "postgres".into(),
+            trigger: "manual".into(),
+            ..Backup::default()
+        };
+        let failed =
+            Problem { workload: "db".into(), kind: "stale", error: None, last_good_at: None };
+        let mut shown = Shown {
+            schedule: None,
+            backups: &[one],
+            restores: &[],
+            apps: &[],
+            volumes: false,
+            admin: false,
+            problem: Some(&failed),
+        };
+        let can = Can { deploy: true, write: true };
+        let tools =
+            ["/backups/7/download", "/backups/7/delete", "/backups/7/inplace", "/backups/upload"];
+        let html = section("tok", can, "db", &shown);
+        assert!(tools.iter().all(|t| !html.contains(t)) && html.contains("yedek gecikti"));
+        shown.admin = true;
+        let html = section("tok", can, "db", &shown);
+        assert!(tools.iter().all(|t| html.contains(t)), "{html}");
+        assert!(html.contains("name=\"only\"") && html.contains("Son başarılı yedek"));
+    }
+
+    #[test]
     fn a_volume_backup_says_it_is_not_one_moment_and_restores_into_a_stopped_workload() {
         let good = Backup {
             id: 3,
@@ -313,8 +497,15 @@ mod tests {
             items: Some(2),
             ..Backup::default()
         };
-        let shown =
-            Shown { schedule: None, backups: &[good], restores: &[], apps: &[], volumes: true };
+        let shown = Shown {
+            schedule: None,
+            backups: &[good],
+            restores: &[],
+            apps: &[],
+            volumes: true,
+            admin: false,
+            problem: None,
+        };
         let html = section("tok", Can { deploy: true, write: true }, "shop", &shown);
         assert!(html.contains("tek bir ana ait değildir") && html.contains("2 dosya"));
         assert!(html.contains("/backups/3/restore") && html.contains("durdurulmuş iş yükü"));

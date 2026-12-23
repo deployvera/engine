@@ -20,9 +20,20 @@ const TIME: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
 pub struct CreateToken {
     name: String,
     scopes: Vec<String>,
+    /// Absent: the token does not expire.
+    #[serde(default)]
+    expires_in_days: Option<i32>,
 }
 
-fn valid_name(name: &str) -> bool {
+impl CreateToken {
+    pub(crate) fn new(name: String, scopes: Vec<String>, expires_in_days: Option<i32>) -> Self {
+        Self { name, scopes, expires_in_days }
+    }
+}
+
+const MAX_DAYS: i32 = 3650;
+
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b))
@@ -57,14 +68,19 @@ pub async fn create(
         return Err(ApiError::bad_request("the shadow scope cannot be combined with others"));
     }
 
+    if body.expires_in_days.is_some_and(|days| !(1..=MAX_DAYS).contains(&days)) {
+        return Err(ApiError::bad_request("expires_in_days must be 1 to 3650"));
+    }
+
     let token = new_token()?;
     let client = app.pool.get().await?;
     let scope_names: Vec<String> = scopes.iter().map(|scope| (*scope).to_owned()).collect();
     let row = client
         .query_one(
-            "INSERT INTO engine.api_tokens (name, token_hash, scopes, created_by)
-             VALUES ($1, $2, $3, $4) RETURNING id",
-            &[&body.name, &hash_token(&token), &scope_names, &actor.name],
+            "INSERT INTO engine.api_tokens (name, token_hash, scopes, created_by, expires_at)
+             VALUES ($1, $2, $3, $4, now() + make_interval(days => $5))
+             RETURNING id",
+            &[&body.name, &hash_token(&token), &scope_names, &actor.name, &body.expires_in_days],
         )
         .await
         .map_err(|error| {
@@ -90,7 +106,9 @@ pub async fn list(State(app): State<AppState>) -> Result<Json<Value>, ApiError> 
                 "SELECT id, name, scopes, created_by,
                         to_char(created_at AT TIME ZONE 'UTC', {TIME}),
                         to_char(last_used_at AT TIME ZONE 'UTC', {TIME}),
-                        to_char(revoked_at AT TIME ZONE 'UTC', {TIME})
+                        to_char(revoked_at AT TIME ZONE 'UTC', {TIME}),
+                        to_char(expires_at AT TIME ZONE 'UTC', {TIME}),
+                        coalesce(expires_at <= now(), false)
                  FROM engine.api_tokens ORDER BY id"
             ),
             &[],
@@ -107,6 +125,8 @@ pub async fn list(State(app): State<AppState>) -> Result<Json<Value>, ApiError> 
                 "created_at": row.get::<_, Option<String>>(4),
                 "last_used_at": row.get::<_, Option<String>>(5),
                 "revoked_at": row.get::<_, Option<String>>(6),
+                "expires_at": row.get::<_, Option<String>>(7),
+                "expired": row.get::<_, bool>(8),
             })
         })
         .collect();

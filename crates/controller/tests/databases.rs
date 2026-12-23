@@ -18,7 +18,9 @@ use controller::link::network_name;
 use controller::runtime::{DockerRuntime, Instance, Runtime};
 use controller::watch::Watched;
 use futures_util::stream::{self, StreamExt};
+use std::cell::Cell;
 use std::future::Future;
+use std::io::Write as _;
 use std::process::Command;
 use std::time::{Duration, Instant};
 use tokio::task::{LocalSet, spawn_local};
@@ -756,6 +758,47 @@ async fn round_trip(
         assert!(succeeds(&app_container, count), "the app reads the restored rows");
     }
 
+    // The same file over its own database: a safety backup, then the contents as they were.
+    // The application is pointed back at it, to see that the database is reachable again after.
+    relink(client, &app, &[(&old, Some("DB_URL"))]).await;
+    app_container = live(client, runtime, &app, APP_IMAGE).await;
+    let own = store::get_workload(client, &old).await.unwrap().unwrap();
+    backups::request_restore_in_place(client, backup.id, &own).await.unwrap().unwrap();
+    eventually("the in-place restore", 600, || async {
+        let found = backups::restores(client, &old).await.unwrap();
+        let found = found.into_iter().find(|r| r.target == old)?;
+        assert_ne!(found.status, "failed", "{found:?}");
+        (found.status == "succeeded").then_some(())
+    })
+    .await;
+    let again = containers(runtime, &old).await[0].id.clone();
+    if !matches!(database.engine, DatabaseEngine::Redis | DatabaseEngine::Valkey) {
+        assert_eq!(contents(database, &again), before);
+    }
+    // Cut off during the restore, and back on its networks afterwards.
+    // Its name leads to the link network only: on the engine's own nobody reaches it.
+    let names = "{{json (index .NetworkSettings.Networks \"engine\").DNSNames}}";
+    let names = docker(&["inspect", "-f", names, &again]);
+    assert!(!names.contains(&format!("\"{old}\"")), "{names}");
+    let reachable = format!("nc -z -w 2 {old} {port}");
+    eventually("the app to reach the restored database", 60, || async {
+        succeeds(&app_container, &reachable).then_some(())
+    })
+    .await;
+    // The safety backup is recorded on the restore and not deleted without saying so.
+    let sql = "SELECT b.id, b.trigger, b.status FROM engine.database_restores r
+         JOIN engine.database_backups b ON b.id = r.safety_backup
+         WHERE r.target_id = $1 AND r.in_place";
+    let safety = client.query_one(sql, &[&old]).await.unwrap();
+    let (id, trigger, status): (i64, &str, &str) = (safety.get(0), safety.get(1), safety.get(2));
+    assert_eq!((trigger, status), ("safety", "succeeded"));
+    assert!(!backups::mark_removed(client, &old, id, false).await.unwrap());
+    if postgres {
+        let left = "test -z \"$(psql -XAtq -U postgres -c \"SELECT 1 FROM pg_database WHERE datname LIKE 'engine\\_%'\")\"";
+        assert!(succeeds(&again, left), "no second database is left");
+    }
+    figures_and_a_new_password(client, runtime, database, &old).await;
+
     for id in [&app, &new, &old] {
         assert!(store::delete_workload(client, id).await.unwrap());
         eventually("the orphan to go", 120, || async {
@@ -769,6 +812,105 @@ async fn round_trip(
     }
 }
 
+async fn figures_and_a_new_password(
+    client: &Client,
+    runtime: &DockerRuntime,
+    database: &Database,
+    id: &str,
+) {
+    use contract::dbjobs;
+    let workload = store::get_workload(client, id).await.unwrap().unwrap();
+    let stats = dbjobs::stats(client, &workload, Duration::from_secs(60)).await.unwrap();
+    let stats = stats.expect("an answer").expect("figures");
+    assert!(stats.version.starts_with(&database.version), "{stats:?}");
+    assert!(stats.bytes.is_some() && stats.connections.is_some(), "{stats:?}");
+    assert!(stats.max_connections.is_some(), "{stats:?}");
+
+    let password = "0123456789abcdef0123456789abcdef";
+    dbjobs::request(client, &workload, dbjobs::Kind::Rotate, Some(password))
+        .await
+        .unwrap()
+        .unwrap();
+    eventually("the new password", 300, || async {
+        let (status, error) = dbjobs::last_rotation(client, &workload).await.unwrap().unwrap();
+        assert_ne!(status, "failed", "{error:?}");
+        (status == "succeeded").then_some(())
+    })
+    .await;
+    let script = match database.engine {
+        DatabaseEngine::Postgres => format!(
+            "PGPASSWORD='{password}' psql -h \"$(hostname -i | cut -d' ' -f1)\" -U postgres -Atc 'SELECT 1'"
+        ),
+        DatabaseEngine::Redis | DatabaseEngine::Valkey => {
+            format!("REDISCLI_AUTH='{password}' redis-cli ping | grep -qx PONG")
+        }
+        DatabaseEngine::Mysql | DatabaseEngine::Mariadb => {
+            self::client(database, password, "SELECT 1")
+        }
+        DatabaseEngine::Mongodb => self::client(database, password, "db.runCommand({ping: 1})"),
+    };
+    eventually("a login with the new password", 300, || async {
+        let container = containers(runtime, id).await.first()?.id.clone();
+        succeeds(&container, &script).then_some(())
+    })
+    .await;
+    if !matches!(
+        database.engine,
+        DatabaseEngine::Mysql | DatabaseEngine::Mariadb | DatabaseEngine::Mongodb
+    ) {
+        return;
+    }
+    // As after a rotation whose end is unknown: the server has a password that only the failed
+    // job remembers. The next rotation gets in with it.
+    let lost = "fedcba9876543210fedcba9876543210";
+    let change = match database.engine {
+        DatabaseEngine::Mongodb => {
+            format!("db.getSiblingDB(\"admin\").changeUserPassword(\"root\", \"{lost}\")")
+        }
+        _ => format!(
+            "ALTER USER \"root\"@\"localhost\" IDENTIFIED BY \"{lost}\", \
+             \"root\"@\"%\" IDENTIFIED BY \"{lost}\""
+        ),
+    };
+    let container = containers(runtime, id).await[0].id.clone();
+    assert!(succeeds(&container, &self::client(database, password, &change)), "{change}");
+    // A connection of its own, so that the controller only ever sees the job as failed.
+    let url = std::env::var("ENGINE_TEST_DATABASE_URL").unwrap();
+    let plant = contract::connect(&url).await.unwrap();
+    plant.batch_execute("BEGIN").await.unwrap();
+    let job = dbjobs::request(&plant, &workload, dbjobs::Kind::Rotate, Some(lost)).await;
+    let job = job.unwrap().unwrap();
+    let sql = "UPDATE engine.database_jobs SET status = 'failed' WHERE id = $1";
+    plant.execute(sql, &[&job]).await.unwrap();
+    plant.batch_execute("COMMIT").await.unwrap();
+    let workload = store::get_workload(client, id).await.unwrap().unwrap();
+    let next = "00112233445566778899aabbccddeeff";
+    dbjobs::request(client, &workload, dbjobs::Kind::Rotate, Some(next)).await.unwrap().unwrap();
+    eventually("the rotation after the unknown one", 300, || async {
+        let (status, error) = dbjobs::last_rotation(client, &workload).await.unwrap().unwrap();
+        assert_ne!(status, "failed", "{error:?}");
+        (status == "succeeded").then_some(())
+    })
+    .await;
+    let script = self::client(
+        database,
+        next,
+        if database.engine == DatabaseEngine::Mongodb {
+            "db.runCommand({ping: 1})"
+        } else {
+            "SELECT 1"
+        },
+    );
+    eventually("a login with the newest password", 300, || async {
+        let container = containers(runtime, id).await.first()?.id.clone();
+        succeeds(&container, &script).then_some(())
+    })
+    .await;
+    let sql =
+        "SELECT count(*) FROM engine.database_jobs WHERE workload_id = $1 AND secret IS NOT NULL";
+    assert_eq!(client.query_one(sql, &[&id]).await.unwrap().get::<_, i64>(0), 0);
+}
+
 /// On a stack of 8 MiB, what the controller's main thread has. A test thread has 2 MiB, too little
 /// for the whole controller and this test in an unoptimized build.
 #[test]
@@ -776,6 +918,14 @@ fn databases_go_live_keep_their_data_and_keep_their_password_to_themselves() {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let test = move || runtime.block_on(every_database());
     std::thread::Builder::new().stack_size(8 << 20).spawn(test).unwrap().join().unwrap();
+}
+
+/// One line per database that is done, written past the test harness's capture: the gate shows
+/// that the test is moving.
+fn progress(what: &str, done: u32, database: &Database, started: Instant) {
+    let seconds = started.elapsed().as_secs();
+    let Database { engine, version } = database;
+    let _ = writeln!(std::io::stderr(), "{what} {done}/11: {engine:?} {version} in {seconds} s");
 }
 
 /// Databases tried at the same time under the one controller; more would not fit the memory of a
@@ -832,11 +982,15 @@ async fn every_database() {
             .into_iter()
             .enumerate();
             let (client, runtime, backups) = (&client, &runtime, backup_dir.path());
+            let done = &Cell::new(0);
             let round_trip = |(index, (engine, version)): (usize, (_, &str))| {
                 let database = Database { engine, version: version.into() };
                 let nonce = now.as_nanos() + index as u128;
                 Box::pin(async move {
+                    let started = Instant::now();
                     round_trip(client, runtime, &database, nonce, backups).await;
+                    done.set(done.get() + 1);
+                    progress("round trip", done.get(), &database, started);
                 })
             };
             stream::iter(round_trips).for_each_concurrent(AT_ONCE, round_trip).await;
@@ -853,10 +1007,12 @@ async fn every_database() {
                 (DatabaseEngine::Mariadb, "12.3", "ma123"),
                 (DatabaseEngine::Mongodb, "8.0", "mo80"),
             ];
+            let lived = &Cell::new(0);
             let life = |(engine, version, short): (_, &str, &str)| {
                 let database = Database { engine, version: version.into() };
                 let id = format!("{short}-{:x}", now.as_nanos());
                 Box::pin(async move {
+                    let started = Instant::now();
                     exercise(client, runtime, &database, &id).await;
                     if engine == DatabaseEngine::Redis {
                         a_quoted_configuration_line_is_blanked(client, &id).await;
@@ -867,6 +1023,8 @@ async fn every_database() {
                     })
                     .await;
                     remove_volumes(&id);
+                    lived.set(lived.get() + 1);
+                    progress("life", lived.get(), &database, started);
                 })
             };
             stream::iter(lives).for_each_concurrent(AT_ONCE, life).await;

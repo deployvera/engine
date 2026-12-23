@@ -15,7 +15,9 @@ version are additive (new tables, new nullable or defaulted columns).
 |---|---|---|---|
 | `engine.nodes` | Desired: the servers, their private address, `draining` flag; roles, capacity and `last_seen_at` (contract 14). The `local` row is the one node of a single-server install | client / operator | scheduler |
 | `engine.workloads` | Desired: image, replicas, port, hosts, spec, `generation` | client | scheduler |
-| `engine.instances` | Observed: containers per node (state, exit code, health) | agent | client, scheduler |
+| `engine.instances` | Observed: the engine's containers on the node (state, health; `updated_at` is when either last changed; `exit_code` stays empty). Rewritten once a minute | controller | API, scheduler |
+| `engine.workload_events` | Crashes and out-of-memory kills from Docker's event stream, one row per burst with a `count`; 30 days, 200 rows per workload (contract 31) | controller | API |
+| `engine.usage_samples` | CPU and memory in 5-minute buckets per workload, and for the server (`subject` empty); 7 days (contract 31) | controller | API |
 | `engine.routes` | Routing: host to ready upstreams (`address:port`); `workload_id` is set on routes the controller wrote | controller, or a client for static setups | edge |
 | `engine.releases` | One row per deploy attempt: status, image, log, error (contract 2); `kind`, `external`, `build_stats` for shadow builds (contract 6); claim, image and idempotency columns (contract 14) | client (queues), controller (progress) | client |
 | `engine.api_tokens` | Management API tokens: SHA-256 of the token, scopes, usage, revocation (contract 3) | API | API |
@@ -27,6 +29,9 @@ version are additive (new tables, new nullable or defaulted columns).
 | `engine.coolify_import` | Which Coolify resource the operator copied into which workload: `coolify_uuid`, `kind`, `workload_id` (deleted with the workload), `spec_hash` of the mapped fields, variable *names* only, `imported_at`, `imported_by` (contract 12) | API (admin UI import) | API |
 | `engine.coolify_inventory` | One row: the last successful Coolify answer, allow-listed fields only (jsonb), and `taken_at` (contract 15) | API | API |
 | `engine.admin_copy` | The admin UI's copy of Coolify's resources, deployment history (with scrubbed build logs), backup runs, and the last traffic reports; allow-listed fields only, rows are never deleted (contract 20) | API | API |
+| `engine.traffic` | One row per workload and hour: request counts by status class, bytes, a latency histogram and at most 50 failing paths without queries (jsonb); no visitor address; rows older than 8 days are deleted; deleted with the workload (contract 30) | edge | API |
+| `engine.node_requests` | Unlogged: a question of the API that only the controller can answer (parts, one part's action, volumes, a registry login) and its answer; a row lives for seconds (contract 32) | API (asks), controller (answers) | controller, API |
+| `engine.registry_credentials` | Logins of private registries, one per host: user name, encrypted password (NULL after a delete: the host is remembered), `for_customers` (contract 32) | API | controller |
 | `engine.compose_purge` | A request to delete the named volumes of a deleted Compose workload's project (`workload_id`, `requested_at`); without a row the volumes are kept (contract 13) | API | controller |
 | `engine.heartbeats` | One row per long-running component (`controller`, `edge`): when it last finished a pass and a few facts (contract 5) | controller, edge | API (`/v1/status`) |
 
@@ -77,7 +82,8 @@ and 4) is additive and changes no behaviour by itself. `engine.nodes` gets `role
 `last_seen_at`, and a row `local` (address `127.0.0.1`): `workloads.node_id IS NULL` still means
 that node. `engine.releases` gets `claimed_by`, `claimed_at` and `attempts` (the controller writes
 them when it takes a queued release; `lease_expires_at` is reserved, nothing renews or reaps leases
-yet), `image_digest`, `image_bytes` and `built_node_id` (written after a successful build;
+yet), `image_digest`, `image_bytes` and `built_node_id` (written after a successful build, and
+`image_digest` also when a registry's image goes live;
 `image_digest` is today the local Docker image id, `sha256:...`, and becomes the registry manifest
 digest once images are pushed), `client_request_id` (the optional key of a deploy request;
 a partial unique index on `(workload_id, client_request_id)` makes a repeated request return the
@@ -137,6 +143,14 @@ is one. Binaries from before cannot read such rows; see
 One writer per table keeps reasoning simple. `instances` has no foreign key to `nodes` on
 purpose: an agent may report before its node is registered.
 
+Contract 29 adds `engine.database_jobs` (the API queues `stats` and `rotate`, the controller
+answers; `secret` holds the new password encrypted and is emptied when the job succeeds, and by
+a later successful rotation), `engine.vpn_releases` (what each release publishes on the VPN address), the
+backup triggers `upload` and `safety`, `database_restores.in_place` and `.safety_backup`, and a unique
+index on `spec ->> 'vpn_port'`.
+Migrate before starting the new controller and API. Rollback is in the header of
+`0029_database_tools.sql`.
+
 ## Notifications
 
 Every change of `engine.routes` runs `NOTIFY engine_routes` (statement-level trigger). The edge
@@ -168,6 +182,19 @@ size of the clear text. The rows go with the workload. `releases.compose` has on
 these workloads, `text`: what the release was built from. The table is additive, but a binary of
 version 24 cannot read a workload whose spec has `compose.text`, so create the first one after the
 controller and the API are both updated. Rollback notes are in the header of `0025_service_files.sql`.
+
+## Repository access and deploy on push (contract 28)
+
+| Table | Written by | What |
+|---|---|---|
+| `git_access` | API | per workload and kind (`ssh`, `token`): the sealed private key or token, the public key, the `host:port` it is for, the confirmed host key |
+| `push_deploy` | API | the sealed hook secret, on or off, watch paths, `paused_at` (set by a rollback) and `last_refused_at` |
+| `push_deliveries` | API | accepted deliveries: id, body hash, branch, commit, result, release; the newest 200 per workload. Both the id and the hash are unique per workload |
+
+The rows go with the workload. The controller reads `git_access` when a build has no one-off token.
+Unlike the older sealed places, nothing is written here without `ENGINE_SECRET_KEY_FILE`. The tables are
+additive: an older binary ignores them, so private repositories fail to clone and pushes do nothing.
+Rollback notes are in the header of `0028_git_access.sql`.
 
 ## Deploying (contract 2)
 
@@ -248,13 +275,26 @@ Insert or update the desired tables in your own transaction; bump `workloads.gen
 you change a workload's spec. For a static setup, write `engine.routes` directly:
 [examples/routes.example.sql](../examples/routes.example.sql).
 
+Contract 30 adds `engine.traffic` and a trigger on `engine.workloads` that fires `engine_routes`
+when `spec -> 'edge'` changes. Migrate first. A binary from before this contract cannot read a
+`spec.edge` that holds `maintenance`, `redirects` or `headers` (unknown fields are refused), and an
+older edge then does not serve those hosts at all: remove the rules before going back.
+
+Contract 32 adds the two tables above and `engine.scheduled_tasks.service` (the Compose service a task
+runs in). A task with an empty `cron` is a saved command. `engine_requests` is the channel of
+`node_requests`. Older binaries ignore all of it. Migrate first, then start the controller before the
+API: until then the new pages say that the controller did not answer. Rollback is in the header of
+the migration.
+
 ## Compatibility rules
 
 - A change is a new numbered SQL file; released files are never edited.
 - Within version 1, changes are additive. Removing or repurposing a column needs a new major
   version of the contract and a migration period where both are supported.
 - `spec` carries references to secrets, never values. The values are in `workload_env.value`,
-  `service_files.content`, `releases.compose` (its `file`) and `release_credentials.git_token`. With `ENGINE_SECRET_KEY_FILE`
+  `service_files.content`, `releases.compose` (its `file`), `release_credentials.git_token`, and
+  `git_access.secret`, `push_deploy.secret` and `registry_credentials.password` (the last three are
+  never stored in clear text). With `ENGINE_SECRET_KEY_FILE`
   set they are stored as `engine-sealed:v1:<key id>:<base64>`, without it in clear text. The columns
   and the schema version are the same in both cases. Read and write them through `contract::store`;
   a binary older than this format hands the encrypted text on as if it were the value, so run
@@ -269,3 +309,34 @@ or the components refuse to start, unless `ENGINE_DATABASE_ALLOW_PLAINTEXT=true`
 private. Loopback and Unix sockets may stay plaintext. The check includes the host name, so the
 certificate must name the host you connect to. The same settings apply to the agent, controller,
 edge, API and `engine-migrate`.
+
+## Version 27: release snapshot and build without cache
+
+`engine.releases` gains `no_cache boolean NOT NULL DEFAULT false` (set by the deploy request, read
+by the controller at build time) and `snapshot jsonb` (written by the controller when it starts on
+a release). `snapshot` maps a name to a digest, never to a value: `r:<spec field>`, `r:env:<KEY>`,
+`r:file:<service>:<path>` for what a restart applies, `b:...` for what only a build applies. A
+digest is HMAC-SHA256 with the secret key (`k:`), or without a key SHA-256 salted with the
+workload's uid (`s:`), cut to 16 bytes. A restart, rollback or recovery keeps the `b:` entries of
+the release that built the image (a Compose release keeps all of them). Settings the edge applies
+at once (hosts, `edge`, `www_redirect`, `tags`, `client_ip_mode`) are left out. Releases made
+before this version have no snapshot and are not compared. Migrate before starting the new
+controller and API; older binaries ignore both columns.
+
+## Version 31: container events and usage history
+
+Two new tables, `engine.workload_events` and `engine.usage_samples` (see the table list), and the
+controller starts to fill `engine.instances`. A repeat of the same kind within 10 minutes of the
+last one raises `count` instead of adding a row. Numbers 28 to 30 belong to branches that land
+separately: `migrate` applies every version that is not recorded, in any order, so merging needs
+only the union of the `MIGRATIONS` entries (sorted) and `SCHEMA_VERSION` = the highest of them.
+The new controller also heartbeats as `sampler`. Older binaries ignore both tables.
+
+## Version 33: locks, mutes, e-mail channels, token expiry
+
+`engine.env_locks(workload_id, key)`: variables whose value the admin UI never shows; rows are only
+added. `engine.notify_mutes(workload_id)`: nothing is queued for these. `engine.api_tokens.expires_at`
+(null: never). `notify_channels.kind` also takes `email`. A notification whose `event` starts with
+`recovered:` is the "düzeldi" message of the row named in its `ref`. 32 belongs to another branch.
+Older binaries ignore the new tables and column, so they accept expired tokens: revoke before a
+rollback.

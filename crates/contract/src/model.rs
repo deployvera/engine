@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 //! Typed views of the desired tables and of the JSON documents stored in them.
 
+use crate::edge::{Maintenance, Redirect, ResponseHeader};
 use serde::{Deserialize, Serialize};
 
 /// Where a workload's code comes from.
@@ -134,6 +135,13 @@ pub struct Edge {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub noindex_hosts: Vec<String>,
     pub basic_auth: Option<BasicAuth>,
+    /// See [`crate::edge`] for these three.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maintenance: Option<Maintenance>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub redirects: Vec<Redirect>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<ResponseHeader>,
 }
 
 /// At most this many `edge.noindex_hosts` (a workload has at most 20 hosts; room to spare).
@@ -147,6 +155,9 @@ impl Edge {
         if let Some(bad) = self.noindex_hosts.iter().find(|host| !valid_host(host)) {
             return Err(format!("edge.noindex_hosts: {bad:?} is not a valid host name"));
         }
+        self.maintenance.as_ref().map_or(Ok(()), Maintenance::validate)?;
+        crate::edge::validate_redirects(&self.redirects)?;
+        crate::edge::validate_headers(&self.headers)?;
         self.basic_auth.as_ref().map_or(Ok(()), BasicAuth::validate)
     }
 
@@ -836,7 +847,14 @@ pub struct Spec {
     /// ([`valid_cgroup_parent`]). The platform makes the slice; unset is Docker's own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cgroup_parent: Option<String>,
+    /// Databases only: the port published on `ENGINE_DATABASE_VPN_ADDRESS`. Set by the admin UI,
+    /// never by a `/v1` client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_port: Option<u16>,
 }
+
+/// Where the VPN ports of databases are taken from.
+pub const VPN_PORTS: std::ops::RangeInclusive<u16> = 20000..=20999;
 
 /// `deployvera-dv<32 lowercase hex digits>.slice` and nothing else: no path, no other slice.
 pub fn valid_cgroup_parent(slice: &str) -> bool {
@@ -884,6 +902,7 @@ impl Default for Spec {
             database: None,
             databases: Vec::new(),
             cgroup_parent: None,
+            vpn_port: None,
         }
     }
 }
@@ -1083,6 +1102,11 @@ impl Spec {
         if self.cgroup_parent.as_deref().is_some_and(|slice| !valid_cgroup_parent(slice)) {
             return Err("cgroup_parent must be deployvera-dv<32 lowercase hex digits>.slice".into());
         }
+        if let Some(port) = self.vpn_port
+            && (self.database.is_none() || !VPN_PORTS.contains(&port))
+        {
+            return Err("vpn_port is for databases, set by the admin UI".into());
+        }
         self.edge.validate()?;
         if self.drain_seconds > 300 {
             return Err("drain_seconds must be at most 300".into());
@@ -1166,6 +1190,9 @@ pub struct Workload {
     pub generation: i64,
     pub observed_generation: i64,
     pub current_release: Option<i64>,
+    /// The newest release that was not cancelled failed. Filled when workloads are read.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub last_deploy_failed: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -1245,6 +1272,18 @@ pub fn valid_host(host: &str) -> bool {
 
 /// Repository namespace of the images the builder produces (`engine/<workload>:<release>`).
 pub const BUILT_IMAGE_NAMESPACE: &str = "engine/";
+
+/// Ids of the DeployVera API's customer workloads: `dv-` and 12 hex digits.
+pub const RUNTIME_PREFIX: &str = "dv-";
+/// Ids of resources imported from Coolify.
+pub const IMPORT_PREFIX: &str = "cf-";
+/// Ids of workloads that only try to build a customer's repository.
+pub const SHADOW_PREFIX: &str = "shadow-";
+
+/// Whether the source of this workload is a customer's, who must not reach what is the operator's.
+pub fn is_customer(workload: &str) -> bool {
+    [RUNTIME_PREFIX, IMPORT_PREFIX, SHADOW_PREFIX].iter().any(|it| workload.starts_with(it))
+}
 
 /// True for a reference to an image that only exists because this engine built it, or to a local
 /// image by id: the `engine/` repository (also behind a registry prefix such as
@@ -1865,6 +1904,15 @@ mod tests {
 
     #[test]
     fn cgroup_parent_is_one_exact_name() {
+        let vpn = |port, database| {
+            let spec = Spec { vpn_port: Some(port), ..Spec::default() };
+            let mut spec = Spec { database, ..spec };
+            spec.apply_database();
+            spec.validate()
+        };
+        let database = Some(Database { engine: DatabaseEngine::Postgres, version: "18".into() });
+        assert!(vpn(20000, database.clone()).is_ok());
+        assert!(vpn(5432, database).is_err() && vpn(20000, None).is_err());
         assert!(serde_json::to_value(Spec::default()).unwrap().get("cgroup_parent").is_none());
         let id = "0123456789abcdef0123456789abcdef";
         let check = |slice: String| {

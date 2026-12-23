@@ -88,6 +88,17 @@ Besides the lines in [bench.md](bench.md): the latency and error rate of neighbo
 the same applications with the engine idle. The pilot does not pass if a neighbour's p99 latency
 rises noticeably during an engine build; limits are tightened until it does not.
 
+### Container watch (contract 31)
+
+The controller follows Docker's event stream (`die`, `oom`, `kill`; a push, nothing is polled for
+it) and once a minute makes one container list call and reads four cgroup files per running engine
+container. Estimated, not measured: under 1 ms of the controller's CPU per container per minute,
+one statement each for the list and the samples, no extra process and no `docker stats` stream.
+Storage: 288 rows per workload and day, 7 days kept, so 80 workloads are about 160 000 rows (some
+tens of MB with indexes). `ENGINE_USAGE_STATS=false` stops the CPU and memory history; the list and
+the events stay, because "Şu an" needs them. While an admin page is open the facts round (once a
+minute) also runs `docker system df -v` and sums the container log files.
+
 ## 5. Certificates on demand
 
 With automatic HTTPS on (the default) the edge does not ask for certificates when it loads the
@@ -282,6 +293,7 @@ Audit of every listener of the engine (2026-12-21):
 |---|---|---|---|
 | `engine-api` management API | `ENGINE_API_LISTEN` (default `127.0.0.1:8080`) | loopback or a private address | start-up check (`contract::bind`), refuses `0.0.0.0`, `::` and public addresses |
 | `engine-api` private API | `ENGINE_API_PRIVATE_LISTEN` (unset: none), e.g. the bridge gateway `10.0.1.1:18080` | loopback or a private address | the same start-up check; the listener accepts `shadow`-scoped tokens only (403 for any other, `ENGINE_API_TOKEN` included). It is deliberately reachable from containers, so the host firewall must allow only the platform's API container (source address or bridge) to this port and drop every other customer container and network |
+| `engine-api` push hooks | `ENGINE_HOOK_LISTEN` (unset: none) | loopback or a private address | the same start-up check; refuses to start without `ENGINE_HOOK_URL`. It serves only `POST /hooks/{workload}` and is the one listener of the API meant to be reached from the internet, through the edge ([prod-install.md](prod-install.md), step 23) |
 | `engine-api` admin UI | `ENGINE_ADMIN_LISTEN` (unset: none) | the VPN address | the same check, plus the existing port and `Host` checks |
 | `engine-edge` permission endpoint | `ENGINE_EDGE_ASK_LISTEN` (default `127.0.0.1:9123`) | loopback only | start-up check, exit code 2 |
 | `engine-edge` waker | `ENGINE_WAKER_LISTEN` (default `127.0.0.1:9124`) | loopback only | start-up check (existed) |

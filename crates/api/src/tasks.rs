@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
-//! Scheduled tasks of a workload: list, create or replace, delete, run now, run history. The
+//! Scheduled tasks and saved commands of a workload: list, create or replace, delete, run now, run history. The
 //! controller runs them (`controller::tasks`).
 
 use crate::AppState;
 use crate::error::ApiError;
+use crate::node;
 use crate::workloads::load;
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -33,11 +34,10 @@ pub async fn put(
     let client = app.pool.get().await?;
     // Serialized, so the count check of two requests cannot both pass.
     let _room = app.admission_lock.lock().await;
-    if load(&client, &id).await?.spec.compose.is_some() {
-        return Err(ApiError::bad_request(
-            "scheduled tasks are not supported for Compose workloads",
-        ));
-    }
+    let workload = load(&client, &id).await?;
+    let services = node::services(&client, &workload).await?;
+    tasks::check_service(workload.spec.compose.is_some(), &services, input.service.as_deref())
+        .map_err(ApiError::bad_request)?;
     tasks::put(&client, &id, &name, &input).await?.map(Json).ok_or_else(|| {
         ApiError::bad_request(format!("at most {MAX_TASKS_PER_WORKLOAD} tasks per workload"))
     })

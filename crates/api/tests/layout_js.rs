@@ -9,7 +9,17 @@ use std::process::Command;
 
 #[test]
 fn the_edge_layout_holds_at_the_size_of_a_real_board() {
-    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/js/layout.test.cjs");
+    node_test("tests/js/layout.test.cjs");
+}
+
+/// The command palette's Turkish-insensitive search over its index (`src/admin/kolay.js`).
+#[test]
+fn the_palette_finds_what_is_typed_without_turkish_letters() {
+    node_test("tests/js/kolay.test.cjs");
+}
+
+fn node_test(path: &str) {
+    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path);
     let out = match Command::new("node").arg("--test").arg(&file).output() {
         Ok(out) => out,
         Err(e) => {

@@ -22,6 +22,8 @@
 //!   `X-Forwarded-For` Caddy believes, so apps see the visitor and not the proxy. Header mode
 //!   only; default empty (never trust); refused together with `ENGINE_HOP`. Public, `/0` and
 //!   very wide ranges are refused unless `ENGINE_TRUSTED_PROXIES_ALLOW_WIDE=1` (`/0` never).
+//! - `ENGINE_EDGE_TRAFFIC_LISTEN`: where Caddy's access log is received over UDP for the traffic
+//!   figures of each workload (default `127.0.0.1:9125`, loopback only; `off` turns them off).
 //! - `ENGINE_SLEEP=true`: scale to zero (docs/scale-to-zero.md). Off by default; when off, no
 //!   listener is opened and nothing else changes. `ENGINE_WAKER_LISTEN`: where the waker listens
 //!   (default `127.0.0.1:9124`, loopback only).
@@ -127,6 +129,13 @@ async fn main() {
             Some(waker)
         }
     };
+    let traffic = match edge::traffic::Collector::bind_from_env().await {
+        Ok(traffic) => traffic,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    };
     if on_demand {
         let listener = match tokio::net::TcpListener::bind(&ask_listen).await {
             Ok(listener) => listener,
@@ -140,7 +149,7 @@ async fn main() {
     }
     loop {
         tokio::select! {
-            result = edge::run_with(&config, &hosts, waker.as_ref()) => {
+            result = edge::run_full(&config, &hosts, waker.as_ref(), traffic.as_ref()) => {
                 if let Err(error) = result {
                     eprintln!("edge sync stopped: {error}");
                 }

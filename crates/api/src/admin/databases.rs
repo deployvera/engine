@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
-//! "Yeni veritabanı", "Veritabanı bağla" and a database's connection card. Creating and linking go
+//! "Yeni veritabanı" and "Veritabanı bağla" (a database's own page is `dbtools`). Creating and linking go
 //! through `workloads::create` and `workloads::update`; the engine generates the password and
 //! composes the URL at deploy (`spec.databases`), so no page here ever holds either.
 
@@ -7,7 +7,7 @@ use super::ops::{self, Confirm};
 use super::ops_routes::{audit, finish, gate, typed};
 use super::ops_view::{confirm_input, form};
 use super::pages::{csrf_field, esc};
-use super::ui::{card, dialog, empty, facts};
+use super::ui::{card, dialog, empty};
 use super::{Admin, Signed, not_found, page};
 use crate::access::Scope;
 use crate::error::ApiError;
@@ -16,7 +16,7 @@ use axum::Json;
 use axum::extract::{Extension, Form, Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use contract::model::{Database, DatabaseEngine, Workload, valid_env_key, valid_workload_id};
+use contract::model::{DatabaseEngine, Workload, valid_env_key, valid_workload_id};
 use contract::store;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -74,8 +74,7 @@ fn create_body(form: &CreateForm) -> Result<Value, &'static str> {
 fn create_view(csrf: &str, filled: &CreateForm, wrong: Option<&str>) -> String {
     let mut out = String::from("<h1>Yeni veritabanı</h1>");
     if let Some(why) = wrong {
-        let why = esc(why);
-        let _ = write!(out, "<p class=\"bad\" role=\"alert\">Veritabanı oluşturulmadı: {why}</p>");
+        out.push_str(&super::pages::alert(&format!("Veritabanı oluşturulmadı: {why}")));
     }
     let mut options = String::new();
     for engine in DatabaseEngine::ALL {
@@ -96,7 +95,7 @@ fn create_view(csrf: &str, filled: &CreateForm, wrong: Option<&str>) -> String {
          inputmode=\"numeric\"></label></p>\
          <p><label>İşlemci sınırı (çekirdek, boş olabilir)<br><input name=\"cpus\" value=\"{}\" \
          inputmode=\"decimal\"></label></p>\
-         <p class=\"hint\">Parolayı sunucu üretir ve hiçbir sayfada gösterilmez. Otomatik yedek, \
+         <p class=\"hint\">Parolayı sunucu üretir; yalnız veritabanı sayfasında, istenince gösterilir. Otomatik yedek, \
          oluşturduktan sonra veritabanının Yedekler sekmesinden açılır.</p>\
          <button class=\"primary\">Veritabanı oluştur</button>",
         esc(&filled.id),
@@ -342,34 +341,10 @@ pub fn link_card(csrf: &str, can: bool, app: &Workload, all: &[Workload]) -> Str
     )
 }
 
-/// On a database's page: how an application reaches it. No password, no URL.
-pub fn connection(id: &str, database: &Database, apps: &[String]) -> String {
-    let mono = |text: &str| format!("<span class=\"mono\">{}</span>", esc(text));
-    let (user, name) = database.account();
-    let linked = apps
-        .iter()
-        .map(|app| {
-            format!("<a class=\"mono\" href=\"/workloads/{0}?tab=environment\">{0}</a>", esc(app))
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let rows = [
-        ("Sunucu adı", mono(id)),
-        ("Port", database.port().to_string()),
-        ("Veritabanı adı", mono(name)),
-        ("Kullanıcı", mono(user)),
-        ("Bağlı uygulamalar", if linked.is_empty() { "Yok".to_owned() } else { linked }),
-    ];
-    card(
-        "Bağlantı bilgileri",
-        "Yalnız bağlı uygulamalar erişebilir. Bağlamak için uygulamanın Ortam değişkenleri sekmesini kullan.",
-        &facts(&rows),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use contract::model::Database;
 
     fn filled(engine: &str, memory: &str, cpus: &str) -> CreateForm {
         CreateForm {
@@ -397,7 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn every_offered_version_is_accepted_and_the_card_matches_the_url() {
+    fn every_offered_version_is_accepted_and_matches_the_url() {
         let html = create_view("tok", &CreateForm::default(), None);
         for engine in DatabaseEngine::ALL {
             for version in engine.versions() {
@@ -413,7 +388,6 @@ mod tests {
                 let (user, name) = database.account();
                 let url = database.url("db", "x");
                 assert!(url.contains(&format!("//{user}:x@db:{}/{name}", database.port())));
-                assert!(!connection("db", &database, &[]).contains("://"));
             }
         }
     }

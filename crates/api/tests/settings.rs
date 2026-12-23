@@ -164,6 +164,69 @@ async fn settings_are_admin_only_secrets_stay_hidden_and_events_are_queued() {
     let keys = keys.await.text().await.unwrap();
     assert!(keys.contains("OWN") && !keys.contains("SHARED"), "{keys}");
 
+    {
+        // The palette index holds only what the session may open.
+        let index = ui.get("/palette.json", Some(&cookie)).await.text().await.unwrap();
+        assert!(index.contains(&app) && index.contains("/tokens"), "{index}");
+        let index = ui.get("/palette.json", Some(&weak)).await.text().await.unwrap();
+        assert!(index.contains(&app) && !index.contains("/tokens"), "{index}");
+        assert!(!index.contains("mine") && !index.contains(SHARED_VALUE));
+
+        // Values: admin only, never a locked one; the editor removes only with the id typed.
+        let at = |end: &str| format!("/workloads/{app}/env/{end}");
+        let refused = post(at("reveal"), format!("csrf={weak_csrf}"), weak.clone()).await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let shown = post(at("reveal"), format!("csrf={csrf}"), cookie.clone()).await;
+        assert_eq!(shown.headers()["cache-control"], "no-store");
+        assert!(shown.text().await.unwrap().contains(">mine<"));
+        let body = format!("csrf={csrf}&value=NEW%3Dabc12345");
+        let preview = post(at("preview"), body.clone(), cookie.clone()).await.text().await.unwrap();
+        assert!(preview.contains("NEW") && !preview.contains("abc12345"), "{preview}");
+        assert_eq!(post(at("edit"), body, cookie.clone()).await.status(), StatusCode::SEE_OTHER);
+        let body = format!("csrf={csrf}&shown=NEW&value=");
+        let unsure = post(at("edit"), body.clone(), cookie.clone()).await;
+        assert_eq!(unsure.status(), StatusCode::BAD_REQUEST);
+        let locked = post(at("lock"), format!("csrf={csrf}&key=NEW"), cookie.clone()).await;
+        assert_eq!(locked.status(), StatusCode::SEE_OTHER);
+        let shown = post(at("reveal"), format!("csrf={csrf}"), cookie.clone()).await;
+        let shown = shown.text().await.unwrap();
+        assert!(shown.contains("NEW") && !shown.contains("abc12345"));
+        let sure = post(at("edit"), format!("{body}&confirm={app}"), cookie.clone()).await;
+        assert_eq!(sure.status(), StatusCode::SEE_OTHER);
+        let left = contract::store::own_env(&db, &app).await.unwrap();
+        assert_eq!(left.iter().map(|v| v.key.as_str()).collect::<Vec<_>>(), ["OWN"]);
+
+        // A token made on the page works until it expires.
+        let body = format!("csrf={csrf}&name=ui-{n}&scope=read&days=1");
+        let made = post("/tokens".into(), body, cookie.clone()).await;
+        assert_eq!(made.status(), StatusCode::OK);
+        let made = made.text().await.unwrap();
+        let fresh = made.split("<pre class=\"code\">").nth(1).unwrap().split('<').next().unwrap();
+        let list =
+            |token: String| call(reqwest::Method::GET, "/v1/workloads".into(), token, json!(null));
+        assert_eq!(list(fresh.to_owned()).await.status(), StatusCode::OK);
+        let expire = "UPDATE engine.api_tokens SET expires_at = now() - interval '1 second'
+                  WHERE name = $1";
+        db.execute(expire, &[&format!("ui-{n}")]).await.unwrap();
+        assert_eq!(list(fresh.to_owned()).await.status(), StatusCode::UNAUTHORIZED);
+
+        // The report has names, and no value even where a log printed one.
+        db.execute(
+            "INSERT INTO engine.releases (workload_id, status, log, kind)
+         VALUES ($1, 'cancelled', 'boot with mine-and-more', 'normal')",
+            &[&app],
+        )
+        .await
+        .unwrap();
+        let own = json!({"vars": {"OWN": "mine-and-more"}});
+        call(reqwest::Method::PUT, format!("/v1/workloads/{app}/env"), TOKEN.into(), own).await;
+        let report = ui.get(&format!("/workloads/{app}/report.txt"), Some(&cookie)).await;
+        assert!(report.headers()["content-disposition"].to_str().unwrap().contains("attachment"));
+        let report = report.text().await.unwrap();
+        assert!(report.contains("OWN") && report.contains("boot with ***"), "{report}");
+        assert!(!report.contains("mine-and-more"), "{report}");
+    }
+
     let delete = format!("csrf={csrf}&confirm={set}");
     let used = post(format!("/settings/shared/{set}/delete"), delete.clone(), cookie.clone()).await;
     assert_eq!(used.status(), StatusCode::CONFLICT);
@@ -203,16 +266,67 @@ async fn settings_are_admin_only_secrets_stay_hidden_and_events_are_queued() {
     let row = db.query_one(status, &[&due.id]).await.unwrap();
     assert_eq!(row.get::<_, String>(0), "sent2");
 
+    // It works again: one "düzeldi" for the failure that was delivered, and only one.
+    let failed_sent = db.query_one(status, &[&due.id]).await.unwrap().get::<_, String>(0);
+    assert!(failed_sent.starts_with("sent"));
+    db.execute(
+        "INSERT INTO engine.releases (workload_id, status, finished_at, log)
+         VALUES ($1, 'live', now(), '')",
+        &[&app],
+    )
+    .await
+    .unwrap();
+    api::notify::scan(&state, &config).await.unwrap();
+    api::notify::scan(&state, &config).await.unwrap();
+    let recovered = "SELECT count(*) FROM engine.notifications
+                     WHERE subject = $1 AND event = 'recovered:deploy_failed'";
+    assert_eq!(db.query_one(recovered, &[&app]).await.unwrap().get::<_, i64>(0), 1);
+
     let id =
         contract::notify::list(&db).await.unwrap().iter().find(|c| c.name == channel).unwrap().id;
+
+    // A crash loop is one message until it recovers; a muted workload gets none.
+    let body = format!("csrf={csrf}&ev_unhealthy=on&enabled=on");
+    post(format!("/settings/notifications/{id}/save"), body, cookie.clone()).await;
+    let crash = "INSERT INTO engine.workload_events (workload_id, kind, first_at, last_at, count)
+                 VALUES ($1, 'crash', now(), now(), 5)";
+    db.execute(crash, &[&app]).await.unwrap();
+    api::notify::scan(&state, &config).await.unwrap();
+    let age = "UPDATE engine.notifications SET created_at = now() - interval '2 hours'
+               WHERE subject = $1 AND event = 'unhealthy'";
+    db.execute(age, &[&app]).await.unwrap();
+    db.execute(crash, &[&app]).await.unwrap();
+    api::notify::scan(&state, &config).await.unwrap();
+    let loops = "SELECT string_agg(status, ',' ORDER BY id) FROM engine.notifications
+                 WHERE subject = $1 AND event = 'unhealthy'";
+    let states: String = db.query_one(loops, &[&app]).await.unwrap().get(0);
+    assert_eq!(states, "queued,suppressed");
+    let muted = post(format!("/workloads/{app}/mute"), format!("csrf={csrf}&on=1"), cookie.clone());
+    assert_eq!(muted.await.status(), StatusCode::SEE_OTHER);
+    db.execute(crash, &[&app]).await.unwrap();
+    api::notify::scan(&state, &config).await.unwrap();
+    let states: String = db.query_one(loops, &[&app]).await.unwrap().get(0);
+    assert_eq!(states, "suppressed", "muting drops what waited and queues nothing new");
+
+    // A refused form names the field and repeats no secret; e-mail needs the server's setting.
+    let body = format!("csrf={csrf}&name={channel}-2&kind=webhook&target=http://s3cr3t-hook-token");
+    let refused = post("/settings/notifications".into(), body, cookie.clone()).await;
+    let text = refused.text().await.unwrap();
+    assert!(text.contains("data-field=\"target\"") && !text.contains("s3cr3t-hook"), "{text}");
+    let body = format!("csrf={csrf}&name=mail-{n}&kind=email&target=a@example.com");
+    let refused = post("/settings/notifications".into(), body, cookie.clone()).await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    assert!(refused.text().await.unwrap().contains("ENGINE_SMTP_HOST"));
     let body = format!("csrf={csrf}&ev_disk_low=on");
     let saved = post(format!("/settings/notifications/{id}/save"), body, cookie.clone()).await;
     assert_eq!(saved.status(), StatusCode::SEE_OTHER);
     let channels = contract::notify::list(&db).await.unwrap();
     let changed = channels.iter().find(|c| c.id == id).unwrap();
     assert_eq!((changed.enabled, &changed.events), (false, &vec!["disk_low".to_owned()]));
-    let removed =
-        post(format!("/settings/notifications/{id}/delete"), format!("csrf={csrf}"), cookie).await;
+    let delete = format!("/settings/notifications/{id}/delete");
+    let unsure = post(delete.clone(), format!("csrf={csrf}"), cookie.clone()).await;
+    assert_eq!(unsure.status(), StatusCode::BAD_REQUEST);
+    let removed = post(delete, format!("csrf={csrf}&confirm={channel}"), cookie).await;
     assert_eq!(removed.status(), StatusCode::SEE_OTHER);
     db.execute("DELETE FROM engine.workloads WHERE id = $1", &[&app]).await.unwrap();
 }

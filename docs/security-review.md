@@ -63,7 +63,7 @@ of the engine, which must not rely on that.
 | 9 | medium | `controller/src/runtime.rs` loopback publish | Whether a container can reach other workloads' loopback-published ports through the bridge gateway depends on Docker's `route_localnet` handling; CI tests only container-to-container by IP | Docker 28.3.3 or later and a test from inside a container to the gateway and to `127.0.0.1` | **tested in "test: yayımlanan loopback portları köprü geçidinden erişilemez"**: `containers_start_locked_down_and_cannot_reach_each_other` now requests a neighbour's published port from inside a container through the engine network's gateway address and through the default bridge gateway, and expects failure (measured on Docker 29.7.2, arm64, Docker Desktop VM; **not measured on the server's Docker or on x86_64**). The minimum Docker version for the server is not asserted anywhere: run this test on the server's Docker before cutover |
 | 10 | low | `api/src/releases.rs` | The `deploy` scope may override the image of an image source | Require `write` | **fixed in "fix: joker host, imaj kaynağı, sınır ve kapsam açıkları kapatıldı (güvenlik 1, 2, 3, 5, 10)"**: a deploy that names an image needs `write` as well as `deploy` (403 otherwise); a plain deploy stays on `deploy`. Test: `scoped_tokens_are_enforced_revocable_and_audited` |
 | 11 | low | `builder/src/lib.rs` | A plain sha256 of the secrets is passed as a build argument and lands in image history (brute-forceable for weak secrets) | HMAC with an engine key | **fixed in "fix: yapı gizli değerleri özeti HMAC-SHA256 ile üretilsin (güvenlik 11)"**: the `secrets-hash` build argument is HMAC-SHA256 under an engine key: `ENGINE_BUILD_SECRET_KEY` (16+ characters) or, when unset, 32 random bytes generated once into `<ENGINE_WORK_DIR>/secrets-hmac.key` (mode 0600, created with `create_new`). Chosen over a database row (needs a schema change) for the fewest moving parts; the `hmac` crate was already in `Cargo.lock` through tokio-postgres. Cache behaviour is unchanged (same inputs give the same value, order is irrelevant, a changed value changes the hash); only the value differs, so the first build after the upgrade misses the cache once. Tests: `the_secrets_hash_follows_values_not_order`, `the_secrets_hash_is_keyed_and_is_not_a_plain_sha256`, `the_secret_key_is_generated_once_and_kept_private`. **Open:** the hash still appears in image history (now not checkable without the key); if the key file is lost or the key changes, builds with secrets miss the cache once; rotating the key is manual; the default work directory is under the system temp dir, so set `ENGINE_WORK_DIR` or `ENGINE_BUILD_SECRET_KEY` on the server |
-| 12 | low | `builder/src/lib.rs` | `ssh://` sources run with the controller's `HOME` | https only | **fixed in "feat: gölge derleme için özel depo okuma ve atlanan derleme"**: `validate_git_url` refuses `ssh://` (the API answers 400 for a new workload), `git_fetch` allows only the `https` and `http` transports, so no ssh process runs for a clone. A workload already stored with an `ssh://` URL fails at its next build with the validation message; the `ssh` arms of `guard.rs` (host check) are now unreachable and stay as a second wall. Test: `git_urls_are_restricted_to_network_protocols`; the token path is https only (`a_git_token_is_refused_for_anything_but_https`) |
+| 12 | low | `builder/src/lib.rs` | `ssh://` sources run with the controller's `HOME` | https only | **fixed in "feat: gölge derleme için özel depo okuma ve atlanan derleme"**: `validate_git_url` refuses `ssh://` (the API answers 400 for a new workload), `git_fetch` allows only the `https` and `http` transports, so no ssh process runs for a clone. A workload already stored with an `ssh://` URL fails at its next build with the validation message; the `ssh` arms of `guard.rs` (host check) are now unreachable and stay as a second wall. Test: `git_urls_are_restricted_to_network_protocols`; the token path is https only (`a_git_token_is_refused_for_anything_but_https`). **Changed in contract 28:** ssh is allowed again, without the controller's `HOME`; see [Repository access](#repository-access-and-deploy-on-push) |
 | 13 | low | builder, `api/src/logs.rs` | Unbounded output lines and channels; follow-mode SSE buffers without limit | Line cap, bounded channels | **fixed in "fix: canlı log akışı sınırlı kuyrukla yavaş istemciyi keser (güvenlik 13)"**: builder side was already bounded and was re-checked (a line is cut at 64 KiB, a program may print `ENGINE_BUILD_OUTPUT_MB`; test `a_program_that_prints_too_much_is_stopped_and_long_lines_are_cut`). `api/src/logs.rs` now uses a bounded queue of 256 chunks, each cut at 64 KiB (at most about 16 MiB per request); when following and the queue is full the stream is closed (the client reconnects), a plain read waits. Tests: `a_follower_that_does_not_read_is_cut_off_with_bounded_memory`, `a_plain_read_waits_for_the_reader_instead_of_dropping`, `a_huge_line_is_cut_on_a_character_boundary`. **Open:** no limit on concurrent follow connections per token; the cut-off is silent apart from the stream ending |
 | 14 | low | `scripts/engine-up.sh` | Fixed admin token on loopback with local sources on, in CI and dev use | Random token | **fixed in this slice** |
 
@@ -181,6 +181,121 @@ error line only, because the lines after it can quote rows. A restore writes onl
 created by the same call. The files are not encrypted at rest and their number is limited only by
 `keep` and the free-space floor. "Back up now" without a schedule removes nothing, so it can fill
 the disk down to that floor.
+
+## Traffic rules, domain checks and traffic figures (contract 30)
+
+| Risk | What holds it | Test |
+|---|---|---|
+| Caddy expands `{env.*}` and `{file.*}` in bodies, headers, `Location` and matchers | braces refused in redirect and header fields; encoded in the maintenance message | `contract::edge` tests, `edge::rules` tests |
+| Header injection or a response that sets cookies | names from a small alphabet with a deny list, values printable ASCII | `dangerous_headers_and_values_are_denied` |
+| SSRF through a customer's DNS | the certificate check dials only `ENGINE_EDGE_PROBE`; DNS answers are compared only | `the_probe_goes_to_the_configured_address_only` |
+| Visitor data in traffic figures | Caddy removes addresses, headers and the query before the line leaves it; paths are stored cut to 120 bytes | `upstream_errors_get_a_page_...`, `statuses_are_counted_...` |
+| Forged figures | the UDP listener is loopback only; any local process can still send to it, and figures are all it can change | - |
+
+Open: a path itself can hold a secret (a reset token as a path segment) and then appears in the
+failing-path list for up to 8 days, visible to `read`. Caddy's error log, unchanged by this, still
+records request details of failed requests.
+
+## Database tools in the admin UI (contract 29, 2026-12-23, not reviewed)
+
+- **Reveal** shows a stored database password to an `admin` session. A stolen admin session now
+  reads database passwords; before, it could not.
+- **VPN port:** published on one private address. An address inside a Docker network is refused.
+  Other containers on the host can very likely still connect to a port bound to a private host
+  address (not verified), so the database password protects it, plus the `DOCKER-USER` rule in
+  [prod-install.md](prod-install.md#vpn-access-to-databases) (not run anywhere). Firewall the VPN
+  interface to the operator's devices.
+- **Kept passwords:** a failed rotation keeps the new password, encrypted, on its job until a later
+  rotation succeeds.
+- **Uploaded dumps** are loaded by the database's superuser inside its container: a crafted SQL dump
+  can run whatever that user can there, `COPY ... TO PROGRAM` included. Upload only trusted files.
+  The container has the usual hardening and no other customer's network.
+- **Upload parsing:** the CSRF token is checked on the first part of the body before anything is
+  stored; size and free disk are checked while streaming.
+- **Not run:** the Docker-backed test of rotation, figures and in-place restore
+  (`controller/tests/databases.rs`), and the VPN publication against Docker.
+
+## Repository access and deploy on push
+
+| Threat | Answer | Test |
+|---|---|---|
+| A stored key or token leaks through the database, an answer, a log or the image | Sealed and bound to the workload; refused while there is no encryption key. git gets a token through a credential helper that reads an environment variable of the git process, and a key as a file in a `0700` directory that exists only while git runs. Neither is in an argument, in `.git/config`, or in the build's environment. git's output is masked | `api/tests/git.rs`, `contract/tests/secrets.rs`, `builder` lib tests |
+| A row copied to another workload | It does not open: the workload is part of the sealing | `access_belongs_to_one_workload_and_one_host_and_never_comes_back` |
+| The source address is changed to a server of the attacker, to receive the token | A token is given only to the `host:port` it was stored for | the same test |
+| git asks for the token for another address during a fetch (an LFS server named in the repository) | The credential helper is configured for the token's `https://host:port` only; LFS files are not downloaded | `a_git_token_is_given_to_the_host_of_the_repository_only`, `no_git_command_downloads_lfs_files` |
+| A killed process leaves a deploy key in the temporary directory | `engine-api` and `engine-controller` remove such directories at start: own name, own user, process gone | `key_directories_of_dead_processes_are_removed_and_nothing_else` |
+| A git server answers the branch list with endless names | git runs with 16 MiB of data per process, 512 KiB of output, 20 seconds, one question at a time | `a_question_cannot_use_up_the_memory_of_the_api` |
+| An ssh address smuggles an option (`-oProxyCommand`) or a shell command | Strict characters for user, host, port and path; no part starts with `-`; ssh runs with the engine's own config file and none of the user's or the system's | `an_ssh_address_carries_no_option_and_the_short_form_is_accepted`, `builder` lib tests |
+| ssh is used to reach inner services | The same address check as for https, and ssh connects to the address that was checked | `builder/src/guard.rs`, the same API test |
+| Someone in the middle poses as the git server | The keys of github.com, gitlab.com and bitbucket.org are built in; for other hosts a person confirms the fingerprint, and a build refuses any other key | `builder/tests/ssh.rs` |
+| A forged push | HMAC over the body, or GitLab's token, compared in constant time | `only_a_signed_new_push_to_the_branch_is_built` |
+| Finding out which workloads exist | One answer for unknown, switched off, wrongly signed and a stored secret that does not open; the signature is computed in every case. The database query itself is not constant in time | the same test, `a_secret_that_does_not_open_answers_like_an_unknown_workload` |
+| A captured push sent again | The delivery id and the body hash of a deployed push are refused for good. One that deployed nothing can be sent again and then deploys once. Only the branch's newest commit is ever built, so a repeat cannot bring an old one back. Once a delivery is older than the last 200, a repeat queues one build of the newest commit | the same test |
+| Flooding | Limits on size, time, simultaneous requests, calls and accepted pushes; the listener has no other path. Bodies are kept in memory only for a workload that has deploy on push | `the_hook_listener_serves_nothing_else_and_limits_what_it_reads`, `a_body_takes_memory_only_when_it_can_be_of_use` |
+| Someone uses the limits up so that real pushes are refused | Calls without a signature count nowhere; wrong ones count per address (IPv6: per `/64`); an address that signed rightly in the last day (a forge) has its own places and 6 MiB of memory, and its wrong signatures count per workload, so another customer of the same forge cannot use them up. Needs `ENGINE_TRUSTED_PROXIES` behind another proxy (prod-install.md, step 23) | `a_flood_does_not_shut_a_forge_out`, `wrong_calls_through_a_forge_stop_their_own_workload_only`, `bodies_of_unknown_addresses_leave_a_forge_its_memory`, `unfinished_calls_of_one_address_do_not_hold_up_another` |
+| A signed payload that grows in memory (hundreds of thousands of empty commits) | Reading stops storing at 2048 commits and 2000 files; the file list then counts as incomplete | `a_payload_cannot_grow_in_memory` |
+
+Accepted: root on the host can read the key while git runs. GitLab's header carries the secret itself, so
+anything that ends TLS in front of the engine sees it. Whoever may push to the branch may deploy it:
+that is the purpose. A deploy key made for one workload can be added to several GitLab projects by its
+owner; the engine cannot see that. More than 100 addresses sending wrong signatures at full speed can
+still keep out a forge's address that has not signed rightly in the last day; the forge's "Redeliver"
+or a deploy by hand makes up for it. The same goes for whoever knows a workload's hook address and sends
+wrong signatures to it through the same address of the same forge (30 a minute), or sends them for 300
+different workloads a minute through it.
+
+## Parts, volumes and registry logins (contract 32)
+
+The API still has no Docker socket. It asks the controller through rows of `engine.node_requests`, a
+fixed list of questions. The controller checks each one again.
+
+| Risk | What holds it | Test |
+|---|---|---|
+| A request reaches a container of another workload, of the engine or of the host | the controller looks only among containers labelled `engine.compose=true` with this workload's id | `only_the_workloads_own_parts_are_touched_...` |
+| An action during a deploy fights the deploy | refused while a release is `deploying`; the whole workload's stop still wins | same test |
+| Path tricks in the volume browser | `..`, absolute paths and control characters refused twice; the path reaches the shell as octal digits; the real path must equal the wanted one, so no link is followed | `a_path_cannot_leave_the_volume`, `a_path_reaches_the_shell_as_digits_only`, `a_real_volume_is_listed_...` (Docker) |
+| A link swapped in during the read | the reader is a throwaway container: no network, read-only root, this one volume read-only, `DAC_READ_SEARCH` only. The link leads into that container | - |
+| Stored HTML runs in the admin UI | downloads are `application/octet-stream`, `attachment`, `nosniff`; names are escaped | `parts_disks_files_commands_and_registries` |
+| Reading customers' data unseen | contents need `admin`; each downloaded or opened file is an audit row with its path | same test |
+| Registry password leaks | encrypted at rest or refused; pulls get it through the Docker API, builds and the login test in `DOCKER_AUTH_CONFIG`, so not in an argument or a file of ours; never returned | `contract` secrets tests, same test |
+| A customer's Dockerfile pulls the operator's private images | a login serves `dv-*`, `cf-*` and `shadow-*` only with `for_customers`; without it, and after it is deleted, the registry is asked anonymously even for a local image, except the one that is live | `contract::registries` tests, `a_customer_gets_an_image_of_a_former_login_only_when_it_is_the_live_one` |
+
+Accepted: a login may name `localhost` or a private host, so its test can probe the internal network.
+Only `admin` can store or test one.
+
+Open: directory listings are not audited, only file contents. Layers of a private base image stay in
+the shared build cache. A downloaded file passes through the database, in an unlogged table, in clear
+text, until the API has read it. Audit rows are written after the read; a failed write is logged and
+does not stop it.
+
+**Console, not built.** A saved command covers routine work without a shell. An interactive terminal
+into a container needs all of this before it ships: off unless `ENGINE_CONSOLE=true`; `admin` only;
+the same container lookup as above, never `engine-*` or a host container; a ticket for one connection,
+made by a CSRF-checked POST and gone after seconds; an `Origin` check at the WebSocket; the
+container's own user, no added capability; an idle limit, a session limit and a cap on open sessions; the
+process killed when the browser leaves; start and end audited, not what is typed. The API has no
+Docker socket, so the bytes must go through the controller. `node_requests` is made for one question
+and one answer, not for a stream.
+
+## Kolay kullanım in the admin UI (contract 33, not reviewed)
+
+- **Values readable again.** An `admin` session can now open a workload's own variable values
+  (CSRF, audited, `no-store`). Before, a stolen admin session could only replace them. Locked names
+  are never rendered. A lock is a UI rule: whoever may deploy can still print the value from the
+  application, and the engine can read it.
+- **Preview** compares values only for `admin`; for others a written name always counts as changed,
+  so it cannot be used to test guesses.
+- **Tokens from a session.** An `admin` session can create a token, which outlives the session.
+  Both acts are audit rows.
+- **E-mail.** The SMTP server and password come from the environment, not from a page. The
+  recipient is one checked address, so no header or command can be injected.
+- **Report** is made to be pasted elsewhere: values the workload is given are blanked and the log
+  masker runs, but a secret printed by an application that is not one of its variables and matches
+  no pattern stays. Values shorter than 4 characters are not blanked.
+- **Palette index** lists names, hosts and customer e-mails to any signed-in session, as `/search`
+  does.
+- **Script.** `kolay.js` is same-origin under the unchanged CSP; it inserts server text with
+  `textContent` or by importing nodes of a parsed same-origin answer.
 
 ## How the review closes
 

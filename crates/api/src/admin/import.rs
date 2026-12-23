@@ -29,7 +29,7 @@ pub const PLATFORM_PROJECT: &str = "DeployVera";
 pub const MAX_PER_IMPORT: usize = 100;
 
 pub fn workload_id(uuid: &str) -> String {
-    format!("cf-{uuid}")
+    format!("{}{uuid}", contract::model::IMPORT_PREFIX)
 }
 
 /// What the import would write for one application.
@@ -353,9 +353,14 @@ pub fn propose(item: &Item, raw: &Raw, allow_local: bool) -> Result<Proposal, Un
     } else {
         repo.to_owned()
     };
-    builder::validate_git_url(&url, allow_local).map_err(|_| {
-        no("git_url", "depo https:// adresi değil (ssh yayın anahtarları desteklenmiyor)")
-    })?;
+    // Coolify never shows its deploy keys, so a copied ssh address could not be cloned.
+    if url.starts_with("ssh://") || builder::validate_git_url(&url, allow_local).is_err() {
+        return Err(no(
+            "git_url",
+            "depo ssh ile bağlı; Coolify'daki anahtar kopyalanamaz. Kaynağı elle oluşturup Git \
+             sekmesinden yeni bir anahtar ekleyin",
+        ));
+    }
     let branch = item.get("git_branch").map_or("", |v| v.trim());
     let git_ref = (!branch.is_empty()).then(|| branch.to_owned());
     if let Some(git_ref) = &git_ref {

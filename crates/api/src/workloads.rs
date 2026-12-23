@@ -115,6 +115,13 @@ pub(crate) async fn check_links(
     Ok(())
 }
 
+/// A database password: 48 hex digits.
+pub(crate) fn new_password() -> Result<String, ApiError> {
+    let mut bytes = [0u8; 24];
+    getrandom::fill(&mut bytes).map_err(ApiError::internal)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 /// The variables a new database starts with. The password is never echoed, also not in an error.
 fn database_env(spec: &Spec, password: Option<String>) -> Result<Vec<(String, String)>, ApiError> {
     let Some(database) = &spec.database else {
@@ -136,11 +143,7 @@ fn database_env(spec: &Spec, password: Option<String>) -> Result<Vec<(String, St
                 "password must be 16 to 128 letters, digits, '-', '_', '.' or '~'",
             ));
         }
-        None => {
-            let mut bytes = [0u8; 24];
-            getrandom::fill(&mut bytes).map_err(ApiError::internal)?;
-            bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-        }
+        None => new_password()?,
     };
     let mut env = vec![(database.password_key().to_owned(), password)];
     env.extend(database.settings().iter().map(|(key, value)| ((*key).into(), (*value).into())));
@@ -177,6 +180,13 @@ fn check_noindex_hosts(spec: &Spec, hosts: &[String]) -> Result<(), ApiError> {
             "edge.noindex_hosts: {host:?} is not one of the workload's hosts"
         ))),
         None => Ok(()),
+    }
+}
+
+/// `git@host:owner/repo.git` is stored as the `ssh://` address it stands for.
+fn normalize_source(source: &mut Option<Source>) {
+    if let Some(Source::Git { url, .. }) = source {
+        *url = builder::normalize_git_url(url);
     }
 }
 
@@ -261,6 +271,18 @@ fn check_target(spec: &Spec, source: Option<&Source>) -> Result<(), ApiError> {
 }
 
 /// Hosts of a Compose workload's routes.
+/// `Spec::validate` finds loops between paths; only here are the workload's own names known, so
+/// that `https://<own host>/x` is seen to lead back too.
+fn check_redirects(spec: &Spec, hosts: &[String]) -> Result<(), ApiError> {
+    let own: Vec<String> = hosts.iter().cloned().chain(compose_hosts(spec)).collect();
+    match contract::edge::redirect_loop(&spec.edge.redirects, &own) {
+        Some(from) => {
+            Err(ApiError::bad_request(format!("edge.redirects: {from:?} redirects back to itself")))
+        }
+        None => Ok(()),
+    }
+}
+
 fn compose_hosts(spec: &Spec) -> Vec<String> {
     spec.compose.as_ref().map(|compose| compose.hosts()).unwrap_or_default()
 }
@@ -469,8 +491,12 @@ pub async fn create(
             "id must be 1-40 characters: lowercase letters, digits and hyphens, not starting or ending with a hyphen",
         ));
     }
+    if body.spec.vpn_port.is_some() {
+        return Err(ApiError::bad_request("vpn_port is set in the admin UI: leave it out"));
+    }
     check_port(body.port)?;
     check_replicas(Some(body.replicas))?;
+    normalize_source(&mut body.source);
     body.spec.apply_database();
     body.spec.validate().map_err(ApiError::bad_request)?;
     if let Some(source) = &body.source {
@@ -483,6 +509,7 @@ pub async fn create(
     let env = database_env(&body.spec, body.password)?;
     check_compose(&mut body.spec, body.source.as_ref(), &hosts, body.port)?;
     check_noindex_hosts(&body.spec, &hosts)?;
+    check_redirects(&body.spec, &hosts)?;
     check_www_redirect(&body.spec, &hosts)?;
     check_target(&body.spec, body.source.as_ref())?;
 
@@ -543,6 +570,7 @@ pub async fn update(
     }
     check_port(body.port)?;
     check_replicas(body.replicas)?;
+    normalize_source(&mut body.source);
     if let Some(spec) = &mut body.spec {
         spec.apply_database();
         spec.validate().map_err(ApiError::bad_request)?;
@@ -562,6 +590,11 @@ pub async fn update(
         let current = load(&client, &id).await?;
         check_text_scope(&actor, [body.spec.as_ref(), Some(&current.spec)])?;
         let mut spec = body.spec.clone().unwrap_or_else(|| current.spec.clone());
+        // Only the admin UI changes it; a client may send back what it read, or nothing.
+        if spec.vpn_port.is_some_and(|port| current.spec.vpn_port != Some(port)) {
+            return Err(ApiError::conflict("vpn_port is set in the admin UI: leave it out"));
+        }
+        spec.vpn_port = current.spec.vpn_port;
         if spec.database != current.spec.database {
             return Err(ApiError::conflict(
                 "database cannot be added, removed or changed: create a new database and restore",
@@ -580,6 +613,7 @@ pub async fn update(
         check_commands(&spec, source)?;
         check_compose(&mut spec, source, hosts_now, port)?;
         check_noindex_hosts(&spec, hosts_now)?;
+        check_redirects(&spec, hosts_now)?;
         if spec.www_redirect != current.spec.www_redirect {
             check_www_redirect(&spec, hosts_now)?;
         }

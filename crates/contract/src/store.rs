@@ -77,6 +77,7 @@ fn to_workload(row: &Row) -> Result<Workload, Error> {
         generation: row.get("generation"),
         observed_generation: row.get("observed_generation"),
         current_release: row.get("current_release"),
+        last_deploy_failed: false,
     })
 }
 
@@ -130,12 +131,36 @@ pub struct WorkloadPatch {
 
 pub async fn list_workloads(client: &Client) -> Result<Vec<Workload>, Error> {
     let sql = format!("SELECT {WORKLOAD_COLUMNS} FROM engine.workloads ORDER BY id");
-    client.query(&sql, &[]).await?.iter().map(to_workload).collect()
+    let mut list: Vec<Workload> =
+        client.query(&sql, &[]).await?.iter().map(to_workload).collect::<Result<_, _>>()?;
+    let failed = failed_last(client, None).await?;
+    list.iter_mut().for_each(|w| w.last_deploy_failed = failed.contains(&w.id));
+    Ok(list)
+}
+
+/// The workloads (or the one asked about) whose newest release that was not cancelled failed.
+async fn failed_last(client: &Client, id: Option<&str>) -> Result<HashSet<String>, Error> {
+    let rows = client
+        .query(
+            "SELECT workload_id FROM (
+                 SELECT DISTINCT ON (workload_id) workload_id, status FROM engine.releases
+                 WHERE kind = 'normal' AND status <> 'cancelled'
+                   AND ($1::text IS NULL OR workload_id = $1)
+                 ORDER BY workload_id, id DESC
+             ) newest WHERE status = 'failed'",
+            &[&id],
+        )
+        .await?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
 }
 
 pub async fn get_workload(client: &Client, id: &str) -> Result<Option<Workload>, Error> {
     let sql = format!("SELECT {WORKLOAD_COLUMNS} FROM engine.workloads WHERE id = $1");
-    client.query_opt(&sql, &[&id]).await?.as_ref().map(to_workload).transpose()
+    let mut found = client.query_opt(&sql, &[&id]).await?.as_ref().map(to_workload).transpose()?;
+    if let Some(workload) = &mut found {
+        workload.last_deploy_failed = !failed_last(client, Some(id)).await?.is_empty();
+    }
+    Ok(found)
 }
 
 pub async fn create_workload(client: &Client, new: &NewWorkload) -> Result<Workload, Error> {
@@ -228,7 +253,7 @@ pub async fn enqueue_build(
     workload_id: &str,
     git_ref: Option<&str>,
 ) -> Result<Release, Error> {
-    enqueue_build_with_token(client, workload_id, git_ref, None, None).await
+    enqueue_build_with_token(client, workload_id, git_ref, None, None, false).await
 }
 
 /// [`enqueue_build`] for a private repository: `git_token` is kept for an hour in
@@ -242,13 +267,16 @@ pub async fn enqueue_build_with_token(
     git_ref: Option<&str>,
     git_token: Option<&str>,
     client_request_id: Option<&str>,
+    no_cache: bool,
 ) -> Result<Release, Error> {
     let sql = format!(
-        "INSERT INTO engine.releases (workload_id, status, source_ref, client_request_id)
-         VALUES ($1, 'queued', $2, $3) RETURNING {RELEASE_COLUMNS}"
+        "INSERT INTO engine.releases (workload_id, status, source_ref, client_request_id, no_cache)
+         VALUES ($1, 'queued', $2, $3, $4) RETURNING {RELEASE_COLUMNS}"
     );
     let Some(token) = git_token else {
-        let row = client.query_one(&sql, &[&workload_id, &git_ref, &client_request_id]).await?;
+        let row = client
+            .query_one(&sql, &[&workload_id, &git_ref, &client_request_id, &no_cache])
+            .await?;
         return Ok(to_release(&row, None));
     };
     let token = secret::seal(workload_id, secret::GIT_TOKEN, token).map_err(Error::Data)?;
@@ -258,12 +286,22 @@ pub async fn enqueue_build_with_token(
     let sql = format!(
         "WITH release AS ({sql}), token AS (
              INSERT INTO engine.release_credentials (release_id, git_token, expires_at)
-             SELECT id, $4, now() + interval '{GIT_TOKEN_TTL}' FROM release
+             SELECT id, $5, now() + interval '{GIT_TOKEN_TTL}' FROM release
          )
          SELECT * FROM release"
     );
-    let row = client.query_one(&sql, &[&workload_id, &git_ref, &client_request_id, &token]).await?;
+    let row = client
+        .query_one(&sql, &[&workload_id, &git_ref, &client_request_id, &no_cache, &token])
+        .await?;
     Ok(to_release(&row, None))
+}
+
+/// Whether the release was asked to build without the cache.
+pub async fn no_cache(client: &Client, release_id: i64) -> Result<bool, Error> {
+    let row = client
+        .query_opt("SELECT no_cache FROM engine.releases WHERE id = $1", &[&release_id])
+        .await?;
+    Ok(row.is_some_and(|row| row.get(0)))
 }
 
 /// Stops a queued or building normal release: it becomes `cancelled`, its token is deleted. The
@@ -529,6 +567,44 @@ pub async fn env_entries(
             Ok((row.get(0), scope))
         })
         .collect()
+}
+
+/// The workload's own variables with their values, for the operator who asks to see them.
+pub async fn own_env(client: &Client, workload_id: &str) -> Result<Vec<EnvVar>, Error> {
+    let rows = client
+        .query(
+            "SELECT key, value, scope FROM engine.workload_env WHERE workload_id = $1 ORDER BY key",
+            &[&workload_id],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| {
+            let key: String = row.get(0);
+            let scope: String = row.get(2);
+            let scope = EnvScope::parse(&scope)
+                .ok_or_else(|| Error::Data(format!("unknown environment scope {scope:?}")))?;
+            let value = secret::open(workload_id, &key, row.get(1)).map_err(Error::Data)?;
+            Ok(EnvVar { key, value, scope })
+        })
+        .collect()
+}
+
+/// Names whose values are never shown again.
+pub async fn env_locks(client: &Client, workload_id: &str) -> Result<Vec<String>, Error> {
+    let sql = "SELECT key FROM engine.env_locks WHERE workload_id = $1 ORDER BY key";
+    Ok(client.query(sql, &[&workload_id]).await?.iter().map(|row| row.get(0)).collect())
+}
+
+/// There is no unlock.
+pub async fn lock_env(client: &Client, workload_id: &str, key: &str) -> Result<(), Error> {
+    client
+        .execute(
+            "INSERT INTO engine.env_locks (workload_id, key) VALUES ($1, $2)
+             ON CONFLICT DO NOTHING",
+            &[&workload_id, &key],
+        )
+        .await?;
+    Ok(())
 }
 
 /// The workload's own variables and those of its shared sets (`crate::shared`): an own name wins

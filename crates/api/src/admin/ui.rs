@@ -47,10 +47,12 @@ pub fn icon(name: &str) -> String {
 /// Key, address, icon, label.
 type Entry = (&'static str, &'static str, &'static str, &'static str);
 
-const NAV: [(&str, &[Entry]); 3] = [
+pub(super) const NAV: [(&str, &[Entry]); 4] = [
     (
-        "Genel",
+        "Her gün",
         &[
+            ("suan", "/suan", "pulse", "Şu an"),
+            ("events", "/events", "bell", "Olaylar"),
             ("projects", "/projects", "projects", "Projeler"),
             ("workloads", "/workloads", "list", "Tüm kaynaklar"),
             ("customers", "/customers", "users", "Müşteriler"),
@@ -58,23 +60,29 @@ const NAV: [(&str, &[Entry]); 3] = [
         ],
     ),
     (
+        "Ayarlar",
+        &[
+            ("notifications", "/settings/notifications", "bell", "Bildirimler"),
+            ("shared", "/settings/shared", "lock", "Ortak değişkenler"),
+            ("registries", "/settings/registries", "box", "İmaj depoları"),
+            ("tokens", "/tokens", "lock", "API anahtarları"),
+        ],
+    ),
+    (
         "Sunucu",
         &[
             ("server", "/server", "server", "Sunucu"),
             ("host", "/host", "box", "Konteynerler"),
-            ("access", "/access", "globe", "Erişim"),
-            ("status", "/status", "pulse", "Motor durumu"),
-            ("audit", "/audit", "check", "Kayıt defteri"),
-            ("tokens", "/tokens", "lock", "API anahtarları"),
-            ("notifications", "/settings/notifications", "bell", "Bildirimler"),
-            ("shared", "/settings/shared", "lock", "Ortak değişkenler"),
+            ("access", "/access", "globe", "Ziyaretçiler"),
+            ("status", "/status", "pulse", "Motor sağlığı"),
+            ("audit", "/audit", "check", "İşlem geçmişi"),
         ],
     ),
     (
-        "Coolify'dan geçiş",
+        "Coolify'dan taşıma",
         &[
             ("coolify", "/coolify", "db", "Coolify kayıtları"),
-            ("verify", "/verify", "check", "Doğrulama"),
+            ("verify", "/verify", "check", "Taşıma kontrolü"),
             ("import", "/import", "import", "İçe aktar"),
         ],
     ),

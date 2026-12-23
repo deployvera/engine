@@ -132,6 +132,7 @@ fn input(command: &str) -> TaskInput {
         command: command.into(),
         timeout_seconds: 5,
         enabled: true,
+        service: None,
     }
 }
 
@@ -161,7 +162,7 @@ async fn ticks_run_once_one_at_a_time_and_leave_a_bounded_history() {
         assert!(tasks::put(&client, "app", &format!("t{n}"), &input("0")).await.unwrap().is_some());
     }
     assert!(tasks::put(&client, "app", "more", &input("0")).await.unwrap().is_none());
-    // Replacing one of the ten is not one more.
+    // Replacing one of them is not one more.
     assert!(tasks::put(&client, "app", "t0", &input("3")).await.unwrap().is_some());
 
     let t0 = task_id(&client, "app", "t0").await;
@@ -266,6 +267,7 @@ async fn a_real_container_runs_the_command_and_a_timeout_kills_its_processes() {
         entrypoint: None,
         shm_bytes: None,
         publish: true,
+        publish_at: None,
         networks: Vec::new(),
         cgroup_parent: None,
     };

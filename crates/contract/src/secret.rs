@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 //! Encryption of the secret values kept in the engine schema: environment variables, the pinned
-//! Compose file (it holds interpolated variables), service files and repository tokens. Only this
+//! Compose file (it holds interpolated variables), service files, registry passwords and repository
+//! tokens. Only this
 //! crate seals and opens them.
 //!
 //! The key is a file named by `ENGINE_SECRET_KEY_FILE` (32 random bytes, hex or base64). Without
@@ -10,7 +11,8 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
-use ring::digest::{SHA256, digest};
+use ring::digest::{SHA256, digest as hash_of};
+use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -25,19 +27,23 @@ const FORBIDDEN_MODE: u32 = 0o027;
 /// Names of the sealed values that are not environment variables (a variable has no dot).
 pub(crate) const COMPOSE_FILE: &str = "releases.compose";
 pub(crate) const GIT_TOKEN: &str = "release_credentials.git_token";
+pub(crate) const PUSH_SECRET: &str = "push_deploy.secret";
 
 pub(crate) struct Key {
     /// Derived from the key and stored with every value, so a value names the key it needs.
     id: String,
     aead: LessSafeKey,
+    mac: hmac::Key,
 }
 
 impl Key {
     fn new(bytes: &[u8; KEY_LEN]) -> Result<Self, String> {
-        let hash = digest(&SHA256, &[b"engine-secret-key-id:", bytes.as_slice()].concat());
+        let hash = hash_of(&SHA256, &[b"engine-secret-key-id:", bytes.as_slice()].concat());
         let id = hash.as_ref()[..4].iter().map(|byte| format!("{byte:02x}")).collect();
         let key = UnboundKey::new(&AES_256_GCM, bytes).map_err(|_| "unusable key".to_owned())?;
-        Ok(Self { id, aead: LessSafeKey::new(key) })
+        let mac =
+            hmac::Key::new(hmac::HMAC_SHA256, &[b"engine-digest:", bytes.as_slice()].concat());
+        Ok(Self { id, aead: LessSafeKey::new(key), mac })
     }
 
     fn read(path: &Path) -> Result<Self, String> {
@@ -85,9 +91,19 @@ fn configured() -> Result<Option<&'static Key>, String> {
     .map_err(Clone::clone)
 }
 
+/// Whether new values are stored encrypted. What would store a new credential refuses without.
+pub fn enabled() -> bool {
+    matches!(configured(), Ok(Some(_)))
+}
+
 /// Fails when `ENGINE_SECRET_KEY_FILE` is set but cannot be used. For the start of a daemon.
 pub fn check() -> Result<(), String> {
     configured().map(|_| ())
+}
+
+/// Whether new values are encrypted. What may never be stored in clear is refused without.
+pub fn has_key() -> bool {
+    matches!(configured(), Ok(Some(_)))
 }
 
 fn aad(workload: &str, name: &str) -> Aad<Vec<u8>> {
@@ -157,9 +173,31 @@ pub(crate) fn open(workload: &str, name: &str, stored: &str) -> Result<String, S
     open_with(configured()?, workload, name, stored)
 }
 
+/// A short fingerprint of a value, only to tell whether it changed: keyed with the secret key
+/// (`k:`), else salted with the workload's uid (`s:`; the value is stored in clear then anyway).
+pub(crate) fn digest(uid: &str, name: &str, value: &str) -> Result<String, String> {
+    Ok(digest_with(configured()?, uid, name, value))
+}
+
+fn digest_with(key: Option<&Key>, uid: &str, name: &str, value: &str) -> String {
+    let text = format!("{uid}\0{name}\0{value}");
+    let (kind, bytes) = match key {
+        Some(key) => ("k", hmac::sign(&key.mac, text.as_bytes()).as_ref().to_vec()),
+        None => ("s", hash_of(&SHA256, text.as_bytes()).as_ref().to_vec()),
+    };
+    let hex: String = bytes[..16].iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{kind}:{hex}")
+}
+
 /// Every place a sealed value is stored: how to read (workload, name, stored text, row address)
 /// and how to write it back, encrypted and in clear text.
-const PLACES: [(&str, &str, &str); 7] = [
+const PLACES: [(&str, &str, &str); 11] = [
+    (
+        "SELECT workload_id, 'database_jobs.secret', secret, ctid::text FROM engine.database_jobs
+         WHERE secret IS NOT NULL",
+        "UPDATE engine.database_jobs SET secret = $1 WHERE ctid = $2::text::tid",
+        "UPDATE engine.database_jobs SET secret = $1 WHERE ctid = $2::text::tid",
+    ),
     (
         "SELECT workload_id, key, value, ctid::text FROM engine.workload_env",
         "UPDATE engine.workload_env SET value = $1 WHERE ctid = $2::text::tid",
@@ -200,6 +238,22 @@ const PLACES: [(&str, &str, &str); 7] = [
         "UPDATE engine.service_files SET content = $1 WHERE ctid = $2::text::tid",
         "UPDATE engine.service_files SET content = $1 WHERE ctid = $2::text::tid",
     ),
+    (
+        "SELECT workload_id, 'git_access.' || kind, secret, ctid::text FROM engine.git_access",
+        "UPDATE engine.git_access SET secret = $1 WHERE ctid = $2::text::tid",
+        "UPDATE engine.git_access SET secret = $1 WHERE ctid = $2::text::tid",
+    ),
+    (
+        "SELECT workload_id, 'push_deploy.secret', secret, ctid::text FROM engine.push_deploy",
+        "UPDATE engine.push_deploy SET secret = $1 WHERE ctid = $2::text::tid",
+        "UPDATE engine.push_deploy SET secret = $1 WHERE ctid = $2::text::tid",
+    ),
+    (
+        "SELECT 'registry:' || host, 'registry.password', password, ctid::text
+         FROM engine.registry_credentials WHERE password IS NOT NULL",
+        "UPDATE engine.registry_credentials SET password = $1 WHERE ctid = $2::text::tid",
+        "UPDATE engine.registry_credentials SET password = $1 WHERE ctid = $2::text::tid",
+    ),
 ];
 
 /// Encrypts every clear value (`encrypt`), or brings every encrypted one back to clear text, in
@@ -213,7 +267,9 @@ pub async fn convert(client: &mut Client, encrypt: bool) -> Result<u64, String> 
     transaction
         .batch_execute(
             "LOCK TABLE engine.workload_env, engine.releases, engine.release_credentials,
-                 engine.env_set_vars, engine.notify_channels, engine.service_files
+                 engine.env_set_vars, engine.notify_channels, engine.service_files,
+                 engine.git_access, engine.push_deploy, engine.registry_credentials,
+                 engine.database_jobs
              IN SHARE ROW EXCLUSIVE MODE",
         )
         .await
@@ -261,6 +317,16 @@ mod tests {
             assert_eq!(open_with(Some(&key), "w", "DB", &stored).unwrap(), value);
             assert_ne!(seal_with(Some(&key), "w", "DB", value).unwrap(), stored);
         }
+    }
+
+    #[test]
+    fn a_digest_tells_change_and_holds_no_value() {
+        let keyed = digest_with(Some(&key(1)), "u", "DB", VALUE);
+        assert_eq!(keyed, digest_with(Some(&key(1)), "u", "DB", VALUE));
+        assert_ne!(keyed, digest_with(Some(&key(2)), "u", "DB", VALUE));
+        assert_ne!(keyed, digest_with(Some(&key(1)), "other", "DB", VALUE));
+        assert!(keyed.starts_with("k:") && digest_with(None, "u", "DB", VALUE).starts_with("s:"));
+        assert!(!keyed.contains("assword") && keyed.len() == 34);
     }
 
     #[test]

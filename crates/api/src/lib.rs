@@ -12,11 +12,16 @@ mod admission;
 mod backups;
 mod error;
 mod files;
+mod git;
+pub mod hooks;
 mod lifecycle;
 mod logs;
+mod node;
 pub mod notify;
+mod registries;
 mod releases;
 mod shadow;
+pub mod smtp;
 mod status;
 mod tasks;
 mod tokens;
@@ -41,6 +46,8 @@ pub struct AppState {
     node: admission::NodeLimits,
     /// Serializes admission check and write (see `admission`).
     admission_lock: Arc<tokio::sync::Mutex<()>>,
+    /// `ENGINE_HOOK_URL`: where forges reach the push hooks. `None`: the hook listener is off.
+    hook_url: Option<Arc<str>>,
 }
 
 /// Tokens shorter than this are refused at startup.
@@ -71,7 +78,21 @@ impl AppState {
             allow_local_sources,
             node: admission::NodeLimits::from_env()?,
             admission_lock: Arc::default(),
+            hook_url: None,
         })
+    }
+
+    /// The public address of the hook listener: `https://host[:port]`, without a path.
+    pub fn with_hook_url(mut self, url: &str) -> Result<Self, String> {
+        let host = url.trim().strip_prefix("https://").map(|rest| rest.trim_end_matches('/'));
+        let plain = |c: char| c.is_ascii_alphanumeric() || ".-:".contains(c);
+        match host {
+            Some(host) if !host.is_empty() && host.chars().all(plain) => {
+                self.hook_url = Some(format!("https://{host}").into());
+                Ok(self)
+            }
+            _ => Err("ENGINE_HOOK_URL must look like https://hooks.example.com".into()),
+        }
     }
 
     /// Replaces the node capacity read from the environment: memory in MiB and CPUs (overcommit
@@ -126,6 +147,15 @@ pub fn router(state: AppState) -> Router {
             get(releases::env_keys).put(releases::env_replace).patch(releases::env_change),
         )
         .route("/v1/workloads/{id}/files", get(files::list).put(files::put).delete(files::remove))
+        .route("/v1/workloads/{id}/files/content", get(files::content))
+        .route("/v1/workloads/{id}/parts", get(node::parts))
+        .route("/v1/workloads/{id}/parts/{service}/{action}", post(node::act))
+        .route("/v1/workloads/{id}/volumes", get(node::volumes))
+        .route("/v1/workloads/{id}/volumes/{volume}/files", get(node::volume_files))
+        .route("/v1/workloads/{id}/volumes/{volume}/file", get(node::volume_file))
+        .route("/v1/registries", get(registries::list))
+        .route("/v1/registries/{host}", put(registries::put).delete(registries::remove))
+        .route("/v1/registries/{host}/test", post(registries::test))
         .route("/v1/workloads/{id}/logs", get(logs::container_logs))
         .route("/v1/workloads/{id}/tasks", get(tasks::list))
         .route("/v1/workloads/{id}/tasks/{name}", put(tasks::put).delete(tasks::remove))
@@ -138,6 +168,14 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/workloads/{id}/backups/{backup}/restore", post(backups::restore))
         .route("/v1/workloads/{id}/databases/{database}/move", post(backups::move_link))
+        .route("/v1/workloads/{id}/git", get(git::show))
+        .route("/v1/workloads/{id}/git/key", put(git::put_key).delete(git::delete_key))
+        .route("/v1/workloads/{id}/git/token", put(git::put_token).delete(git::delete_token))
+        .route("/v1/workloads/{id}/git/scan", post(git::scan_host))
+        .route("/v1/workloads/{id}/git/host-key", put(git::put_host_key))
+        .route("/v1/workloads/{id}/git/test", post(git::test))
+        .route("/v1/workloads/{id}/git/push", put(git::put_push))
+        .route("/v1/workloads/{id}/git/push/rotate", post(git::rotate))
         .route("/v1/tokens", get(tokens::list).post(tokens::create))
         .route("/v1/tokens/{id}", delete(tokens::revoke))
         .route("/v1/audit", get(tokens::audit))

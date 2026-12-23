@@ -23,7 +23,8 @@ console should cover at least these, each backed by an endpoint below:
 | Restart, stop, start | lifecycle endpoints |
 | Live logs, terminal | `GET .../logs` (SSE), `GET .../exec` (WebSocket) |
 | Rolling-update drain seconds, stop grace period, max restart count | `spec.rollout`, `spec.restart` |
-| Scheduled tasks, webhooks, preview deployments, tags | later (contract v3): not needed for the first console |
+| Webhooks, private repositories | `.../git...`, see [Private repositories and deploy on push](#private-repositories-and-deploy-on-push) |
+| Preview deployments, tags | later (contract v3): not needed for the first console |
 | Notifications, teams, cloud-provider tokens, GitHub/GitLab apps | out of scope for the engine; the control panel on top owns them |
 
 Deliberately different from Coolify: the screen shows **observed** state next to the desired
@@ -60,13 +61,13 @@ private network or behind the edge).
 | `GET /v1/info` | API and schema version. |
 | `GET /v1/status` | Read scope. "Is the engine healthy": 200 when every check passes, 503 otherwise, same body either way. Checks: `database`, `schema` (at least the version this build needs), `docker`, `controller` and `edge` (each writes a heartbeat in `engine.heartbeats` on every pass; `docker` is not asked by the API, which runs without Docker access: it is the controller's last report of its own ping, and unknown, so not ok, while the controller's heartbeat is missing or stale; silent for more than 120 s / 180 s counts as down, and a component that never reported is down). `summary` adds workload count and release queue facts under `releases`: `queued`, `running`, `oldest_queued_seconds` and `failed_last_day` count **normal releases only** (shadow builds never make the platform look busy or unhealthy), and `shadow_queued` is the number of queued shadow builds (additive field). It is meant for a monitor or a person; `/healthz` stays the plain liveness answer of the API process. |
 | `GET/POST /v1/workloads`, `GET/PATCH/DELETE /v1/workloads/{id}` | Validation: id, port, hosts (lowercased, a host belongs to exactly one workload or route, otherwise 409), replicas 0 or 1, spec, git URL and ref, image reference. `PATCH` replaces `spec` as a whole. See "Spec fields for git apps" below. |
-| `POST .../deploy` | Optional `{"ref": ...}` and `{"git_token": ...}` (git) or `{"image": ...}` (image sources), and `{"client_request_id": ...}`: a key of 1 to 128 printable ASCII characters (400 otherwise). A repeated deploy of the same workload with the same key answers 202 with the release the first one created and queues, admits and changes nothing (the key is unique per workload; another workload may use it again). Answers 202 with the queued release; when the Docker root has less free space than `ENGINE_MIN_FREE_GB` (default 15 GiB) the release ends `failed` with that reason instead of building; a newer queued release cancels older queued ones. `git_token` is a read token for a private repository (slice 1): https URL only (400 otherwise, and 400 on image sources), 1 to 512 printable characters, kept for an hour in `engine.release_credentials` (the shadow-build mechanism, no schema change), given to git through a credential helper that reads an environment variable (never on a command line or in a file), masked in git's output, **deleted as soon as the clone has finished** (success or failure) and when the release is cancelled, replaced or failed; never on the release row, never returned, logged or audited. The user name that goes with it follows the host of the URL: GitHub and unknown hosts `x-access-token`, GitLab (host contains `gitlab`) `oauth2`, Gitea, Forgejo and Codeberg `token`. ssh URLs stay refused. |
+| `POST .../deploy` | Optional `{"no_cache": true}` (builds only, 400 on image sources): `docker buildx build --no-cache` for this one release, so every step runs again (cache mounts keep their content). Optional `{"ref": ...}` and `{"git_token": ...}` (git) or `{"image": ...}` (image sources), and `{"client_request_id": ...}`: a key of 1 to 128 printable ASCII characters (400 otherwise). A repeated deploy of the same workload with the same key answers 202 with the release the first one created and queues, admits and changes nothing (the key is unique per workload; another workload may use it again). Answers 202 with the queued release; when the Docker root has less free space than `ENGINE_MIN_FREE_GB` (default 15 GiB) the release ends `failed` with that reason instead of building; a newer queued release cancels older queued ones. `git_token` is a read token for a private repository (slice 1): https URL only (400 otherwise, and 400 on image sources), 1 to 512 printable characters, kept for an hour in `engine.release_credentials` (the shadow-build mechanism, no schema change), given to git through a credential helper that reads an environment variable (never on a command line or in a file), masked in git's output, **deleted as soon as the clone has finished** (success or failure) and when the release is cancelled, replaced or failed; never on the release row, never returned, logged or audited. The user name that goes with it follows the host of the URL: GitHub and unknown hosts `x-access-token`, GitLab (host contains `gitlab`) `oauth2`, Gitea, Forgejo and Codeberg `token`. It wins over access stored for the workload (see [below](#private-repositories-and-deploy-on-push)). |
 | `POST .../releases/{release}/cancel` | Deploy scope. Stops a `queued` or `building` normal release: the status becomes `cancelled` (error `cancelled by request`), its token is deleted, and the controller (which polls once a second) kills the build's whole process group, so the build slot is free within seconds. A release waiting for a build slot never starts. Calling it again on a cancelled release answers 200 with the same release (idempotent); 404 for an unknown release or another workload's; 409 for a release that is already `built`, `deploying`, `live`, `superseded` or `failed`, and for shadow builds (they yield to customer builds by themselves). |
 | `POST .../restart`, `.../rollback` | A new release of the live image, or of an earlier release (`{"release": id}`, default the last superseded one). They go through the same health-gated swap as a deploy. A release whose image the cleanup removed from the node to free disk (`image_purged_at` is set) is never the target: the default skips it, and asking for it, or having no other, answers 409 with a message that says to deploy that commit again. |
 | `POST .../stop`, `.../start` | Set desired replicas to 0 or 1; the controller removes or recreates the container and the route. |
 | `POST .../shadow-builds` | Deploy scope. Optional `{"ref": ..., "external": {"status": "finished" \| "failed" \| "cancelled", "seconds": number}, "git_token": "..."}`. `external` is what the platform saw the other builder do (Coolify's `coolify_status` and `coolify_duration_ms` / 1000; the admin Workloads page shows it next to the engine's result). `git_token` is a read token for a private repository: https URL only (400 otherwise), 1 to 512 printable characters, kept for an hour in `engine.release_credentials` (not on the release), given to git through a credential helper that reads an environment variable, masked in git's output, deleted when the release ends, never returned or audited. This endpoint is the "build only" release: a separate action, not a flag on `deploy`, so that no code path can turn a build-only release into a deployment (the database also refuses a shadow release in any deploy state). Queues a **shadow release** of a git workload: the controller builds it through the normal queue and limiter with the workload's build variables only, records `build_stats` (`seconds`, `image_bytes`, `strategy`), removes the image and ends it as `shadowed`. No container is started, no runtime variable is read, no route, replica count or generation changes. 202 with the release; 400 for an image source or invalid input; 409 for a workload without a source; 429 with `Retry-After` when more than `ENGINE_SHADOW_MAX_QUEUED` (default 3) shadow releases are queued or building engine-wide (the count and the insert run under one advisory lock, so the cap is exact even for concurrent callers). A shadow build is also **lower priority than every customer build**, and one at a time engine-wide: when it would start and a normal release is queued or building, or the host's one-minute load is above `ENGINE_SHADOW_MAX_LOAD` (default 70% of the CPUs, 0 turns it off), nothing is built and the release ends as `skipped_busy` (`build_stats.reason` is `customer_build`, `host_load` or `low_disk`, the last when the Docker root has less free space than `ENGINE_MIN_FREE_GB`; no waiting, no retry: the platform may queue it again). A running one is stopped and queued again when a normal release is queued (its log says so) and is then skipped if the customer build is still there. A failed shadow build records `build_stats` `{"seconds", "error_class"}` with the class `clone`, `build`, `timeout`, `output_limit` or `other`. Shadow releases are not in `GET .../releases` (the deploy history); `GET .../releases/{release}` shows one, with `kind`, `external` and `build_stats`. |
 | `GET /v1/shadow/report?since=` | Read scope. `since` is an RFC 3339 timestamp (encode `+` as `%2B`), default 14 days ago. Returns `total` (finished, failed and cancelled shadow builds), `engine` (`finished`, `failed`), `pending`, `skipped_busy` (count), `compared` (engine finished or failed, and the platform reported `finished` or `failed`), `parity` (`count`, `rate`, null when nothing was compared), `median_seconds` (`engine`, `external`) and up to 100 `disagreements` (workload, release, engine and external status, seconds on both sides, the error cut to 300 characters, and `error_class`). Never variable values or logs. |
-| `GET .../releases`, `GET .../releases/{release}` | History; the detail carries the build and deploy log (the deploy part is written when the old container is retired, just after the release turns `live`). A release also shows, read-only and when known: `image_digest` (today the local Docker image id, `sha256:...`; later the registry digest), `image_bytes`, `built_node_id`, `attempts` (how often a build claimed it) and `image_purged_at` (the image was removed from the node). |
+| `GET .../releases`, `GET .../releases/{release}` | History; the detail carries the build and deploy log (the deploy part is written when the old container is retired, just after the release turns `live`). A release also shows, read-only and when known: `image_digest` (today the local Docker image id, `sha256:...`; later the registry digest), `image_bytes`, `built_node_id`, `attempts` (how often a build claimed it) and `image_purged_at` (the image was removed from the node). Workloads read with `GET` carry `last_deploy_failed: true` (left out otherwise) when the newest normal release that was not cancelled failed. |
 | `GET/PUT/PATCH .../env` | `GET` returns names and scopes (`{"keys": [...], "vars": [{"key", "scope"}]}`), never values. `PUT {"vars": {...}}` replaces all variables; `PATCH {"set": {...}, "unset": ["KEY"]}` changes only the named ones and answers like `GET`. A value is a string (a runtime variable) or `{"value": "...", "scope": "runtime" \| "build" \| "both"}`. Runtime variables reach the container at the next deploy or restart; **build variables** at the next build. Values are stored in clear text in Postgres (see [schema.md](schema.md)). |
 | Build variables | A `build` or `both` variable is given to the build as a BuildKit **secret**, never as image environment, never on a command line, and masked as `***` in the build log (values shorter than four characters are not masked). Dockerfile builds see them as environment variables in every `RUN`, as on Coolify: the engine builds a copy of the Dockerfile that has `--mount=type=secret,id=NAME,env=NAME` on each `RUN` (the repository is not changed), and inside `RUN` the variable wins over an `ARG` or `ENV` of the same name. A `RUN` that already mounts that name is left as it is. If the Dockerfile itself declares `ARG NAME`, the value is also passed as a build argument and therefore **lands in image history**, as with Docker and Coolify (not for names that would steer the Docker client, such as `*_PROXY`). The copy needs the Dockerfile frontend 1.10 or newer: with an older or unknown `# syntax=` line, or a file the engine cannot follow, the original is built, the log says the variables were not added, and `RUN --mount=type=secret,id=NAME` (the value is at `/run/secrets/NAME`) still works. Compose builds get no build variables. Railpack builds see them as environment variables in every build step, and `RAILPACK_*` names configure Railpack itself. Names such as `PATH`, `HOME`, `DOCKER_*`, `BUILDKIT_*`, `BUILDX_*`, `ENGINE_*` and `GIT_*` are refused for build variables (they would change how the build tools run). A changed value busts the build cache (of a rewritten Dockerfile through an `ENGINE_SECRETS_HASH` argument, an HMAC with the engine's key). Restart and rollback reuse an image and do not build. |
 | `GET .../tasks`, `PUT/DELETE .../tasks/{name}` | Scheduled tasks. Read scope to list, `write` to change. See [Scheduled tasks](#scheduled-tasks-and-the-post-deploy-command). |
@@ -75,9 +76,12 @@ private network or behind the edge).
 | `POST .../backups/{backup}/restore` | `{"id": "new-id"}`: creates a new database and restores into it (`write`, 202 with `restore` and `workload`; 409 when the id is taken or the backup has no file). See [databases.md](databases.md#restoring). For a volume backup `id` is an existing stopped workload with volumes of the same names (404 unknown, 400 a volume is missing or it is a database, 409 running or a target before; a runtime token only `dv-*`); non-empty volumes fail the restore. See [volume backups](databases.md#volume-backups). |
 | `POST .../databases/{database}/move` | `{"to": "new-id"}` on an application: its link now names a database restored from `{database}` (`write`; 409 when it is not one). |
 | `POST .../tasks/{name}/run`, `GET .../tasks/{name}/runs?limit=` | Run now (`deploy` scope, 202 with the queued run) and the run history, newest first (read). |
+| `GET .../parts`, `POST .../parts/{service}/{start\|stop\|restart}` | The parts of a Compose workload (read) and one part's button (`deploy`). See [Parts](#parts-of-a-compose-workload). |
+| `GET .../volumes`, `.../volumes/{volume}/files?path=`, `.../volumes/{volume}/file?path=` | Size and place of each volume (read); one directory and one file (`admin`). See [Volumes](#volumes). |
+| `GET /v1/registries`, `PUT/DELETE /v1/registries/{host}`, `POST /v1/registries/{host}/test` | Logins for private image registries, `admin` only. See [Private registries](#private-registries). |
 | `GET .../logs?tail=&follow=` | Container output as text, or server-sent events with `follow=true`. 503 "not available" when the API process has no access to Docker (the demo install runs it without the docker group, which is root-equivalent; logs would then have to come through the controller, not built yet). |
 
-| `GET/POST /v1/tokens`, `DELETE /v1/tokens/{id}` | Admin. `POST {"name", "scopes"}` returns the token **once** (`enk_` plus 64 hex characters; only its SHA-256 is stored). `GET` lists names, scopes, creator, last use and revocation, never the token. `DELETE` revokes at once; the row stays so the audit log stays attributable. |
+| `GET/POST /v1/tokens`, `DELETE /v1/tokens/{id}` | Admin. `POST {"name", "scopes", "expires_in_days"?}` (1 to 3650; absent: no expiry; an expired token is answered 401) returns the token **once** (`enk_` plus 64 hex characters; only its SHA-256 is stored). `GET` lists names, scopes, creator, last use and revocation, never the token. `DELETE` revokes at once; the row stays so the audit log stays attributable. |
 | `GET /v1/audit?workload=&limit=` | Admin. Newest first: time, actor, method, path, status, workload. |
 
 **Spec fields for git apps (slice 1).** All optional and additive; `deny_unknown_fields` stays, and
@@ -192,7 +196,9 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
   services of a workload with `spec.compose.text` (400 for any other). `PUT {"service", "path",
   "content"}` adds one or replaces the one at that place and answers with the list; `DELETE
   ?service=<name>&path=<path>` removes one; both need `admin`. `GET` (`read`) lists `service`, `path`
-  and `bytes`. The content is sealed like a variable and never returned or logged. At most 10 files,
+  and `bytes`. `GET .../files/content?service=<name>&path=<path>` (`admin`, `Cache-Control: no-store`)
+  returns one with its `content`; each such read is an audit row. The content is sealed like a
+  variable and never logged. At most 10 files,
   64 KiB each and 256 KiB together, text only. `path` is absolute and follows the rules of
   `spec.volumes` (nothing in `/proc`, `/sys`, `/dev`, `/etc`, `/run`, `/var/run`; no `:`) and has no
   `$`. A file for a service the text does not have, or on top of one of its mounts, fails the release.
@@ -223,6 +229,32 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
   colon, quote or backslash. The hash is part of `spec` and so visible to `read` tokens: it is a
   hash, but treat it as a secret. Other hosts and workloads get none of it, and a route whose edge
   options cannot be read is not served at all (it never falls back to "no password").
+- `spec.edge.maintenance` `{"message"?, "allow"?}` (left out when off): every host answers 503 with
+  `Retry-After: 300` and `Cache-Control: no-store` while the container keeps running. A request
+  whose `Accept` names `text/html` gets a small page with the message (plain text, at most 300
+  characters, escaped), any other the line `Under maintenance.`. `allow`: at most 20 IP addresses
+  or CIDR ranges (not `/0`) that still reach the application, matched against the visitor's address
+  (`client_ip`, so also behind `ENGINE_TRUSTED_PROXIES`). Webhooks and API clients are refused too.
+- `spec.edge.redirects` `[{"from", "to", "status"}]`, at most 50, first match wins: `from` is a path
+  or a prefix ending in `/*` (letters, digits and `-_.~!$&'()+,;=:@/`; matched without regard to
+  case), `to` a path or an `https://` URL used as it is. When `from` and `to` both end in `/*`, the
+  rest of the requested path is carried over, as sent (`/eski/*` to `/yeni/*`: `/eski/a/b` goes to
+  `/yeni/a/b`); leading slashes and backslashes of the rest, encoded or not, are dropped, so it
+  cannot lead to another site. `to` may end in `/*` only then, and without `?` or `#`. The
+  request's query is carried unless `to` has its own. `status` 301, 302, 307 or 308. A set of rules
+  in which one leads back to itself (also through `https://<own host>/...`) is a 400.
+- `spec.edge.headers` `[{"name", "value"}]`, at most 20: set on every response, over the
+  application's own. Names are letters, digits and `-`; refused are `Set-Cookie`, `Server`,
+  `Location`, `Content-Type`, `Content-Length`, `Content-Encoding`, `Date`, `Via`, `Alt-Svc`,
+  `Retry-After`, `WWW-Authenticate`, `X-Robots-Tag`, the hop-by-hop headers and anything starting
+  with `Proxy-`, `Sec-WebSocket-` or `X-Engine-`. Values are 1 to 1024 printable ASCII characters
+  without braces (Caddy would expand `{...}`).
+- These rules and `basic_auth` reach the edge within seconds (a database trigger announces a change
+  of `spec.edge`); no container is restarted. `PATCH` replaces the whole `spec`: a client that
+  writes a spec of its own must carry `spec.edge` over, or it removes them.
+- When the application does not answer (no upstream, refused, timed out: 502, 503, 504 from the
+  edge itself), a browser gets a small page without any detail and other clients one plain line,
+  with `Retry-After: 30`. A 5xx the application sends itself passes through unchanged.
 - `spec.client_ip_mode`: `"header"` (default) or `"transparent"`; anything else is a 400. In header
   mode the container's peer address is the host and the visitor is in `X-Forwarded-For`, which holds
   the visitor's address only: the edge deletes whatever the client sent (Caddy runs with no trusted
@@ -262,6 +294,9 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
   `/run`, `/var/run` or anything below them, and not equal to or nested in another volume's path.
   No host paths, drivers or options. Refused (400) together with `spec.compose`. See
   [Volumes](#volumes).
+- `spec.vpn_port`: a database's port on the VPN address (20000 to 20999), set only in the admin UI
+  ([databases.md](databases.md)). `POST` with it answers 400, `PATCH` with another value 409; leaving
+  it out keeps it.
 - `spec.database`: `{"engine": "...", "version": "..."}` makes the workload a managed database:
   `postgres` `16`, `18`; `mysql` `8.4`, `9.7`; `mariadb` `11.8`, `12.3`; `mongodb` `8.0`; `redis` `7`,
   `7.2`, `8`; `valkey` `9`. `POST` also takes a write-only `password`. The engine sets image, port,
@@ -270,6 +305,74 @@ they live in the existing `source` and `spec` JSON, so there is no schema migrat
   [databases.md](databases.md).
 - `spec.databases`: `[{"id": "<database workload>", "env": "POSTGRES_URL"}]` gives a workload a
   private path to managed databases; `env` (optional) receives the connection URL at deploy.
+
+### Private repositories and deploy on push
+
+A git source is an `https://` URL or an ssh one, `ssh://git@host[:port]/owner/repo.git`. The short form
+`git@host:owner/repo.git` is accepted and stored as the `ssh://` address. An ssh URL has no password and
+no character that a shell or ssh could read as an option. Files in Git LFS are not downloaded: the build
+sees their pointer files.
+
+All calls are under `/v1/workloads/{id}/git`: `read` scope for `GET`, `write` for the rest. They
+answer 409 for a workload without a git source. Whatever stores a secret answers 409 while
+`ENGINE_SECRET_KEY_FILE` is not set.
+
+| Call | Behaviour |
+|---|---|
+| `GET .../git` | `access` (`key` for ssh, `token` for https), `host`, `ready`, `can_store`, `key` (`public_key`, `host_known`, `host_fingerprint`), `token` (`host` only) and `push` (`url`, `enabled`, `paused_at`, `watch_paths`, `last_refused_at`, the last 20 `deliveries`). Never a private key, token or hook secret. |
+| `PUT .../git/key` | Makes a new ed25519 key and answers `{"public_key"}`. An earlier key is replaced. |
+| `PUT .../git/token` | `{"token"}`, 204. https source only. Kept for the host and port of the current address: after a change to another host it is not used. |
+| `DELETE .../git/key`, `.../git/token` | 204, or 404 when there is none. |
+| `POST .../git/scan` | Asks the ssh server for its key: `{"host_key", "fingerprint"}`. Stores nothing. |
+| `PUT .../git/host-key` | `{"host_key"}`: accept this key and no other from the current host. 409 for github.com, gitlab.com and bitbucket.org, whose keys are built in. Without a confirmed key a build over ssh is refused. |
+| `POST .../git/test` | `git ls-remote` with the stored access: `{"default", "branches"}`, at most 500 names. 20 seconds at most; one question to a git server at a time engine-wide, `scan` included (503). git may use 16 MiB per process for it, because it runs inside the memory limit of `engine-api`: a repository with a very long list of branches, tags and pull requests (rust-lang/rust, for example) gets 409 here and still builds. 409 with the reason when the server refuses. |
+| `PUT .../git/push` | `{"enabled"?, "watch_paths"?, "paused"?}`, answers `{"secret", "url"}`. `secret` is filled only by the first `enabled: true`. |
+| `POST .../git/push/rotate` | A new hook secret, `{"secret", "url"}`. The old one stops working at once. |
+
+The one-off `git_token` of a deploy still works and wins over stored access.
+
+**The hook.** `POST /hooks/{workload}` is served only on `ENGINE_HOOK_LISTEN` (a private address, off when
+unset; `ENGINE_HOOK_URL` must be set with it). It accepts `X-Hub-Signature-256` (GitHub, Gitea,
+Forgejo), `X-Gitea-Signature`, `X-Forgejo-Signature`, or GitLab's `X-Gitlab-Token` ("Secret token"; the
+"signing token" GitLab makes itself is not supported). An unknown workload, one that is switched off
+and a wrong signature all get 401 `refused`, and so does a workload whose stored secret does not open
+(the reason is in the log of `engine-api`). Limits:
+
+- 1 MiB body (413) and 5 seconds to send it (408); 6 MiB of bodies in memory at once for unknown
+  addresses and 6 MiB for known ones (429).
+- Two calls of one address in progress; more of them wait up to 5 seconds, then get 429.
+- 30 calls a minute per address without a right signature, 3000 for all addresses together (429). A right
+  signature does not count. An address that signed rightly in the last 24 hours (a forge's) leaves these
+  two limits: it has its own places and memory, and its wrong signatures count per workload, 30 a minute
+  for one and at most 300 different workloads. So neither calls from other addresses nor somebody else's
+  webhook at the same forge use up what a real push needs. The engine forgets these addresses at a
+  restart. A whole IPv6 `/64` counts as one address.
+- 30 accepted pushes a minute per workload (429).
+- A call without any signature header gets its 401 before the body is read and counts nowhere.
+
+"Address" is what the edge reports. Behind another proxy that is the proxy itself until
+`ENGINE_TRUSTED_PROXIES` is set, and then everyone shares one limit
+([prod-install.md](prod-install.md), step 23). A push with a payload above 1 MiB has to be deployed by hand.
+
+The answer is `{"result"}`, 202 for `deployed` and 200 otherwise (400 for `not_json`):
+
+| `result` | Meaning |
+|---|---|
+| `deployed` | A build of the branch's newest commit is queued; an older queued release is replaced as with any deploy. |
+| `duplicate` | A delivery with this id or the same body was deployed before. One that deployed nothing (`paused`, `stopped`, ...) is judged again when the forge sends it again. |
+| `other_branch`, `tag`, `deleted`, `ping`, `other_event` | Not a push to the workload's branch (`source.ref`, or the default branch the payload names). |
+| `skip_marker` | The newest commit's message has `[skip ci]` or `[ci skip]`. |
+| `watch_paths` | No changed file matches `watch_paths`. |
+| `paused`, `stopped`, `no_git` | A rollback holds pushes back; the workload has 0 replicas; it no longer has a git source. |
+
+`watch_paths` holds at most 20 patterns of 100 characters, relative to the repository root. `*` and `?` stay
+inside a name, `**` crosses directories, and a directory covers what is in it. When the payload may not
+name every changed file (new branch, force push, more commits than listed, more than 2000 files) the push
+is deployed. GitLab and Gitea do not mark a force push, so there only the files of the listed commits
+count.
+
+A rollback sets `paused_at`; `{"paused": false}` ends it, and so does switching deploy on push off and on.
+The last 200 deliveries per workload are kept. Deployed pushes are in the audit log as `push-hook`.
 
 ### Scheduled tasks and the post-deploy command
 
@@ -285,7 +388,11 @@ data stays changed.
 
 **Tasks.** `PUT .../tasks/{name}` creates or replaces
 `{"cron": "0 3 * * *", "command": "...", "timeout_seconds": 300, "enabled": true}`. The name
-follows the rule of workload ids; at most 10 tasks per workload; not for Compose workloads. `cron`
+follows the rule of workload ids; at most 20 tasks per workload. A Compose workload's task also needs
+`"service"`, a service of the live release's file (400 otherwise; before the first good deploy only
+the form of the name is checked); other workloads must not send it. Without `cron` (or with an
+empty one) the task is a **saved command**: it runs only through `POST .../run`, and its output and
+history are kept like any run's. `cron`
 has five fields in UTC (minute, hour, day of month, month, day of week with 0 or 7 as Sunday),
 each `*`, a number, a range, a step (`*/15`, `10-40/10`) or a list; no names. When both day
 fields are restricted, either one matching is enough. The smallest interval is one minute.
@@ -305,6 +412,42 @@ the command's processes are killed. A deploy or stop during a run ends it with t
 controller restart ends it `failed` and kills what was left of it. Output is stored as printed:
 a command that prints a secret shows it to every `read` token.
 
+### Parts of a Compose workload
+
+`GET .../parts` (contract 32) lists one entry per container of the newest release: `service`, `image`,
+`release`, `state` (Docker's word, or `absent` for a service of the live release without a container),
+`health`, `started_at`, `finished_at`, `exit_code` and `restarts` (by Docker's restart policy). 400 for
+a workload that is not Compose.
+
+`POST .../parts/{service}/{start|stop|restart}` answers 204 when Docker is done. Stop and restart give
+the container 10 s to end by itself. The other parts keep running, and the routes follow within a pass.
+409 while a release is `deploying`, for start and restart of a stopped workload, or with Docker's
+reason; 404 for a part that has no container. A stopped part starts again at the next deploy, and
+when every part is stopped the controller starts the stack again: use `POST .../stop` for that.
+
+The API has no access to Docker. It writes a row into `engine.node_requests`, the controller answers,
+and the API waits: 6 s for parts, 15 s for volumes, 30 s for an action. 503 says whether
+nothing was done or the outcome is unknown. At most 20 requests wait at once. `GET .../logs?service=`
+goes the same way when the API cannot reach Docker (the last lines only; `follow=true` stays 503).
+
+### Private registries
+
+`PUT /v1/registries/{host}` takes `{"username", "password", "for_customers": false}` and adds or
+replaces the login of one host (`ghcr.io`, `registry.example.com:5000`, `docker.io` for Docker Hub).
+At most 20. The password is stored only encrypted: 409 without `ENGINE_SECRET_KEY_FILE`. It is
+never returned. `POST .../test` signs in with the stored login: 204, or 409 with the registry's answer.
+The host may be `localhost` or a private address, for a registry of your own, so the test tells an
+`admin` token whether something answers there. No other scope can store or test a login.
+
+The controller uses the login for the images of workloads, for the images of a Compose file and for
+`FROM` lines. A change counts from the next deploy. **`for_customers` is off by default**, because
+whoever writes a customer's Dockerfile could use every private image the login opens. Workloads of
+customers are those whose id starts with `dv-` (the platform), `cf-` (copied from Coolify) or
+`shadow-` (trial builds). For them the registry is asked again without a login, even when the image
+is already on the node, unless it is the image their live release runs. That goes on after the login
+is deleted: its host is remembered, the user name and password are not. A login that cannot be
+decrypted is logged and left out.
+
 ### Volumes
 
 Each entry of `spec.volumes` is a Docker named volume, `engine_<workload>_<name>`, labelled
@@ -312,6 +455,13 @@ Each entry of `spec.volumes` is a Docker named volume, `engine_<workload>_<name>
 never changes, is never reused and is not part of any API body. The controller mounts no volume
 whose two labels do not match.
 
+- **Looking at them** (contract 32). `GET .../volumes` returns `name`, `places` (`service: path` in a
+  Compose workload), `bytes` (`null` when `du` needs more than 8 s) and `last_backup`. Volumes of a
+  Compose workload are listed too, as `dv-<id>_<name>` in Docker; they have no backups. With `admin`,
+  `.../volumes/{volume}/files?path=` lists at most 500 entries of one directory (`more` says there
+  were more) and `.../file?path=` returns one file of at most 5 MiB as an attachment, with an audit
+  row; two downloads run at once, a third gets 503. `path` is relative, without `.` or `..`; links are never followed (409), and nothing can be
+  written. One volume is read at a time.
 - **The name is the data.** Changing `path` keeps it. Renaming a volume mounts a new, empty one;
   the old one stays on the node. Because `PATCH` replaces `spec`, a `spec` without `volumes`
   detaches them at the next deploy (nothing is deleted; sending the same name brings it back).
@@ -421,11 +571,12 @@ metrics, domains and volumes as separate resources, move, backups, exec, OpenAPI
 | | `POST /v1/workloads/{id}/promote` | Database replica promotion (used by moves) |
 | Access | `GET/POST/DELETE /v1/tokens` | API tokens with scopes |
 | | `GET /v1/audit` | Who changed what and when |
-| Terminal | `GET /v1/workloads/{id}/exec` (WebSocket) | Shell in an instance; admin scope only, always audited |
+| Terminal | `GET /v1/workloads/{id}/exec` (WebSocket) | Shell in an instance; admin scope only, always audited (not built, see [security-review.md](security-review.md)) |
 | Meta | `GET /v1/info`, `GET /v1/openapi.json` | Versions, capabilities, schema version |
 
-Webhooks for Git pushes are a separate, minimal endpoint (`POST /v1/hooks/{workload}/{secret}`)
-that only creates a release; it has no read access.
+Webhooks for Git pushes are a separate, minimal endpoint on a listener of its own
+([Private repositories and deploy on push](#private-repositories-and-deploy-on-push)); it only creates
+a release and has no read access.
 
 ## Screens (operator console)
 

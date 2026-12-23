@@ -1068,7 +1068,7 @@ async fn the_form_sets_the_rest_of_the_spec_and_comes_back_filled_when_refused()
     let Some(env) = setup("127.0.0.59").await else { return };
     let id = format!("f{:x}", nonce());
     let (name, cookie, csrf) = env.session("fm", json!(["read", "write"])).await;
-    let hash = "$2y$10$abcdefghijklmnopqrstuuabcdefghijklmnopqrstuvwxyz01234";
+    let password = "correct horse battery";
     let mut fields = vec![
         ("id", id.as_str()),
         ("kind", "git"),
@@ -1080,13 +1080,13 @@ async fn the_form_sets_the_rest_of_the_spec_and_comes_back_filled_when_refused()
         ("memory_mb", "8"),
         ("volumes", "data:/var/data"),
         ("auth_user", "ali"),
-        ("auth_hash", hash),
+        ("auth_password", password),
     ];
     let (status, body) =
         seen(env.ui.post("/workloads/new", &cookie, Some(&csrf), &fields).await).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body.contains("limits.memory_mb") && body.contains("data:/var/data</textarea>"));
-    assert!(body.contains("value=\"apps/web\"") && !body.contains(hash));
+    assert!(body.contains("value=\"apps/web\"") && !body.contains(password));
     assert_eq!(env.audit(&name, &format!("/workloads/{id}/create"), 400).await, 1);
     fields[7] = ("memory_mb", "256");
     let made = env.ui.post("/workloads/new", &cookie, Some(&csrf), &fields).await;
@@ -1096,13 +1096,14 @@ async fn the_form_sets_the_rest_of_the_spec_and_comes_back_filled_when_refused()
     assert_eq!(found["spec"]["health"]["path"], "/up");
     assert_eq!(found["spec"]["limits"]["memory_mb"], 256);
     assert_eq!(found["spec"]["volumes"], json!([{"name": "data", "path": "/var/data"}]));
-    assert_eq!(found["spec"]["edge"]["basic_auth"]["password_hash"], hash);
+    let hash = found["spec"]["edge"]["basic_auth"]["password_hash"].as_str().unwrap();
+    assert!(bcrypt::verify(password, hash).unwrap());
 
     let edit = format!("/workloads/{id}/edit");
     let page = env.ui.get(&edit, &cookie).await.text().await.unwrap();
-    assert!(page.contains("value=\"ali\"") && !page.contains(hash));
+    assert!(page.contains("value=\"ali\"") && !page.contains(hash) && !page.contains(password));
     let mut same = fields.clone();
-    same.retain(|(key, _)| !["id", "replicas", "auth_hash"].contains(key));
+    same.retain(|(key, _)| !["id", "replicas", "auth_password"].contains(key));
     let response = env.ui.post(&edit, &cookie, Some(&csrf), &same).await;
     assert_eq!(location(&response), format!("/workloads/{id}?done=unchanged"));
     let mut wrong = same;
@@ -1186,7 +1187,9 @@ async fn a_database_is_created_and_linked_without_a_password_ever_being_shown() 
     assert!(app_page.contains(&format!("/databases/{db}/unlink")));
     assert!(db_page.contains("Bağlantı bilgileri") && db_page.contains(&app));
     for body in &seen_pages {
-        assert!(!body.contains(&password) && !body.contains("postgresql://"));
+        // The database's page writes its URL with the password left out.
+        let masked = body.replace("postgresql://postgres:••••••@", "");
+        assert!(!body.contains(&password) && !masked.contains("postgresql://"));
         assert!(!body.contains(SECRET));
     }
 
@@ -1268,7 +1271,7 @@ async fn a_workload_shows_its_hosts_and_the_commit_of_its_releases() {
     env.make(&id, json!({"hosts": [host]})).await;
     let (_, cookie, _) = env.session("dns", json!(["read"])).await;
     let page = env.ui.get(&format!("/workloads/{id}"), &cookie).await.text().await.unwrap();
-    assert!(page.contains("<h2>Alan adları</h2>") && page.contains("bilinmiyor"));
+    assert!(page.contains("<h2>Alan adları</h2>") && page.contains("DNS kaydı bulunamadı"));
 
     let sha = "0123456789abcdef0123456789abcdef01234567";
     let sql = "INSERT INTO engine.releases (workload_id, status, source_ref, image)
@@ -1282,4 +1285,63 @@ async fn a_workload_shows_its_hosts_and_the_commit_of_its_releases() {
         assert!(page.contains(&format!("title=\"{sha}\">0123456</span>")), "{path}");
     }
     env.call("DELETE", &format!("/v1/workloads/{id}"), None).await;
+}
+
+#[tokio::test]
+async fn a_failed_deploy_is_explained_and_unpublished_changes_are_named_but_never_their_values() {
+    let Some(env) = setup("127.0.0.77").await else { return };
+    let id = format!("pub{:x}", nonce());
+    let source = json!({"kind": "git", "url": "https://example.com/a.git"});
+    env.make(&id, json!({"source": source, "port": 3000, "replicas": 0})).await;
+    let deploy = format!("/v1/workloads/{id}/deploy");
+    let (status, release) = env.call("POST", &deploy, Some(json!({"no_cache": true}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{release}");
+    let first = release["id"].as_i64().unwrap();
+    assert!(contract::store::no_cache(&env.db, first).await.unwrap());
+
+    // What the controller does: note the settings, then the release goes live.
+    let workload = contract::store::get_workload(&env.db, &id).await.unwrap().unwrap();
+    contract::snapshot::record(&env.db, &workload, first, None).await.unwrap();
+    let live = "UPDATE engine.releases SET status = 'live', image = 'engine/p:1' WHERE id = $1";
+    env.db.execute(live, &[&first]).await.unwrap();
+    let current = "UPDATE engine.workloads SET current_release = $2 WHERE id = $1";
+    env.db.execute(current, &[&id, &first]).await.unwrap();
+
+    let (cookie, _) = env.ui.session(TOKEN).await;
+    let page = format!("/workloads/{id}");
+    let (_, html) = seen(env.ui.get(&page, &cookie).await).await;
+    assert!(!html.contains("Yayınlanmamış") && !html.contains("Son yayın başarısız"), "{html}");
+
+    let body = json!({"set": {"API_KEY": "never-shown-value"}});
+    env.call("PATCH", &format!("/v1/workloads/{id}/env"), Some(body)).await;
+    let (_, html) = seen(env.ui.get(&page, &cookie).await).await;
+    assert!(html.contains("Yayınlanmamış değişiklik var") && html.contains(">API_KEY<"), "{html}");
+    assert!(!html.contains("never-shown-value"));
+
+    let (_, release) = env.call("POST", &deploy, None).await;
+    let second = release["id"].as_i64().unwrap();
+    assert!(!contract::store::no_cache(&env.db, second).await.unwrap());
+    let (_, html) = seen(env.ui.get(&page, &cookie).await).await;
+    assert!(html.contains("data-busy") && !html.contains("Yayınlanmamış"), "{html}");
+    let failed = "UPDATE engine.releases SET status = 'failed', error = 'git fetch failed',
+                      log = 'remote: Repository not found.' WHERE id = $1";
+    env.db.execute(failed, &[&second]).await.unwrap();
+    let (_, shown) = env.call("GET", &format!("/v1/workloads/{id}"), None).await;
+    assert_eq!(shown["last_deploy_failed"], true);
+    for path in [page.clone(), format!("{page}/releases/{second}")] {
+        let (_, html) = seen(env.ui.get(&path, &cookie).await).await;
+        assert!(
+            html.contains("Kod indirilemedi") && html.contains("Repository not found"),
+            "{html}"
+        );
+    }
+    let (_, html) = seen(env.ui.get(&page, &cookie).await).await;
+    assert!(html.contains("Son yayın başarısız \u{b7} Site eski sürümle çalışıyor"), "{html}");
+
+    let image = format!("img{:x}", nonce());
+    let source = json!({"kind": "image", "image": "busybox:1"});
+    env.make(&image, json!({"source": source, "replicas": 0})).await;
+    let path = format!("/v1/workloads/{image}/deploy");
+    let (status, _) = env.call("POST", &path, Some(json!({"no_cache": true}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

@@ -88,9 +88,9 @@ pub struct PrivateListener;
 #[derive(Debug, Clone, Copy)]
 pub struct RuntimeOnly;
 
-/// The DeployVera API names its customer workloads `dv-` + 12 hex; a runtime token on the private
-/// listener can reach nothing else.
-pub const RUNTIME_PREFIX: &str = "dv-";
+/// A runtime token on the private listener reaches only [`RUNTIME_PREFIX`] workloads, a shadow
+/// token only [`SHADOW_PREFIX`] ones.
+pub use contract::model::{RUNTIME_PREFIX, SHADOW_PREFIX};
 
 /// Extra check for a runtime token on the private listener, on top of the scope table: every
 /// route naming a workload must name a `dv-*` one (403 otherwise, whether or not it exists), and
@@ -108,9 +108,6 @@ fn runtime_gate(path: &str) -> Result<(), ApiError> {
         _ => Ok(()),
     }
 }
-
-/// Workload ids a shadow token may touch start with this.
-pub const SHADOW_PREFIX: &str = "shadow-";
 
 /// A shadow workload never runs and is never routed: `shadow-` name, zero replicas, no hosts, and
 /// an https git source. A shadow token can reach nothing else.
@@ -149,7 +146,9 @@ const DEPLOY_ACTIONS: [&str; 6] =
 pub fn required_scope(method: &Method, path: &str) -> Scope {
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
     match segments.as_slice() {
-        ["v1", "tokens", ..] | ["v1", "audit"] => Scope::Admin,
+        ["v1", "tokens" | "registries", ..] | ["v1", "audit"] => Scope::Admin,
+        // What a file or a volume holds may be a secret or a customer's data.
+        ["v1", "workloads", _, "files" | "volumes", _, ..] => Scope::Admin,
         ["v1", ..] if method == Method::GET || method == Method::HEAD => Scope::Read,
         ["v1", "workloads", _, action]
             if method == Method::POST && DEPLOY_ACTIONS.contains(action) =>
@@ -157,6 +156,7 @@ pub fn required_scope(method: &Method, path: &str) -> Scope {
             Scope::Deploy
         }
         ["v1", "workloads", _, "releases", _, "cancel"] if method == Method::POST => Scope::Deploy,
+        ["v1", "workloads", _, "parts", _, _] if method == Method::POST => Scope::Deploy,
         ["v1", "workloads", _, "tasks", _, "run"] if method == Method::POST => Scope::Deploy,
         ["v1", "workloads", _, "files", ..] => Scope::Admin,
         ["v1", "workloads", ..] => Scope::Write,
@@ -164,12 +164,14 @@ pub fn required_scope(method: &Method, path: &str) -> Scope {
     }
 }
 
-/// The workload a path is about, for the audit log. Admin UI paths (`/workloads/{id}/...`) count
-/// too, so one query finds what the API and the console did to a workload.
+/// The workload a path is about, for the audit log. Admin UI paths (`/workloads/{id}/...`) and the
+/// push hook (`/hooks/{id}`) count too, so one query finds what the API and the console did to a workload.
 fn workload_of(path: &str) -> Option<&str> {
     let mut segments = path.trim_matches('/').split('/');
     match (segments.next(), segments.next(), segments.next()) {
-        (Some("v1"), Some("workloads"), Some(id)) | (Some("workloads"), Some(id), _) => Some(id),
+        (Some("v1"), Some("workloads"), Some(id))
+        | (Some("workloads"), Some(id), _)
+        | (Some("hooks"), Some(id), None) => Some(id),
         _ => None,
     }
 }
@@ -204,7 +206,8 @@ pub(crate) async fn identify_hash(app: &AppState, hash: &str) -> Result<Option<A
     let found = client
         .query_opt(
             "SELECT id, name, scopes FROM engine.api_tokens
-             WHERE token_hash = $1 AND revoked_at IS NULL",
+             WHERE token_hash = $1 AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at > now())",
             &[&hash],
         )
         .await?;
@@ -321,6 +324,17 @@ mod tests {
         assert_eq!(required_scope(&get, "/v1/workloads/a/files"), Scope::Read);
         assert_eq!(required_scope(&Method::PUT, "/v1/workloads/a/files"), Scope::Admin);
         assert_eq!(required_scope(&Method::DELETE, "/v1/workloads/a/files"), Scope::Admin);
+        assert_eq!(required_scope(&get, "/v1/workloads/a/git"), Scope::Read);
+        assert_eq!(required_scope(&Method::PUT, "/v1/workloads/a/git/token"), Scope::Write);
+        assert_eq!(required_scope(&post, "/v1/workloads/a/git/push/rotate"), Scope::Write);
+        for secret in ["files/content", "volumes/data/files", "volumes/data/file"] {
+            assert_eq!(required_scope(&get, &format!("/v1/workloads/a/{secret}")), Scope::Admin);
+        }
+        assert_eq!(required_scope(&get, "/v1/workloads/a/volumes"), Scope::Read);
+        assert_eq!(required_scope(&get, "/v1/workloads/a/parts"), Scope::Read);
+        assert_eq!(required_scope(&post, "/v1/workloads/a/parts/web/stop"), Scope::Deploy);
+        assert_eq!(required_scope(&get, "/v1/registries"), Scope::Admin);
+        assert_eq!(required_scope(&post, "/v1/registries/ghcr.io/test"), Scope::Admin);
         assert_eq!(required_scope(&get, "/v1/shadow/report"), Scope::Read);
         assert_eq!(required_scope(&post, "/v1/shadow/report"), Scope::Admin);
         assert_eq!(required_scope(&post, "/v1/workloads/a/shadow-builds/1"), Scope::Write);
@@ -392,6 +406,7 @@ mod tests {
         assert_eq!(workload_of("/v1/tokens/4"), None);
         assert_eq!(workload_of("/workloads/app-1/actions/stop"), Some("app-1"));
         assert_eq!(workload_of("/workloads"), None);
+        assert_eq!(workload_of("/hooks/app-1"), Some("app-1"));
     }
 
     #[test]

@@ -43,6 +43,12 @@ struct Fake {
     removed: Mutex<Vec<String>>,
     /// The target volumes of a restore hold something.
     occupied: Mutex<bool>,
+    /// Loading exactly this content fails.
+    refuses: Mutex<String>,
+    /// Network changes and starts, and the commands run between them.
+    events: Mutex<Vec<String>>,
+    password_exit: Mutex<i64>,
+    resume_fails: Mutex<bool>,
 }
 
 fn exec(exit: i64, output: &str) -> Result<Exec, String> {
@@ -55,6 +61,28 @@ impl Runtime for Fake {
     }
     async fn stop(&self, _id: &str, _grace: Duration) -> Result<(), String> {
         Ok(())
+    }
+    async fn cut_off(&self, _id: &str) -> Result<(), String> {
+        self.events.lock().unwrap().push("cut_off".into());
+        Ok(())
+    }
+    async fn join(&self, _id: &str, network: &str, _alias: &str) -> Result<(), String> {
+        self.events.lock().unwrap().push(format!("join {network}"));
+        Ok(())
+    }
+    async fn halt(&self, _id: &str, _grace: Duration) -> Result<(), String> {
+        self.events.lock().unwrap().push("halt".into());
+        Ok(())
+    }
+    async fn resume(&self, instance: &Instance) -> Result<Instance, String> {
+        if *self.resume_fails.lock().unwrap() {
+            return Err("cannot assign requested address".into());
+        }
+        self.events.lock().unwrap().push("start".into());
+        Ok(Instance { running: true, ..instance.clone() })
+    }
+    async fn check(&self, _id: &str, _command: &[&str]) -> bool {
+        true
     }
     async fn list(&self) -> Result<Vec<Instance>, String> {
         Ok(self.instances.lock().unwrap().clone())
@@ -83,6 +111,25 @@ impl Runtime for Fake {
         _timeout: Duration,
     ) -> Result<Exec, String> {
         self.commands.lock().unwrap().push(command.to_owned());
+        if command.contains("DO $$") {
+            self.events.lock().unwrap().push("carry".into());
+            return exec(0, "");
+        }
+        if command.contains("-d template1") && !command.contains("DO $$") {
+            let step = if command.contains("RENAME TO") { "swap" } else { "beside" };
+            self.events.lock().unwrap().push(step.into());
+            return exec(0, "");
+        }
+        if command.contains("DROP DATABASE IF EXISTS app") {
+            self.events.lock().unwrap().push("wipe".into());
+            return exec(0, "");
+        }
+        if command.contains("max_connections") {
+            return exec(
+                0,
+                "version|18.1\nbytes|2048\nconnections|2\nmax|100\ntable|public.a|512\n",
+            );
+        }
         if command.starts_with("find /v") {
             let found = if *self.occupied.lock().unwrap() { "/v/data/x\n" } else { "" };
             return exec(0, found);
@@ -108,6 +155,7 @@ impl Runtime for Fake {
     ) -> Result<Exec, String> {
         self.commands.lock().unwrap().push(command.to_owned());
         if let Some(mut output) = output {
+            self.events.lock().unwrap().push("dump".into());
             let dumps =
                 ["pg_dump -Fc", "mysqldump --", "mariadb-dump --", "mongodump --", "tar -C /v -cf"];
             assert!(dumps.iter().any(|dump| command.contains(dump)), "{command}");
@@ -119,6 +167,10 @@ impl Runtime for Fake {
         let mut text = String::new();
         input.unwrap().read_to_string(&mut text).await.unwrap();
         let unreadable = i64::from(*self.unreadable.lock().unwrap());
+        if command.starts_with("read -r ") {
+            self.loaded.lock().unwrap().push((format!("password:{id}"), text));
+            return exec(*self.password_exit.lock().unwrap(), "ERROR 2013 lost connection");
+        }
         if command.contains("tar -tf -") {
             return exec(unreadable, "tar: Unexpected EOF in archive");
         }
@@ -139,7 +191,22 @@ impl Runtime for Fake {
         if command.contains("/dev/null") || command.contains("--nsExclude \"*\"") {
             return exec(unreadable, "pg_restore: error: bad");
         }
-        let loads = ["pg_restore --exit-on-error", " --binary-mode app", "--stopOnError"];
+        if command.contains("(c|connect)") {
+            let found = text.lines().any(|line| line.starts_with("\\connect"));
+            return exec(i64::from(found), "");
+        }
+        if command.contains("PostgreSQL database dump complete") {
+            return exec(unreadable, "1\n");
+        }
+        if text == *self.refuses.lock().unwrap() {
+            return exec(1, "pg_restore: error: cannot");
+        }
+        let loads = [
+            "psql -X -q -v ON_ERROR_STOP=1",
+            "pg_restore --exit-on-error",
+            " --binary-mode app",
+            "--stopOnError",
+        ];
         assert!(loads.iter().any(|load| command.contains(load)), "{command}");
         self.loaded.lock().unwrap().push((id.to_owned(), text));
         let code = *self.load_exit.lock().unwrap();
@@ -532,14 +599,14 @@ async fn mysql_mariadb_and_mongodb_are_dumped_read_back_and_loaded_with_their_ow
             "8.4",
             "sql.gz",
             &["--single-transaction", "--routines", "--triggers", "--events"][..],
-            "gunzip | MYSQL_PWD=\"$MYSQL_ROOT_PASSWORD\" mysql -uroot",
+            "gzip -cdf | MYSQL_PWD=\"$MYSQL_ROOT_PASSWORD\" mysql -uroot",
         ),
         (
             DatabaseEngine::Mariadb,
             "11.8",
             "sql.gz",
             &["--single-transaction", "--routines", "--triggers", "--events"][..],
-            "gunzip | MYSQL_PWD=\"$MARIADB_ROOT_PASSWORD\" mariadb -uroot",
+            "gzip -cdf | MYSQL_PWD=\"$MARIADB_ROOT_PASSWORD\" mariadb -uroot",
         ),
         (
             DatabaseEngine::Mongodb,
@@ -646,4 +713,350 @@ async fn volumes_are_archived_by_a_reading_helper_and_restored_only_into_a_stopp
     assert!(helper.write);
     assert_eq!(helper.volumes, [("engine_new_data".to_owned(), "data".to_owned())]);
     assert_eq!(bench.fake.loaded.lock().unwrap().last().unwrap().1, DUMP);
+}
+
+/// Runs the in-place restore of `backup` and returns its row.
+async fn restore_in_place(bench: &Bench, database: &Workload, backup: i64) -> backups::Restore {
+    let asked = backups::request_restore_in_place(&bench.client, backup, database).await;
+    let asked = asked.unwrap().unwrap();
+    bench.fake.events.lock().unwrap().clear();
+    bench.fake.loaded.lock().unwrap().clear();
+    assert_eq!(bench.work().await, 1);
+    let all = backups::restores(&bench.client, &database.id).await.unwrap();
+    all.into_iter().find(|restore| restore.id == asked.id).unwrap()
+}
+
+async fn safety_of(bench: &Bench, restore: i64) -> i64 {
+    let sql = "SELECT safety_backup FROM engine.database_restores WHERE id = $1";
+    bench.client.query_one(sql, &[&restore]).await.unwrap().get(0)
+}
+
+#[tokio::test]
+async fn an_in_place_restore_of_postgres_loads_beside_the_live_database_and_is_cut_off() {
+    let Some(bench) = bench("inplace").await else { return };
+    let db = bench.database("db", true).await;
+    let good = bench.back_up("db").await;
+    bench.fake.tables.lock().unwrap().insert("container-db".into(), 3);
+    let events = || bench.fake.events.lock().unwrap().clone();
+
+    let done = restore_in_place(&bench, &db, good.id).await;
+    assert_eq!((done.status.as_str(), done.error), ("succeeded", None));
+    // Off the networks before the safety backup, back on them after the swap.
+    assert_eq!(
+        events(),
+        ["cut_off", "dump", "beside", "carry", "swap", "beside", "halt", "join engine", "start"]
+    );
+    let safety = safety_of(&bench, done.id).await;
+    assert_eq!(bench.backup("db", safety).await.trigger, "safety");
+
+    // A load that fails never touches the live database.
+    *bench.fake.refuses.lock().unwrap() = DUMP.into();
+    let failed = restore_in_place(&bench, &db, good.id).await;
+    let error = failed.error.unwrap();
+    let kept = safety_of(&bench, failed.id).await;
+    assert!(error.contains("was not touched") && error.contains(&kept.to_string()), "{error}");
+    assert!(!events().contains(&"swap".to_owned()), "{:?}", events());
+    assert!(events().ends_with(&["join engine".to_owned(), "start".to_owned()]));
+    bench.fake.refuses.lock().unwrap().clear();
+
+    // A safety backup that fails: nothing is prepared, and the database is put back.
+    *bench.fake.dump_exit.lock().unwrap() = 1;
+    let error = restore_in_place(&bench, &db, good.id).await.error.unwrap();
+    assert!(error.contains("nothing was changed"), "{error}");
+    assert_eq!(events(), ["cut_off", "dump", "halt", "join engine", "start"]);
+    *bench.fake.dump_exit.lock().unwrap() = 0;
+
+    // Retention keeps the safety backups, and one is not deleted without saying so.
+    backups::put_schedule(&bench.client, "db", &every_minute(1)).await.unwrap();
+    bench.back_up("db").await;
+    bench.back_up("db").await;
+    for id in [safety, kept] {
+        assert_eq!(bench.backup("db", id).await.removed_at, None, "{id}");
+        assert!(!backups::mark_removed(&bench.client, "db", id, false).await.unwrap());
+    }
+    assert!(backups::mark_removed(&bench.client, "db", kept, true).await.unwrap());
+}
+
+#[tokio::test]
+async fn an_in_place_restore_of_mysql_puts_the_safety_backup_back_when_loading_fails() {
+    let Some(bench) = bench("inplacemy").await else { return };
+    let mysql = Database { engine: DatabaseEngine::Mysql, version: "8.4".into() };
+    let db = bench.database_of("db", mysql, true).await;
+    let old = "-- old\n-- Dump completed";
+    *bench.fake.dump.lock().unwrap() = format!("{old}engine-dump-complete");
+    let good = bench.back_up("db").await;
+    bench.fake.tables.lock().unwrap().insert("container-db".into(), 3);
+    let newer = "-- newer\n-- Dump completed";
+    *bench.fake.dump.lock().unwrap() = format!("{newer}engine-dump-complete");
+    *bench.fake.refuses.lock().unwrap() = old.into();
+    let failed = restore_in_place(&bench, &db, good.id).await;
+    let error = failed.error.unwrap();
+    assert!(error.contains("put back as before"), "{error}");
+    let loaded = bench.fake.loaded.lock().unwrap().clone();
+    assert_eq!(loaded, [("container-db".to_owned(), newer.to_owned())], "the safety file");
+    let events = bench.fake.events.lock().unwrap().clone();
+    assert_eq!(
+        events,
+        ["cut_off", "dump", "wipe", "cut_off", "wipe", "halt", "join engine", "start"]
+    );
+}
+
+#[tokio::test]
+async fn a_restart_during_an_in_place_restore_reconnects_and_names_the_safety_backup() {
+    let Some(bench) = bench("inplacecrash").await else { return };
+    let db = bench.database("db", true).await;
+    let good = bench.back_up("db").await;
+    let safety = bench.back_up("db").await;
+    let asked = backups::request_restore_in_place(&bench.client, good.id, &db).await;
+    let asked = asked.unwrap().unwrap();
+    bench
+        .client
+        .execute(
+            "UPDATE engine.database_restores SET status = 'running', safety_backup = $1",
+            &[&safety.id],
+        )
+        .await
+        .unwrap();
+    bench.fake.events.lock().unwrap().clear();
+    // The VPN address is missing: the controller still starts, and says so.
+    *bench.fake.resume_fails.lock().unwrap() = true;
+    bench.with_ctx(async |ctx| jobs::recover(ctx).await).await.unwrap();
+    let problems = backups::problems(&bench.client).await.unwrap();
+    assert_eq!((problems[0].workload.as_str(), problems[0].kind), ("db", "detached"));
+    *bench.fake.resume_fails.lock().unwrap() = false;
+    bench.fake.events.lock().unwrap().clear();
+    // Not while somebody works on it.
+    let busy = HashSet::from(["db".to_owned()]);
+    bench.with_ctx(async |ctx| jobs::reattach(ctx, &busy).await).await.unwrap();
+    assert!(bench.fake.events.lock().unwrap().is_empty());
+    bench.with_ctx(async |ctx| jobs::reattach(ctx, &HashSet::new()).await).await.unwrap();
+    // The second database goes first.
+    assert_eq!(*bench.fake.events.lock().unwrap(), ["beside", "halt", "join engine", "start"]);
+    assert!(backups::problems(&bench.client).await.unwrap().is_empty());
+    let all = backups::restores(&bench.client, "db").await.unwrap();
+    let error = all.into_iter().find(|r| r.id == asked.id).unwrap().error.unwrap();
+    assert!(error.ends_with(&format!("also in backup {}", safety.id)), "{error}");
+}
+
+#[tokio::test]
+async fn a_password_of_unknown_fate_is_kept_and_tried_by_the_next_rotation() {
+    let Some(bench) = bench("unknown").await else { return };
+    let mysql = Database { engine: DatabaseEngine::Mysql, version: "8.4".into() };
+    let db = bench.database_of("db", mysql, true).await;
+    let rotate = async |password: &str| {
+        let kind = contract::dbjobs::Kind::Rotate;
+        contract::dbjobs::request(&bench.client, &db, kind, Some(password)).await.unwrap().unwrap();
+        let jobs = contract::dbjobs::claim(&bench.client, &HashSet::new()).await.unwrap();
+        bench
+            .with_ctx(async |ctx| {
+                for job in jobs {
+                    controller::dbjobs::run(ctx, job).await;
+                }
+            })
+            .await;
+        let sql = "SELECT error FROM engine.database_jobs WHERE status = 'failed' ORDER BY id DESC LIMIT 1";
+        let row = bench.client.query_opt(sql, &[]).await.unwrap();
+        let error = row.and_then(|row| row.get::<_, Option<String>>(0));
+        bench.fake.loaded.lock().unwrap().last().unwrap_or_else(|| panic!("{error:?}")).1.clone()
+    };
+    let kept = async || {
+        let sql = "SELECT count(*) FROM engine.database_jobs WHERE secret IS NOT NULL";
+        bench.client.query_one(sql, &[]).await.unwrap().get::<_, i64>(0)
+    };
+    *bench.fake.password_exit.lock().unwrap() = 1;
+    assert_eq!(rotate("first1").await, "first1\n");
+    assert_eq!(rotate("second2").await, "second2 first1\n");
+    assert_eq!(kept().await, 2);
+    *bench.fake.password_exit.lock().unwrap() = 0;
+    assert_eq!(rotate("third3").await, "third3 first1 second2\n");
+    assert_eq!(kept().await, 0, "known to be unused now");
+
+    // Requeued after a crash, and the database is not up yet: the password may be the server's.
+    *bench.fake.password_exit.lock().unwrap() = 0;
+    let kind = contract::dbjobs::Kind::Rotate;
+    contract::dbjobs::request(&bench.client, &db, kind, Some("fourth4")).await.unwrap().unwrap();
+    let jobs = contract::dbjobs::claim(&bench.client, &HashSet::new()).await.unwrap();
+    bench
+        .client
+        .execute("UPDATE engine.workloads SET current_release = NULL WHERE id = 'db'", &[])
+        .await
+        .unwrap();
+    bench
+        .with_ctx(async |ctx| {
+            for job in jobs {
+                controller::dbjobs::run(ctx, job).await;
+            }
+        })
+        .await;
+    assert_eq!(kept().await, 1);
+
+    // A job whose password cannot be opened fails alone.
+    bench
+        .client
+        .execute(
+            "INSERT INTO engine.database_jobs (workload_id, workload_uid, kind, status, secret)
+             VALUES ('db', $1::text::uuid, 'rotate', 'queued', 'engine-sealed:v1:00:AA')",
+            &[&db.uid],
+        )
+        .await
+        .unwrap();
+    contract::dbjobs::request(&bench.client, &db, contract::dbjobs::Kind::Stats, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let jobs = contract::dbjobs::claim(&bench.client, &HashSet::new()).await.unwrap();
+    assert_eq!(jobs.len(), 1, "the question for figures");
+}
+
+#[tokio::test]
+async fn an_uploaded_dump_is_kept_until_deleted_and_never_counts_as_a_backup_of_the_database() {
+    let Some(bench) = bench("upload").await else { return };
+    let db = bench.database("db", true).await;
+    let dir = bench.dir.path().join("databases");
+    let upload = backups::next_id(&bench.client).await.unwrap();
+    let gone = Workload { uid: "00000000-0000-0000-0000-000000000000".into(), ..db.clone() };
+    assert!(!backups::record_upload(&bench.client, upload, &gone, 5, "00").await.unwrap());
+    assert!(backups::record_upload(&bench.client, upload, &db, 5, "00").await.unwrap());
+    let (found, file) = backups::file_of(&bench.client, &dir, "db", upload).await.unwrap().unwrap();
+    assert_eq!(found.trigger, "upload");
+    assert_eq!(file, bench.folder(&db).join(format!("{upload}.dump")));
+    assert!(backups::file_of(&bench.client, &dir, "other", upload).await.unwrap().is_none());
+
+    // The only backup the database made itself is not removed without saying so; the upload is.
+    let own = bench.back_up("db").await;
+    let remove =
+        async |id, anyway| backups::mark_removed(&bench.client, "db", id, anyway).await.unwrap();
+    assert!(!remove(own.id, false).await, "the only good one");
+    assert!(remove(upload, false).await);
+    assert!(!remove(upload, true).await, "already removed");
+    backups::request_restore_in_place(&bench.client, own.id, &db).await.unwrap().unwrap();
+    assert!(!remove(own.id, true).await, "in use by a restore");
+}
+
+#[tokio::test]
+async fn a_new_password_reaches_the_server_on_stdin_and_then_the_variables() {
+    let Some(bench) = bench("rotate").await else { return };
+    let db = bench.database("db", true).await;
+    // Not while the database is being deployed or backed up.
+    contract::dbjobs::request(&bench.client, &db, contract::dbjobs::Kind::Rotate, Some("abc123"))
+        .await
+        .unwrap()
+        .unwrap();
+    let busy = HashSet::from(["db".to_owned()]);
+    assert!(contract::dbjobs::claim(&bench.client, &busy).await.unwrap().is_empty());
+    bench.client.execute("DELETE FROM engine.database_jobs", &[]).await.unwrap();
+    let run = async |kind, password| {
+        contract::dbjobs::request(&bench.client, &db, kind, password).await.unwrap().unwrap();
+        let jobs = contract::dbjobs::claim(&bench.client, &HashSet::new()).await.unwrap();
+        bench
+            .with_ctx(async |ctx| {
+                for job in jobs {
+                    controller::dbjobs::run(ctx, job).await;
+                }
+            })
+            .await;
+    };
+    run(contract::dbjobs::Kind::Rotate, Some("abc123")).await;
+    let loaded = bench.fake.loaded.lock().unwrap().clone();
+    assert_eq!(loaded, [("password:container-db".to_owned(), "abc123\n".to_owned())]);
+    assert!(bench.fake.commands.lock().unwrap().iter().all(|c| !c.contains("abc123")));
+    let env = store::env_pairs(&bench.client, "db").await.unwrap();
+    assert!(env.contains(&("POSTGRES_PASSWORD".into(), "abc123".into())));
+    let state = contract::dbjobs::last_rotation(&bench.client, &db).await.unwrap().unwrap();
+    assert_eq!(state.0, "succeeded");
+    let left = "SELECT count(*) FROM engine.database_jobs WHERE secret IS NOT NULL";
+    assert_eq!(bench.client.query_one(left, &[]).await.unwrap().get::<_, i64>(0), 0);
+
+    run(contract::dbjobs::Kind::Rotate, Some("no'quote")).await;
+    let state = contract::dbjobs::last_rotation(&bench.client, &db).await.unwrap().unwrap();
+    assert_eq!(state.0, "failed");
+}
+
+#[tokio::test]
+async fn vpn_ports_are_stable_and_never_shared() {
+    let Some(bench) = bench("vpn").await else { return };
+    bench.database("one", false).await;
+    bench.database("two", false).await;
+    let open = async |id| contract::dbjobs::open_vpn(&bench.client, id).await.unwrap();
+    assert_eq!(open("one").await, Some(20000));
+    assert_eq!(open("two").await, Some(20001));
+    assert_eq!(open("one").await, Some(20000), "kept");
+    assert!(contract::dbjobs::close_vpn(&bench.client, "one").await.unwrap());
+    assert!(!contract::dbjobs::close_vpn(&bench.client, "one").await.unwrap());
+    assert_eq!(open("one").await, Some(20000), "the lowest free one");
+    assert_eq!(open("missing").await, None);
+
+    // Switched off, but the live container still publishes it: not free, and said to be open.
+    bench.go_live("one").await;
+    let release = store::get_workload(&bench.client, "one").await.unwrap().unwrap().current_release;
+    contract::dbjobs::record_vpn(&bench.client, release.unwrap(), Some(20000)).await.unwrap();
+    contract::dbjobs::close_vpn(&bench.client, "one").await.unwrap();
+    assert_eq!(contract::dbjobs::published_vpn(&bench.client, "one").await.unwrap(), Some(20000));
+    assert_eq!(open("two").await, Some(20001));
+    contract::dbjobs::close_vpn(&bench.client, "two").await.unwrap();
+    assert_eq!(open("two").await, Some(20001), "20000 is still in use");
+    // The next release publishes nothing.
+    bench.go_live("one").await;
+    assert_eq!(contract::dbjobs::published_vpn(&bench.client, "one").await.unwrap(), None);
+    contract::dbjobs::close_vpn(&bench.client, "two").await.unwrap();
+    assert_eq!(open("two").await, Some(20000));
+}
+
+/// What a dump without `-C` leaves out, carried as the server stores it.
+#[tokio::test]
+async fn the_settings_and_grants_of_a_database_are_carried_over() {
+    let Some(bench) = bench("carry").await else { return };
+    let tag = std::process::id();
+    let [live, scratch, role] = ["live", "scratch", "role"].map(|n| format!("cs_{n}_{tag}"));
+    let run = async |sql: String| bench.client.batch_execute(&sql).await.unwrap();
+    for name in [&live, &scratch] {
+        run(format!("CREATE DATABASE {name}")).await;
+    }
+    run(format!("CREATE ROLE {role}")).await;
+    run(format!("ALTER DATABASE {live} SET search_path TO shop, \"$user\"")).await;
+    run(format!("ALTER DATABASE {live} SET application_name TO 'it''s=here'")).await;
+    run(format!("ALTER ROLE {role} IN DATABASE {live} SET work_mem TO '8MB'")).await;
+    run(format!("REVOKE CONNECT ON DATABASE {live} FROM PUBLIC")).await;
+    run(format!("GRANT CONNECT ON DATABASE {live} TO {role} WITH GRANT OPTION")).await;
+    run(jobs::carry_database_settings(&live, &scratch)).await;
+    let of = async |name: &str| {
+        let sql = "SELECT concat(array(SELECT a::text FROM unnest(d.datacl) a ORDER BY 1), (SELECT string_agg(concat(s.setrole, s.setconfig), \
+             ' ' ORDER BY s.setrole) FROM pg_db_role_setting s WHERE s.setdatabase = d.oid)) \
+             FROM pg_database d WHERE d.datname = $1";
+        bench.client.query_one(sql, &[&name]).await.unwrap().get::<_, String>(0)
+    };
+    let carried = of(&scratch).await;
+    assert_eq!(carried, of(&live).await);
+    assert!(carried.contains("work_mem=8MB"), "{carried}");
+    for name in [live, scratch] {
+        run(format!("DROP DATABASE {name}")).await;
+    }
+    run(format!("DROP ROLE {role}")).await;
+}
+
+/// The swap as the server runs it: both renames or neither.
+#[tokio::test]
+async fn swapping_two_databases_is_one_transaction() {
+    let Some(bench) = bench("swap").await else { return };
+    let tag = std::process::id();
+    let [live, scratch, previous] =
+        ["live", "scratch", "previous"].map(|n| format!("sw_{n}_{tag}"));
+    for name in [&live, &scratch] {
+        bench.client.batch_execute(&format!("CREATE DATABASE {name}")).await.unwrap();
+    }
+    let names = async || {
+        let sql = "SELECT datname::text FROM pg_database WHERE datname LIKE $1 ORDER BY 1";
+        let rows = bench.client.query(sql, &[&format!("sw_%_{tag}")]).await.unwrap();
+        rows.iter().map(|row| row.get::<_, String>(0)).collect::<Vec<_>>()
+    };
+    // The second rename fails: the first is taken back.
+    let broken = jobs::swap_databases(&live, "no_such_database", &previous);
+    assert!(bench.client.batch_execute(&broken).await.is_err());
+    assert_eq!(names().await, [live.clone(), scratch.clone()]);
+    let swap = jobs::swap_databases(&live, &scratch, &previous);
+    bench.client.batch_execute(&swap).await.unwrap();
+    assert_eq!(names().await, [live.clone(), previous.clone()]);
+    for name in [live, previous] {
+        bench.client.batch_execute(&format!("DROP DATABASE {name}")).await.unwrap();
+    }
 }

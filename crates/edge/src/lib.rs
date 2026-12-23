@@ -9,6 +9,8 @@
 pub mod ask;
 pub mod caddy;
 pub mod hop;
+mod rules;
+pub mod traffic;
 pub mod trusted;
 pub mod waker;
 
@@ -98,6 +100,7 @@ pub async fn sync_once(
     config: &Config,
     hosts: &Hosts,
     waker: Option<&Waker>,
+    traffic: Option<&traffic::Collector>,
 ) -> Result<usize, String> {
     let mut routes = load_routes(client).await.map_err(|error| error.to_string())?;
     if let Some(waker) = waker {
@@ -124,6 +127,9 @@ pub async fn sync_once(
     if waker.is_some() {
         caddy::enable_host_metrics(&mut document);
     }
+    if let Some(traffic) = traffic {
+        caddy::enable_access_log(&mut document, traffic.addr());
+    }
     for host in &skipped {
         eprintln!("skipping invalid route: {host:?}");
     }
@@ -146,6 +152,17 @@ pub async fn run(config: &Config, hosts: &Hosts) -> Result<(), String> {
 /// [`run`] with scale to zero (the waker's listener is served by the caller). A wake request from
 /// the waker is written to the database as soon as it arrives, without a sync.
 pub async fn run_with(config: &Config, hosts: &Hosts, waker: Option<&Waker>) -> Result<(), String> {
+    run_full(config, hosts, waker, None).await
+}
+
+/// [`run_with`] that also counts traffic (the collector's listener is served by the caller): what
+/// it counted is written on every pass of this loop.
+pub async fn run_full(
+    config: &Config,
+    hosts: &Hosts,
+    waker: Option<&Waker>,
+    traffic: Option<&traffic::Collector>,
+) -> Result<(), String> {
     let (client, mut notified) = contract::listen(&config.database_url).await?;
     contract::check(&client).await?;
     client
@@ -156,7 +173,12 @@ pub async fn run_with(config: &Config, hosts: &Hosts, waker: Option<&Waker>) -> 
     let http = http_client()?;
     // LISTEN is active before the first read, so no change can fall between the two.
     loop {
-        let loaded = sync_once(&client, &http, config, hosts, waker).await?;
+        let loaded = sync_once(&client, &http, config, hosts, waker, traffic).await?;
+        if let Some(traffic) = traffic
+            && let Err(error) = traffic.flush(&client).await
+        {
+            eprintln!("cannot store traffic: {error}");
+        }
         let detail = serde_json::json!({ "routes": loaded });
         if let Err(error) = contract::store::heartbeat(&client, "edge", &detail).await {
             eprintln!("heartbeat failed: {error}");

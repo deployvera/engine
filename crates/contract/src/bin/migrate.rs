@@ -26,8 +26,15 @@ async fn main() {
     let result: Result<String, String> = async {
         let mut client = contract::connect(&url).await?;
         let Some(encrypt) = encrypt else {
-            let version =
-                contract::migrate(&mut client).await.map_err(|error| error.to_string())?;
+            let version = contract::migrate(&mut client).await.map_err(|error| {
+                if error.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE) {
+                    "another transaction holds a lock the migration needs; nothing was changed, \
+                         run engine-migrate again"
+                        .to_owned()
+                } else {
+                    error.to_string()
+                }
+            })?;
             return Ok(format!("engine schema is at version {version}"));
         };
         contract::check(&client).await?;

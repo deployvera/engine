@@ -4,8 +4,10 @@
 
 use crate::AppState;
 use crate::error::ApiError;
+use crate::node;
 use crate::workloads::load;
 use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use axum::http::header::CONTENT_TYPE;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -120,8 +122,18 @@ pub async fn container_logs(
             return Err(ApiError::bad_request("service only applies to Compose workloads"));
         }
     };
-    let container = running_container(&app.docker, &id, service).await?;
-    let tail = query.tail.unwrap_or(DEFAULT_TAIL).min(MAX_TAIL).to_string();
+    let lines = query.tail.unwrap_or(DEFAULT_TAIL).min(MAX_TAIL);
+    let container = match (running_container(&app.docker, &id, service).await, service) {
+        // Without Docker the controller reads the last lines of a part; it does not follow them.
+        (Err(error), Some(service))
+            if error.status() == StatusCode::SERVICE_UNAVAILABLE && !query.follow =>
+        {
+            let text = node::part_log(&app, &id, service, lines).await?;
+            return Ok(([(CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response());
+        }
+        (found, _) => found?,
+    };
+    let tail = lines.to_string();
     let options = LogsOptionsBuilder::new()
         .stdout(true)
         .stderr(true)

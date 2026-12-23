@@ -1,7 +1,7 @@
 # Managed databases
 
 The engine runs Postgres, MySQL, MariaDB, MongoDB, Redis and Valkey as workloads of its own, so that databases can move off
-Coolify. The databases, links from applications, and backup and restore are built. The slices under
+Coolify. The databases, links from applications, backup and restore, and the admin UI tools (contract 29) are built. The slices under
 "Next slices" are the design and are not built; "not verified" marks what nobody has run.
 
 ## The database
@@ -70,7 +70,7 @@ image starts for `initdb` listens on the socket only.
   that whoever makes the program's functionality available to third parties as a service must offer
   the "Service Source Code" (including management, user interface, API, automation, monitoring,
   backup, storage and hosting software) to everyone at no charge under that licence.
-- No port is published on the host. The planner takes a database's running container as its sign
+- No port is published on the host, unless the operator turns on VPN access (below). The planner takes a database's running container as its sign
   of life (an application's is its upstream).
 - Postgres starts through a small wrapper: a volume whose first `initdb` was killed is emptied and
   initialized again. Without it the image sees `PG_VERSION`, skips initialization and serves a
@@ -118,6 +118,42 @@ rows of `workload_env`, in clear text (the exception in [schema.md](schema.md), 
 the first customer database, see [security-review.md](security-review.md)). The platform's offsite
 script reads the Postgres and Redis names; whether it covers the others was not checked. The API and the admin UI return names, never values. Container output
 copied into a release log has the password blanked.
+
+## The database page in the admin UI
+
+Everything below needs the `admin` scope except looking at the connection fields and the figures,
+and every action is audited.
+
+- **Connection:** host (the id), port, database, user and URL, with the password written as
+  `••••••`. "Parolayı ve adresi göster" (`POST /workloads/{id}/database/reveal`) returns them once;
+  the listener sends every page with `Cache-Control: no-store`. The password comes from the stored
+  variable (`POSTGRES_PASSWORD` and its kin). `/v1` still returns no values.
+- **New password** (`POST .../database/rotate`, id typed): needs a running database, no queued or
+  running backup or restore, and `ENGINE_SECRET_KEY_FILE` (without it the new value would be stored
+  in clear, so it is refused). The API queues a job in `engine.database_jobs`; the controller sets
+  the password in the running server, writes the variable, and restarts the database except for
+  Postgres. The new value reaches the container on stdin and is in no process argument. Postgres runs
+  `ALTER ROLE` with `log_statement = 'none'`; MySQL and MariaDB change `root@localhost` and
+  `root@%`; MongoDB calls `changeUserPassword`; Redis and Valkey only need the restart. A job cut by
+  a controller restart runs again. A failed job keeps the new password
+  encrypted, because the server may already have it (an earlier run of the job may have set it), and
+  the next rotation also tries it to log in (MySQL, MariaDB, MongoDB). It is emptied when a rotation
+  succeeds. Linked applications keep the old password until they are
+  restarted, and the page lists them with a "Yeniden başlat" button. A database the platform manages
+  (`dv-*`) gets a warning: the panel keeps its own copy of the password.
+- **Figures** are asked for when the page is loaded and waited for at most 6 s: size, open and
+  allowed connections, version, and for Postgres the ten biggest tables (of the database
+  `postgres`). Nothing polls.
+- **VPN access** (`POST .../database/vpn`, id typed): only when `ENGINE_DATABASE_VPN_ADDRESS` is
+  set for both daemons. It must be a private or `100.64.0.0/10` address; `0.0.0.0`, `::`, loopback,
+  link-local and public addresses stop the controller and the API at start. The database gets the
+  lowest free port from 20000 to 20999 (`spec.vpn_port`, kept while it is on), published on that
+  address only, and its container is recreated, which takes a few seconds. `/v1` clients cannot set
+  `vpn_port`. The page shows what the running container publishes (`engine.vpn_releases`), so after
+  switching off it says "still open" until the new container is live, and the port is not given to
+  another database before that. The controller publishes nothing, and says why in its log, when the
+  node does not have the address at that moment or the address is inside a Docker network. See
+  [prod-install.md](prod-install.md#vpn-access-to-databases) for the firewall rule and reboots.
 
 ## Backups
 
@@ -191,6 +227,56 @@ does not make `healthy` false. A schedule rarer than about once a month is not c
 3. It counts tables, collections or keys. Fewer than in the backup is a failure (keys with an expiry may be
    missing). Row counts are not compared.
 
+In the admin UI a backup can also be downloaded, deleted, or loaded **into the same database**
+(`POST /workloads/{id}/backups/{backup}/inplace`, id typed). Only a backup of this very database,
+same engine and version, can go in.
+
+1. The database is taken off every Docker network. Applications cannot connect, and its ports
+   (the VPN one too) are closed, until the job is over. The engine's commands still run inside it.
+2. A backup of what is there now is made, with trigger `safety`. If that fails nothing is touched.
+3. **Postgres** loads into a second database, `engine_restore`, in the same server, with owners and
+   grants (an uploaded file without them). The database's owner, its `ALTER DATABASE ... SET`
+   values and the grants on the database itself are carried over to it. Only when the load ended and the tables are counted are the
+   two renamed, in one transaction, and the old one is dropped. The live database is not touched
+   before that, so there is nothing to put back. The server needs room for both.
+4. **The others** are emptied (MySQL and MariaDB: `app`; MongoDB: every database but `admin`,
+   `config` and `local`; Redis: replaced by the load) and loaded. If that fails, the safety backup is
+   loaded, and the message names it.
+5. The database is stopped, joined to its networks and started again. Redis and Valkey restart once
+   more in between, on the engine's own network only; their VPN port is open from that moment. A
+   restart of the controller in the middle also reconnects it, drops the second database, and the
+   message names the safety backup. When it cannot be reconnected yet (the VPN address is missing,
+   no free subnet), the controller keeps running and tries again every minute; until it works the
+   restore stays `running` with the reason, and the database is listed with the backup problems
+   (kind `detached`).
+
+A load is stopped when the Docker root falls under `ENGINE_MIN_FREE_GB`. A plain SQL dump with a
+`\connect` line is refused.
+
+Retention never removes a safety backup; delete them by hand. Deleting a backup removes its file and
+keeps the row. A safety backup, and the only good backup the database made itself, need a ticked
+box; a backup a restore is using cannot be deleted.
+
+## Uploading a dump
+
+`POST /workloads/{id}/backups/upload` (admin UI, multipart form): into a new database, or over this
+one (id typed, safety backup as above). One upload at a time, at most
+`ENGINE_DATABASE_UPLOAD_MAX_MB` (default 2048), refused when the backup disk would fall under
+`ENGINE_MIN_FREE_GB`. The file is streamed to `upload-<random>.partial` in the backup directory,
+which is removed however the request ends, and is then kept as a backup with trigger `upload`:
+retention never removes it and it does not count as a backup of the database.
+
+| Database | Accepted |
+|---|---|
+| Postgres | `pg_dump -Fc`; plain SQL, also gzipped, ending with pg_dump's own last line |
+| MySQL, MariaDB | `mysqldump` / `mariadb-dump` SQL, also gzipped |
+| MongoDB | `mongodump --archive`, also with `--gzip` |
+| Redis, Valkey | an `.rdb` file |
+
+The API looks at the first bytes only; the controller reads the whole file with the same checks as a
+backup before anything is loaded. A Postgres dump loads as far as its first error, so a plain dump
+should be made with `--no-owner --no-acl`.
+
 A failed restore says why and leaves the half-filled new database for the operator to delete. The
 source is only ever read. It may be deleted already.
 
@@ -248,11 +334,10 @@ dumped, never copied as files. Compose volumes are not backed up (refused with 4
 
 | # | Slice | Proving tests | Needs from the server |
 |---|---|---|---|
-| 3 | Password rotation: store the value, restart the database, `ALTER ROLE` over the local socket through stdin with statement logging off, redeploy linked apps | Old password refused; a crash between steps recovers | Nothing |
 | 4 | Volume size (XFS project quota; the production Docker disk is XFS with `prjquota`) and an alert at 80% | A full volume does not affect a neighbour | One manual test volume (the `size` driver option is not verified) |
 | 5 | Coolify import, host script, panel changes (Adminer, Redis browser, instant dump) | Rehearsal both ways on a copy | Root script; an explicit go per database |
 
-Slices 3 and 4 come before any customer data. The offsite script (`offsite-backup.sh`, platform) and
+Slice 4 comes before any customer data. The offsite script (`offsite-backup.sh`, platform) and
 the weekly restore drill pick containers by image name, so they should cover engine databases
 unchanged (not verified). That script runs with `set -e`: one database that is not ready fails the
 whole night.
@@ -269,8 +354,9 @@ the same service** before linking them. Compose apps cannot link to a managed da
   database belongs to one customer and has no other tenants.
 - Redis 7, 7.2 and 8, Valkey 9 (production has `valkey:9-alpine`, `redis:7-alpine`, `redis:7.2`
   and `redis:7.2-alpine`; the Debian `redis:7.2` one moves to the alpine image, not rehearsed).
-- No public databases. None in production is public.
-- The panel shows the connection URL from its own encrypted copy; the engine never returns it.
+- No public databases. None in production is public. The VPN port above is for the operator.
+- The panel shows the connection URL from its own encrypted copy; `/v1` never returns it. Only the
+  admin UI shows it, to the `admin` scope.
 - Redis data moves unless the owner says it is only a cache.
 - The plan's disk size is the hard limit of a database (slice 4).
 
@@ -281,8 +367,7 @@ the same service** before linking them. Compose apps cannot link to a managed da
 3. Import the app. Name the database `dv-<coolify uuid>`, the hostname the panel hands out today.
 4. Announce the window, stop the app and every other client.
 5. A root-run host script takes the final dump, registers it and passes the password on stdin.
-6. Restore it into the new database (slice 5 has to bring a Coolify dump in; today only the engine's
-   own backups can be restored); compare row counts, sequences, extensions, key counts.
+6. Restore it into the new database (slice 5 has to bring a Coolify dump in; a dump can be uploaded in the admin UI); compare row counts, sequences, extensions, key counts.
 7. Start the app linked, test one write, switch the domain.
 8. Keep the stopped Coolify copy for 30 days.
 

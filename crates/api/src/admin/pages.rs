@@ -87,12 +87,12 @@ pub fn layout(title: &str, viewer: Option<Viewer>, body: &str) -> String {
     // A page with its own header brings its own heading; text cannot fake one, it is escaped.
     let heading = if body.contains("<h1>") { String::new() } else { format!("<h1>{title}</h1>") };
     format!(
-        "{head}<body><div class=\"shell\"><aside class=\"side\"><a class=\"brand\" href=\"/projects\">\
+        "{head}<body><div class=\"shell\"><aside class=\"side\"><a class=\"brand\" href=\"/suan\">\
          <span class=\"logo\"></span>DeployVera motoru</a>{}</aside><div class=\"col\"><header class=\"top\">\
          <form method=\"get\" action=\"/search\" class=\"gsearch\"><input name=\"q\" type=\"search\" maxlength=\"80\" placeholder=\"Müşteri, alan adı veya uygulama ara\" aria-label=\"Her yerde ara\"></form>\
-         <div id=\"now\" class=\"now\" hidden></div>\
+         <button type=\"button\" id=\"pal-open\" title=\"Ctrl+K veya Cmd+K\" hidden>Ara</button><div id=\"now\" class=\"now\" hidden></div>\
          <span class=\"who\">{}</span><form method=\"post\" action=\"/logout\">{}\
-         <button class=\"quiet\">{} Çıkış</button></form></header><main>{heading}{body}</main></div></div><script src=\"/static/now.js\" defer></script></body></html>",
+         <button class=\"quiet\">{} Çıkış</button></form></header><main>{heading}{body}</main></div></div><script src=\"/static/now.js\" defer></script><script src=\"/static/kolay.js\" defer></script></body></html>",
         ui::nav(viewer.active),
         esc(viewer.name),
         csrf_field(viewer.csrf),
@@ -178,7 +178,9 @@ pub fn status(report: &Value) -> String {
         let rows: String = late
             .map(|problem| {
                 let id = esc(problem["workload"].as_str().unwrap_or(""));
-                let word = if problem["kind"] == "failed" {
+                let word = if problem["kind"] == "detached" {
+                    "Veritabanı ağdan kopuk"
+                } else if problem["kind"] == "failed" {
                     "Yedek başarısız"
                 } else {
                     "Yedek gecikti"
@@ -214,6 +216,17 @@ pub fn state(workload: &Workload) -> String {
 pub fn state_look(workload: &Workload) -> (&'static str, String) {
     if workload.replicas == 0 {
         ("mute", "Durmuş".into())
+    } else if workload.last_deploy_failed {
+        let still = if workload.spec.edge.maintenance.is_some() {
+            " \u{b7} Bakım modunda"
+        } else if workload.current_release.is_some() {
+            " \u{b7} Site eski sürümle çalışıyor"
+        } else {
+            ""
+        };
+        ("bad", format!("Son yayın başarısız{still}"))
+    } else if workload.spec.edge.maintenance.is_some() {
+        ("warn", "Bakım modunda".into())
     } else if workload.current_release.is_none() {
         ("warn", "Henüz yayınlanmadı".into())
     } else if workload.observed_generation < workload.generation {
@@ -223,13 +236,65 @@ pub fn state_look(workload: &Workload) -> (&'static str, String) {
     }
 }
 
-/// A URL or image reference without credentials (`user:password@` in front of the host).
+/// A URL or image reference without credentials (`user:password@` in front of the host). The login
+/// name of an ssh address (`git@`) is part of the address, and stays.
 pub fn without_userinfo(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else { return url.to_owned() };
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(end);
-    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = match authority.rsplit_once('@') {
+        Some((user, _)) if scheme == "ssh" && !user.contains(':') => authority,
+        Some((_, host)) => host,
+        None => authority,
+    };
     format!("{scheme}://{host}{tail}")
+}
+
+/// Which input a refusal is about, told by the words of its message. Order matters: the first
+/// match wins. An unknown message is shown above the form.
+fn field_of(why: &str) -> Option<&'static str> {
+    const WORDS: [(&str, &str); 33] = [
+        ("onay eksik", "confirm"),
+        ("küme adı", "name"),
+        ("kanal adı", "confirm"),
+        ("bu adda", "name"),
+        ("task name", "name"),
+        ("ad 1-40", "name"),
+        ("kapsam", "scope"),
+        ("variable name", "key"),
+        ("build variable", "key"),
+        ("values may be", "value"),
+        ("satır", "value"),
+        ("cron", "cron"),
+        ("schedule", "cron"),
+        ("timeout", "timeout"),
+        ("command", "command"),
+        ("e-posta", "target"),
+        ("webhook", "target"),
+        ("Telegram", "extra"),
+        ("imza", "extra"),
+        ("sohbet", "extra"),
+        ("bot anahtar", "target"),
+        ("adres", "target"),
+        ("Parola", "auth_password"),
+        ("alan adı", "hosts"),
+        ("host", "hosts"),
+        ("port", "port"),
+        ("memory", "memory_mb"),
+        ("cpu", "cpus"),
+        ("replica", "replicas"),
+        ("health", "health_path"),
+        ("imaj", "image"),
+        ("image", "image"),
+        ("git", "url"),
+    ];
+    WORDS.iter().find(|(word, _)| why.contains(word)).map(|(_, field)| *field)
+}
+
+/// The refusal of a form: `kolay.js` puts it next to the input named by `data-field`.
+pub fn alert(why: &str) -> String {
+    let field = field_of(why).map_or_else(String::new, |f| format!(" data-field=\"{f}\""));
+    format!("<p class=\"bad\" role=\"alert\"{field}>{}</p>", esc(why))
 }
 
 pub fn source_line(source: Option<&Source>) -> String {
@@ -325,7 +390,7 @@ pub fn shadow_section(rows: &[Release]) -> String {
     card(TITLE, "", &out)
 }
 
-pub fn release(release: &Release, commit: Option<&str>, actions: &str) -> String {
+pub fn release(release: &Release, commit: Option<&str>, top: &str) -> String {
     let (log, cut) = log_tail(release.log.as_deref().unwrap_or(""));
     let note = if cut { "Kaydın yalnız son 200 KB'ı gösteriliyor." } else { "" };
     let running = matches!(release.status.as_str(), "queued" | "building" | "deploying");
@@ -342,11 +407,18 @@ pub fn release(release: &Release, commit: Option<&str>, actions: &str) -> String
     if let Some(commit) = commit {
         rows.push(("Commit", short_commit(commit)));
     }
+    if let Some(bytes) = release.image_bytes {
+        rows.push(("İmaj boyutu", format!("{} MB", bytes / (1 << 20))));
+    }
+    if let Some(digest) = release.image_digest.as_deref() {
+        let short = digest.get(..19).unwrap_or(digest);
+        rows.push(("İmaj özeti", format!("<span class=\"mono\">{}</span>", esc(short))));
+    }
     if let Some(error) = release.error.as_deref() {
         rows.push(("Hata", esc(error)));
     }
     format!(
-        "{}<h1>{}</h1>{actions}{}{}",
+        "{}<h1>{}</h1><div data-follow=\"release\">{top}{}</div>{}",
         crumbs(&[
             (Some("/projects".to_owned()), "Projeler".to_owned()),
             (Some(format!("/workloads/{id}?tab=deployments")), id.clone()),
@@ -377,6 +449,7 @@ mod tests {
             generation: 3,
             observed_generation: observed,
             current_release: current,
+            last_deploy_failed: false,
         }
     }
 
@@ -463,8 +536,9 @@ mod tests {
         );
         assert_eq!(
             without_userinfo("ssh://git@example.com:22/a.git"),
-            "ssh://example.com:22/a.git"
+            "ssh://git@example.com:22/a.git"
         );
+        assert_eq!(without_userinfo("ssh://git:pw@example.com/a.git"), "ssh://example.com/a.git");
         assert_eq!(without_userinfo("https://example.com/a.git"), "https://example.com/a.git");
         assert_eq!(without_userinfo("busybox:1"), "busybox:1");
     }

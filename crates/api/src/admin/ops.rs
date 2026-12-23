@@ -146,13 +146,49 @@ pub fn notice(code: &str) -> Option<&'static str> {
         "task_enabled" => "Görev açıldı.",
         "task_disabled" => "Görev kapatıldı.",
         "task_removed" => "Görev silindi. Şu an çalışan varsa durmaz.",
-        "task_run" => "Görev sıraya alındı. Sonucu görmek için sayfayı yenile.",
-        "backup_run" => "Yedek sıraya alındı. Sonucu görmek için sayfayı yenile.",
+        "task_run" => "Görev sıraya alındı. Sonuç aşağıda kendiliğinden görünür.",
+        "git_key" => "Anahtar oluşturuldu. Şimdi aşağıdaki anahtarı depoya ekle.",
+        "git_key_removed" => {
+            "Anahtar silindi. Depo ayarlarındaki açık yarısını da kaldırabilirsin."
+        }
+        "git_token" => "Erişim anahtarı kaydedildi. Bağlantıyı deneyebilirsin.",
+        "git_token_removed" => "Erişim anahtarı silindi.",
+        "git_host" => "Sunucu onaylandı. Bağlantıyı deneyebilirsin.",
+        "git_push_on" => "Otomatik yayın açıldı. Depodaki webhook aynı gizli anahtarla çalışır.",
+        "git_push_off" => "Otomatik yayın kapatıldı. Gönderilen kodu elle yayınlaman gerekir.",
+        "git_resumed" => "Otomatik yayın devam ediyor. Bir sonraki gönderim yayınlanır.",
+        "git_paths" => "İzlenen yollar kaydedildi.",
+        "part_start" => "Parça başlatıldı.",
+        "part_stop" => "Parça durduruldu.",
+        "part_restart" => "Parça yeniden başlatıldı.",
+        "registry_saved" => "Giriş kaydedildi. Dene düğmesiyle kontrol et.",
+        "registry_removed" => "Giriş silindi.",
+        "registry_works" => "Giriş çalışıyor.",
+        "backup_run" => "Yedek sıraya alındı. Sonuç aşağıda kendiliğinden görünür.",
         "backup_scheduled" => "Otomatik yedek kaydedildi.",
         "backup_unscheduled" => "Otomatik yedek kaldırıldı. Alınmış yedekler duruyor.",
         "backup_restored" => "Geri yükleme sıraya alındı. Sonuç bu sayfada görünür.",
+        "backup_deleted" => "Yedek silindi.",
+        "backup_uploaded" => {
+            "Dosya alındı, geri yükleme sıraya girdi. Sonuç aşağıda kendiliğinden görünür."
+        }
+        "database_rotate" => {
+            "Parola değiştiriliyor. Sonra sayfayı yenile: yeniden başlatılması gereken uygulamalar burada çıkar."
+        }
+        "database_vpn_on" => "VPN erişimi açılıyor. Veritabanı yeniden oluşturuluyor.",
+        "database_vpn_off" => "VPN erişimi kapatılıyor. Veritabanı yeniden oluşturuluyor.",
         "backup_moved" => "Bağlantı taşındı. Uygulamayı yeniden başlatınca geçerli olur.",
-        "channel_added" => "Kanal eklendi. Test gönder ile dene.",
+        "maintenance_on" => {
+            "Bakım modu açıldı. Ziyaretçiler birkaç saniye içinde bakım sayfasını görür."
+        }
+        "maintenance_off" => "Bakım modu kapatıldı. Site birkaç saniye içinde yeniden açılır.",
+        "rule_saved" => "Kural kaydedildi. Birkaç saniye içinde geçerli olur.",
+        "rule_removed" => "Kural silindi.",
+        "rechecked" => "Alan adları yeniden kontrol edildi.",
+        "channel_added" => "Kanal eklendi. Deneme gönder ile dene.",
+        "env_locked" => "Değişken kilitlendi. Değeri bir daha gösterilmeyecek.",
+        "muted" => "Bu uygulama için bildirimler kapatıldı.",
+        "unmuted" => "Bu uygulama için bildirimler açıldı.",
         "channel_saved" => "Kanal kaydedildi.",
         "channel_removed" => "Kanal silindi.",
         "channel_tested" => "Deneme bildirimi gönderildi.",

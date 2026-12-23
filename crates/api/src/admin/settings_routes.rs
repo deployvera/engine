@@ -24,19 +24,20 @@ use std::fmt::Write;
 
 const NOTIFY: &str = "/settings/notifications";
 const SHARED: &str = "/settings/shared";
-const KINDS: [(&str, &str); 4] = [
+const KINDS: [(&str, &str); 5] = [
     ("discord", "Discord"),
     ("slack", "Slack"),
     ("telegram", "Telegram"),
     ("webhook", "Genel webhook"),
+    ("email", "E-posta"),
 ];
 
 #[derive(Deserialize)]
 pub struct Done {
-    done: Option<String>,
+    pub(super) done: Option<String>,
 }
 
-fn flash(done: &Done) -> String {
+pub(super) fn flash(done: &Done) -> String {
     done.done
         .as_deref()
         .and_then(ops::notice)
@@ -45,12 +46,12 @@ fn flash(done: &Done) -> String {
 }
 
 /// Every change needs `admin`; a refusal is audited.
-async fn admin_only(admin: &Admin, me: &Signed, path: &str) -> Result<(), Response> {
+pub(super) async fn admin_only(admin: &Admin, me: &Signed, path: &str) -> Result<(), Response> {
     gate(admin, me, "", Scope::Admin, Confirm::NotNeeded, path).await
 }
 
 /// The audit row, then back to the page with a notice or to a page that says why not.
-async fn done(
+pub(super) async fn done(
     admin: &Admin,
     me: &Signed,
     path: &str,
@@ -66,9 +67,9 @@ async fn done(
         }
         Err(error) => {
             let body = format!(
-                "<p><a href=\"{}\">&larr; Geri</a></p><p class=\"bad\">{}</p>",
+                "<p><a href=\"{}\">&larr; Geri</a></p>{}",
                 esc(back),
-                esc(error.detail())
+                pages::alert(error.detail())
             );
             let viewer = Some(super::viewer(me, ""));
             (error.status(), Html(pages::layout("Yapılamadı", viewer, &body))).into_response()
@@ -106,9 +107,9 @@ fn notifications_view(csrf: &str, can: bool, channels: &[Channel]) -> String {
             .map(|(value, label)| format!("<option value=\"{value}\">{label}</option>"))
             .collect();
         let inner = format!(
-            "<label>Ad<input name=\"name\" required maxlength=\"40\" autocomplete=\"off\" placeholder=\"ekip\"></label>\
+            "<label>Ad (küçük harf, rakam, tire)<input name=\"name\" required maxlength=\"40\" autocomplete=\"off\" placeholder=\"ekip\"></label>\
              <label>Tür<select name=\"kind\">{kinds}</select></label>\
-             <label>Webhook adresi (Telegram için bot anahtarı)<input type=\"password\" name=\"target\" \
+             <label>Webhook adresi, Telegram bot anahtarı veya e-posta adresi<input type=\"password\" name=\"target\" \
              required autocomplete=\"off\" maxlength=\"2000\"></label>\
              <label>Telegram sohbet kimliği veya genel webhook imza anahtarı (en az 16 karakter)\
              <input type=\"password\" name=\"extra\" autocomplete=\"off\" maxlength=\"200\"></label>\
@@ -121,7 +122,8 @@ fn notifications_view(csrf: &str, can: bool, channels: &[Channel]) -> String {
             &format!("{} Kanal ekle", icon("plus")),
             "Kanal ekle",
             &format!(
-                "<p>Adres ve anahtarlar kaydedildikten sonra bir daha gösterilmez.</p>{}",
+                "<p>Adres ve anahtarlar kaydedildikten sonra bir daha gösterilmez. E-posta için sunucuda \
+                 SMTP ayarı olmalı.</p>{}",
                 form(csrf, NOTIFY, &inner)
             ),
         );
@@ -156,7 +158,7 @@ fn notifications_view(csrf: &str, can: bool, channels: &[Channel]) -> String {
                 buttons.push_str(&form(
                     csrf,
                     &act("test"),
-                    "<button class=\"quiet\">Test gönder</button>",
+                    "<button class=\"quiet\">Deneme gönder</button>",
                 ));
                 let on = if channel.enabled { " checked" } else { "" };
                 let edit = format!(
@@ -176,7 +178,18 @@ fn notifications_view(csrf: &str, can: bool, channels: &[Channel]) -> String {
                     "quiet",
                     "Sil",
                     &format!("{} silinsin mi?", channel.name),
-                    &form(csrf, &act("delete"), "<button class=\"danger\">Sil</button>"),
+                    &format!(
+                        "<p>Bu kanala artık hiçbir uyarı gitmez. Adres ve anahtar da silinir; geri \
+                         eklemek için yeniden yazman gerekir.</p>{}",
+                        form(
+                            csrf,
+                            &act("delete"),
+                            &format!(
+                                "{}<button class=\"danger\">Sil</button>",
+                                confirm_input(&channel.name)
+                            ),
+                        )
+                    ),
                 ));
             }
             let _ = write!(
@@ -190,7 +203,7 @@ fn notifications_view(csrf: &str, can: bool, channels: &[Channel]) -> String {
     }
     card(
         "Bildirim kanalları",
-        "Seçilen olaylar birkaç saniye içinde gönderilir. Aynı uygulamanın aynı olayı kısa sürede bir kez bildirilir. Mesajlarda değişken değeri, derleme kaydı veya e-posta yer almaz.",
+        "Seçilen olaylar birkaç saniye içinde gönderilir. Süren bir sorun (çöküp duran uygulama gibi) bir kez bildirilir, düzelince “Düzeldi” mesajı gelir. Mesajlarda değişken değeri, derleme kaydı veya e-posta yer almaz.",
         &out,
     )
 }
@@ -202,8 +215,11 @@ pub async fn notifications_page(
 ) -> Result<Response, Response> {
     let client = admin.app.pool.get().await.map_err(failed)?;
     let channels = notify::list(&client).await.map_err(failed)?;
+    let muted = notify::mutes(&client).await.map_err(failed)?;
     let can = me.actor.allows(Scope::Admin);
-    let body = flash(&query) + &notifications_view(&me.csrf, can, &channels);
+    let body = flash(&query)
+        + &notifications_view(&me.csrf, can, &channels)
+        + &muted_card(&me.csrf, can, &muted);
     Ok(page(&me, "notifications", "Bildirimler", &body))
 }
 
@@ -225,6 +241,9 @@ pub async fn add_channel(
             return Err(ApiError::bad_request("ad 1-40 küçük harf, rakam ve tire olmalı"));
         }
         crate::notify::validate(&secrets).map_err(ApiError::bad_request)?;
+        if secrets.kind == "email" && admin.notices.smtp.is_none() {
+            return Err(ApiError::bad_request(crate::smtp::HOW_TO));
+        }
         let client = admin.app.pool.get().await?;
         match notify::create(&client, &name, &secrets, &events).await {
             Ok(Some(_)) => Ok("channel_added"),
@@ -263,6 +282,10 @@ pub async fn channel_verb(
         }
         let client = admin.app.pool.get().await?;
         let (found, code) = if verb == "delete" {
+            let typed = fields.get("confirm").map_or("", |v| v.trim());
+            if !notify::list(&client).await?.iter().any(|c| c.id == id && c.name == typed) {
+                return Err(ApiError::bad_request("onay eksik: kanal adını aynen yaz"));
+            }
             (notify::delete(&client, id).await?, "channel_removed")
         } else {
             let enabled = fields.contains_key("enabled");
@@ -300,6 +323,97 @@ fn var_form(csrf: &str, set: &str, known: Option<(&str, EnvScope)>) -> String {
          <button class=\"primary\">Kaydet</button>"
     );
     form(csrf, &format!("{SHARED}/{}/set", esc(set)), &inner)
+}
+
+/// The consequence written over a change to a shared value.
+fn used_by(set: &Set) -> String {
+    if set.workloads.is_empty() {
+        return "<p>Bu küme henüz hiçbir uygulamaya bağlı değil.</p>".to_owned();
+    }
+    let names: Vec<String> = set.workloads.iter().map(|w| esc(w)).collect();
+    format!(
+        "<p>Şu uygulamaları etkiler: <b>{}</b>. Yeniden yayınlanınca geçerli olur.</p>",
+        names.join(", ")
+    )
+}
+
+/// Workloads that send no notification.
+fn muted_card(csrf: &str, can: bool, muted: &[String]) -> String {
+    if muted.is_empty() {
+        return String::new();
+    }
+    let mut rows = String::from("<ul class=\"rows\">");
+    for id in muted {
+        let button = if can {
+            form(
+                csrf,
+                &format!("/workloads/{}/mute", esc(id)),
+                "<input type=\"hidden\" name=\"on\" value=\"0\"><button class=\"quiet\">Sesini aç</button>",
+            )
+        } else {
+            String::new()
+        };
+        let _ = write!(
+            rows,
+            "<li><a class=\"grow\" href=\"/workloads/{0}\">{0}</a>{button}</li>",
+            esc(id)
+        );
+    }
+    rows.push_str("</ul>");
+    card("Bildirimi kapalı uygulamalar", "Bunlar için hiçbir uyarı gönderilmez.", &rows)
+}
+
+/// The same switch on the workload's own page.
+pub fn mute_card(csrf: &str, can: bool, id: &str, muted: bool) -> String {
+    let (hint, on, face) = if muted {
+        ("Bu uygulama için uyarı gönderilmiyor.", "0", "Bildirimleri aç")
+    } else {
+        ("Sorun olursa bildirim kanallarına yazılır.", "1", "Bildirimleri kapat")
+    };
+    let button = if can {
+        form(
+            csrf,
+            &format!("/workloads/{}/mute", esc(id)),
+            &format!(
+                "<input type=\"hidden\" name=\"on\" value=\"{on}\"><button class=\"quiet\">{face}</button>"
+            ),
+        )
+    } else {
+        String::new()
+    };
+    card("Bildirimler", hint, &button)
+}
+
+#[derive(Deserialize)]
+pub struct MuteForm {
+    on: String,
+}
+
+/// `POST /workloads/{id}/mute`.
+pub async fn mute(
+    State(admin): State<Admin>,
+    Extension(me): Extension<Signed>,
+    Path(id): Path<String>,
+    Form(fields): Form<MuteForm>,
+) -> Response {
+    if !valid_workload_id(&id) {
+        return not_found(&me);
+    }
+    let path = format!("/workloads/{id}/mute");
+    if let Err(response) = gate(&admin, &me, &id, Scope::Admin, Confirm::NotNeeded, &path).await {
+        return response;
+    }
+    let on = fields.on == "1";
+    let outcome = async {
+        let client = admin.app.pool.get().await?;
+        if contract::store::get_workload(&client, &id).await?.is_none() {
+            return Err(ApiError::not_found("böyle bir uygulama yok"));
+        }
+        notify::set_mute(&client, &id, on).await?;
+        Ok(if on { "muted" } else { "unmuted" })
+    }
+    .await;
+    done(&admin, &me, &path, &format!("/workloads/{id}?tab=general"), outcome).await
 }
 
 fn shared_view(csrf: &str, can: bool, sets: &[Set]) -> String {
@@ -357,20 +471,26 @@ fn shared_view(csrf: &str, can: bool, sets: &[Set]) -> String {
                     "quiet",
                     "Değiştir",
                     &format!("{key} değerini değiştir"),
-                    &var_form(csrf, &set.name, Some((key, *scope))),
+                    &format!("{}{}", used_by(set), var_form(csrf, &set.name, Some((key, *scope)))),
                 ));
                 buttons.push_str(&dialog(
                     &format!("var-del-{number}-{index}"),
                     "quiet",
                     "Sil",
                     &format!("{key} silinsin mi?"),
-                    &form(
-                        csrf,
-                        &format!("{SHARED}/{}/remove", esc(&set.name)),
-                        &format!(
-                            "<input type=\"hidden\" name=\"key\" value=\"{}\"><button class=\"danger\">Sil</button>",
-                            esc(key)
-                        ),
+                    &format!(
+                        "{}<p>Değer geri getirilemez.</p>{}",
+                        used_by(set),
+                        form(
+                            csrf,
+                            &format!("{SHARED}/{}/remove", esc(&set.name)),
+                            &format!(
+                                "<input type=\"hidden\" name=\"key\" value=\"{}\">{}\
+                                 <button class=\"danger\">Sil</button>",
+                                esc(key),
+                                confirm_input(key)
+                            ),
+                        )
                     ),
                 ));
             }
@@ -478,6 +598,9 @@ pub async fn set_verb(
                 Ok("set_var_saved")
             }
             "remove" => {
+                if fields.confirm.trim() != key {
+                    return Err(ApiError::bad_request("onay eksik: değişken adını aynen yaz"));
+                }
                 if !shared::remove_var(&client, &set, &key).await? {
                     return Err(ApiError::not_found("kümede böyle bir değişken yok"));
                 }
@@ -545,10 +668,20 @@ pub fn inherited(
     for set in attached {
         let detach = if can {
             let inner = format!(
-                "<input type=\"hidden\" name=\"set\" value=\"{}\"><button class=\"quiet\">Çıkar</button>",
+                "<input type=\"hidden\" name=\"set\" value=\"{}\"><button class=\"danger\">Çıkar</button>",
                 esc(&set.name)
             );
-            form(csrf, &action("detach"), &inner)
+            dialog(
+                &format!("set-detach-{}", esc(&set.name)),
+                "quiet",
+                "Çıkar",
+                &format!("{} kümesi çıkarılsın mı?", set.name),
+                &format!(
+                    "<p>Uygulama bir sonraki yayında bu kümedeki değişkenleri almaz; onlara \
+                     ihtiyacı varsa açılmayabilir.</p>{}",
+                    form(csrf, &action("detach"), &inner)
+                ),
+            )
         } else {
             String::new()
         };

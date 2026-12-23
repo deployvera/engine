@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 
 const FRESH: Duration = Duration::from_secs(4);
 const DISKS_FRESH: Duration = Duration::from_secs(60);
+/// Older counters would give an average over a time nobody watched.
+const CPU_STALE: Duration = Duration::from_secs(30);
+const CPU_SAMPLE: Duration = Duration::from_millis(300);
+const PROBLEMS_FRESH: Duration = Duration::from_secs(30);
 const COOLIFY_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_BUILDS: usize = 30;
 const NAME_CHARS: usize = 80;
@@ -22,6 +26,9 @@ const NAME_CHARS: usize = 80;
 struct Cache {
     answer: Option<(Instant, Value)>,
     disks: Option<(Instant, Vec<Value>)>,
+    problems: Option<(Instant, usize)>,
+    /// The counters of the last look: the figure is what happened since.
+    cpu: Option<(Instant, Ticks)>,
 }
 
 /// The lock is held while the answer is made: one at a time, the others find it done.
@@ -42,8 +49,25 @@ pub async fn json(State(admin): State<Admin>) -> Result<Response, Response> {
     let mut builds = engine_builds(&admin).await?;
     let coolify_down = coolify.is_none();
     builds.extend(coolify.unwrap_or_default());
+    if cache.problems.is_none_or(|(at, _)| at.elapsed() >= PROBLEMS_FRESH) {
+        let disks = cache.disks.as_ref().map_or(&[][..], |(_, disks)| disks);
+        let count = super::suan::count(&admin, disks).await?;
+        cache.problems = Some((Instant::now(), count));
+    }
+    let before = match cache.cpu {
+        Some((at, ticks)) if at.elapsed() < CPU_STALE => Some(ticks),
+        _ => {
+            let ticks = Ticks::parse(&proc("/proc/stat"));
+            tokio::time::sleep(CPU_SAMPLE).await;
+            ticks
+        }
+    };
+    let after = Ticks::parse(&proc("/proc/stat"));
+    cache.cpu = after.map(|ticks| (Instant::now(), ticks));
+    let busy = before.zip(after).and_then(|(before, after)| after.busy_since(before));
     let answer = json!({
-        "load": load(&proc("/proc/loadavg"), cpus),
+        "problems": cache.problems.map(|(_, count)| count),
+        "load": load(&proc("/proc/loadavg"), cpus, busy),
         "memory": memory(&proc("/proc/meminfo")),
         "disks": cache.disks.as_ref().map(|(_, disks)| disks),
         "builds": builds,
@@ -53,12 +77,35 @@ pub async fn json(State(admin): State<Admin>) -> Result<Response, Response> {
     Ok(Json(answer).into_response())
 }
 
-fn load(text: &str, cpus: usize) -> Value {
+/// The first line of `/proc/stat`, in clock ticks since boot, all cores together.
+#[derive(Clone, Copy)]
+struct Ticks {
+    idle: u64,
+    total: u64,
+}
+
+impl Ticks {
+    fn parse(text: &str) -> Option<Self> {
+        // user nice system idle iowait irq softirq steal; the guest times after them are in user.
+        let line = text.lines().next()?.strip_prefix("cpu ")?;
+        let fields: Vec<u64> =
+            line.split_whitespace().take(8).map(str::parse).collect::<Result<_, _>>().ok()?;
+        Some(Self { idle: fields.get(3)? + fields.get(4)?, total: fields.iter().sum() })
+    }
+
+    /// Percent of all cores that worked between the two looks: never above 100.
+    fn busy_since(self, before: Self) -> Option<u64> {
+        let total = self.total.checked_sub(before.total).filter(|total| *total > 0)?;
+        // iowait may go backwards.
+        let idle = self.idle.saturating_sub(before.idle).min(total);
+        Some(percent(total - idle, total))
+    }
+}
+
+fn load(text: &str, cpus: usize, busy: Option<u64>) -> Value {
     let one = text.split_whitespace().next().and_then(|n| n.parse::<f64>().ok());
-    one.map_or(
-        Value::Null,
-        |one| json!({ "one": one, "cpus": cpus, "percent": (one * 100.0 / cpus as f64).round() }),
-    )
+    one.zip(busy)
+        .map_or(Value::Null, |(one, busy)| json!({ "one": one, "cpus": cpus, "percent": busy }))
 }
 
 fn percent(used: u64, total: u64) -> u64 {
@@ -78,7 +125,7 @@ fn memory(text: &str) -> Value {
 }
 
 /// The root disk and Docker's own, when it has one.
-async fn disks() -> Vec<Value> {
+pub(super) async fn disks() -> Vec<Value> {
     let mut df = tokio::process::Command::new("df");
     df.args(["-kP", "/", "/var/lib/docker"]).kill_on_drop(true);
     match tokio::time::timeout(COOLIFY_TIMEOUT, df.output()).await {
@@ -169,8 +216,15 @@ mod tests {
 
     #[test]
     fn load_and_memory_are_percentages_and_unknown_is_null() {
-        assert_eq!(load("1.50 0.4 0.3 1/234 5", 6)["percent"], 25.0);
-        assert!(load("", 6).is_null() && memory("MemTotal: 5 kB").is_null());
+        // The load of 13.8 waits for six cores; the bar shows how busy they are.
+        assert_eq!(load("13.8 0.4 0.3 1/234 5", 6, Some(29))["percent"], 29);
+        let at = |text: &str| Ticks::parse(text).unwrap();
+        let before = at("cpu  100 0 100 700 100 0 0 0 50 0\ncpu0 1 2");
+        assert_eq!(at("cpu  170 5 100 710 115 0 0 0 90 0").busy_since(before), Some(75));
+        assert_eq!(at("cpu  200 0 100 700 90 0 0 0 0 0").busy_since(before), Some(100));
+        assert_eq!(before.busy_since(before), None);
+        assert!(Ticks::parse("").is_none() && Ticks::parse("cpu  1 2").is_none());
+        assert!(load("", 6, Some(1)).is_null() && memory("MemTotal: 5 kB").is_null());
         let found = memory("MemTotal:  1000 kB\nMemFree: 1 kB\nMemAvailable:  250 kB\n");
         assert_eq!((&found["percent"], &found["total"]), (&json!(75), &json!(1_024_000)));
     }

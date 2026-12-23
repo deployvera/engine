@@ -164,6 +164,14 @@ Backups of managed databases ([databases.md](databases.md#backups)) need a direc
 the directory added to the server's off-site job. Do not put it inside `/var/backups/engine`, which
 `engine-remove --delete-data` deletes. Not done on the server yet.
 
+For the domain card of the admin UI to judge DNS and show certificates, add
+`ENGINE_PUBLIC_ADDRESSES=<public IPv4>[,<IPv6>]`, the addresses customers' DNS must point to (unset:
+addresses are only listed). The certificate is read from the first IPv4 of that list on port 443,
+that is from the front proxy when there is one; `ENGINE_EDGE_PROBE=<ip:port>` names another place.
+`engine-edge` counts traffic from a UDP log that Caddy sends to `127.0.0.1:9125`;
+`ENGINE_EDGE_TRAFFIC_LISTEN=<loopback ip:port>` moves it, `off` turns the figures off. Restart
+`engine-api` or `engine-edge` after a change.
+
 While the admin UI is reachable over the VPN alone, the 2FA step can be left out:
 `DEPLOYVERA_ADMIN_NO_UNLOCK=true` here and `ENGINE_ADMIN_NO_UNLOCK_USER_ID=<admin user id>` at the API.
 Anyone with an admin token of the engine can then change customer applications; the API still
@@ -617,6 +625,101 @@ Then open "Çalışma kaydı" of one resource. Undo: delete the line from `engin
 `engine-api`, `install.sh uninstall` (the log data belongs to the collector and stays).
 `engine-remove` does not know these files. Not run on a server yet.
 
+**23. Private repositories over ssh, and deploy on push (optional).** Both need step 21: without the
+encryption key nothing can be stored. ssh needs the client on the host:
+
+```sh
+apt-get install -y openssh-client; command -v ssh
+```
+
+Deploy on push limits wrong calls per visitor's address, so the engine must see that address. While
+Traefik is the first hop, **`ENGINE_TRUSTED_PROXIES` is required here**: set it as step 16 describes and
+restart `engine-edge`. Without it everyone, the forge included, arrives as Traefik's address, and
+31 wrong calls a minute from anyone stop all pushes. Only with `ENGINE_HOP` on (step 19) does it stay
+empty; the hop hands the address over itself. Do not go on until this prints a line:
+
+```sh
+grep -E '^(ENGINE_TRUSTED_PROXIES=.+|ENGINE_HOP=true)' /etc/engine/engine.env || echo "STOP: set it first"
+```
+
+The hook itself is off until both lines below are set. The listener stays on the loopback; the edge
+reaches it because Caddy runs in the host network (step 10). Pick a host name for it, for example
+`hooks.<your domain>`, and point its DNS record at the server.
+
+```sh
+HOOK_HOST=hooks.example.com            # yours
+ss -ltn | grep ':19290 ' || echo free
+cat >> /etc/engine/engine.env <<EOF
+ENGINE_HOOK_LISTEN=127.0.0.1:19290
+ENGINE_HOOK_URL=https://$HOOK_HOST
+EOF
+systemctl restart engine-api
+curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:19290/hooks/none      # 401
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:19290/v1/workloads            # 404
+docker exec engine-postgres psql -U engine -d engine -c \
+  "INSERT INTO engine.routes (host, upstreams) VALUES ('$HOOK_HOST', ARRAY['127.0.0.1:19290'])"
+```
+
+While the platform's Traefik is the first hop, the host also needs a route there, as the demo hosts
+have (step 16): the same file with `$HOOK_HOST`, placed with `place-route`. Then from outside:
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' -X POST https://$HOOK_HOST/hooks/none            # 401
+```
+
+Then check that visitors are told apart. Send 31 wrong signatures from your own machine, and within the
+same minute one from the server, whose address is another one:
+
+```sh
+# your machine: the last line is 429
+for i in $(seq 31); do curl -s -o /dev/null -w '%{http_code}\n' -X POST \
+  -H 'X-Hub-Signature-256: sha256=00' https://$HOOK_HOST/hooks/none; done | tail -n 1
+# the server, at once: must be 401
+curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'X-Hub-Signature-256: sha256=00' \
+  https://$HOOK_HOST/hooks/none
+```
+
+429 on the server means both arrive as one address: the range in `ENGINE_TRUSTED_PROXIES` is wrong.
+Delete the route row again until it is right. Repeat this check whenever the proxy's network changes.
+
+Turn it on per application in the admin UI: the application, "Git", "Otomatik yayını aç". Undo: delete
+the route row and the two lines, restart `engine-api`. Not run on a server yet.
+
+## VPN access to databases
+
+Only needed with `ENGINE_DATABASE_VPN_ADDRESS` ([databases.md](databases.md)). **Nothing in this
+section has been run or tested on any machine.**
+
+**Firewall.** A published Docker port does not pass the host's `INPUT` rules, and other containers on
+the host can very likely reach it. This rule, in the chain Docker leaves to the operator, is meant to
+drop every connection to the VPN ports that did not arrive on the VPN interface (replace the address
+and `tailscale0`):
+
+```sh
+iptables -I DOCKER-USER -p tcp -m conntrack --ctorigdst 100.64.0.10 --ctorigdstport 20000:20999 \
+  ! -i tailscale0 -j DROP
+```
+
+Check it from a container (`nc -z -w 3 100.64.0.10 20000` must fail) and from your own computer over
+the VPN (it must work). Traffic that Docker hands to its userland proxy would not pass this chain,
+which the first check shows. The rule is gone after a reboot unless the server's firewall saves it.
+
+**Reboots.** Docker starts the database containers again by itself. When the VPN address is not there
+yet, a container with a VPN port fails to start and stays down. Order Docker after the VPN service and
+give the address up to a minute, in `/etc/systemd/system/docker.service.d/10-vpn.conf`:
+
+```ini
+[Unit]
+After=tailscaled.service
+Wants=tailscaled.service
+
+[Service]
+ExecStartPre=/bin/sh -c 'for i in $$(seq 60); do ip -o addr | grep -qF " 100.64.0.10/" && break; sleep 1; done'
+```
+
+A deploy or restart by the engine does not have this problem: without the address it starts the
+database without the VPN port and writes a warning to the controller's log.
+
 ## Expected changes on the server
 
 | Kind | What |
@@ -629,6 +732,7 @@ Then open "Çalışma kaydı" of one resource. Undo: delete the line from `engin
 | Firewall and routing | chain `DV_ENGINE_EDGE_IN` and one jump to it at position 1 of INPUT (iptables); step 19 only: chain `ENGINE_HOP_DIVERT` with one jump at position 1 of `mangle/PREROUTING`, `ip rule` preference 5110 (fwmark `0x10000000`) and routing table 1530; nothing else in the firewall changes, no sysctl is written |
 | Transparent client IP (step 19, optional) | `/usr/local/sbin/engine-hop-apply`, `engine-hop-apply.{service,timer}`, `engine-hop.service`, `engine-hop-reload.{path,service}`, `/etc/engine/hop.env`, `/etc/systemd/networkd.conf.d/90-engine-foreign.conf`, `/var/lib/engine/hop/`, `/run/engine-hop/ready`; two lines in `engine.env`; container `engine-hop` (HAProxy, host network, loopback ports 19280/19281); ip rule 5110, table 1530, mangle chain `ENGINE_HOP_DIVERT` |
 | Moving one project (step 20, optional) | `/usr/local/sbin/engine-cutover`, `/etc/engine/cutover.env` (0600), `/var/lib/engine-cutover/<workload>.json` (0600); while a project is moved: one file `engine-cutover-<workload>.yaml` in the proxy's dynamic directory, and on the engine workload `hosts` and `replicas` set. Nothing of the old copy changes |
+| Deploy on push (step 23, optional) | two lines in `engine.env`, `127.0.0.1:19290`, one row in `engine.routes`, one host in the front proxy; package `openssh-client` |
 | Encrypted values (step 21) | `/etc/engine/secret.key` (0640, `root:engine`) and one line in `engine.env` |
 | Not changed | the platform's database, Coolify, Traefik's own configuration, the rest of the firewall, sysctl, cron, other timers, the proxy's networks |
 

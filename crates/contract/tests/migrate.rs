@@ -37,15 +37,23 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
             "coolify_import",
             "coolify_inventory",
             "database_backups",
+            "database_jobs",
             "database_restores",
+            "env_locks",
             "env_set_vars",
             "env_sets",
+            "git_access",
             "heartbeats",
             "host_topology",
             "instances",
+            "node_requests",
             "nodes",
             "notifications",
             "notify_channels",
+            "notify_mutes",
+            "push_deliveries",
+            "push_deploy",
+            "registry_credentials",
             "release_credentials",
             "releases",
             "routes",
@@ -53,8 +61,12 @@ async fn migrate_is_idempotent_and_creates_the_contract_tables() {
             "schema_version",
             "service_files",
             "task_runs",
+            "traffic",
+            "usage_samples",
+            "vpn_releases",
             "workload_env",
             "workload_env_sets",
+            "workload_events",
             "workloads"
         ]
     );
@@ -274,8 +286,9 @@ async fn the_node_record_and_release_ledger_exist_and_round_trip() {
         node_id: None,
     };
     store::create_workload(&client, &new).await.unwrap();
-    let first =
-        store::enqueue_build_with_token(&client, &id, None, None, Some("req-1")).await.unwrap();
+    let first = store::enqueue_build_with_token(&client, &id, None, None, Some("req-1"), false)
+        .await
+        .unwrap();
     assert_eq!((first.attempts, first.image_digest.as_deref()), (0, None));
     client
         .execute(
@@ -291,7 +304,8 @@ async fn the_node_record_and_release_ledger_exist_and_round_trip() {
     assert!(read.image_purged_at.is_some());
 
     // The key is unique per workload; releases without one are not limited.
-    let again = store::enqueue_build_with_token(&client, &id, None, None, Some("req-1")).await;
+    let again =
+        store::enqueue_build_with_token(&client, &id, None, None, Some("req-1"), false).await;
     assert!(again.unwrap_err().is_unique_violation());
     let found = store::release_by_request_id(&client, &id, "req-1").await.unwrap();
     assert_eq!(found.map(|release| release.id), Some(first.id));
@@ -434,4 +448,30 @@ async fn version_fourteen_upgrades_to_the_coolify_inventory() {
     assert!((0.0..60.0).contains(&age));
     drop(client);
     admin.batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)")).await.unwrap();
+}
+
+/// Behind a long transaction the migration gives up, so that the engine's queries do not queue
+/// behind it.
+#[tokio::test]
+async fn a_migration_that_cannot_get_its_lock_gives_up() {
+    let Ok(url) = std::env::var("ENGINE_TEST_DATABASE_URL") else {
+        eprintln!("ENGINE_TEST_DATABASE_URL not set, skipped");
+        return;
+    };
+    let admin = contract::connect(&url).await.unwrap();
+    let name = format!("engine_lock_{}", std::process::id());
+    admin.batch_execute(&format!("CREATE DATABASE {name}")).await.unwrap();
+    let (server, _) = url.rsplit_once('/').unwrap();
+    let url = format!("{server}/{name}");
+    let holder = contract::connect(&url).await.unwrap();
+    let mut client = contract::connect(&url).await.unwrap();
+    contract::migrate(&mut client).await.unwrap();
+    holder.batch_execute("BEGIN; LOCK TABLE engine.schema_version").await.unwrap();
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        contract::migrate(&mut client).await.unwrap_err()
+    });
+    let error = waited.await.expect("it gives up");
+    assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE));
+    holder.batch_execute("ROLLBACK").await.unwrap();
+    contract::migrate(&mut client).await.unwrap();
 }

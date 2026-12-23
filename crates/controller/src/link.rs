@@ -23,6 +23,10 @@ pub const JOB: &str = "_links";
 /// Picking a free subnet and creating the network must not interleave.
 static ONE_AT_A_TIME: Semaphore = Semaphore::const_new(1);
 
+/// Held while containers are joined to link networks, and while an in-place restore takes a
+/// database off them: [`sync`] must not put it back.
+pub(crate) static JOINING: Semaphore = Semaphore::const_new(1);
+
 /// The pool search wants the name to be a project's plus `_default`.
 fn project(app: &str, database: &str) -> String {
     format!("{LINK_PREFIX}{app}_{database}")
@@ -129,9 +133,20 @@ pub(crate) async fn sync<R: Runtime>(ctx: &Ctx<'_, R>) -> Result<(), String> {
             Err(error) => failed.push(error),
         }
     }
+    let _joining = JOINING.acquire().await.map_err(text)?;
+    let restoring = ctx
+        .client
+        .query(
+            "SELECT target_id FROM engine.database_restores WHERE in_place AND status = 'running'",
+            &[],
+        )
+        .await
+        .map_err(text)?;
+    let restoring: Vec<String> = restoring.iter().map(|row| row.get(0)).collect();
     let instances = ctx.runtime.list().await?;
     for (name, pair) in &wanted {
-        for instance in absent(name, *pair, &instances) {
+        let joinable = absent(name, *pair, &instances).filter(|i| !restoring.contains(&i.workload));
+        for instance in joinable {
             let joined = async {
                 ensure(ctx, name).await?;
                 ctx.runtime.join(&instance.id, name, &instance.workload).await

@@ -30,8 +30,17 @@
     var s = Math.max(0, Math.round((Date.now() - start) / 1000));
     return s < 3600 ? Math.floor(s / 60) + ':' + ('0' + s % 60).slice(-2) : Math.floor(s / 3600) + ' sa ' + Math.floor(s % 3600 / 60) + ' dk';
   }
+  function badge(count) {
+    var link = document.querySelector('.side nav a[href="/suan"]');
+    if (!link) return;
+    var mark = link.querySelector('.badge');
+    if (!count) { if (mark) mark.remove(); return; }
+    if (!mark) { mark = el('b', 'badge'); link.append(mark); }
+    mark.textContent = count;
+  }
   function draw() {
     if (!last) return;
+    badge(last.problems);
     var parts = [], builds = last.builds || [];
     if (last.coolify_down) parts.push(el('p', 'nh warn', 'Coolify yanıt vermiyor'));
     else if (!builds.length) parts.push(el('p', 'nh', 'Süren derleme yok'));
@@ -47,7 +56,7 @@
         list.append(row);
       });
     }
-    if (last.load) parts.push(meter('İşlemci', last.load.percent, 'Son 1 dakikanın yükü ' + last.load.one + ', ' + last.load.cpus + ' çekirdek'));
+    if (last.load) parts.push(meter('İşlemci', last.load.percent, last.load.cpus + ' çekirdeğin dolu olan kısmı. Son 1 dakikada ortalama ' + last.load.one + ' iş çalışıyor ya da sıra bekliyordu'));
     if (last.memory) parts.push(meter('Bellek', last.memory.percent, gb(last.memory.used) + ' / ' + gb(last.memory.total)));
     (last.disks || []).forEach(function (d) {
       parts.push(meter(d.mount === '/' ? 'Disk' : 'Docker diski', d.percent, d.mount + ': ' + gb(d.used) + ' / ' + gb(d.total)));
