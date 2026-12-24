@@ -3,10 +3,11 @@
 # The traffic step of moving ONE stateless project from the platform's current runtime to the
 # engine, with a one-step way back. Section "Moving one project" of docs/prod-install.md.
 #
-#   engine-cutover plan   <workload-id> <host>   read only: the checks and what `switch` would do
-#   engine-cutover switch <workload-id> <host>   check, start the engine copy, route the host to it
-#   engine-cutover back   <workload-id>          undo; idempotent; works after a `switch` that died
-#   engine-cutover status <workload-id>          state file, engine workload, who answers the host
+#   engine-cutover plan   <workload-id> <host> [host...]   read only: the checks and what `switch` would do
+#   engine-cutover switch <workload-id> <host> [host...]   check, start the engine copy, route the hosts to it
+#   engine-cutover back   <workload-id>                    undo; idempotent; works after a `switch` that died
+#   engine-cutover status <workload-id>                    state file, engine workload, who answers each host
+#   engine-cutover sync   [workload-id]                    route the hosts added after a switch (run by a timer)
 #
 # How it moves traffic without touching the old copy: the engine workload is a draft (replicas 0,
 # no hosts) while the old copy serves the host behind the front proxy (Traefik). `switch` gives
@@ -19,6 +20,18 @@
 # Proof of who answers: the engine edge is Caddy, and Caddy's reverse proxy adds `Via: ... Caddy`
 # to every response it relays. Neither Traefik nor the old copy does, so that header says "this
 # came through the engine edge". Before a switch the host must answer WITHOUT it.
+#
+# Several hosts (at most 20): one router per host, so the proxy keeps using the certificate it has for
+# each. The FIRST host must prove the engine with the Via marker, so name a host the app serves first.
+# A further host may instead be one the engine only redirects (www_redirect or a redirect rule): the
+# edge answers that itself, without Via, so there a 3xx with `Server: Caddy` and no Via counts (asked
+# of the edge directly, any 3xx: see edge_probe). To
+# keep the two copies apart, such a host must not already answer like that before the switch.
+#
+# `sync`: a domain added in the panel reaches the engine workload, not the front proxy. For each
+# switched workload the routes become the moved hosts plus the workload's current ones; a moved host
+# is never dropped (the old copy still knows it and would serve a stale site). A route file that is
+# gone or emptied is never recreated: `back`, engine-stop or the operator removed it.
 #
 # Settings. Files are read first, in this order (like engine-edge-firewall): /etc/engine/edge-firewall.env
 # (PROXY_NETWORK, PROXY_CONTAINER, EDGE_PORT; file in EDGE_FIREWALL_ENV) and /etc/engine/cutover.env
@@ -37,7 +50,8 @@
 #   CUTOVER_DOCKER_ROOT    the path to measure (default: `docker info`'s Docker root dir)
 #   CUTOVER_WAIT_SECS      bound of every wait (default 120)
 # Exit: 0 done; 1 a precondition failed, NOTHING was changed; 2 usage; 3 something went wrong after
-# the first change (switch rolled itself back; or back could not confirm the old copy answers).
+# the first change (switch rolled itself back; back could not confirm the old copy answers; sync
+# could not handle a workload).
 # ok, bad and say never fail, so `A && ok || bad` is a safe if/else here.
 # shellcheck disable=SC2015
 set -eu
@@ -48,15 +62,28 @@ for f in "${EDGE_FIREWALL_ENV:-/etc/engine/edge-firewall.env}" "${CUTOVER_ENV:-/
   [ ! -f "$f" ] || { set -a; . "$f"; set +a; }
 done
 
-usage() { sed -n '4,9p' "$0" >&2; exit 2; }
-[ "$#" -ge 2 ] || usage
-cmd=$1 id=$2 host=${3:-}
-case $cmd in plan | switch) [ "$#" = 3 ] || usage ;; back | status) [ "$#" = 2 ] || usage ;; *) usage ;; esac
-printf '%s' "$id" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$' || { echo "not a workload id: $id" >&2; exit 2; }
-if [ -n "$host" ]; then
-  printf '%s' "$host" | grep -Eq '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$' \
-    || { echo "not a plain lower-case DNS name (no wildcard): $host" >&2; exit 2; }
+usage() { sed -n '4,10p' "$0" >&2; exit 2; }
+plain_host() {
+  case $1 in *[!a-z0-9.-]*) return 1 ;; esac
+  printf '%s' "$1" | grep -Eq '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
+}
+plain_id() { printf '%s' "$1" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$'; }
+[ "$#" -ge 1 ] || usage
+cmd=$1; shift
+case $cmd in plan | switch) [ "$#" -ge 2 ] || usage ;; back | status) [ "$#" = 1 ] || usage ;; sync) [ "$#" -le 1 ] || usage ;; *) usage ;; esac
+id=""
+if [ "$#" -ge 1 ]; then
+  id=$1; shift
+  plain_id "$id" || { echo "not a workload id: $id" >&2; exit 2; }
 fi
+[ "$#" -le 20 ] || { echo "at most 20 hosts" >&2; exit 2; }
+# hosts: the requested ones, space separated (each validated, so it is safe to split); host: the first.
+host=${1:-} hosts=""
+for h in "$@"; do
+  plain_host "$h" || { echo "not a plain lower-case DNS name (no wildcard): $h" >&2; exit 2; }
+  case " $hosts " in *" $h "*) echo "host given twice: $h" >&2; exit 2 ;; esac
+  hosts="${hosts:+$hosts }$h"
+done
 
 STATE_DIR=${CUTOVER_STATE_DIR:-/var/lib/engine-cutover}
 HTTPS_PORT=${CUTOVER_HTTPS_PORT:-443}
@@ -64,9 +91,8 @@ PRIORITY=${CUTOVER_PRIORITY:-10000000}
 MIN_FREE_GB=${CUTOVER_MIN_FREE_GB:-}
 WAIT=${CUTOVER_WAIT_SECS:-120}
 engine_env=${ENGINE_ENV:-/etc/engine/engine.env}
-state_file=$STATE_DIR/$id.json
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-trap 'echo "interrupted: run  engine-cutover back $id  to be sure nothing is left half done" >&2; exit 3' INT TERM HUP
+trap 'echo "interrupted: run  engine-cutover back ${id:-<workload-id>}  to be sure nothing is left half done" >&2; exit 3' INT TERM HUP
 
 die() { echo "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
@@ -85,30 +111,50 @@ api() {
 }
 
 # --- who answers the host ----------------------------------------------------------------------
-# parse_headers <header text>: prints "<status or 000> <1 if a Caddy Via header is there, else 0> <body bytes>"
-# (the byte count only exists for proxy_probe, which appends a SIZE: line; 0 otherwise)
+# parse_headers <header text>: prints "<status or 000> <1 if a Caddy Via header is there, else 0> <body bytes> <redirect>"
+# (the byte count only exists for proxy_probe, which appends a SIZE: line; 0 otherwise). <redirect> is 1,
+# and left out otherwise, for a 3xx that Caddy answered itself (`Server: Caddy`, no Via): how the engine redirects a host.
 parse_headers() {
   _code=$(printf '%s\n' "$1" | tr -d '\r' | sed -n 's/^[[:space:]]*HTTP\/[0-9.]* \([0-9][0-9][0-9]\).*/\1/p' | tail -n 1)
   if printf '%s\n' "$1" | tr -d '\r' | grep -Eiq '^[[:space:]]*via:.*caddy'; then _mark=1; else _mark=0; fi
   _size=$(printf '%s\n' "$1" | sed -n 's/^SIZE://p' | tail -n 1)
-  printf '%s %s %s' "${_code:-000}" "$_mark" "${_size:-0}"
+  _redir=""
+  case $_mark$_code in 03??) if printf '%s\n' "$1" | tr -d '\r' | grep -Eiq '^[[:space:]]*server:[[:space:]]*caddy[[:space:]]*$'; then _redir=" 1"; fi ;; esac
+  printf '%s %s %s%s' "${_code:-000}" "$_mark" "${_size:-0}" "$_redir"
 }
-# Fields of a probe answer. Unquoted on purpose: the answer is three words.
+# Fields of a probe answer. Unquoted on purpose: the answer is three or four words.
 # shellcheck disable=SC2086
 pc() { set -- $1; printf '%s' "$1"; }
 # shellcheck disable=SC2086
 pm() { set -- $1; printf '%s' "$2"; }
 # shellcheck disable=SC2086
 ps() { set -- $1; printf '%s' "$3"; }
+# shellcheck disable=SC2086
+pr() { set -- $1; printf '%s' "${4:-0}"; }
+# by_engine <probe answer> <host>: the Via marker; for a host that is not the first one (FIRST) also
+# the engine's own redirect.
+by_engine() { [ "$(pm "$1")" = 1 ] || { [ "$2" != "$FIRST" ] && [ "$(pr "$1")" = 1 ]; }; }
 # From this host through the front proxy (its certificate is not checked: this is a local check).
 proxy_probe() {
   _h=$(curl -sk -o /dev/null -D - -w '\nSIZE:%{size_download}\n' --max-time 10 --resolve "$1:$HTTPS_PORT:127.0.0.1" "https://$1:$HTTPS_PORT$2" 2>/dev/null) || true
   parse_headers "$_h"
 }
 # From inside the proxy container to the engine edge: the firewall (step 14) lets only it in.
+# For a host that is not the first one, a redirect as the first answer counts: only a host the edge
+# has a route for answers 3xx (an unknown one gets an empty 200). busybox wget follows it and stops
+# printing headers at Location, so `Server: Caddy` cannot be asked for here; the proxy probe does.
 edge_probe() {
   _h=$(docker exec "$PROXY_CONTAINER" wget -S -q -T 5 -O /dev/null --header "Host: $1" "http://$EDGE$2" 2>&1) || true
+  if [ "$1" != "$FIRST" ]; then
+    _c=$(printf '%s\n' "$_h" | sed -n 's/^[[:space:]]*HTTP\/[0-9.]* \([0-9][0-9][0-9]\).*/\1/p' | head -n 1)
+    case $_c in 3??) printf '%s 0 0 1' "$_c"; return 0 ;; esac
+  fi
   parse_headers "$_h"
+}
+# answers <probe function>: the last answer for each of $hosts, for a message.
+answers() {
+  if [ "$hosts" = "$host" ]; then "$1" "$host" "$S_PATH"; return 0; fi
+  for h in $hosts; do printf '%s: %s; ' "$h" "$("$1" "$h" "$S_PATH")"; done
 }
 good_code() { case $1 in 2?? | 3??) return 0 ;; *) return 1 ;; esac; }
 # What the old copy may answer on the check path: success, redirect, or "who are you" (401/403).
@@ -127,30 +173,48 @@ wait_for() {
 }
 
 # --- state file --------------------------------------------------------------------------------
+# use_id <workload-id>: the files of that workload.
+use_id() {
+  id=$1; CUT_ID=$1; export CUT_ID
+  state_file=$STATE_DIR/$id.json
+  route_file=${PROXY_DIR:-}/engine-cutover-$id.yaml
+}
+# S_ENTRIES: JSON array of {host, baseline_code, baseline_size}, the moved hosts; S_HOST is the first.
+# A state file written for one host has no .hosts: its top-level fields are the only entry.
 load_state() {
   [ -f "$state_file" ] || return 1
   S_HOST=$(rj "$state_file" '.host'); S_PHASE=$(rj "$state_file" '.phase')
   S_PREV_HOSTS=$(rj "$state_file" '.previous.hosts | join(" ")')
   S_PREV_REPLICAS=$(rj "$state_file" '.previous.replicas')
-  S_BASE=$(rj "$state_file" '.baseline_code'); S_BASE_SIZE=$(rj "$state_file" '.baseline_size'); S_PATH=$(rj "$state_file" '.probe_path')
+  S_ENTRIES=$(jq -c '.hosts // [{host, baseline_code, baseline_size}]' "$state_file"); S_PATH=$(rj "$state_file" '.probe_path')
   S_STARTED=$(rj "$state_file" '.started_at'); S_SWITCHED=$(rj "$state_file" '.switched_at // ""')
 }
+state_hosts() { printf '%s' "$S_ENTRIES" | jq -r '[.[].host] | join(" ")'; }
+# base <host> <baseline_code|baseline_size>: empty when nothing is on record.
+base() { printf '%s' "$S_ENTRIES" | jq -r --arg h "$1" --arg k "$2" '.[] | select(.host == $h) | .[$k] // ""'; }
+# same_set <list> <list>: space separated, any order.
+same_set() { [ "$(printf '%s' "$1" | tr ' ' '\n' | sort)" = "$(printf '%s' "$2" | tr ' ' '\n' | sort)" ]; }
+# The hosts the route file has a router for.
+route_hosts() { [ ! -f "$route_file" ] || sed -n 's/.*Host(`\([^`]*\)`).*/\1/p' "$route_file"; }
+# Route-file hosts that were not moved by the switch (sync added them), on one line.
+added_hosts() { route_hosts | jq -Rrn --argjson e "$S_ENTRIES" '[inputs | select(. as $h | $e | any(.host == $h) | not)] | join(" ")'; }
 # save_state <phase>: from the S_* variables; atomic; mode 0600; nothing secret in it.
 save_state() {
   S_PHASE=$1
   install -d -m 0700 "$STATE_DIR"
-  jq -n --arg h "$S_HOST" --arg ph "$S_PREV_HOSTS" --arg pr "$S_PREV_REPLICAS" --arg base "$S_BASE" --arg bsize "${S_BASE_SIZE:-0}" \
+  jq -n --arg h "$S_HOST" --arg ph "$S_PREV_HOSTS" --arg pr "$S_PREV_REPLICAS" --argjson e "$S_ENTRIES" \
     --arg path "$S_PATH" --arg started "$S_STARTED" --arg switched "${S_SWITCHED:-}" --arg route "$route_file" --arg phase "$S_PHASE" '
-    { workload: env.CUT_ID, host: $h, phase: $phase,
+    { workload: env.CUT_ID, host: $h, hosts: $e, phase: $phase,
       previous: { hosts: ($ph | split(" ") | map(select(. != ""))), replicas: ($pr | tonumber) },
-      baseline_code: $base, baseline_size: ($bsize | tonumber), probe_path: $path, route_file: $route,
+      baseline_code: ($e[0].baseline_code // ""), baseline_size: ($e[0].baseline_size // 0), probe_path: $path, route_file: $route,
       started_at: $started, switched_at: (if $switched == "" then null else $switched end),
       updated_at: (now | todate) }' > "$state_file.tmp"
   mv "$state_file.tmp" "$state_file"
 }
+# json_list <space separated>: a JSON array.
+json_list() { jq -cn --arg h "$1" '$h | split(" ") | map(select(. != ""))'; }
 
 # --- configuration, read once ------------------------------------------------------------------
-route_file=${PROXY_DIR:-}/engine-cutover-$id.yaml
 load_config() {
   fail_cfg=""
   for t in curl docker jq; do command -v "$t" >/dev/null 2>&1 || fail_cfg="$fail_cfg $t"; done
@@ -176,6 +240,9 @@ W_HOSTS=""; W_REPLICAS="?"; W_PORT=""; W_MODE="?"; W_PATH=/; W_COMPOSE="?"
 ok() { say "  ok    $*"; }
 bad() { say "  FAIL  $*"; fails=$((fails + 1)); }
 
+# The first engine route file, other than this workload's own, that names the host.
+other_route_file() { grep -l "Host(\`$1\`)" "$PROXY_DIR"/engine-*.yaml 2>/dev/null | grep -v "/engine-cutover-$id.yaml\$" | head -n 1 || true; }
+
 # preflight <resume>: prints one line per check. With resume=1 (a switch that was begun) the checks
 # whose answer the switch itself changed are skipped.
 preflight() {
@@ -199,7 +266,7 @@ preflight() {
   if [ "$W_MODE" = transparent ]; then
     bad "client_ip_mode is transparent: the hop sees the visitor only when Caddy is the first hop (prod-install.md step 19, Topology); behind the front proxy it would see the proxy. Refused; use header mode"
   else ok "client_ip_mode $W_MODE"; fi
-  if [ -z "$W_HOSTS" ] || [ "$W_HOSTS" = "$host" ]; then ok "the workload is a draft (no other host)"
+  if [ -z "$W_HOSTS" ] || same_set "$W_HOSTS" "$hosts"; then ok "the workload is a draft (no other host)"
   else bad "the workload already has hosts ($W_HOSTS): refusing to replace them; use a draft"; fi
 
   code=$(api GET "/v1/workloads/$id/releases?limit=50")
@@ -209,11 +276,16 @@ preflight() {
 
   code=$(api GET /v1/workloads)
   if [ "$code" = 200 ]; then
-    other=$(rj "$tmp/api.out" 'def dots: [scan("[.]")] | length; [.[] | select(.id != env.CUT_ID) | .hosts[], (.spec.compose.routes[]?.hosts[]?) | select(. == $a or (startswith("*.") and (.[1:] as $t | $a | endswith($t)) and dots == ($a | dots)))][0] // ""' "$host" 2>/dev/null) || other=""
-    [ -z "$other" ] && ok "no other engine workload routes $host" || bad "$host is already routed by another engine workload ($other)"
+    cp "$tmp/api.out" "$tmp/all.json"
+    for h in $hosts; do
+      other=$(rj "$tmp/all.json" 'def dots: [scan("[.]")] | length; [.[] | select(.id != env.CUT_ID) | .hosts[], (.spec.compose.routes[]?.hosts[]?) | select(. == $a or (startswith("*.") and (.[1:] as $t | $a | endswith($t)) and dots == ($a | dots)))][0] // ""' "$h" 2>/dev/null) || other=""
+      [ -z "$other" ] && ok "no other engine workload routes $h" || bad "$h is already routed by another engine workload ($other)"
+    done
   else bad "cannot list workloads (API answers $code)"; fi
-  mine=$(grep -l "Host(\`$host\`)" "$PROXY_DIR"/engine-*.yaml 2>/dev/null | grep -v "/engine-cutover-$id.yaml\$" || true)
-  [ -z "$mine" ] && ok "no engine route file in $PROXY_DIR names $host" || bad "$host is named in another engine route file ($(basename "$mine"))"
+  for h in $hosts; do
+    mine=$(other_route_file "$h")
+    [ -z "$mine" ] && ok "no engine route file in $PROXY_DIR names $h" || bad "$h is named in another engine route file ($(basename "$mine"))"
+  done
 
   state=$(docker inspect -f '{{.State.Status}}' "$PROXY_CONTAINER" 2>/dev/null || echo missing)
   [ "$state" = running ] && ok "the proxy container is running" || bad "the proxy container is $state"
@@ -221,11 +293,20 @@ preflight() {
   [ "$ec" != 000 ] && ok "the engine edge $EDGE is reachable from the proxy container (answered $ec for the not yet routed host)" \
     || bad "the proxy container cannot reach the engine edge $EDGE (firewall, prod-install.md step 14?)"
 
-  r=$(proxy_probe "$host" "${W_PATH:-/}"); bc=$(pc "$r"); bm=$(pm "$r")
   if [ "$resume" = 1 ]; then ok "baseline taken from the state file"
-  elif ! base_ok "$bc"; then bad "$host answers $bc through the proxy (needs 2xx, 3xx, 401 or 403): the old copy is not serving it, so the way back could not be confirmed"
-  elif [ "$bm" = 1 ]; then bad "$host already answers through a Caddy (Via header): it cannot be told apart from the engine"
-  else ok "$host answers $bc through the proxy, without the engine's Via marker (this is the old copy)"; BASE=$bc; BASE_SIZE=$(ps "$r"); fi
+  else
+    ENTRIES='[]'
+    for h in $hosts; do
+      r=$(proxy_probe "$h" "${W_PATH:-/}"); bc=$(pc "$r")
+      if ! base_ok "$bc"; then bad "$h answers $bc through the proxy (needs 2xx, 3xx, 401 or 403): the old copy is not serving it, so the way back could not be confirmed"
+      elif [ "$(pm "$r")" = 1 ]; then bad "$h already answers through a Caddy (Via header): it cannot be told apart from the engine"
+      elif by_engine "$r" "$h"; then bad "$h already answers a redirect with Server: Caddy: it cannot be told apart from an engine redirect"
+      else
+        ok "$h answers $bc through the proxy, without the engine's Via marker (this is the old copy)"
+        ENTRIES=$(printf '%s' "$ENTRIES" | jq -c --arg h "$h" --arg c "$bc" --arg s "$(ps "$r")" '. + [{host: $h, baseline_code: $c, baseline_size: ($s | tonumber)}]')
+      fi
+    done
+  fi
 
   root=${CUTOVER_DOCKER_ROOT:-$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)}
   free=$(df -Pk "$root" 2>/dev/null | awk 'NR == 2 { print int($4 / 1048576) }')
@@ -234,35 +315,55 @@ preflight() {
   else bad "only $free GB free on the Docker root (needs $MIN_FREE_GB)"; fi
 }
 
+# router_name <n>: the n-th router of the file. "_" cannot be in a workload id, so the second router
+# of "web" never has the name of the router of a workload "web-2".
+router_name() { if [ "$1" = 1 ]; then printf 'engine-cutover-%s' "$id"; else printf 'engine-cutover-%s_%s' "$id" "$1"; fi; }
+
 describe_switch() {
+  csv=$(printf '%s' "$hosts" | sed 's/ /,/g')
   say "switch would do (in this order; the old copy is never touched):"
-  say "  1. PATCH workload $id: hosts=[$host], replicas=1 (was: hosts=[${W_HOSTS:-}], replicas=$W_REPLICAS); wait up to ${WAIT}s until"
-  say "     the engine edge answers 2xx/3xx for $host on ${W_PATH:-/} with the Via marker, asked from inside $PROXY_CONTAINER"
-  say "  2. write $route_file: router engine-cutover-$id, Host(\`$host\`), priority $PRIORITY, resolver $RESOLVER, service http://$EDGE"
-  say "  3. ask https://$host${W_PATH:-/} through the proxy (127.0.0.1:$HTTPS_PORT): must be 2xx/3xx WITH the marker; otherwise run back"
+  say "  1. PATCH workload $id: hosts=[$csv], replicas=1 (was: hosts=[${W_HOSTS:-}], replicas=$W_REPLICAS); wait up to ${WAIT}s until"
+  say "     the engine edge answers 2xx/3xx for $hosts on ${W_PATH:-/} with the Via marker, asked from inside $PROXY_CONTAINER"
+  [ "$hosts" = "$host" ] || say "     (a host after the first may instead be redirected by the edge itself: 3xx, Server: Caddy)"
+  n=0
+  for h in $hosts; do
+    n=$((n + 1))
+    say "  2. write $route_file: router $(router_name "$n"), Host(\`$h\`), priority $PRIORITY, resolver $RESOLVER, service http://$EDGE"
+  done
+  say "  3. ask https://<host>${W_PATH:-/} through the proxy (127.0.0.1:$HTTPS_PORT): must be 2xx/3xx WITH the marker; otherwise run back"
   say "  state file: $state_file (previous hosts and replicas, route file, times)"
-  say "back would: empty, then delete the route file; check that the host answers WITHOUT the marker again; then PATCH hosts=[] replicas=0"
+  say "back would: empty, then delete the route file; check that each host answers WITHOUT the marker again; then PATCH hosts=[] replicas=0"
 }
 
 # --- writing and removing the route -------------------------------------------------------------
+# write_route <space separated, validated hosts>
 write_route() {
   _t=$PROXY_DIR/.engine-cutover-$id.tmp   # a name the proxy's directory watcher does not load
-  cat > "$_t" <<EOF
+  {
+    cat <<EOF
 # Written by engine-cutover for workload $id; removed by "engine-cutover back $id". Do not edit.
 # Why a higher priority and not a stopped old copy: Traefik takes the router with the highest
 # priority, and the old copy's router has the automatic one (the length of its rule). So this file
-# alone moves the host to the engine, and deleting it alone moves it back, instantly; the old copy
+# alone moves the hosts to the engine, and deleting it alone moves them back, instantly; the old copy
 # keeps running untouched the whole time.
 http:
   routers:
-    engine-cutover-$id:
-      rule: "Host(\`$host\`)"
+EOF
+    n=0
+    for _h in $1; do
+      n=$((n + 1))
+      cat <<EOF
+    $(router_name "$n"):
+      rule: "Host(\`$_h\`)"
       priority: $PRIORITY
       entryPoints:
         - https
       service: engine-cutover-$id-edge
       tls:
         certResolver: $RESOLVER
+EOF
+    done
+    cat <<EOF
   services:
     engine-cutover-$id-edge:
       loadBalancer:
@@ -270,8 +371,10 @@ http:
         servers:
           - url: "http://$EDGE"
 EOF
-  grep -q "^    engine-cutover-$id:\$" "$_t" && [ "$(grep -c '^      rule: ' "$_t")" = 1 ] \
-    && [ "$(grep -A1 '^      entryPoints:' "$_t" | tail -n 1)" = "        - https" ] \
+  } > "$_t"
+  [ "$n" -gt 0 ] && grep -q "^    engine-cutover-$id:\$" "$_t" \
+    && [ "$(grep -Ec "^    engine-cutover-$id(_[0-9]+)?:\$" "$_t")" = "$n" ] \
+    && [ "$(grep -c '^      rule: ' "$_t")" = "$n" ] && [ "$(grep -c '^        - https$' "$_t")" = "$n" ] \
     || { rm -f "$_t"; return 1; }
   mv "$_t" "$route_file"
 }
@@ -282,16 +385,28 @@ EOF
 # a body is required whenever the old copy had one.
 restored() {
   r=$(proxy_probe "$1" "$2")
-  [ "$(pm "$r")" = 0 ] || return 0
+  ! by_engine "$r" "$1" || return 0
   if [ "$(ps "$r")" = 0 ] && [ "${4:-0}" != 0 ]; then return 0; fi
   if [ -n "$3" ]; then [ "$(klass "$(pc "$r")")" != "$(klass "$3")" ] || printf ok; else base_ok "$(pc "$r")" && printf ok; fi
 }
 
+# Every host of $hosts answers from the old copy, each like its own baseline.
+all_restored() {
+  for h in $hosts; do
+    [ "$(restored "$h" "$S_PATH" "$(base "$h" baseline_code)" "$(base "$h" baseline_size)")" = ok ] || return 0
+  done
+  printf ok
+}
+
 do_back() {
   rc=0
-  S_HOST=${S_HOST:-$host}
-  # shellcheck disable=SC2016
-  if [ -z "$S_HOST" ] && [ -f "$route_file" ]; then S_HOST=$(sed -n 's/.*Host(`\([^`]*\)`).*/\1/p' "$route_file" | head -n 1); fi
+  hosts=$(state_hosts)
+  if [ -z "$hosts" ]; then hosts=$(route_hosts | tr '\n' ' '); hosts=${hosts% }
+  else
+    added=$(added_hosts)
+    [ -z "$added" ] || say "NOTE: added after the switch, the old copy does not know them and will not serve them: $added"
+  fi
+  FIRST=${S_HOST:-${hosts%% *}}
   S_PATH=${S_PATH:-/}
   # 1. traffic first. The file is emptied (a rename-in), not deleted yet: the proxy's directory watcher
   # sees a write more reliably than a delete (a missed delete left the old route live in the rehearsal on a
@@ -303,21 +418,24 @@ do_back() {
   # 2. who answers now, BEFORE the engine workload is touched: until the proxy has dropped the file
   # the visitors still get the engine's answer, and that must not lose its route in the meantime.
   # The old copy is never started from here.
-  if [ -n "$S_HOST" ]; then
-    if wait_for restored "$S_HOST" "$S_PATH" "${S_BASE:-}" "${S_BASE_SIZE:-0}"; then
-      r=$(proxy_probe "$S_HOST" "$S_PATH"); say "$S_HOST answers $(pc "$r") through the proxy, without the engine marker: the old copy is serving"
-    else
-      r=$(proxy_probe "$S_HOST" "$S_PATH")
-      say "!!! $S_HOST answers $(pc "$r") with $(ps "$r") bytes (engine marker: $(pm "$r")); before the switch it answered ${S_BASE:-unknown} with ${S_BASE_SIZE:-?} bytes."
-      if [ "$(pm "$r")" = 1 ]; then say "!!! The proxy still sends the host to the engine edge (Via marker): it has not dropped the route. Look at the proxy's dynamic directory and log."
-      else say "!!! The old copy does NOT answer as before. It was not started and will not be: check it in the platform and start it there."; fi
-      rc=3
-    fi
+  if [ -n "$hosts" ]; then
+    wait_for all_restored || true
+    for h in $hosts; do
+      bc=$(base "$h" baseline_code); bs=$(base "$h" baseline_size)
+      r=$(proxy_probe "$h" "$S_PATH")
+      if [ "$(restored "$h" "$S_PATH" "$bc" "$bs")" = ok ]; then
+        say "$h answers $(pc "$r") through the proxy, without the engine marker: the old copy is serving"
+      else
+        say "!!! $h answers $(pc "$r") with $(ps "$r") bytes (engine marker: $(pm "$r")); before the switch it answered ${bc:-unknown} with ${bs:-?} bytes."
+        if by_engine "$r" "$h"; then say "!!! The proxy still sends the host to the engine edge (Via marker or edge redirect): it has not dropped the route. Look at the proxy's dynamic directory and log."
+        else say "!!! The old copy does NOT answer as before. It was not started and will not be: check it in the platform and start it there."; fi
+        rc=3
+      fi
+    done
   else say "no host known: the answer was not checked"; fi
   if [ -f "$route_file" ]; then rm -f "$route_file"; say "removed $route_file"; fi
   # 3. the engine workload goes back to what the state file says (a draft when there is none).
-  hosts_json=$(jq -cn --arg h "${S_PREV_HOSTS:-}" '$h | split(" ") | map(select(. != ""))')
-  body="{\"hosts\":$hosts_json,\"replicas\":${S_PREV_REPLICAS:-0}}"
+  body="{\"hosts\":$(json_list "${S_PREV_HOSTS:-}"),\"replicas\":${S_PREV_REPLICAS:-0}}"
   code=$(api GET "/v1/workloads/$id")
   if [ "$code" = 404 ]; then say "workload $id does not exist in the engine: nothing to reset"
   elif [ "$code" != 200 ]; then say "WARNING: the engine API answers $code; the workload was NOT reset (run back again)"; rc=3
@@ -334,15 +452,69 @@ do_back() {
   return "$rc"
 }
 
+# --- sync ---------------------------------------------------------------------------------------
+# sync_one <workload-id>: run in a subshell; returns non-zero when the workload could not be handled.
+# `set -e` is off there (the caller uses ||), so every failure is checked by hand.
+sync_one() {
+  use_id "$1"
+  [ -f "$state_file" ] || return 0
+  load_state && [ -n "$S_ENTRIES" ] || { say "sync $id: cannot read $state_file"; return 1; }
+  [ "$S_PHASE" = switched ] || return 0
+  current=$(route_hosts)
+  [ -n "$current" ] || { say "sync $id: switched, but $route_file is gone or empty: not recreated; run  engine-cutover back $id"; return 1; }
+  code=$(api GET "/v1/workloads/$id")
+  [ "$code" = 200 ] || { say "sync $id: the engine API answers $code; route left as it is"; return 1; }
+  wl_hosts=$(jq -r '.hosts[]' "$tmp/api.out") && replicas=$(jq -r '.replicas' "$tmp/api.out") \
+    || { say "sync $id: unreadable API answer; route left as it is"; return 1; }
+  moved=$(state_hosts)
+  # A stopped or host-less workload takes no route away.
+  keep=""; if [ "$replicas" = 0 ] || [ -z "$wl_hosts" ]; then keep=$current; fi
+  want=$moved
+  printf '%s\n' "$wl_hosts" "$keep" | awk 'NF && !seen[$0]++' > "$tmp/cand"
+  while IFS= read -r h; do
+    case " $moved " in *" $h "*) continue ;; esac
+    plain_host "$h" || { say "sync $id: skipped $h (not a plain DNS name)"; continue; }
+    other=$(other_route_file "$h")
+    [ -z "$other" ] || { say "sync $id: skipped $h (named in $(basename "$other"))"; continue; }
+    want="$want $h"
+  done < "$tmp/cand"
+  current=$(printf '%s' "$current" | tr '\n' ' ')
+  same_set "$want" "$current" && return 0
+  write_route "$want" || { say "sync $id: the route file did not validate; left as it is"; return 1; }
+  say "sync $id: route file updated; hosts were [$current], now [$want]"
+}
+
 # --- subcommands --------------------------------------------------------------------------------
 load_config
-CUT_ID=$id; export CUT_ID
-S_HOST=""; S_PHASE=""; S_PREV_HOSTS=""; S_PREV_REPLICAS=0; S_BASE=""; S_BASE_SIZE=0; S_PATH=/; S_STARTED=""; S_SWITCHED=""; BASE=""; BASE_SIZE=0
+# One writer at a time: a lock on PROXY_DIR itself (no lock file to create). switch and back wait
+# for it; sync gives up quietly and runs again on the next tick.
+if command -v flock >/dev/null 2>&1; then
+  case $cmd in
+    switch | back) exec 9< "$PROXY_DIR"; flock 9 ;;
+    sync) exec 9< "$PROXY_DIR"; flock -n 9 || exit 0 ;;
+  esac
+fi
+S_HOST=""; S_PHASE=""; S_PREV_HOSTS=""; S_PREV_REPLICAS=0; S_ENTRIES='[]'; S_PATH=/; S_STARTED=""; S_SWITCHED=""; ENTRIES='[]'
+FIRST=$host
+if [ "$cmd" = sync ]; then
+  rc=0
+  if [ -n "$id" ]; then (sync_one "$id") || rc=3
+  else
+    for f in "$STATE_DIR"/*.json; do
+      [ -f "$f" ] || continue
+      w=$(basename "$f" .json)
+      plain_id "$w" || continue
+      (sync_one "$w") || rc=3
+    done
+  fi
+  exit "$rc"
+fi
+use_id "$id"
 have_state=0; load_state && have_state=1 || true
 
 case $cmd in
   plan)
-    say "plan for workload $id, host $host (read only; nothing is changed)"
+    say "plan for workload $id, host $hosts (read only; nothing is changed)"
     preflight 0
     describe_switch
     [ "$fails" = 0 ] && say "result: switch would proceed" || say "result: switch would REFUSE ($fails check(s) failed)"
@@ -351,41 +523,52 @@ case $cmd in
   switch)
     resume=0
     if [ "$have_state" = 1 ] && [ "$S_PHASE" != reverted ]; then
-      [ "$S_HOST" = "$host" ] || die "a switch of $id for $S_HOST is on record (phase $S_PHASE): run  engine-cutover back $id  first"
+      moved=$(state_hosts)
+      [ "$S_HOST" = "$host" ] && same_set "$moved" "$hosts" || die "a switch of $id for $moved is on record (phase $S_PHASE): run  engine-cutover back $id  first"
       if [ "$S_PHASE" = switched ]; then
-        r=$(proxy_probe "$host" "$S_PATH")
-        if good_code "$(pc "$r")" && [ "$(pm "$r")" = 1 ]; then say "already switched ($host answers $(pc "$r") from the engine); nothing to do"; exit 0; fi
-        die "the state says switched, but $host does not answer from the engine now ($(pc "$r"), marker $(pm "$r")): run  engine-cutover back $id"
+        for h in $hosts; do
+          r=$(proxy_probe "$h" "$S_PATH")
+          good_code "$(pc "$r")" && by_engine "$r" "$h" \
+            || die "the state says switched, but $h does not answer from the engine now ($(pc "$r"), marker $(pm "$r")): run  engine-cutover back $id"
+          say "already switched ($h answers $(pc "$r") from the engine); nothing to do"
+        done
+        exit 0
       fi
       resume=1; say "resuming a switch that did not finish (phase $S_PHASE)"
     fi
     preflight "$resume"
     if [ "$fails" != 0 ]; then say "ABORTED: $fails check(s) failed; nothing was changed"; exit 1; fi
     if [ "$resume" = 0 ]; then
-      S_HOST=$host; S_PREV_HOSTS=$W_HOSTS; S_PREV_REPLICAS=$W_REPLICAS; S_BASE=$BASE; S_BASE_SIZE=$BASE_SIZE; S_PATH=${W_PATH:-/}
+      S_HOST=$host; S_PREV_HOSTS=$W_HOSTS; S_PREV_REPLICAS=$W_REPLICAS; S_ENTRIES=$ENTRIES; S_PATH=${W_PATH:-/}
       S_STARTED=$(now); S_SWITCHED=""
     fi
     save_state started
     fail_after() { say "FAILED: $1; rolling back"; do_back || true; say "rollback finished (see above)"; exit 3; }
 
-    say "1/3 engine workload: hosts=[$host] replicas=1"
-    code=$(api PATCH "/v1/workloads/$id" "{\"hosts\":[\"$host\"],\"replicas\":1}")
+    csv=$(printf '%s' "$hosts" | sed 's/ /,/g')
+    say "1/3 engine workload: hosts=[$csv] replicas=1"
+    code=$(api PATCH "/v1/workloads/$id" "{\"hosts\":$(json_list "$hosts"),\"replicas\":1}")
     [ "$code" = 200 ] || { cat "$tmp/api.out" >&2; echo >&2; fail_after "PATCH answered $code"; }
     save_state engine_set
-    engine_ready() { r=$(edge_probe "$host" "$S_PATH"); good_code "$(pc "$r")" && [ "$(pm "$r")" = 1 ] && printf ok || true; }
-    wait_for engine_ready || fail_after "the engine edge did not answer 2xx/3xx with the marker for $host within ${WAIT}s (last: $(edge_probe "$host" "$S_PATH"))"
-    say "    the engine edge answers for $host: $(edge_probe "$host" "$S_PATH")"
+    # served <probe function>: prints ok when every host answers 2xx/3xx from the engine.
+    served() {
+      for h in $hosts; do
+        r=$("$1" "$h" "$S_PATH"); good_code "$(pc "$r")" && by_engine "$r" "$h" || return 0
+      done
+      printf ok
+    }
+    wait_for served edge_probe || fail_after "the engine edge did not answer 2xx/3xx with the marker for $hosts within ${WAIT}s (last: $(answers edge_probe))"
+    for h in $hosts; do say "    the engine edge answers for $h: $(edge_probe "$h" "$S_PATH")"; done
 
     say "2/3 route file"
-    write_route || fail_after "the route file did not validate"
+    write_route "$hosts" || fail_after "the route file did not validate"
     save_state route_written
     say "    wrote $route_file"
 
     say "3/3 verify through the proxy"
-    via_engine() { r=$(proxy_probe "$host" "$S_PATH"); good_code "$(pc "$r")" && [ "$(pm "$r")" = 1 ] && printf ok || true; }
-    wait_for via_engine || fail_after "https://$host does not answer from the engine through the proxy within ${WAIT}s (last: $(proxy_probe "$host" "$S_PATH"))"
+    wait_for served proxy_probe || fail_after "https://$hosts does not answer from the engine through the proxy within ${WAIT}s (last: $(answers proxy_probe))"
     S_SWITCHED=$(now); save_state switched
-    say "SWITCHED: $host now answers $(proxy_probe "$host" "$S_PATH") (status, engine marker) from engine workload $id."
+    for h in $hosts; do say "SWITCHED: $h now answers $(proxy_probe "$h" "$S_PATH") (status, engine marker) from engine workload $id."; done
     say "The old copy still runs untouched. Way back: engine-cutover back $id" ;;
 
   back)
@@ -393,19 +576,20 @@ case $cmd in
     if [ "$have_state" = 0 ] && [ ! -f "$route_file" ]; then
       say "nothing to undo: no state file and no route file for $id. Nothing was changed."; exit 0
     fi
-    if do_back; then say "BACK: done. $id is a draft again and ${S_HOST:-the host} is served by the old copy."
+    if do_back; then say "BACK: done. $id is a draft again and ${hosts:-the host} is served by the old copy."
     else say "BACK: finished with warnings (see above); it is safe to run it again."; exit 3; fi ;;
 
   status)
     say "workload $id"
-    if [ "$have_state" = 1 ]; then say "  state: $S_PHASE, host $S_HOST, started $S_STARTED, switched ${S_SWITCHED:-never}; before: hosts=[$S_PREV_HOSTS] replicas=$S_PREV_REPLICAS, old copy answered $S_BASE"
+    moved=$(state_hosts); FIRST=$S_HOST
+    if [ "$have_state" = 1 ]; then say "  state: $S_PHASE, host $moved, started $S_STARTED, switched ${S_SWITCHED:-never}; before: hosts=[$S_PREV_HOSTS] replicas=$S_PREV_REPLICAS, old copy answered $(base "$S_HOST" baseline_code)"
     else say "  state: no state file in $STATE_DIR"; fi
     [ -f "$route_file" ] && say "  route file: present ($route_file)" || say "  route file: absent"
     code=$(api GET "/v1/workloads/$id")
     if [ "$code" = 200 ]; then say "  engine: hosts=[$(rj "$tmp/api.out" '.hosts | join(" ")')] replicas=$(rj "$tmp/api.out" '.replicas') image=$(rj "$tmp/api.out" 'if (.image // "") == "" then "none" else "set" end')"
     else say "  engine: the API answers $code"; fi
-    h=${S_HOST:-$host}
-    if [ -n "$h" ]; then
-      r=$(proxy_probe "$h" "$S_PATH"); say "  $h through the proxy: $(pc "$r"), answered by $([ "$(pm "$r")" = 1 ] && echo 'the ENGINE (Via marker)' || echo 'something else (the old copy, or nothing)')"
-    fi ;;
+    for h in $( { printf '%s\n' "$moved" | tr ' ' '\n'; route_hosts; } | awk 'NF && !seen[$0]++'); do
+      FIRST=${FIRST:-$h}
+      r=$(proxy_probe "$h" "$S_PATH"); say "  $h through the proxy: $(pc "$r"), answered by $(by_engine "$r" "$h" && echo 'the ENGINE (Via marker, or its own redirect)' || echo 'something else (the old copy, or nothing)')"
+    done ;;
 esac

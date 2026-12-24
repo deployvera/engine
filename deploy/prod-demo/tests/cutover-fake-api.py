@@ -11,7 +11,8 @@ configuration through Caddy's admin API with one route per workload that has rep
 
 Control files in <control dir>: `unhealthy` makes /v1/status answer 503; `app-broken` makes the
 routes point at an address nobody listens on; `delay` holds the number of seconds before the edge
-serves a workload that a PATCH started (default 2); a PATCH that stops one is followed at once.
+serves a workload that a PATCH started (default 2); a PATCH that stops one is followed at once;
+`redirect` holds "<host> <target>": the edge answers that host itself with a 308, as for www_redirect.
 """
 import json
 import os
@@ -60,9 +61,15 @@ RELEASES = {
 
 def load_edge():
     dial = "gate-cutover-dead:8000" if flag("app-broken") else upstream
+    try:
+        source, target = open(os.path.join(control, "redirect")).read().split()
+    except OSError:
+        source = target = None
+    redirect = {"handler": "static_response", "status_code": 308,
+                "headers": {"Location": ["{http.request.scheme}://%s{http.request.uri}" % target]}}
     routes = [
         {"match": [{"host": [h]}], "terminal": True,
-         "handle": [{"handler": "reverse_proxy", "upstreams": [{"dial": dial}]}]}
+         "handle": [redirect if h == source else {"handler": "reverse_proxy", "upstreams": [{"dial": dial}]}]}
         for w in WORKLOADS.values() if w["replicas"] > 0 for h in w["hosts"]
     ]
     doc = {"admin": {"listen": ":2019"}, "apps": {"http": {"servers": {"engine": {

@@ -484,6 +484,13 @@ project from the old runtime (Coolify) to the engine without stopping the old co
 in one command. Script: `deploy/prod-demo/bin/engine-cutover` (POSIX sh; needs `curl`, `docker`,
 `jq`, root). It never starts, stops or edits the old copy and never touches Coolify.
 
+*Several hosts.* `plan` and `switch` take up to 20 hosts (`<workload-id> <host> [host...]`); each gets
+its own router in the one file (so the proxy keeps the certificate it already has for each), its own
+baseline and its own check, and `back` confirms every one. The **first** host must be one the app serves:
+it has to show the `Via` marker. A later host may be one the edge only redirects (`www_redirect` or a
+redirect rule): the edge answers that itself without `Via`, so for those a 3xx with `Server: Caddy` and
+no `Via` counts, and the switch refuses if the old copy already answers that way.
+
 *How.* The engine workload is a **draft**: a live release, no hosts, `replicas` 0. `switch` gives it
 the host and one replica, waits until the engine edge answers for that host (asked from inside the
 proxy container, because the firewall of step 14 lets only the proxy in), then writes **one** file,
@@ -524,10 +531,27 @@ and only travels through a pipe to `curl`).
 ```sh
 install -m 0755 /root/engine-install/prod-demo/bin/engine-cutover /usr/local/sbin/
 printf 'PROXY_DIR=%s\n' "$PROXY_DIR" > /etc/engine/cutover.env; chmod 0600 /etc/engine/cutover.env
-engine-cutover plan   <workload-id> <host>     # read only: every check, and what switch would do
-engine-cutover switch <workload-id> <host>
+engine-cutover plan   <workload-id> <host> [host...]   # read only: every check, and what switch would do
+engine-cutover switch <workload-id> <host> [host...]
 engine-cutover status <workload-id>
 engine-cutover back   <workload-id>            # the way back, one step
+```
+
+*Domains added later.* A domain added or changed in the panel reaches the engine workload but not the
+front proxy. `engine-cutover sync` (all switched workloads, or `sync <workload-id>`) rewrites a route
+file when the set of hosts changed: the moved hosts plus the workload's current ones. A moved host is
+never dropped (the old copy still knows it and would serve a stale site); wildcards and hosts named in
+another engine route file are skipped with a message; a route file that is gone or emptied is not
+recreated (it reports it: run `back`); when the API does not answer, nothing changes (exit 3). Hosts
+added this way have no old copy behind them: `back` names them and they stop being served. `switch`,
+`back` and `sync` take a lock on `PROXY_DIR` (`flock`). Install the timer (every minute, stopped with
+`engine.target`):
+
+```sh
+install -m 0644 /root/engine-install/prod-demo/systemd/engine-cutover-sync.service \
+  /root/engine-install/prod-demo/systemd/engine-cutover-sync.timer /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now engine-cutover-sync.timer
+journalctl -u engine-cutover-sync.service -n 20     # silent unless something changed or failed
 ```
 
 *Pre-flight list (the operator, before `switch`; `plan` checks the ones marked *).*

@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Gives the front proxy a route for the domains added after a project was moved to the engine
+# (bin/engine-cutover sync). Started by the timer next to it; also runnable by hand. It reads the
+# settings files itself, writes PROXY_DIR and reads the state files.
+[Unit]
+Description=Proxy routes for the domains of projects moved to the engine
+PartOf=engine.target
+After=docker.service network-online.target
+Wants=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/engine-cutover sync
+TimeoutStartSec=5min
+NoNewPrivileges=yes
+PrivateTmp=yes

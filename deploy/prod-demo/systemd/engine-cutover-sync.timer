@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# A customer may add or change a domain at any time: look every minute. Part of engine.target, so
+# engine-stop (which removes the route files) stops it too.
+[Unit]
+Description=Keeps the proxy routes of moved projects up to date
+PartOf=engine.target
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+RandomizedDelaySec=10s
+AccuracySec=5s
+
+[Install]
+WantedBy=engine.target

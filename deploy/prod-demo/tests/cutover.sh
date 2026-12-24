@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: FSL-1.1-ALv2
 # Rehearses bin/engine-cutover on this machine with throw-away Docker objects named gate-cutover-*
-# (a network, four containers) and one background process. Needs docker, curl, ruby, python3 and
+# (a network, four containers) and one background process. Needs docker, curl, jq, ruby, python3 and
 # the images traefik:v3.7, caddy:2 and python:3.13-slim-trixie (pulled if missing). Not part of the gate.
 #
 # REAL: Traefik v3.6 (file provider directory watched; the old copy has a Docker-label router, as
@@ -15,7 +15,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 bin=$here/../bin/engine-cutover
 TOK=gate-cutover-fake-key-0000000000000000
-NET=gate-cutover-net APIPORT=18980 ADMINPORT=12019 HTTPSPORT=18443 HOST=app.example.com
+NET=gate-cutover-net APIPORT=18980 ADMINPORT=12019 HTTPSPORT=18443 HOST=app.example.com WWW=www.app.example.com
 S=$(mktemp -d)
 mkdir -p "$S/dyn" "$S/ctl"
 cleanup() {
@@ -41,7 +41,15 @@ web gate-cutover-coolify COOLIFY-COPY --label traefik.enable=true \
   --label "traefik.http.routers.coolify-app.rule=Host(\`$HOST\`)" \
   --label traefik.http.routers.coolify-app.entrypoints=https --label traefik.http.routers.coolify-app.tls=true \
   --label traefik.http.routers.coolify-app.priority=1000076 \
-  --label traefik.http.services.coolify-app.loadbalancer.server.port=8000
+  --label traefik.http.services.coolify-app.loadbalancer.server.port=8000 \
+  --label traefik.http.routers.coolify-app.service=coolify-app \
+  --label "traefik.http.routers.coolify-www.rule=Host(\`$WWW\`)" \
+  --label traefik.http.routers.coolify-www.entrypoints=https --label traefik.http.routers.coolify-www.tls=true \
+  --label traefik.http.routers.coolify-www.priority=1000076 --label traefik.http.routers.coolify-www.service=coolify-app \
+  --label traefik.http.routers.coolify-www.middlewares=coolify-www \
+  --label 'traefik.http.middlewares.coolify-www.redirectregex.regex=^https://www\.(.*)' \
+  --label 'traefik.http.middlewares.coolify-www.redirectregex.replacement=https://${1}' \
+  --label traefik.http.middlewares.coolify-www.redirectregex.permanent=true
 cat > "$S/caddy.json" <<'EOF'
 {"admin":{"listen":":2019"},"apps":{"http":{"servers":{"engine":{"listen":[":8088"],"automatic_https":{"disable":true},"routes":[]}}}}}
 EOF
@@ -187,6 +195,95 @@ docker start gate-cutover-coolify >/dev/null
 wait_body COOLIFY-COPY || true
 run back web
 t "after the old copy is back, back finishes (exit 0)" "[ $rc = 0 ]"
+
+# head <host>: "<status> <Server header>" through the proxy
+head_of() { curl -sk -o /dev/null -D - --max-time 10 --resolve "$1:$HTTPSPORT:127.0.0.1" "https://$1:$HTTPSPORT/" \
+  | tr -d '\r' | awk 'NR == 1 { c = $2 } tolower($1) == "server:" { s = $2 } END { print c, s }'; }
+body_of() { curl -sk --max-time 10 --resolve "$1:$HTTPSPORT:127.0.0.1" "https://$1:$HTTPSPORT/" | tr -d '\n' || true; }
+wait_for_of() { # command expected-output
+  _i=0; while [ "$_i" -lt 30 ]; do [ "$($1)" != "$2" ] || return 0; sleep 1; _i=$((_i + 1)); done; return 1
+}
+route=$S/dyn/engine-cutover-web.yaml
+patch() { curl -s -o /dev/null -X PATCH -H "Authorization: Bearer $TOK" -d "$1" "http://127.0.0.1:$APIPORT/v1/workloads/web"; }
+
+echo; echo "== 10. two hosts, one of them a redirect, with different baselines"
+echo "$WWW $HOST" > "$S/ctl/redirect"
+before=$(snapshot)
+run switch web $HOST $HOST
+t "a host given twice is refused (exit 2)" "[ $rc = 2 ]"
+run switch web $(i=0; while [ $i -lt 21 ]; do echo "h$i.example.com"; i=$((i + 1)); done)
+t "more than 20 hosts refused (exit 2)" "[ $rc = 2 ]"
+run plan web $HOST $WWW
+t "plan for two hosts: would proceed, changed nothing" "[ $rc = 0 ] && [ \"\$(snapshot)\" = \"\$before\" ]"
+export CUTOVER_WAIT_SECS=8; run switch web $WWW $HOST; export CUTOVER_WAIT_SECS=40
+t "a redirecting host cannot be the first: no Via, rolled back" "[ $rc = 3 ] && grep -q 'rolling back' '$S/out' && [ ! -e '$route' ] && [ \"\$(wl web)\" = 'hosts=[] replicas=0' ]"
+run switch web $HOST $WWW
+t "switch of two hosts succeeded" "[ $rc = 0 ]"
+t "first host served by the engine" "wait_body ENGINE-COPY"
+t "second host is the engine's redirect" "wait_for_of 'head_of $WWW' '308 Caddy'"
+t "one router per host" "grep -q '^    engine-cutover-web:\$' '$route' && grep -q '^    engine-cutover-web_2:\$' '$route' && [ \$(grep -c '^      rule: ' '$route') = 2 ]"
+t "state: a baseline per host, .host is the first" "jq -e '.host == \"$HOST\" and [.hosts[].baseline_code] == [\"200\", \"301\"]' '$S/state/web.json' >/dev/null"
+run switch web $WWW $HOST
+t "the same hosts in another order with another first one: refused" "[ $rc = 1 ] && grep -q 'is on record' '$S/out'"
+run switch web $HOST $WWW
+t "second switch: already switched" "[ $rc = 0 ] && grep -q 'already switched' '$S/out'"
+run status web
+t "status: one line per host" "[ \$(grep -c 'through the proxy' '$S/out') = 2 ] && [ \$(grep -c 'answered by the ENGINE' '$S/out') = 2 ]"
+docker stop gate-cutover-coolify >/dev/null
+export CUTOVER_WAIT_SECS=8; run back web; export CUTOVER_WAIT_SECS=40
+t "back with the old copy down: exit 3, both hosts named, undo finished" "[ $rc = 3 ] && grep -q '!!! $HOST answers' '$S/out' && grep -q '!!! $WWW answers' '$S/out' && [ ! -e '$route' ] && [ \"\$(wl web)\" = 'hosts=[] replicas=0' ]"
+docker start gate-cutover-coolify >/dev/null
+wait_body COOLIFY-COPY || true
+run back web
+t "back restores both hosts" "[ $rc = 0 ] && wait_body COOLIFY-COPY && [ \"\$(head_of $WWW)\" = '301 ' ]"
+rm "$S/ctl/redirect"
+
+echo; echo "== 11. a state file from before several hosts"
+run switch web $HOST
+jq 'del(.hosts)' "$S/state/web.json" > "$S/old.json" && cat "$S/old.json" > "$S/state/web.json"
+run status web
+t "status reads it" "[ $rc = 0 ] && grep -q 'state: switched, host $HOST,' '$S/out' && grep -q 'old copy answered 200' '$S/out'"
+run back web
+t "back reads it" "[ $rc = 0 ] && wait_body COOLIFY-COPY && [ ! -e '$route' ]"
+
+echo; echo "== 12. sync routes the hosts added after the switch"
+run switch web $HOST
+touch -t 200001010000 "$route"; touch -t 200101010000 "$S/mark"
+untouched() { [ -n "$(find "$route" ! -newer "$S/mark")" ]; }
+run sync
+t "nothing added: exit 0, silent, file untouched" "[ $rc = 0 ] && [ ! -s '$S/out' ] && untouched"
+patch "{\"hosts\":[\"$HOST\",\"new.example.com\",\"*.example.com\",\"demo-hello.example.com\"]}"
+sed "s/^ENGINE_API_LISTEN=.*/ENGINE_API_LISTEN=127.0.0.1:1/" "$S/engine.env" > "$S/down.env"
+export ENGINE_ENV=$S/down.env; run sync; export ENGINE_ENV=$S/engine.env
+t "API down: exit 3, file untouched" "[ $rc = 3 ] && grep -q 'answers 000' '$S/out' && untouched"
+run sync
+t "sync adds the new host" "[ $rc = 0 ] && grep -q 'Host(\`new.example.com\`)' '$route' && grep -q 'Host(\`$HOST\`)' '$route'"
+t "wildcard and a host of another route file skipped" "grep -q 'skipped \*.example.com' '$S/out' && grep -q 'skipped demo-hello.example.com' '$S/out' && [ \$(grep -c '^      rule: ' '$route') = 2 ]"
+t "the new host reaches the engine through the proxy" "wait_for_of 'body_of new.example.com' ENGINE-COPY"
+t "the added host is not in the state" "jq -e '[.hosts[].host] == [\"$HOST\"]' '$S/state/web.json' >/dev/null"
+patch '{"hosts":["new.example.com"]}'
+touch -t 200001010000 "$route"
+run sync web
+t "a moved host removed from the workload keeps its route; unchanged file untouched" "[ $rc = 0 ] && [ ! -s '$S/out' ] && untouched && grep -q 'Host(\`$HOST\`)' '$route'"
+patch '{"hosts":[],"replicas":0}'
+run sync
+t "stopped workload without hosts: routes kept" "[ $rc = 0 ] && [ ! -s '$S/out' ] && untouched"
+if command -v flock >/dev/null 2>&1; then
+  patch "{\"hosts\":[\"$HOST\",\"third.example.com\"],\"replicas\":1}"
+  flock "$S/dyn" sleep 5 & sleep 1
+  run sync
+  t "lock taken: sync exits 0 quietly, file untouched" "[ $rc = 0 ] && [ ! -s '$S/out' ] && untouched"
+  wait $!
+fi
+run back web
+t "back names the added host and restores the moved one" "[ $rc = 0 ] && grep -q 'added after the switch.*new.example.com' '$S/out' && wait_body COOLIFY-COPY && [ \"\$(wl web)\" = 'hosts=[] replicas=0' ]"
+run sync
+t "reverted workload: sync does nothing" "[ $rc = 0 ] && [ ! -s '$S/out' ] && [ ! -e '$route' ]"
+run switch web $HOST
+rm "$route"
+run sync
+t "a removed route file is not recreated (exit 3)" "[ $rc = 3 ] && [ ! -e '$route' ]"
+run back web
 
 echo
 [ "$fail" = 0 ] && echo "ALL PASSED" || echo "SOME FAILED"
