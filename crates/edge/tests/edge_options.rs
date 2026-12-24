@@ -75,7 +75,9 @@ async fn only_the_hosts_of_a_workload_with_edge_options_get_them() {
         .unwrap()
         .iter()
         .filter(|route| {
-            route["match"][0]["host"][0].as_str().unwrap().ends_with(".edge-opts.example")
+            route["match"][0]["host"][0]
+                .as_str()
+                .is_some_and(|host| host.ends_with(".edge-opts.example"))
         })
         .map(|route| (route["match"][0]["host"][0].as_str().unwrap().to_owned(), route.to_string()))
         .collect::<Vec<_>>();

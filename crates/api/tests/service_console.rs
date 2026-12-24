@@ -116,7 +116,9 @@ async fn play_controller(url: String) {
                     assert!(matches!(action, PartAction::Stop | PartAction::Restart));
                     value(json!(null))
                 }
-                Ask::Logs { service, .. } => content(&format!("line of {service}")),
+                Ask::Logs { service, .. } => {
+                    content(&format!("line of {}", service.unwrap_or_default()))
+                }
                 Ask::Sizes => value(json!({"data": 3 << 20})),
                 Ask::Files { path, .. } if path == "gone" => Err(requests::NOT_FOUND.into()),
                 Ask::Files { .. } => value(json!(Listing {

@@ -33,7 +33,21 @@ impl Runtime for Fake {
         Ok(())
     }
     async fn list(&self) -> Result<Vec<Instance>, String> {
-        Ok(Vec::new())
+        let one = |workload: &str, release, running| Instance {
+            id: format!("{workload}-r{release}"),
+            workload: workload.into(),
+            release,
+            running,
+            host_port: None,
+            address: None,
+            links: vec![],
+        };
+        Ok(vec![
+            one("plain", 1, true),
+            one("plain", 2, true),
+            one("plain", 3, false),
+            one("x", 9, true),
+        ])
     }
     async fn is_running(&self, _id: &str) -> bool {
         true
@@ -146,9 +160,14 @@ async fn only_the_workloads_own_parts_are_touched_and_not_while_it_deploys_or_is
         let names: Vec<_> =
             parts.as_array().unwrap().iter().map(|p| p["service"].clone()).collect();
         assert_eq!(names, ["db", "web"]);
-        let log = Ask::Logs { service: "db".into(), lines: 7 };
+        let log = Ask::Logs { service: Some("db".into()), lines: 7 };
         let log = ask(&client, "app", log).await.unwrap().content.unwrap();
         assert_eq!(log, b"7 lines of app-db");
+        let log = Ask::Logs { service: None, lines: 7 };
+        let log = ask(&client, "plain", log).await.unwrap().content.unwrap();
+        assert_eq!(log, b"7 lines of plain-r2", "the newest running container of this workload");
+        let log = Ask::Logs { service: None, lines: 7 };
+        assert_eq!(ask(&client, "app", log).await.unwrap_err(), NO_CONTAINER);
 
         ask(&client, "app", act("web", PartAction::Restart)).await.unwrap();
         assert_eq!(*runtime.done.lock().unwrap(), ["Restart app-web"]);

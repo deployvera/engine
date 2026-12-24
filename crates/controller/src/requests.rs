@@ -111,10 +111,19 @@ async fn answer<R: Runtime>(desk: &Desk<'_, R>, one: &Claimed) -> Result<Answer,
             act(desk, workload, service, *action).await
         }
         (Ask::Logs { service, lines }, Some(workload)) => {
-            let mine = containers(desk, workload).await?;
-            let mut mine = mine.into_iter().filter(|container| container.service == *service);
-            let container = mine.next().ok_or(NO_CONTAINER)?;
-            let printed = desk.runtime.log_tail(&container.id, (*lines).min(MAX_LOG_LINES)).await;
+            let id = match service {
+                Some(service) => {
+                    let mine = containers(desk, workload).await?;
+                    mine.into_iter().find(|c| c.service == *service).map(|c| c.id)
+                }
+                None => {
+                    let mine = desk.runtime.list().await?;
+                    let mine = mine.into_iter().filter(|c| c.workload == *workload);
+                    mine.max_by_key(|c| (c.running, c.release)).map(|c| c.id)
+                }
+            };
+            let id = id.ok_or(NO_CONTAINER)?;
+            let printed = desk.runtime.log_tail(&id, (*lines).min(MAX_LOG_LINES)).await;
             let from = printed.len().saturating_sub(MAX_LOG_BYTES);
             Ok(Answer { content: Some(printed.as_bytes()[from..].to_vec()), ..Answer::default() })
         }

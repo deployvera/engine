@@ -123,15 +123,13 @@ pub async fn container_logs(
         }
     };
     let lines = query.tail.unwrap_or(DEFAULT_TAIL).min(MAX_TAIL);
-    let container = match (running_container(&app.docker, &id, service).await, service) {
-        // Without Docker the controller reads the last lines of a part; it does not follow them.
-        (Err(error), Some(service))
-            if error.status() == StatusCode::SERVICE_UNAVAILABLE && !query.follow =>
-        {
-            let text = node::part_log(&app, &id, service, lines).await?;
+    let container = match running_container(&app.docker, &id, service).await {
+        // Without Docker the controller reads the last lines; it does not follow them.
+        Err(error) if error.status() == StatusCode::SERVICE_UNAVAILABLE && !query.follow => {
+            let text = node::last_lines(&app, &id, service, lines).await?;
             return Ok(([(CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response());
         }
-        (found, _) => found?,
+        found => found?,
     };
     let tail = lines.to_string();
     let options = LogsOptionsBuilder::new()
