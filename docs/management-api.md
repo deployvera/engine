@@ -79,7 +79,7 @@ private network or behind the edge).
 | `GET .../parts`, `POST .../parts/{service}/{start\|stop\|restart}` | The parts of a Compose workload (read) and one part's button (`deploy`). See [Parts](#parts-of-a-compose-workload). |
 | `GET .../volumes`, `.../volumes/{volume}/files?path=`, `.../volumes/{volume}/file?path=` | Size and place of each volume (read); one directory and one file (`admin`). See [Volumes](#volumes). |
 | `GET /v1/registries`, `PUT/DELETE /v1/registries/{host}`, `POST /v1/registries/{host}/test` | Logins for private image registries, `admin` only. See [Private registries](#private-registries). |
-| `GET .../logs?tail=&follow=` | Container output as text, or server-sent events with `follow=true`. 503 "not available" when the API process has no access to Docker (the demo install runs it without the docker group, which is root-equivalent; logs would then have to come through the controller, not built yet). |
+| `GET .../logs?tail=&follow=` | Container output as text, or server-sent events with `follow=true`. When the API process has no access to Docker (its user is not in the docker group, which is root-equivalent) the controller reads the last lines; `follow=true` is then a 503. |
 
 | `GET/POST /v1/tokens`, `DELETE /v1/tokens/{id}` | Admin. `POST {"name", "scopes", "expires_in_days"?}` (1 to 3650; absent: no expiry; an expired token is answered 401) returns the token **once** (`enk_` plus 64 hex characters; only its SHA-256 is stored). `GET` lists names, scopes, creator, last use and revocation, never the token. `DELETE` revokes at once; the row stays so the audit log stays attributable. |
 | `GET /v1/audit?workload=&limit=` | Admin. Newest first: time, actor, method, path, status, workload. |

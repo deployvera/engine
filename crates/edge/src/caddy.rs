@@ -79,7 +79,7 @@ fn match_order(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// What answers a transparent route while the hop cannot be used.
+/// What answers a transparent route while the hop cannot be used, and a host without a route.
 fn unavailable() -> Value {
     json!({
         "handler": "static_response",
@@ -174,7 +174,7 @@ pub fn render(routes: &[Route], options: &Options) -> (Value, Vec<String>) {
     }
     valid.sort_by(|a, b| match_order(&a.host, &b.host));
 
-    let routes: Vec<Value> = valid
+    let mut routes: Vec<Value> = valid
         .iter()
         .map(|route| {
             // 308 keeps the method and body; `uri` is the path with the query.
@@ -220,6 +220,9 @@ pub fn render(routes: &[Route], options: &Options) -> (Value, Vec<String>) {
             })
         })
         .collect();
+    // A host without a route, such as a stopped workload. Caddy's own answer is an empty 200, which
+    // a visitor sees as a blank page and a search engine or an uptime check takes for a working site.
+    routes.push(json!({ "handle": [unavailable()] }));
 
     let on_demand = options.automatic_https.then_some(options.on_demand_ask.as_ref()).flatten();
     let mut document = json!({
@@ -360,6 +363,15 @@ mod tests {
     }
 
     #[test]
+    fn a_host_without_a_route_is_answered_503_and_not_an_empty_200() {
+        let (document, _) = render(&[route("a.example.com", &["10.0.0.1:80"])], &options());
+        let routes = document["apps"]["http"]["servers"]["engine"]["routes"].as_array().unwrap();
+        let last = routes.last().unwrap();
+        assert!(last.get("match").is_none(), "it takes what no other route took");
+        assert_eq!(last["handle"][0]["status_code"], 503);
+    }
+
+    #[test]
     fn rendering_is_independent_of_input_order() {
         let a = route("a.example.com", &["10.0.0.1:80"]);
         let b = route("b.example.com", &["10.0.0.2:80"]);
@@ -384,7 +396,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|route| route["match"][0]["host"][0].as_str().unwrap().to_owned())
+                .filter_map(|route| Some(route["match"][0]["host"][0].as_str()?.to_owned()))
                 .collect()
         };
         let expected = [
@@ -413,7 +425,7 @@ mod tests {
         ];
         let (document, skipped) = render(&routes, &options());
         let rendered = document["apps"]["http"]["servers"]["engine"]["routes"].as_array().unwrap();
-        assert_eq!(rendered.len(), 1);
+        assert_eq!(rendered.len(), 2, "the valid route and the answer for every other host");
         assert_eq!(rendered[0]["handle"][0]["upstreams"], json!([{ "dial": "10.0.0.1:80" }]));
         assert_eq!(skipped.len(), 6);
     }

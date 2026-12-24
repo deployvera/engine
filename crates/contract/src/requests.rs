@@ -61,9 +61,10 @@ pub enum Ask {
         service: String,
         action: PartAction,
     },
-    /// The last lines one part printed, as the content of the answer.
+    /// The last lines the workload (`service: None`) or one part of its Compose stack printed, as
+    /// the content of the answer.
     Logs {
-        service: String,
+        service: Option<String>,
         lines: usize,
     },
     /// Bytes per volume: `{name: number | null}`.

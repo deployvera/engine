@@ -138,14 +138,14 @@ pub async fn act(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The last lines of one part, for an API without access to Docker.
-pub(crate) async fn part_log(
+/// The last lines of a workload (or of one part of it), for an API without access to Docker.
+pub(crate) async fn last_lines(
     app: &AppState,
     id: &str,
-    service: &str,
+    service: Option<&str>,
     lines: u32,
 ) -> Result<String, ApiError> {
-    let question = Ask::Logs { service: service.to_owned(), lines: lines as usize };
+    let question = Ask::Logs { service: service.map(str::to_owned), lines: lines as usize };
     let answer = ask(app, Some(id), &question, PARTS_WAIT).await?;
     Ok(String::from_utf8_lossy(&answer.content.unwrap_or_default()).into_owned())
 }

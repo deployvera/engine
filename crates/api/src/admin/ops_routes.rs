@@ -610,15 +610,11 @@ pub async fn logs_page(
     let first = || services.first().filter(|_| !collected_key(&id)).cloned();
     let part = PartQuery { service: part.service.or_else(first) };
     let query = logs_query(false, &part).map_err(|error| failed(error.detail()))?;
-    let answer = logs::container_logs(State(admin.app.clone()), Path(id.clone()), query).await;
-    // Without Docker (or for a Compose workload, whose containers the path above cannot pick by
-    // itself) the collected log serves the engine's own names.
+    // Without Docker (or for a whole Compose workload) the collected log, which also has the past
+    // days, serves the engine's own names.
     let collected = collected_key(&id)
-        && answer.as_ref().is_err_and(|error| {
-            part.service.is_none()
-                && (error.status() == StatusCode::SERVICE_UNAVAILABLE
-                    || found.spec.compose.is_some())
-        });
+        && part.service.is_none()
+        && (found.spec.compose.is_some() || admin.app.docker.ping().await.is_err());
     if collected {
         if !me.actor.allows(Scope::Admin) {
             return Err(not_found(&me));
@@ -628,6 +624,7 @@ pub async fn logs_page(
         let body = ops_view::run_log_page(&me.csrf, can(&me), &found, &(parts + &section));
         return Ok(page(&me, "projects", &title, &body));
     }
+    let answer = logs::container_logs(State(admin.app.clone()), Path(id.clone()), query).await;
     let (tail, note) = match answer {
         Ok(response) => {
             let bytes = axum::body::to_bytes(response.into_body(), LOG_PAGE_BYTES)

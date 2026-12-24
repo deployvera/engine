@@ -157,7 +157,8 @@ async fn builds_swaps_survives_a_bad_release_restarts_and_stops() {
         database_url: url.clone(),
         work_dir: work_dir.path().to_path_buf(),
         build_concurrency: 1,
-        resync: Duration::from_secs(2),
+        // The production default: every step below must be driven by an event, not by this.
+        resync: Duration::from_secs(30),
         tools: Tools { allow_local_sources: true, ..Tools::default() },
 
         policy: controller::config::Policy::default(),
@@ -254,6 +255,16 @@ async fn builds_swaps_survives_a_bad_release_restarts_and_stops() {
                 (gone && upstream_of(&client, &host).await.is_none()).then_some(())
             })
             .await;
+
+            // Started again while the stop's converge pass still cools down: it waits for the
+            // cool-down (5 s), not for the resync.
+            let start = WorkloadPatch { replicas: Some(1), ..WorkloadPatch::default() };
+            store::update_workload(&client, &id, &start).await.unwrap();
+            let asked = Instant::now();
+            let again = store::enqueue_image(&client, &id, &live.image, "restart").await.unwrap();
+            wait_for_status(&client, &id, again.id, "live").await;
+            assert!(asked.elapsed() < Duration::from_secs(20), "took {:?}", asked.elapsed());
+
             assert!(store::delete_workload(&client, &id).await.unwrap());
             controller.abort();
         })

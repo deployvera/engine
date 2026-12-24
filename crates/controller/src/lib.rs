@@ -349,6 +349,14 @@ pub async fn run_with<R: Runtime>(
             }
             continue; // what they changed has not been looked at yet
         }
+        // A release asked for right after a converge pass waits for the cool-down, not for the resync.
+        let until_cooled = cooling
+            .iter()
+            .filter(|(id, _)| snapshot.pending.contains(*id))
+            .map(|(_, until)| until.saturating_duration_since(Instant::now()))
+            .min();
+        let nap =
+            [until_tick, until_cooled].into_iter().flatten().fold(config.resync, Duration::min);
         tokio::select! {
             woken = notified.recv() => {
                 if woken.is_none() {
@@ -362,7 +370,7 @@ pub async fn run_with<R: Runtime>(
                     cooling.insert(id, Instant::now() + CONVERGE_COOLDOWN);
                 }
             }
-            () = sleep(until_tick.map_or(config.resync, |tick| tick.min(config.resync))) => {}
+            () = sleep(nap) => {}
         }
     }
 }
