@@ -4,7 +4,7 @@
 
 A small platform engine for running customer apps on a handful of servers: a per-node agent,
 an edge router and a builder, glued together by a documented Postgres schema.
-It is being built to replace Coolify at DeployVera, and is written so its source can be published.
+It is being built to replace Coolify at DeployVera.
 
 - **License:** [FSL-1.1-ALv2](LICENSE), source-available. You may read, run and change it, but not offer it to
   others as a commercial product or service that competes with it. Each version becomes Apache-2.0 two years
