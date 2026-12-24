@@ -14,6 +14,8 @@ set -eu
 "$(dirname "$0")/engine-stop" --remove-route   # also removes the edge firewall chain, jump and units
 systemctl disable engine.target 2>/dev/null || true
 systemctl disable --now engine-backup.timer 2>/dev/null || true   # step 18; the dumps stay
+systemctl disable --now engine-cutover-sync.timer 2>/dev/null || true   # step 20; the state files stay
+rm -f /etc/systemd/system/engine-cutover-sync.service /etc/systemd/system/engine-cutover-sync.timer
 # Step 19 (transparent client IP), in this order: stop the units (the timer must not re-add the
 # rules), take the rules away (needs /etc/engine/hop.env for a custom mark, so before /etc/engine
 # goes), remove the hop container, then the files. A host that never ran step 19 passes through.
