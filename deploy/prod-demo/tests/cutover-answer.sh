@@ -1,7 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: FSL-1.1-ALv2
 # Which answers of the engine let bin/engine-cutover go on. No Docker needed: `docker` is a stand-in that
-# prints what busybox wget prints (for an error status it prints no headers, only the status).
+# prints what busybox wget prints (for an error status it prints no headers, only the status). It stands for
+# an app that forces https: a probe that does not say https gets a 301.
 set -eu
 bin=$(cd "$(dirname "$0")" && pwd)/../bin/engine-cutover
 S=$(mktemp -d); trap 'rm -rf "$S"' EXIT
@@ -9,7 +10,7 @@ S=$(mktemp -d); trap 'rm -rf "$S"' EXIT
 sed -n '/^# --- who answers the host/,/^# wait_for /p' "$bin" > "$S/lib.sh"
 . "$S/lib.sh"
 PROXY_CONTAINER=proxy EDGE=edge:1 FIRST=a.example.com
-docker() { printf '%s\n' "$WGET"; }
+docker() { case "$*" in *'X-Forwarded-Proto: https'*) printf '%s\n' "$WGET" ;; *) printf '  HTTP/1.1 301 Moved Permanently\n' ;; esac; }
 base() { printf '%s' "$BASE"; }
 check() { # <expected> <old copy's code> <what> ; $WGET is the engine's answer
   BASE=$2; r=$(edge_probe a.example.com /)
