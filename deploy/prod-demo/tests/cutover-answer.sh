@@ -8,6 +8,7 @@ bin=$(cd "$(dirname "$0")" && pwd)/../bin/engine-cutover
 S=$(mktemp -d); trap 'rm -rf "$S"' EXIT
 # The functions between these two headings, as they are in the script.
 sed -n '/^# --- who answers the host/,/^# wait_for /p' "$bin" > "$S/lib.sh"
+sed -n '/^restored() {/,/^}/p' "$bin" >> "$S/lib.sh"
 . "$S/lib.sh"
 PROXY_CONTAINER=proxy EDGE=edge:1 FIRST=a.example.com
 docker() { case "$*" in *'X-Forwarded-Proto: https'*) printf '%s\n' "$WGET" ;; *) printf '  HTTP/1.1 301 Moved Permanently\n' ;; esac; }
@@ -32,4 +33,15 @@ check no 401 "a site behind a password that redirects on the engine"
 WGET='  HTTP/1.1 429 Too Many Requests'; check no 401 "too many requests"
 WGET='  HTTP/1.1 502 Bad Gateway'; check no 200 "a broken app"
 WGET='  HTTP/1.1 200 OK'; check no 200 "a host the edge does not know"
+# After a rollback: does the old copy serve again? <expected> <answer: status, engine marker, bytes> <what>
+back() {
+  proxy_probe() { printf '%s' "$ANSWER"; }
+  ANSWER=$2; got=$(restored a.example.com / 401 172)
+  [ "$got" = "$1" ] || { echo "FAIL back, $3: expected '$1', got '$got'"; exit 1; }
+}
+back ok "401 0 172" "the old answer"
+back ok "429 0 162" "a site that limits our own checks"
+back "" "429 1 162" "still served by the engine"
+back "" "502 0 11" "a dead old copy"
+back "" "200 0 0" "an empty answer of the engine edge"
 echo "cutover-answer ok"
