@@ -563,7 +563,7 @@ journalctl -u engine-cutover-sync.service -n 20     # silent unless something ch
    the first hop, step 19 Topology; here the proxy is in front). The check path is `spec.health.path`, else `/`.
 3. `GET /v1/status` healthy*; the host is **not** held by another engine workload or another engine route file*; the proxy container
    runs and reaches the edge (step 14 done)*; at least `ENGINE_MIN_FREE_GB` (15) free on the Docker root*.
-4. The host answers **2xx, 3xx, 401 or 403** through the proxy now, from the old copy, **without** a `Via ... Caddy` header*. Otherwise the
+4. The host answers **2xx, 3xx, 401 or 403** through the proxy now, from the old copy (the engine must then answer the same way: a site behind a password must ask for it there too), **without** a `Via ... Caddy` header*. Otherwise the
    way back could not be confirmed, or the two copies could not be told apart.
 5. The old copy has no explicit router `priority` of 10000000 or more (`docker inspect` its labels). DNS and the certificate stay as
    they are: the host already has a certificate from the same resolver, which the new router reuses.

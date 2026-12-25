@@ -149,7 +149,10 @@ edge_probe() {
     _c=$(printf '%s\n' "$_h" | sed -n 's/^[[:space:]]*HTTP\/[0-9.]* \([0-9][0-9][0-9]\).*/\1/p' | head -n 1)
     case $_c in 3??) printf '%s 0 0 1' "$_c"; return 0 ;; esac
   fi
-  parse_headers "$_h"
+  # busybox wget prints no headers for an error status, so there is no Via to read on a 401/403. Only a
+  # host the edge has a route for answers them, so they count here; the proxy probe checks the marker.
+  _a=$(parse_headers "$_h")
+  case $_a in 401\ 0\ * | 403\ 0\ *) printf '%s 1 0' "$(pc "$_a")" ;; *) printf '%s' "$_a" ;; esac
 }
 # answers <probe function>: the last answer for each of $hosts, for a message.
 answers() {
@@ -162,6 +165,9 @@ good_code() { case $1 in 2?? | 3??) return 0 ;; *) return 1 ;; esac; }
 base_ok() { case $1 in 2?? | 3?? | 401 | 403) return 0 ;; *) return 1 ;; esac; }
 # 2xx and 3xx count as one class, so a 200 before and a 302 after are the same answer.
 klass() { if good_code "$1"; then printf ok; else printf '%s' "$1"; fi; }
+# same_answer <code> <host>: like the old copy's answer on record. A site behind a password must ask for it
+# on the engine too: a 200 there would mean that it lost its protection.
+same_answer() { _b=$(base "$2" baseline_code); [ "$(klass "$1")" = "$(klass "${_b:-200}")" ]; }
 # wait_for <function> <args...>: runs it every 2 s until it prints "ok", at most $WAIT seconds.
 wait_for() {
   _t=0
@@ -323,14 +329,14 @@ describe_switch() {
   csv=$(printf '%s' "$hosts" | sed 's/ /,/g')
   say "switch would do (in this order; the old copy is never touched):"
   say "  1. PATCH workload $id: hosts=[$csv], replicas=1 (was: hosts=[${W_HOSTS:-}], replicas=$W_REPLICAS); wait up to ${WAIT}s until"
-  say "     the engine edge answers 2xx/3xx for $hosts on ${W_PATH:-/} with the Via marker, asked from inside $PROXY_CONTAINER"
+  say "     the engine edge answers like the old copy (2xx/3xx, or the same 401/403) for $hosts on ${W_PATH:-/}, asked from inside $PROXY_CONTAINER"
   [ "$hosts" = "$host" ] || say "     (a host after the first may instead be redirected by the edge itself: 3xx, Server: Caddy)"
   n=0
   for h in $hosts; do
     n=$((n + 1))
     say "  2. write $route_file: router $(router_name "$n"), Host(\`$h\`), priority $PRIORITY, resolver $RESOLVER, service http://$EDGE"
   done
-  say "  3. ask https://<host>${W_PATH:-/} through the proxy (127.0.0.1:$HTTPS_PORT): must be 2xx/3xx WITH the marker; otherwise run back"
+  say "  3. ask https://<host>${W_PATH:-/} through the proxy (127.0.0.1:$HTTPS_PORT): must be the same kind of answer WITH the marker; otherwise run back"
   say "  state file: $state_file (previous hosts and replicas, route file, times)"
   say "back would: empty, then delete the route file; check that each host answers WITHOUT the marker again; then PATCH hosts=[] replicas=0"
 }
@@ -528,7 +534,7 @@ case $cmd in
       if [ "$S_PHASE" = switched ]; then
         for h in $hosts; do
           r=$(proxy_probe "$h" "$S_PATH")
-          good_code "$(pc "$r")" && by_engine "$r" "$h" \
+          same_answer "$(pc "$r")" "$h" && by_engine "$r" "$h" \
             || die "the state says switched, but $h does not answer from the engine now ($(pc "$r"), marker $(pm "$r")): run  engine-cutover back $id"
           say "already switched ($h answers $(pc "$r") from the engine); nothing to do"
         done
@@ -550,14 +556,14 @@ case $cmd in
     code=$(api PATCH "/v1/workloads/$id" "{\"hosts\":$(json_list "$hosts"),\"replicas\":1}")
     [ "$code" = 200 ] || { cat "$tmp/api.out" >&2; echo >&2; fail_after "PATCH answered $code"; }
     save_state engine_set
-    # served <probe function>: prints ok when every host answers 2xx/3xx from the engine.
+    # served <probe function>: prints ok when every host answers from the engine like the old copy did.
     served() {
       for h in $hosts; do
-        r=$("$1" "$h" "$S_PATH"); good_code "$(pc "$r")" && by_engine "$r" "$h" || return 0
+        r=$("$1" "$h" "$S_PATH"); same_answer "$(pc "$r")" "$h" && by_engine "$r" "$h" || return 0
       done
       printf ok
     }
-    wait_for served edge_probe || fail_after "the engine edge did not answer 2xx/3xx with the marker for $hosts within ${WAIT}s (last: $(answers edge_probe))"
+    wait_for served edge_probe || fail_after "the engine edge did not answer like the old copy, with the marker, for $hosts within ${WAIT}s (last: $(answers edge_probe))"
     for h in $hosts; do say "    the engine edge answers for $h: $(edge_probe "$h" "$S_PATH")"; done
 
     say "2/3 route file"
