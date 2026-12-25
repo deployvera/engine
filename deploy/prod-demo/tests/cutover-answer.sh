@@ -25,6 +25,9 @@ WGET=$(printf '  HTTP/1.1 401 Unauthorized\n%s' "$WGET"); check yes 401 "a site 
 check no 200 "an open site that asks for a password on the engine"
 WGET=$VIA; check no 401 "a site that lost its password"
 WGET='  HTTP/1.1 403 Forbidden'; check yes 403 "a site that refuses"
+WGET=$(printf '  HTTP/1.1 302 Found\n  Location: /admin\n  HTTP/1.1 401 Unauthorized\n')
+check yes 302 "a site that redirects to its login page"
+check no 401 "a site behind a password that redirects on the engine"
 WGET='  HTTP/1.1 429 Too Many Requests'; check no 401 "too many requests"
 WGET='  HTTP/1.1 502 Bad Gateway'; check no 200 "a broken app"
 WGET='  HTTP/1.1 200 OK'; check no 200 "a host the edge does not know"

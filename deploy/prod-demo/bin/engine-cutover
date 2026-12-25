@@ -140,15 +140,14 @@ proxy_probe() {
   parse_headers "$_h"
 }
 # From inside the proxy container to the engine edge: the firewall (step 14) lets only it in.
-# For a host that is not the first one, a redirect as the first answer counts: only a host the edge
-# has a route for answers 3xx (an unknown one gets an empty 200). busybox wget follows it and stops
-# printing headers at Location, so `Server: Caddy` cannot be asked for here; the proxy probe does.
+# A redirect as the first answer counts, for any host: only a host the edge has a route for answers 3xx
+# (an unknown one gets an empty 200). busybox wget follows it (to a login page that answers 401, say) and
+# stops printing headers at Location, so neither Via nor `Server: Caddy` can be asked for here; the proxy
+# probe does, and it does not follow.
 edge_probe() {
   _h=$(docker exec "$PROXY_CONTAINER" wget -S -q -T 5 -O /dev/null --header "Host: $1" "http://$EDGE$2" 2>&1) || true
-  if [ "$1" != "$FIRST" ]; then
-    _c=$(printf '%s\n' "$_h" | sed -n 's/^[[:space:]]*HTTP\/[0-9.]* \([0-9][0-9][0-9]\).*/\1/p' | head -n 1)
-    case $_c in 3??) printf '%s 0 0 1' "$_c"; return 0 ;; esac
-  fi
+  _c=$(printf '%s\n' "$_h" | sed -n 's/^[[:space:]]*HTTP\/[0-9.]* \([0-9][0-9][0-9]\).*/\1/p' | head -n 1)
+  case $_c in 3??) if [ "$1" = "$FIRST" ]; then printf '%s 1 0' "$_c"; else printf '%s 0 0 1' "$_c"; fi; return 0 ;; esac
   # busybox wget prints no headers for an error status, so there is no Via to read on a 401/403. Only a
   # host the edge has a route for answers them, so they count here; the proxy probe checks the marker.
   _a=$(parse_headers "$_h")
