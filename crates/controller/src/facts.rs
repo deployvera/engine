@@ -6,7 +6,8 @@
 //! value that comes from outside, Docker's root directory, is checked before it reaches `df`) and a
 //! timeout. Nothing here can fail the controller: what cannot be read stays empty or `unknown`.
 
-use contract::host::{DfRow, Disk, Facts, Unit, VolumeUse};
+use contract::host::{DfRow, Disk, Facts, Unit, VolumeUse, parse_uptime};
+pub use contract::host::{parse_loadavg, parse_meminfo};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
@@ -14,6 +15,8 @@ use tokio::process::Command;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const LISTED: usize = 15;
 const PRUNE_TIMEOUT: Duration = Duration::from_secs(600);
+/// `docker system df` walks every image and volume: about 15 s on a full host.
+const DOCKER_DF_TIMEOUT: Duration = Duration::from_secs(60);
 /// Units whose state the page shows.
 const UNITS: [&str; 7] = [
     "engine-controller",
@@ -51,36 +54,6 @@ async fn run_checked(
     let output = tokio::time::timeout(timeout, child).await.ok()?.ok()?;
     (output.status.success() || !require_success)
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-pub fn parse_uptime(text: &str) -> u64 {
-    text.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()).map_or(0, |s| s as u64)
-}
-
-pub fn parse_loadavg(text: &str) -> [f64; 3] {
-    let mut load = [0.0; 3];
-    for (slot, part) in load.iter_mut().zip(text.split_whitespace()) {
-        *slot = part.parse().unwrap_or(0.0);
-    }
-    load
-}
-
-/// `(MemTotal, MemAvailable, SwapTotal, SwapFree)` in bytes.
-pub fn parse_meminfo(text: &str) -> (u64, u64, u64, u64) {
-    let kb = |key: &str| {
-        text.lines()
-            .find_map(|line| {
-                line.strip_prefix(key)?
-                    .trim_start_matches(':')
-                    .split_whitespace()
-                    .next()?
-                    .parse::<u64>()
-                    .ok()
-            })
-            .unwrap_or(0)
-            * 1024
-    };
-    (kb("MemTotal"), kb("MemAvailable"), kb("SwapTotal"), kb("SwapFree"))
 }
 
 /// `df -P -B1` output: the mount point is the last field, size and used the 2nd and 3rd.
@@ -221,7 +194,12 @@ pub(crate) async fn df(path: &str) -> Option<String> {
     run("df", &["-P", "-B1", path], COMMAND_TIMEOUT).await
 }
 
-pub async fn collect() -> Facts {
+/// A measurement that failed keeps the one before it, so a slow Docker does not blank the page.
+fn or_previous<T: Clone>(found: Option<Vec<T>>, previous: &[T]) -> Vec<T> {
+    found.unwrap_or_else(|| previous.to_vec())
+}
+
+pub async fn collect(previous: Option<&Facts>) -> Facts {
     let (total, available, swap_total, swap_free) = parse_meminfo(&proc("/proc/meminfo").await);
     let info = run(
         "docker",
@@ -236,15 +214,14 @@ pub async fn collect() -> Facts {
     }
     let disks =
         run("df", &df_args, COMMAND_TIMEOUT).await.map(|out| parse_df(&out)).unwrap_or_default();
-    let docker_df = run("docker", &["system", "df", "--format", "{{json .}}"], COMMAND_TIMEOUT)
+    // One after the other: Docker refuses a second disk-usage request while one runs.
+    let docker_df = run("docker", &["system", "df", "--format", "{{json .}}"], DOCKER_DF_TIMEOUT)
         .await
-        .map(|out| parse_docker_df(&out))
-        .unwrap_or_default();
+        .map(|out| parse_docker_df(&out));
+    let docker_df = or_previous(docker_df, previous.map_or(&[], |f| &f.docker_df));
     let verbose = ["system", "df", "-v", "--format", "{{json .}}"];
-    let volumes = run("docker", &verbose, COMMAND_TIMEOUT)
-        .await
-        .map(|out| parse_volumes(&out))
-        .unwrap_or_default();
+    let volumes = run("docker", &verbose, DOCKER_DF_TIMEOUT).await.map(|out| parse_volumes(&out));
+    let volumes = or_previous(volumes, previous.map_or(&[], |f| &f.volumes));
     let logs = match root.as_deref() {
         Some(root) => log_sizes(root).await,
         None => None,
@@ -305,15 +282,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn proc_files_are_parsed() {
-        assert_eq!(parse_uptime("12345.67 9999.1\n"), 12345);
-        assert_eq!(parse_loadavg("0.52 0.40 0.31 1/234 5678\n"), [0.52, 0.40, 0.31]);
-        let mem = "MemTotal:       16000 kB\nMemFree: 1 kB\nMemAvailable:    8000 kB\nSwapTotal: 2000 kB\nSwapFree: 1500 kB\n";
-        assert_eq!(parse_meminfo(mem), (16000 * 1024, 8000 * 1024, 2000 * 1024, 1500 * 1024));
-        assert_eq!(parse_meminfo(""), (0, 0, 0, 0));
-    }
-
-    #[test]
     fn df_and_docker_output_are_parsed() {
         let df = "Filesystem 1-blocks Used Available Capacity Mounted on\n\
                   /dev/sda1 1000 400 600 40% /\n/dev/sda1 1000 400 600 40% /\n\
@@ -354,6 +322,13 @@ mod tests {
         assert_eq!(found[0].workload.as_deref(), Some("shop"));
         assert_eq!((found[1].bytes, found[1].workload.clone()), (12_000, None));
         assert!(parse_volumes("junk").is_empty());
+    }
+
+    #[test]
+    fn a_failed_docker_measurement_keeps_the_previous_one() {
+        assert_eq!(or_previous(None, &[1, 2]), [1, 2]);
+        assert_eq!(or_previous(Some(vec![3]), &[1, 2]), [3]);
+        assert!(or_previous(Some(Vec::new()), &[1]).is_empty(), "measured: nothing there");
     }
 
     #[tokio::test]

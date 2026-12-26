@@ -57,6 +57,15 @@
       });
     }
     if (last.load) parts.push(meter('İşlemci', last.load.percent, last.load.cpus + ' çekirdeğin dolu olan kısmı. Son 1 dakikada ortalama ' + last.load.one + ' iş çalışıyor ya da sıra bekliyordu'));
+    var l = last.load;
+    // An answer kept from before the three averages has no `five`.
+    if (l && l.five != null) {
+      var yuk = el('a', 'nm ld' + (l.one > 2 * l.cpus ? ' bad' : l.one > l.cpus ? ' warn' : ''));
+      yuk.href = '/server';
+      yuk.title = 'Son 1, 5 ve 15 dakikada ortalama çalışan ya da sıra bekleyen iş. Sunucuda ' + l.cpus + ' çekirdek var';
+      yuk.append(el('span', '', 'Yük'), el('b', '', [l.one, l.five, l.fifteen].map(function (n) { return n.toFixed(1); }).join(' · ')));
+      parts.push(yuk);
+    }
     if (last.memory) parts.push(meter('Bellek', last.memory.percent, gb(last.memory.used) + ' / ' + gb(last.memory.total)));
     (last.disks || []).forEach(function (d) {
       parts.push(meter(d.mount === '/' ? 'Disk' : 'Docker diski', d.percent, d.mount + ': ' + gb(d.used) + ' / ' + gb(d.total)));

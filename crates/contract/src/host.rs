@@ -20,6 +20,38 @@ pub const FACTS_STALE_SECS: f64 = 150.0;
 /// At most this many accepted actions per signed-in token name and minute.
 pub const RATE_PER_MINUTE: i64 = 10;
 
+// `/proc` readers, used by the controller (snapshot) and the API (live, on the same host).
+
+pub fn parse_uptime(text: &str) -> u64 {
+    text.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()).map_or(0, |s| s as u64)
+}
+
+pub fn parse_loadavg(text: &str) -> [f64; 3] {
+    let mut load = [0.0; 3];
+    for (slot, part) in load.iter_mut().zip(text.split_whitespace()) {
+        *slot = part.parse().unwrap_or(0.0);
+    }
+    load
+}
+
+/// `(MemTotal, MemAvailable, SwapTotal, SwapFree)` in bytes.
+pub fn parse_meminfo(text: &str) -> (u64, u64, u64, u64) {
+    let kb = |key: &str| {
+        text.lines()
+            .find_map(|line| {
+                line.strip_prefix(key)?
+                    .trim_start_matches(':')
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .unwrap_or(0)
+            * 1024
+    };
+    (kb("MemTotal"), kb("MemAvailable"), kb("SwapTotal"), kb("SwapFree"))
+}
+
 /// Who a container belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -450,6 +482,15 @@ pub async fn fail_stale_actions(client: &Client) -> Result<u64, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proc_files_are_parsed() {
+        assert_eq!(parse_uptime("12345.67 9999.1\n"), 12345);
+        assert_eq!(parse_loadavg("0.52 0.40 0.31 1/234 5678\n"), [0.52, 0.40, 0.31]);
+        let mem = "MemTotal:       16000 kB\nMemFree: 1 kB\nMemAvailable:    8000 kB\nSwapTotal: 2000 kB\nSwapFree: 1500 kB\n";
+        assert_eq!(parse_meminfo(mem), (16000 * 1024, 8000 * 1024, 2000 * 1024, 1500 * 1024));
+        assert_eq!(parse_meminfo(""), (0, 0, 0, 0));
+    }
 
     const UUID: &str = "qwerty0123456789abcdefgh";
 

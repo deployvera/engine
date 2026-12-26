@@ -661,7 +661,7 @@ async fn host_pages_show_the_snapshot_and_actions_are_checked_queued_and_audited
             host_container(proxy, "coolify-proxy", Kind::CoolifyCore),
         ],
         facts: Some(contract::host::Facts {
-            hostname: "<b>box</b>".into(),
+            docker_version: "<b>box</b>".into(),
             cpus: 4,
             collected_epoch: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

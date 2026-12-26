@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
-//! The "Sunucu" page: the host's own facts (from the controller's snapshot, refreshed about once a
-//! minute) and the two maintenance actions the admin may queue.
+//! The "Sunucu" page: the host's quick facts read live from `/proc` and `df` (the API runs on the
+//! same host), the slow ones from the controller's snapshot, and the two maintenance actions.
 
 use super::pages::{csrf_field, esc, pill};
-use super::ui::{card, dialog, empty, facts};
-use contract::host::{CONFIRM_WORD, Facts};
+use super::ui::{card, dialog, facts};
+use contract::host::{CONFIRM_WORD, Disk, Facts, parse_loadavg, parse_meminfo, parse_uptime};
+use serde_json::Value;
 use std::fmt::Write;
 
 fn gb(bytes: u64) -> String {
@@ -41,61 +42,126 @@ fn form(action: &str, label: &str, what: &str, csrf: &str) -> String {
     dialog(action, "", label, label, &inner)
 }
 
+/// The quick facts as they are now. What cannot be read keeps the snapshot's value.
+pub async fn live(snapshot: Option<&Facts>) -> Facts {
+    let proc = |file: &str| std::fs::read_to_string(file).unwrap_or_default();
+    let cpus = std::thread::available_parallelism().map_or(0, |n| n.get() as u32);
+    overlay(snapshot.cloned().unwrap_or_default(), proc, cpus, &super::now::disks().await)
+}
+
+fn overlay(mut f: Facts, proc: impl Fn(&str) -> String, cpus: u32, disks: &[Value]) -> Facts {
+    let text = |file: &str| Some(proc(file).trim().to_owned()).filter(|t| !t.is_empty());
+    if let Some(name) = text("/proc/sys/kernel/hostname") {
+        f.hostname = name;
+    }
+    if let Some(kernel) = text("/proc/sys/kernel/osrelease") {
+        f.kernel = kernel;
+    }
+    if let Some(uptime) = text("/proc/uptime") {
+        f.uptime_secs = parse_uptime(&uptime);
+    }
+    if let Some(load) = text("/proc/loadavg") {
+        f.load = parse_loadavg(&load);
+    }
+    if cpus > 0 {
+        f.cpus = cpus;
+    }
+    let (total, available, swap_total, swap_free) = parse_meminfo(&proc("/proc/meminfo"));
+    if total > 0 {
+        (f.mem_total, f.mem_available) = (total, available);
+        (f.swap_total, f.swap_free) = (swap_total, swap_free);
+    }
+    let disk = |d: &Value| {
+        let (mount, size) = (d["mount"].as_str()?.to_owned(), d["total"].as_u64()?);
+        Some(Disk { mount, size, used: d["used"].as_u64()? })
+    };
+    let found: Vec<Disk> = disks.iter().filter_map(disk).collect();
+    if !found.is_empty() {
+        f.disks = found;
+    }
+    f
+}
+
+/// How old the slow facts are. The controller only collects while a page is open, so old facts are
+/// normal for the first seconds; `down` is its heartbeat having stopped.
+fn slow_age(age: Option<f64>, down: bool) -> String {
+    let ago = |secs: f64| match secs as u64 {
+        s @ ..180 => format!("{s} sn"),
+        s @ ..7200 => format!("{} dk", s / 60),
+        s => format!("{} saat", s / 3600),
+    };
+    let stale = age.is_none_or(|secs| secs > contract::host::FACTS_STALE_SECS);
+    let mut line = "Docker, servis ve yedek bilgisi".to_owned();
+    match age {
+        Some(secs) => {
+            let _ = write!(line, " {} önce toplandı", ago(secs));
+        }
+        None => line.push_str(" henüz yok"),
+    }
+    let class = match (stale, down) {
+        (false, _) => "ok",
+        (true, false) => {
+            line.push_str(", şimdi toplanıyor");
+            if age.is_some() { "warn" } else { "mute" }
+        }
+        (true, true) => {
+            line.push_str(", denetleyici kapalı olabilir");
+            "bad"
+        }
+    };
+    format!("<p>{}</p>", pill(class, &line))
+}
+
 pub fn page(
-    facts_of: Option<&Facts>,
+    now: &Facts,
+    snapshot: Option<&Facts>,
     age: Option<f64>,
+    down: bool,
     csrf: &str,
     names: &super::disk::Names,
 ) -> String {
-    const WHAT: &str = "sunucu bilgisi";
-    let age_line = super::host::age_line_within(age, contract::host::FACTS_STALE_SECS, WHAT);
-    let Some(f) = facts_of else {
-        return format!(
-            "{age_line}{}",
-            empty("Henüz sunucu bilgisi yok. Denetleyici bu sayfa açıkken dakikada bir toplar.")
-        );
-    };
-    let mut out = format!("<p>{age_line}</p>");
-    let mem_used = f.mem_total.saturating_sub(f.mem_available);
-    let swap_used = f.swap_total.saturating_sub(f.swap_free);
-    let mem_pct = pct(mem_used, f.mem_total);
+    let known = |ok: bool, text: String| if ok { text } else { "bilinmiyor".to_owned() };
+    let mem_used = now.mem_total.saturating_sub(now.mem_available);
+    let swap_used = now.swap_total.saturating_sub(now.swap_free);
+    let mem_pct = pct(mem_used, now.mem_total);
     let rows = [
-        ("Sunucu adı", esc(&f.hostname)),
-        ("Çekirdek", esc(&f.kernel)),
-        ("Açık kalma süresi", duration(f.uptime_secs)),
+        ("Sunucu adı", known(!now.hostname.is_empty(), esc(&now.hostname))),
+        ("Çekirdek", known(!now.kernel.is_empty(), esc(&now.kernel))),
+        ("Açık kalma süresi", known(now.uptime_secs > 0, duration(now.uptime_secs))),
         (
             "Yük (1/5/15 dk)",
-            format!("{:.2} / {:.2} / {:.2}, {} işlemci", f.load[0], f.load[1], f.load[2], f.cpus),
+            known(
+                now.uptime_secs > 0,
+                format!(
+                    "{:.2} / {:.2} / {:.2}, {} işlemci",
+                    now.load[0], now.load[1], now.load[2], now.cpus
+                ),
+            ),
         ),
         (
             "Bellek",
-            format!(
-                "{} / {} {}",
-                gb(mem_used),
-                gb(f.mem_total),
-                pill(level(mem_pct), &format!("%{mem_pct}"))
+            known(
+                now.mem_total > 0,
+                format!(
+                    "{} / {} {}",
+                    gb(mem_used),
+                    gb(now.mem_total),
+                    pill(level(mem_pct), &format!("%{mem_pct}"))
+                ),
             ),
         ),
-        ("Takas alanı", format!("{} / {}", gb(swap_used), gb(f.swap_total))),
-        ("Docker", esc(&f.docker_version)),
         (
-            "Motor yedeği",
-            f.backup_age_secs.map_or(
-                "bilinmiyor (denetleyicide ENGINE_BACKUP_DIR ayarlı değil)".to_owned(),
-                |age| {
-                    pill(
-                        if age > 26 * 3600 { "bad" } else { "ok" },
-                        &format!("en yeni dosya {} saat önce", age / 3600),
-                    )
-                },
-            ),
+            "Takas alanı",
+            known(now.mem_total > 0, format!("{} / {}", gb(swap_used), gb(now.swap_total))),
         ),
     ];
+    // `follow.js` swaps this part while the page is open; the maintenance dialogs stay put.
+    let mut out = String::from("<div data-follow=\"server\">");
     out.push_str(&card("Genel", "", &facts(&rows)));
     let mut disks = String::from(
         "<table><tr><th>Bağlama noktası</th><th>Dolu</th><th>Boyut</th><th></th></tr>",
     );
-    for d in &f.disks {
+    for d in &now.disks {
         let p = pct(d.used, d.size);
         let _ = write!(
             disks,
@@ -108,18 +174,41 @@ pub fn page(
     }
     disks.push_str("</table>");
     out.push_str(&card("Diskler", "", &disks));
-    out.push_str(&super::disk::card(f, names));
-    let mut units = String::from("<table><tr><th>Birim</th><th>Durum</th></tr>");
-    for u in &f.units {
-        let _ = write!(
-            units,
-            "<tr><td class=\"mono\">{}</td><td>{}</td></tr>",
-            esc(&u.name),
-            pill(if u.state == "active" { "ok" } else { "bad" }, &u.state)
-        );
+    out.push_str(&slow_age(age, down));
+    if let Some(f) = snapshot {
+        let rows = [
+            ("Docker", esc(&f.docker_version)),
+            (
+                "Motor yedeği",
+                f.backup_age_secs.map_or(
+                    "bilinmiyor (denetleyicide ENGINE_BACKUP_DIR ayarlı değil)".to_owned(),
+                    |age| {
+                        pill(
+                            if age > 26 * 3600 { "bad" } else { "ok" },
+                            &format!("en yeni dosya {} saat önce", age / 3600),
+                        )
+                    },
+                ),
+            ),
+        ];
+        out.push_str(&card("Docker ve yedek", "", &facts(&rows)));
+        // Sizes are from the snapshot, free space from now.
+        let mixed = Facts { disks: now.disks.clone(), ..f.clone() };
+        out.push_str(&super::disk::card(&mixed, names));
+        let mut units = String::from("<table><tr><th>Birim</th><th>Durum</th></tr>");
+        for u in &f.units {
+            let _ = write!(
+                units,
+                "<tr><td class=\"mono\">{}</td><td>{}</td></tr>",
+                esc(&u.name),
+                pill(if u.state == "active" { "ok" } else { "bad" }, &u.state)
+            );
+        }
+        units.push_str("</table>");
+        out.push_str(&card("Servisler", "", &units));
     }
-    units.push_str("</table>");
-    out.push_str(&card("Servisler", "", &units));
+    out.push_str("</div>");
+    out.push_str(&super::publish::follow_every(5000));
     let mut maintenance = String::from("<div class=\"acts\">");
     maintenance.push_str(&form(
         "prune-builder",
@@ -158,7 +247,7 @@ mod tests {
             units: vec![Unit { name: "docker".into(), state: "failed".into() }],
             ..Facts::default()
         };
-        let html = page(Some(&facts), Some(4.0), "c\"d", &Default::default());
+        let html = page(&facts, Some(&facts), Some(4.0), false, "c\"d", &Default::default());
         assert!(!html.contains("<b>") && !html.contains("<i>") && !html.contains("/<x>"));
         assert!(
             html.contains("%95")
@@ -170,23 +259,49 @@ mod tests {
             html.contains("name=\"csrf\" value=\"c&quot;d\"")
                 && html.contains("Onaylamak için <b class=\"mono\">onayla</b> yaz")
         );
-        assert!(page(None, None, "c", &Default::default()).contains("Henüz sunucu bilgisi yok"));
     }
 
     #[test]
-    fn facts_are_judged_by_their_own_age_with_a_150_second_limit() {
-        let facts = Facts { hostname: "h".into(), ..Facts::default() };
-        let fresh = page(Some(&facts), Some(100.0), "c", &Default::default());
-        assert!(fresh.contains("100 sn önce toplandı") && !fresh.contains("eski veri"), "{fresh}");
-        assert!(
-            page(Some(&facts), Some(151.0), "c", &Default::default())
-                .contains("eski veri: 151 sn önce toplandı")
-        );
-        // The container snapshot's 30 s limit does not apply to them.
-        assert!(
-            page(Some(&facts), Some(33.0), "c", &Default::default())
-                .contains("33 sn önce toplandı")
-        );
+    fn live_values_win_over_the_snapshot_and_a_failed_read_keeps_it() {
+        let old = Facts {
+            hostname: "old".into(),
+            cpus: 2,
+            mem_total: 1 << 30,
+            disks: vec![Disk { mount: "/".into(), size: 10, used: 5 }],
+            ..Facts::default()
+        };
+        let proc = |file: &str| match file {
+            "/proc/sys/kernel/hostname" => "new\n".to_owned(),
+            "/proc/loadavg" => "3.1 4.2 5.0 1/2 3\n".to_owned(),
+            "/proc/uptime" => "90 1\n".to_owned(),
+            "/proc/meminfo" => "MemTotal: 8388608 kB\nMemAvailable: 4194304 kB\n".to_owned(),
+            _ => String::new(),
+        };
+        let disks = [serde_json::json!({ "mount": "/", "total": 200_u64, "used": 100_u64 })];
+        let now = overlay(old.clone(), proc, 8, &disks);
+        assert_eq!((now.hostname.as_str(), now.cpus, now.mem_total), ("new", 8, 8 << 30));
+        assert_eq!((now.load, now.disks[0].size), ([3.1, 4.2, 5.0], 200));
+        assert_eq!(overlay(old.clone(), |_| String::new(), 0, &[]), old);
+    }
+
+    #[test]
+    fn without_a_snapshot_the_live_part_still_shows() {
+        let now = Facts { hostname: "h".into(), cpus: 8, uptime_secs: 60, ..Facts::default() };
+        let html = page(&now, None, None, false, "c", &Default::default());
+        assert!(html.contains("0.00 / 0.00 / 0.00, 8 işlemci"), "{html}");
+        assert!(html.contains("henüz yok, şimdi toplanıyor") && !html.contains("Servisler"));
+        assert!(html.contains("data-follow=\"server\"") && html.contains("prune-builder"));
+    }
+
+    #[test]
+    fn old_slow_facts_say_how_old_and_blame_the_controller_only_when_it_is_silent() {
+        let fresh = slow_age(Some(100.0), true);
+        assert!(fresh.contains("100 sn önce toplandı") && !fresh.contains("kapalı"), "{fresh}");
+        let waking = slow_age(Some(1051.0), false);
+        assert!(waking.contains("17 dk önce toplandı, şimdi toplanıyor"), "{waking}");
+        assert!(waking.contains("pill warn") && !waking.contains("kapalı"));
+        let dead = slow_age(Some(90_000.0), true);
+        assert!(dead.contains("25 saat önce") && dead.contains("denetleyici kapalı olabilir"));
         let stamped = Facts { collected_epoch: 1, ..Facts::default() };
         assert!(super::super::host::facts_age(Some(&stamped)).unwrap() > 150.0);
         assert_eq!(super::super::host::facts_age(Some(&Facts::default())), None);

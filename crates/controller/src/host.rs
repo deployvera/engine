@@ -15,7 +15,7 @@ use bollard::query_parameters::{
     StartContainerOptions, StatsOptionsBuilder, StopContainerOptionsBuilder,
 };
 use contract::host::{self, Container, Kind, Snapshot};
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -232,7 +232,6 @@ impl DetailPass {
         F: Fn(String) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = Option<Fields>> + Send + 'static,
     {
-        use futures_util::FutureExt;
         if let Some(handle) = self.running.as_mut() {
             match handle.now_or_never() {
                 None => return,
@@ -286,6 +285,43 @@ impl DetailPass {
         }
         self.remember(&read);
         self.known_at.map(|at| at.elapsed().as_secs())
+    }
+}
+
+/// The host facts, collected in a task of its own (`docker system df` takes many seconds), so the
+/// 5 s snapshot never waits. One at a time; the next starts `every` after the last one finished.
+/// Lives as long as the controller, across sessions.
+pub struct FactsPass {
+    every: Duration,
+    running: Option<tokio::task::JoinHandle<(tokio::time::Instant, host::Facts)>>,
+    finished: Option<tokio::time::Instant>,
+    known: Option<host::Facts>,
+}
+
+impl FactsPass {
+    pub fn new(every: Duration) -> Self {
+        Self { every, running: None, finished: None, known: None }
+    }
+
+    /// Takes a finished collection, starts the next one when due, and returns the latest facts.
+    pub async fn poll<F, Fut>(&mut self, collect: F) -> Option<host::Facts>
+    where
+        F: FnOnce(Option<host::Facts>) -> Fut,
+        Fut: std::future::Future<Output = host::Facts> + Send + 'static,
+    {
+        if let Some(handle) = self.running.take_if(|handle| handle.is_finished()) {
+            // A panicked collection keeps the old facts and is retried after `every`.
+            match handle.await {
+                Ok((at, found)) => (self.finished, self.known) = (Some(at), Some(found)),
+                Err(_) => self.finished = Some(tokio::time::Instant::now()),
+            }
+        }
+        if self.running.is_none() && self.finished.is_none_or(|at| at.elapsed() >= self.every) {
+            let next = collect(self.known.clone());
+            self.running =
+                Some(tokio::spawn(next.map(|found| (tokio::time::Instant::now(), found))));
+        }
+        self.known.clone()
     }
 }
 
@@ -388,7 +424,11 @@ async fn run_actions(
     Ok(())
 }
 
-async fn session(database_url: &str, listed: &[String]) -> Result<(), String> {
+async fn session(
+    database_url: &str,
+    listed: &[String],
+    facts: &mut FactsPass,
+) -> Result<(), String> {
     let docker = Docker::connect_with_local_defaults().map_err(|error| error.to_string())?;
     let (client, mut notified) = contract::listen(database_url).await?;
     contract::check(&client).await?;
@@ -397,18 +437,19 @@ async fn session(database_url: &str, listed: &[String]) -> Result<(), String> {
         .await
         .map_err(|error| error.to_string())?;
     host::fail_stale_actions(&client).await.map_err(|error| error.to_string())?;
-    let mut facts: Option<(tokio::time::Instant, host::Facts)> = None;
     let mut pass = DetailPass::new(DETAIL_EVERY);
     let (last, _) = host::snapshot_get(&client).await.map_err(|error| error.to_string())?;
     pass.remember(&last.containers);
+    // A restarted controller keeps showing the stored facts until it has collected its own.
+    facts.known = facts.known.take().or(last.facts);
     loop {
         run_actions(&client, &docker, listed).await?;
         let looked_at = host::wanted(&client).await.map_err(|error| error.to_string())?;
         if looked_at {
             // Host facts are slower and cost process spawns: once a minute, not every 5 seconds.
-            if facts.as_ref().is_none_or(|(at, _)| at.elapsed() >= FACTS_EVERY) {
-                facts = Some((tokio::time::Instant::now(), crate::facts::collect().await));
-            }
+            let found = facts
+                .poll(|previous| async move { crate::facts::collect(previous.as_ref()).await })
+                .await;
             match collect_list(&docker).await {
                 Ok(mut containers) => {
                     let ids =
@@ -429,11 +470,7 @@ async fn session(database_url: &str, listed: &[String]) -> Result<(), String> {
                         fetch_fields(handle.clone(), id, mine, targets.clone())
                     });
                     let detail_age_secs = pass.merge(&mut containers);
-                    let snapshot = Snapshot {
-                        containers,
-                        facts: facts.as_ref().map(|(_, found)| found.clone()),
-                        detail_age_secs,
-                    };
+                    let snapshot = Snapshot { containers, facts: found, detail_age_secs };
                     host::snapshot_put(&client, &snapshot)
                         .await
                         .map_err(|error| error.to_string())?;
@@ -456,8 +493,9 @@ async fn session(database_url: &str, listed: &[String]) -> Result<(), String> {
 
 /// Never returns: a failed session (no Docker, a lost connection) is logged and started again.
 pub async fn run(database_url: &str, listed: &[String]) {
+    let mut facts = FactsPass::new(FACTS_EVERY);
     loop {
-        if let Err(error) = session(database_url, listed).await {
+        if let Err(error) = session(database_url, listed, &mut facts).await {
             eprintln!("host topology stopped: {error}");
         }
         tokio::time::sleep(RETRY_DELAY).await;
@@ -597,6 +635,29 @@ mod tests {
         pass.poll(ids(), fetch);
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(started.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn facts_are_collected_beside_the_loop_one_at_a_time_and_survive_a_panic() {
+        let host = |name: &str| host::Facts { hostname: name.into(), ..host::Facts::default() };
+        let tick = || tokio::time::sleep(Duration::from_millis(20));
+        let mut pass = FactsPass::new(Duration::ZERO);
+        let slow = |_| async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            host::Facts::default()
+        };
+        assert_eq!(pass.poll(slow).await, None, "does not wait");
+        assert_eq!(pass.poll(|_| async { unreachable!("one at a time") }).await, None);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let first = host("one");
+        pass.poll(move |_| async move { first }).await;
+        tick().await;
+        assert_eq!(pass.poll(|_| async { panic!("boom") }).await, Some(host("one")));
+        tick().await;
+        let next = host("two");
+        assert_eq!(pass.poll(move |_| async move { next }).await, Some(host("one")));
+        tick().await;
+        assert_eq!(pass.poll(move |_| async { host::Facts::default() }).await, Some(host("two")));
     }
 
     #[test]
