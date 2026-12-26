@@ -410,6 +410,12 @@ cut off anywhere. Five failures in a row end a run; the next one carries on.
   `admin` scope.
 - History is read up to 10,000 deployments per application. Owner names and e-mails are not copied.
 
+**Taşıma** (`/move`, and one line on Şu an) says how much is on the engine. Moved: an engine
+application (no database, no ready-made service) with a live release and a domain. Waiting: a
+running Coolify application none of whose domains any engine workload serves (the old copy of a
+moved one keeps running). Stopped ones are only counted. Without the inventory there is no
+percentage.
+
 **Taşıma kontrolü** (`/verify`) compares Coolify with the host, on demand, and only reports (no fixing).
 Rules, each with a severity, the resource, a link and one line: Coolify says running but no
 container carries the uuid (high); Coolify says running but its containers are not (high); Coolify
@@ -420,11 +426,13 @@ did not succeed, or whose last success is older than 26 h (high); a public datab
 resource without an owner in DeployVera (medium; only when the owner lookup is configured and
 answered).
 
-**Sunucu** (`/server`) shows the host itself. The controller adds `facts` to the snapshot about
-once a minute (not every 5 s) while a page is open, stamped with their own collection time (the
-Sunucu page calls them stale after 150 s, independent of the 30 s container snapshot): hostname, kernel, uptime, load, cpus, memory
-and swap (`/proc`), disk use of `/` and Docker's root directory (`df`), Docker version and `docker
-system df` (as Docker prints it), `systemctl is-active` of `engine-controller`, `engine-api`,
+**Sunucu** (`/server`) shows the host itself and refreshes while open (`follow.js`, every 5 s).
+Hostname, kernel, uptime, load, cpus, memory, swap (`/proc`) and the disk use of `/` and
+`/var/lib/docker` (`df`) are read by the API as the page is made. The rest comes from the
+controller, which adds `facts` to the snapshot in a background task while a page is open, the next
+collection a minute after the last one finished, stamped with their own collection time (older than
+150 s the page says so, and blames the controller only when its heartbeat is stale): Docker version,
+`docker system df` (as Docker prints it, 60 s timeout; a failed run keeps the previous figures), `systemctl is-active` of `engine-controller`, `engine-api`,
 `engine-edge`, `engine-edge-firewall.timer`, `engine.target`, `docker`, `tailscaled`, and the age of
 the newest file in `ENGINE_BACKUP_DIR` (set that variable for the controller to see it). Two
 maintenance actions go through the same queue and audit as container actions (a row with
@@ -541,7 +549,7 @@ same variable makes `cargo test -p api --lib` drive the real reader from the Rus
 
 ## The corner of every page
 
-`/now.json` (`admin/now.rs`, drawn by `/static/now.js` every 5 s while the tab is visible): how busy the cores were since the last look (never above 100 %; the load is in the tooltip),
+`/now.json` (`admin/now.rs`, drawn by `/static/now.js` every 5 s while the tab is visible): how busy the cores were since the last look (never above 100 %), the 1, 5 and 15 minute load averages (warn above the core count, bad above twice it),
 memory and disks of the host `engine-api` runs on, and the queued or running builds of the engine
 and of Coolify (`GET /deployments`, 3 s at most; no answer is said, not hidden). All tabs share one
 answer of at most 4 s. No log text and no owner.

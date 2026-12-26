@@ -46,6 +46,7 @@ pub mod import_logs;
 mod import_routes;
 mod inventory;
 mod inventory_routes;
+mod moving;
 mod now;
 mod offsite_view;
 mod ops;
@@ -401,6 +402,7 @@ pub fn router(
         .route("/coolify", get(host_routes::coolify_page))
         .route("/coolify/copy", post(copy::start))
         .route("/verify", get(host_routes::verify_page))
+        .route("/move", get(moving::page))
         .route("/server", get(host_routes::server_page))
         .route("/host", get(host_routes::host_page))
         .route("/host.json", get(host_routes::host_json))

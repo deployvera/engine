@@ -103,9 +103,10 @@ impl Ticks {
 }
 
 fn load(text: &str, cpus: usize, busy: Option<u64>) -> Value {
-    let one = text.split_whitespace().next().and_then(|n| n.parse::<f64>().ok());
-    one.zip(busy)
-        .map_or(Value::Null, |(one, busy)| json!({ "one": one, "cpus": cpus, "percent": busy }))
+    let averages: Vec<f64> =
+        text.split_whitespace().take(3).map_while(|n| n.parse().ok()).collect();
+    let (&[one, five, fifteen], Some(busy)) = (&averages[..], busy) else { return Value::Null };
+    json!({ "one": one, "five": five, "fifteen": fifteen, "cpus": cpus, "percent": busy })
 }
 
 fn percent(used: u64, total: u64) -> u64 {
@@ -217,7 +218,12 @@ mod tests {
     #[test]
     fn load_and_memory_are_percentages_and_unknown_is_null() {
         // The load of 13.8 waits for six cores; the bar shows how busy they are.
-        assert_eq!(load("13.8 0.4 0.3 1/234 5", 6, Some(29))["percent"], 29);
+        let found = load("13.8 0.4 0.3 1/234 5", 6, Some(29));
+        assert_eq!(found["percent"], 29);
+        assert_eq!(
+            (&found["one"], &found["five"], &found["fifteen"]),
+            (&json!(13.8), &json!(0.4), &json!(0.3))
+        );
         let at = |text: &str| Ticks::parse(text).unwrap();
         let before = at("cpu  100 0 100 700 100 0 0 0 50 0\ncpu0 1 2");
         assert_eq!(at("cpu  170 5 100 710 115 0 0 0 90 0").busy_since(before), Some(75));

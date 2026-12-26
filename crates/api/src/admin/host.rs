@@ -360,14 +360,9 @@ pub fn board(
 
 /// How old the snapshot is, as a line above the board.
 pub fn age_line(age: Option<f64>) -> String {
-    age_line_within(age, host::STALE_SECS, "anlık görüntü")
-}
-
-/// The same line for anything collected on its own schedule (`limit` seconds before it is stale).
-pub fn age_line_within(age: Option<f64>, limit: f64, what: &str) -> String {
     match age {
-        None => pill("warn", &format!("henüz {what} yok: denetleyici bu sayfa açıkken toplar")),
-        Some(secs) if secs > limit => pill(
+        None => pill("warn", "henüz anlık görüntü yok: denetleyici bu sayfa açıkken toplar"),
+        Some(secs) if secs > host::STALE_SECS => pill(
             "bad",
             &format!("eski veri: {secs:.0} sn önce toplandı, denetleyici kapalı olabilir"),
         ),

@@ -72,6 +72,20 @@ pub async fn status(State(app): State<AppState>) -> (StatusCode, Json<Value>) {
     (code, Json(json!({ "healthy": healthy, "checks": checks, "summary": summary })))
 }
 
+/// True when the controller's heartbeat is missing or older than it may be.
+pub(crate) async fn controller_silent(
+    client: &tokio_postgres::Client,
+) -> Result<bool, tokio_postgres::Error> {
+    let row = client
+        .query_one(
+            "SELECT NOT EXISTS (SELECT 1 FROM engine.heartbeats WHERE component = 'controller'
+                 AND seen_at > now() - make_interval(secs => $1))",
+            &[&CONTROLLER_MAX_SILENCE_SECS],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
 type Beat = Option<(f64, Value)>;
 
 async fn read(app: &AppState) -> Result<(i32, Beat, Beat, Value), String> {

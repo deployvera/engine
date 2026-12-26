@@ -84,6 +84,7 @@ pub(super) const NAV: [(&str, &[Entry]); 4] = [
     (
         "Coolify'dan taşıma",
         &[
+            ("move", "/move", "deploy", "Taşıma"),
             ("coolify", "/coolify", "db", "Coolify kayıtları"),
             ("verify", "/verify", "check", "Taşıma kontrolü"),
             ("import", "/import", "import", "İçe aktar"),

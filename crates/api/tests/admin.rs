@@ -661,7 +661,7 @@ async fn host_pages_show_the_snapshot_and_actions_are_checked_queued_and_audited
             host_container(proxy, "coolify-proxy", Kind::CoolifyCore),
         ],
         facts: Some(contract::host::Facts {
-            hostname: "<b>box</b>".into(),
+            docker_version: "<b>box</b>".into(),
             cpus: 4,
             collected_epoch: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -748,7 +748,7 @@ async fn host_pages_show_the_snapshot_and_actions_are_checked_queued_and_audited
     assert!(rows_at(&db, "/host/actions").await > 0, "audited in the usual log");
 
     // Coolify and the owner lookup are not configured here: the pages say so instead of failing.
-    for path in ["/coolify", "/verify"] {
+    for path in ["/coolify", "/verify", "/move"] {
         let body = ui.get(path, Some(&cookie)).await.text().await.unwrap();
         assert!(body.contains("tanımlı değil"), "{path}");
     }

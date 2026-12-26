@@ -227,7 +227,12 @@ pub async fn server_page(
     let (snapshot, _) = current(&admin).await?;
     let age = host::facts_age(snapshot.facts.as_ref());
     let names = super::disk::names(&admin, &snapshot.containers).await;
-    let mut body = super::server::page(snapshot.facts.as_ref(), age, &me.csrf, &names);
+    let live = super::server::live(snapshot.facts.as_ref()).await;
+    let client = admin.app.pool.get().await.map_err(failed)?;
+    let down = crate::status::controller_silent(&client).await.map_err(failed)?;
+    drop(client);
+    let facts = snapshot.facts.as_ref();
+    let mut body = super::server::page(&live, facts, age, down, &me.csrf, &names);
     body.push_str(&super::history::server_charts(&admin).await?);
     Ok(page(&me, "server", "Sunucu", &body))
 }
