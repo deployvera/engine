@@ -518,7 +518,10 @@ pub async fn page(
         )
         .await?,
     };
-    Ok(shell(&me, "suan", "Şu an", &render(&problems, &numbers, waiting, now)))
+    let (moved, notes, _) = super::moving::read(&admin, &input.workloads).await;
+    let mut body = super::moving::summary(&moved, &notes);
+    body.push_str(&render(&problems, &numbers, waiting, now));
+    Ok(shell(&me, "suan", "Şu an", &body))
 }
 
 #[cfg(test)]

@@ -410,6 +410,12 @@ cut off anywhere. Five failures in a row end a run; the next one carries on.
   `admin` scope.
 - History is read up to 10,000 deployments per application. Owner names and e-mails are not copied.
 
+**Taşıma** (`/move`, and one line on Şu an) says how much is on the engine. Moved: an engine
+application (no database, no ready-made service) with a live release and a domain. Waiting: a
+running Coolify application none of whose domains any engine workload serves (the old copy of a
+moved one keeps running). Stopped ones are only counted. Without the inventory there is no
+percentage.
+
 **Taşıma kontrolü** (`/verify`) compares Coolify with the host, on demand, and only reports (no fixing).
 Rules, each with a severity, the resource, a link and one line: Coolify says running but no
 container carries the uuid (high); Coolify says running but its containers are not (high); Coolify
